@@ -118,9 +118,9 @@ def layer_of_elements(mesh, *, tol: float = 1.0):
 
 
 def prem_on_mesh(mesh, *, one_crust: bool = False):
-    """``dict(rho, kappa, mu, layer)`` of isotropic PREM at every GLL node
-    ``(E, n, n, n)``, each element in its own layer, its radius kept inside the
-    layer as SPECFEM keeps it."""
+    """``dict(rho, kappa, mu, qmu, layer)`` of isotropic PREM at every GLL node
+    ``(E, n, n, n)`` (``mu``, ``kappa`` at 1 Hz, ``qmu`` 0 in the fluid), each element
+    in its own layer, its radius kept inside the layer as SPECFEM keeps it."""
     layer = layer_of_elements(mesh)
     r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
     lay = np.broadcast_to(layer[:, None, None, None], r.shape)
@@ -134,4 +134,30 @@ def prem_on_mesh(mesh, *, one_crust: bool = False):
     mu = p["rho"] * p["vs"] ** 2
     kappa = p["rho"] * p["vp"] ** 2 - 4.0 / 3.0 * mu
     t = lambda a: torch.as_tensor(a, dtype=mesh.x_e.dtype, device=mesh.x_e.device)
-    return {"rho": t(p["rho"]), "kappa": t(kappa), "mu": t(mu), "layer": layer}
+    return {"rho": t(p["rho"]), "kappa": t(kappa), "mu": t(mu), "qmu": t(p["Qmu"]),
+            "layer": layer}
+
+
+#: transversely isotropic PREM between 220 km and the Moho (both layers): vpv, vph,
+#: vsv, vsh (km/s) and eta, polynomials in x = r / R (SPECFEM's model_prem_aniso)
+_TI = {"vpv": (0.8317, 7.2180), "vph": (3.5908, 4.6172), "vsv": (5.8582, -1.4678),
+       "vsh": (-1.0839, 5.7176), "eta": (3.3687, -2.4778)}
+TI_LAYERS = (LAYER_INDEX["lvz_220_80"], LAYER_INDEX["lid_80_moho"])
+
+
+def prem_ti(r, layer=None, *, one_crust: bool = False):
+    """Transversely isotropic PREM: ``dict(rho, vpv, vph, vsv, vsh, eta, Qmu, Qkappa)``
+    (SI) at radius ``r`` (m); isotropic (``vph = vpv``, ``vsh = vsv``, ``eta = 1``)
+    outside 220 km to the Moho, where it is :func:`prem_iso`."""
+    r = np.asarray(r, dtype=np.float64)
+    layer = layer_of_radius(r) if layer is None else np.asarray(layer)
+    p = prem_iso(r, layer, one_crust=one_crust)
+    out = {"rho": p["rho"], "vpv": p["vp"].copy(), "vph": p["vp"].copy(),
+           "vsv": p["vs"].copy(), "vsh": p["vs"].copy(), "eta": np.ones_like(r),
+           "Qmu": p["Qmu"], "Qkappa": p["Qkappa"]}
+    sel = np.isin(layer, TI_LAYERS)
+    if sel.any():
+        x = r[sel] / EARTH_R
+        for k, c in _TI.items():
+            out[k][sel] = _poly(c, x) * (1.0 if k == "eta" else 1000.0)
+    return out

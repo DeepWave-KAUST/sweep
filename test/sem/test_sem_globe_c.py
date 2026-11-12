@@ -1,7 +1,8 @@
 """impl='c' of the whole-Earth solver (sem3d/globe.cu) against the eager one: the
 records and the gradients of a fixed linear functional of them w.r.t. rho, kappa
 and mu at every GLL node, on a solid-fluid-solid box whose fluid density varies
-(so the chi grad ln rho term and its adjoint are exercised). The equation is
+(so the chi grad ln rho term and its adjoint are exercised), elastic and with
+shear attenuation (memory variables, globe_att.cu; or the dispersion alone). The equation is
 built in float64 and the CUDA driver casts to float32, the global solver's
 intended use (a whole-Earth mesh built in float32 loses its Jacobian)."""
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from conftest import requires_binding
+from sweep.sem.globe.attenuation import q_attenuation
 from sweep.sem.globe.cdriver import run_globe_c
 from sweep.sem.globe.simulate import _GlobePropagator
 from sweep.sem.globe.solver import GlobeSEM3D
@@ -28,7 +30,7 @@ def _stamp(mesh, p):
     return int(e[0]), w
 
 
-def _run(impl):
+def _run(impl, att=None):
     m27 = build_topography_hex27(3, 3, 6, 3000.0, 3000.0, 6000.0,
                                  lambda x, y: 80 * torch.sin(x / 700) + 120,
                                  n_order=4, dtype=torch.float64)
@@ -44,7 +46,11 @@ def _run(impl):
     vs = torch.where(f4, torch.zeros_like(rho), 2300 * pert())
     mu0 = rho * vs * vs
     leaves = [t.clone().requires_grad_() for t in (rho, rho * vp * vp - 4 / 3 * mu0, mu0)]
-    eq = GlobeSEM3D.build(mesh, fluid, *leaves)
+    attn = None
+    if att is not None:     # Q = 30 over a band around the 2 Hz wavelet, the solid's order
+        attn = q_attenuation(torch.full_like(rho[~fluid], 30.0), (0.05, 5.0),
+                             memory=(att == "memory"))
+    eq = GlobeSEM3D.build(mesh, fluid, *leaves, attenuation=attn)
     e, w = _stamp(eq.mesh, [1500.0, 1400.0, 1700.0])
     outer = torch.einsum("k,j,i->kji", w[2], w[1], w[0])
     F = torch.stack([outer, -0.5 * outer, 0.8 * outer])
@@ -81,3 +87,17 @@ def test_c_matches_eager():
     f = fluid.cpu()
     for a, b in zip(gc[:2], gref[:2]):
         assert rel(a[f.cuda()], b[f.cuda()]) < 1e-3
+
+
+@pytest.mark.parametrize("att", ["memory", "dispersion"])
+def test_c_matches_eager_attenuation(att):
+    ref, gref, _ = _run("eager", att)
+    out, gc, _ = _run("c", att)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    # the attenuation acts: the elastic records differ by far more than that
+    if att == "memory":
+        el, _, _ = _run("eager")
+        assert rel(el, ref) > 1e-2

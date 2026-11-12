@@ -453,21 +453,29 @@ struct Sem3dGlobeForwardInput {
     torch::Tensor f_inv_M, glx, gly, glz;            // (n_fluid,); gl* empty = no grad ln rho term
     torch::Tensor ifc_s, ifc_f;                      // (n_ifc,) int64 solid / fluid node
     torch::Tensor ifc_wnx, ifc_wny, ifc_wnz, ifc_rho;   // (n_ifc,)
-    torch::Tensor ux, uy, uz, ux_prev, uy_prev, uz_prev, Kx, Ky, Kz;   // (n_global,)
-    torch::Tensor chi, chi_prev, Kf, af;             // (n_fluid,)
+    torch::Tensor ux, uy, uz, vx, vy, vz, Kx, Ky, Kz;   // (n_global,) v: half-step velocity
+    torch::Tensor chi, chi_v, Kf, af;                // (n_fluid,)
     torch::Tensor seis_x, seis_y, seis_z;            // (n_rec, nt)
     torch::Tensor save_ux, save_uy, save_uz, save_chi;   // (K, n) OPTIONAL
+    // attenuation (n_sls > 0; all empty otherwise): c_l = f_l / (1 - sum beta) mu_U
+    // (n_sls, E, ngll^3), the step coefficients (n_sls,) x3; the memory variables R
+    // (n_sls, 5, E, ngll^3) and the previous deviatoric strain e (5, E, ngll^3),
+    // carried in and out; with the tape on also the solid force of each step (K, n_global)
+    torch::Tensor att_c, att_alpha, att_beta, att_gamma, att_R, att_e;
+    torch::Tensor save_Kx, save_Ky, save_Kz;
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
+    int n_sls = 0;
 };
 
 // Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
 // chunk's tape save_*. The adjoint state carries between chunks: l*1 = adjoint of
-// u^{k+1} before the record of step k is added, l*2 = adjoint of u^{k+2}, p1 / p2 the
-// same for chi (zeros before the last chunk). The gradients accumulate.
+// u^{k+1} before the record of step k is added, l*2 = dt x the adjoint of the
+// half-step velocity v^{k+1/2}, p1 / p2 the same for chi (zeros before the last
+// chunk). The gradients accumulate.
 struct Sem3dGlobeBackwardInput {
     torch::Tensor ibool, D, wJ, ixx, ixy, ixz, iex, iey, iez, igx, igy, igz;
     torch::Tensor lam, mu, lam2mu, inv_M;
@@ -482,9 +490,16 @@ struct Sem3dGlobeBackwardInput {
     torch::Tensor Kf, af, rf, afb;                   // fluid scratch (n_fluid,)
     torch::Tensor grad_lam, grad_mu, grad_lam2mu, grad_inv_M;
     torch::Tensor grad_f_inv_M, grad_glx, grad_gly, grad_glz, grad_ifc_rho, grad_wavelet;
+    // attenuation (n_sls > 0): as the forward, the chunk's force tape save_K*, the
+    // adjoint of R^k (att_rho) and beta_l x the adjoint of R^{k+1} (att_B), both
+    // (n_sls, 5, E, ngll^3) and carried, and grad_att_c (n_sls, E, ngll^3)
+    torch::Tensor att_c, att_alpha, att_beta, att_gamma;
+    torch::Tensor save_Kx, save_Ky, save_Kz;
+    torch::Tensor att_rho, att_B, grad_att_c;
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
+    int n_sls = 0;
 };

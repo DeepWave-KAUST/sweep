@@ -2268,17 +2268,17 @@ struct Sem3dGlobeForwardInputCore {
     Buf ifc_wny;
     Buf ifc_wnz;
     Buf ifc_rho;
-    Buf ux;   // (n_global,)
+    Buf ux;   // (n_global,) v: half-step velocity
     Buf uy;
     Buf uz;
-    Buf ux_prev;
-    Buf uy_prev;
-    Buf uz_prev;
+    Buf vx;
+    Buf vy;
+    Buf vz;
     Buf Kx;
     Buf Ky;
     Buf Kz;
     Buf chi;   // (n_fluid,)
-    Buf chi_prev;
+    Buf chi_v;
     Buf Kf;
     Buf af;
     Buf seis_x;   // (n_rec, nt)
@@ -2288,6 +2288,15 @@ struct Sem3dGlobeForwardInputCore {
     Buf save_uy;
     Buf save_uz;
     Buf save_chi;
+    Buf att_c;
+    Buf att_alpha;
+    Buf att_beta;
+    Buf att_gamma;
+    Buf att_R;
+    Buf att_e;
+    Buf save_Kx;
+    Buf save_Ky;
+    Buf save_Kz;
     double dt = 0.0;
     int nt = 0;
     int ngll = 0;
@@ -2301,6 +2310,7 @@ struct Sem3dGlobeForwardInputCore {
     int batch = 1;
     int t0 = 0;
     int t1 = 0;
+    int n_sls = 0;
 };
 
 struct Sem3dGlobeBackwardInputCore {
@@ -2385,6 +2395,16 @@ struct Sem3dGlobeBackwardInputCore {
     Buf grad_glz;
     Buf grad_ifc_rho;
     Buf grad_wavelet;
+    Buf att_c;
+    Buf att_alpha;
+    Buf att_beta;
+    Buf att_gamma;
+    Buf save_Kx;
+    Buf save_Ky;
+    Buf save_Kz;
+    Buf att_rho;
+    Buf att_B;
+    Buf grad_att_c;
     double dt = 0.0;
     int nt = 0;
     int ngll = 0;
@@ -2398,6 +2418,7 @@ struct Sem3dGlobeBackwardInputCore {
     int batch = 1;
     int t0 = 0;
     int t1 = 0;
+    int n_sls = 0;
 };
 
 #include <type_traits>

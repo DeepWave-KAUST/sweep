@@ -5,9 +5,12 @@
 //     (rho/kappa) chi_dd = -K_f chi + C u,   K_f chi = int grad w . (grad chi + chi grad ln rho)
 // and the CMB/ICB coupling, fluid first:
 //     a_f = invM_f (C u - K_f chi),   a_s = invM (pat w(t) - K_s u + C_w^T(-rho a_f)),
-//     u <- 2u - u_prev + dt^2 a_s,    chi <- 2chi - chi_prev + dt^2 a_f.
+//     v <- v + dt a_s,  u <- u + dt v;   chi_v <- chi_v + dt a_f,  chi <- chi + dt chi_v
+// (the leapfrog in kick-drift form, v the half-step velocity: in fp32 the two-level
+// form u <- 2u - u_prev + dt^2 a loses the low frequencies over many steps).
 // (C u)_i = sum over the interface points p at fluid node i of wn_p . u_{s(p)};
-// C_w^T q puts wn_p q_p at the solid node s(p). The backward is the discrete
+// C_w^T q puts wn_p q_p at the solid node s(p). With attenuation (n_sls > 0) K_s u
+// is the memory-variable stiffness of globe_att.cu. The backward is the discrete
 // adjoint of exactly these steps (derivation in sweep/sem/globe/cdriver.py).
 #include "../../../core/device.h"
 #include "../../../core/sem_input_core.h"
@@ -15,6 +18,7 @@
 #include <cstdint>
 
 #include "sem3d.h"
+#include "globe_att.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
 
@@ -145,33 +149,47 @@ __global__ void globe_couple_to_solid(
 }
 
 // a_f = -invM_f * Kf (Kf holds K_f chi - C u); with chi non-null, also the update
+// chi_v += dt a_f, chi += dt chi_v
 __global__ void globe_fluid_update(
-    float* __restrict__ chi, float* __restrict__ chi_prev, const float* __restrict__ Kf,
-    const float* __restrict__ inv_M, float dt2, float* __restrict__ af, int n)
+    float* __restrict__ chi, float* __restrict__ chi_v, const float* __restrict__ Kf,
+    const float* __restrict__ inv_M, float dt, float* __restrict__ af, int n)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float a = -inv_M[i] * Kf[i];
     af[i] = a;
     if (chi) {
-        const float c = chi[i];
-        chi[i] = 2.f * c - chi_prev[i] + dt2 * a;
-        chi_prev[i] = c;
+        const float v = chi_v[i] + dt * a;
+        chi_v[i] = v;
+        chi[i] += dt * v;
     }
 }
 
-// u <- 2u - u_prev + dt2 invM (pat w[n] - K), u_prev <- u (in place)
+// v += dt invM (pat w[n] - K), u += dt v (in place)
 __global__ void globe_solid_update(
-    float* __restrict__ u, float* __restrict__ u_prev, const float* __restrict__ K,
+    float* __restrict__ u, float* __restrict__ v, const float* __restrict__ K,
     const float* __restrict__ pat, const float* __restrict__ inv_M,
-    const float* __restrict__ wav, int n, float dt2, int ng)
+    const float* __restrict__ wav, int n, float dt, int ng)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ng) return;
     const float a = inv_M[i] * (pat[i] * wav[n] - K[i]);
-    const float c = u[i];
-    u[i] = 2.f * c - u_prev[i] + dt2 * a;
-    u_prev[i] = c;
+    const float vv = v[i] + dt * a;
+    v[i] = vv;
+    u[i] += dt * vv;
+}
+
+// the adjoint kick: P += dt2 l (P = dt x the adjoint of the half-step velocity);
+// r = invM P (invM null: r = P; r null: none)
+__global__ void globe_adj_kick(const float* __restrict__ l, float* __restrict__ P,
+                               const float* __restrict__ inv_M, float dt2,
+                               float* __restrict__ r, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float p = P[i] + dt2 * l[i];
+    P[i] = p;
+    if (r) r[i] = inv_M ? inv_M[i] * p : p;
 }
 
 // out = a x + b y   (y null: a x)
@@ -235,15 +253,11 @@ __global__ void globe_grad_wavelet(
     }
 }
 
-// new = 2 l1 - l2 - K; l2 <- l1; l1 <- new
-__global__ void globe_adj_update(float* __restrict__ l1, float* __restrict__ l2,
-                                 const float* __restrict__ K, int n)
+// the adjoint drift: l -= K
+__global__ void globe_adj_drift(float* __restrict__ l, const float* __restrict__ K, int n)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float a = l1[i];
-    l1[i] = 2.f * a - l2[i] - K[i];
-    l2[i] = a;
+    if (i < n) l[i] -= K[i];
 }
 
 // grad_finvM += afb * (-Kf)   (Kf holds -r_f)
@@ -257,16 +271,18 @@ __global__ void globe_grad_f_inv_M(const float* __restrict__ afb, const float* _
 template <class In>
 struct GlobeArgs {
     int E, ng, ngll, m, nrec, nt, Ef, nf, np;
-    float dt2;
+    float dt, dt2;
     const int* ibool; const float* D; const float* wJ; const float* I[9];
     const float *lam, *mu, *l2m, *inv_M, *pat[3], *wav;
     const long* rec_G; const float* rec_W;
     const int* f_ibool; const float* f_wJ; const float* F[9];
     const float *f_inv_M, *gl[3];
     const long *is, *if_; const float *wn[3], *rho;
+    GlobeAttLaunch att;                              // att.L == 0: elastic
     explicit GlobeArgs(const In& in) {
         E = in.n_elements; ng = in.n_global; ngll = in.ngll; m = ngll * ngll * ngll;
         nrec = in.n_rec; nt = in.nt; Ef = in.f_n_elements; nf = in.f_n_global; np = in.n_ifc;
+        dt = static_cast<float>(in.dt);
         dt2 = static_cast<float>(in.dt * in.dt);
         ibool = in.ibool.template data_ptr<int32_t>(); D = in.D.template data_ptr<float>();
         wJ = in.wJ.template data_ptr<float>();
@@ -295,15 +311,31 @@ struct GlobeArgs {
         wn[1] = np > 0 ? in.ifc_wny.template data_ptr<float>() : nullptr;
         wn[2] = np > 0 ? in.ifc_wnz.template data_ptr<float>() : nullptr;
         rho = np > 0 ? in.ifc_rho.template data_ptr<float>() : nullptr;
+        att.E = E; att.m = m; att.ngll = ngll; att.L = in.n_sls;
+        att.ibool = ibool; att.D = D; att.wJ = wJ;
+        for (int j = 0; j < 9; ++j) att.I[j] = I[j];
+        att.lam = lam; att.mu = mu; att.l2m = l2m;
+        const bool has_att = in.n_sls > 0;
+        att.c = has_att ? in.att_c.template data_ptr<float>() : nullptr;
+        att.alpha = has_att ? in.att_alpha.template data_ptr<float>() : nullptr;
+        att.beta = has_att ? in.att_beta.template data_ptr<float>() : nullptr;
+        att.gamma = has_att ? in.att_gamma.template data_ptr<float>() : nullptr;
     }
 };
 
+// K = K_s u; with the memory variables R / e_prev given (attenuation) the stress
+// subtracts R and the step's memory update runs (K_U u - D^T sum R, globe_att.cu)
 template <class A>
 void solid_stiffness(const A& a, const float* ux, const float* uy, const float* uz,
-                     float* Kx, float* Ky, float* Kz, cudaStream_t st)
+                     float* Kx, float* Ky, float* Kz, cudaStream_t st,
+                     float* R = nullptr, float* eprev = nullptr)
 {
     const size_t b = static_cast<size_t>(a.ng) * sizeof(float);
     cudaMemsetAsync(Kx, 0, b, st); cudaMemsetAsync(Ky, 0, b, st); cudaMemsetAsync(Kz, 0, b, st);
+    if (R) {
+        globe_att_stiffness_launch(a.att, ux, uy, uz, R, eprev, Kx, Ky, Kz, st);
+        return;
+    }
     const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
     SEM3D_LAUNCH_SLAB(false, sem3d_elastic_stiffness_deformed, dim3(a.E, 1), a.m, shm, st,
         ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ,
@@ -325,18 +357,19 @@ void fluid_stiffness(const A& a, const float* chi, int transpose, float* Kf, cud
 // K = K_s u - C_w^T(-rho af)
 template <class A>
 void forward_forces(const A& a, const float* ux, const float* uy, const float* uz,
-                    float* chi, float* chi_prev, float* Kf, float* af,
-                    float* Kx, float* Ky, float* Kz, cudaStream_t st)
+                    float* chi, float* chi_v, float* Kf, float* af,
+                    float* Kx, float* Ky, float* Kz, cudaStream_t st,
+                    float* R = nullptr, float* eprev = nullptr)
 {
     if (a.nf > 0) {
         fluid_stiffness(a, chi, 0, Kf, st);
         if (a.np > 0)
             globe_couple_to_fluid<<<blocks(a.np), TPB, 0, st>>>(
                 ux, uy, uz, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], -1.f, Kf, a.np);
-        globe_fluid_update<<<blocks(a.nf), TPB, 0, st>>>(chi, chi_prev, Kf, a.f_inv_M, a.dt2,
+        globe_fluid_update<<<blocks(a.nf), TPB, 0, st>>>(chi, chi_v, Kf, a.f_inv_M, a.dt,
                                                         af, a.nf);
     }
-    solid_stiffness(a, ux, uy, uz, Kx, Ky, Kz, st);
+    solid_stiffness(a, ux, uy, uz, Kx, Ky, Kz, st, R, eprev);
     if (a.np > 0)
         globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
             af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, Kx, Ky, Kz, a.np);
@@ -353,11 +386,10 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
     const int t0 = in.t0, t1 = in.t1 > 0 ? in.t1 : a.nt;
     SWEEP_CHECK(0 <= t0 && t0 < t1 && t1 <= a.nt, "sem3d globe: bad step range");
     float* u[3] = {in.ux.data_ptr<float>(), in.uy.data_ptr<float>(), in.uz.data_ptr<float>()};
-    float* up[3] = {in.ux_prev.data_ptr<float>(), in.uy_prev.data_ptr<float>(),
-                    in.uz_prev.data_ptr<float>()};
+    float* vel[3] = {in.vx.data_ptr<float>(), in.vy.data_ptr<float>(), in.vz.data_ptr<float>()};
     float* K[3] = {in.Kx.data_ptr<float>(), in.Ky.data_ptr<float>(), in.Kz.data_ptr<float>()};
     float* chi = a.nf > 0 ? in.chi.data_ptr<float>() : nullptr;
-    float* chip = a.nf > 0 ? in.chi_prev.data_ptr<float>() : nullptr;
+    float* chiv = a.nf > 0 ? in.chi_v.data_ptr<float>() : nullptr;
     float* Kf = a.nf > 0 ? in.Kf.data_ptr<float>() : nullptr;
     float* af = a.nf > 0 ? in.af.data_ptr<float>() : nullptr;
     float* seis[3] = {nullptr, nullptr, nullptr};
@@ -372,17 +404,29 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
     float* svc = (save && a.nf > 0) ? in.save_chi.data_ptr<float>() : nullptr;
     const size_t ngb = static_cast<size_t>(a.ng) * sizeof(float);
     const size_t nfb = static_cast<size_t>(a.nf) * sizeof(float);
+    // attenuation: the memory variables R (L, 5, E, m) and the previous deviatoric
+    // strain e (5, E, m) carried in and out; the tape also takes each step's force
+    const bool att = a.att.L > 0;
+    float* R = att ? in.att_R.data_ptr<float>() : nullptr;
+    float* ep = att ? in.att_e.data_ptr<float>() : nullptr;
+    const bool saveK = save && att;
+    float* svK[3] = {saveK ? in.save_Kx.data_ptr<float>() : nullptr,
+                     saveK ? in.save_Ky.data_ptr<float>() : nullptr,
+                     saveK ? in.save_Kz.data_ptr<float>() : nullptr};
     for (int n = t0; n < t1; ++n) {
+        const size_t row = static_cast<size_t>(n - t0);
         if (save) {
-            const size_t row = static_cast<size_t>(n - t0);
             for (int c = 0; c < 3; ++c)
                 cudaMemcpyAsync(sv[c] + row * a.ng, u[c], ngb, cudaMemcpyDeviceToDevice, st);
             if (svc) cudaMemcpyAsync(svc + row * a.nf, chi, nfb, cudaMemcpyDeviceToDevice, st);
         }
-        forward_forces(a, u[0], u[1], u[2], chi, chip, Kf, af, K[0], K[1], K[2], st);
+        forward_forces(a, u[0], u[1], u[2], chi, chiv, Kf, af, K[0], K[1], K[2], st, R, ep);
+        if (saveK)
+            for (int c = 0; c < 3; ++c)
+                cudaMemcpyAsync(svK[c] + row * a.ng, K[c], ngb, cudaMemcpyDeviceToDevice, st);
         for (int c = 0; c < 3; ++c)
-            globe_solid_update<<<blocks(a.ng), TPB, 0, st>>>(u[c], up[c], K[c], a.pat[c],
-                                                            a.inv_M, a.wav, n, a.dt2, a.ng);
+            globe_solid_update<<<blocks(a.ng), TPB, 0, st>>>(u[c], vel[c], K[c], a.pat[c],
+                                                            a.inv_M, a.wav, n, a.dt, a.ng);
         if (a.nrec > 0)
             for (int c = 0; c < 3; ++c)
                 sem2d::sem2d_record<<<dim3(blocks(a.nrec), 1), TPB, 0, st>>>(
@@ -430,6 +474,14 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
     float* gMu = in.grad_mu.data_ptr<float>();
     float* gM = in.grad_inv_M.data_ptr<float>();
     float* gW = in.grad_wavelet.data_ptr<float>();
+    const bool att = a.att.L > 0;
+    const float* svK[3] = {att ? in.save_Kx.data_ptr<float>() : nullptr,
+                           att ? in.save_Ky.data_ptr<float>() : nullptr,
+                           att ? in.save_Kz.data_ptr<float>() : nullptr};
+    float* arho = att ? in.att_rho.data_ptr<float>() : nullptr;
+    float* aB = att ? in.att_B.data_ptr<float>() : nullptr;
+    float* gC = att ? in.grad_att_c.data_ptr<float>() : nullptr;
+    const size_t ngb = static_cast<size_t>(a.ng) * sizeof(float);
     const int rj = a.nrec > 0 ? blocks(static_cast<long>(a.nrec) * a.m) : 0;
     const size_t sh_im = static_cast<size_t>(6 * a.m) * sizeof(float);
 
@@ -441,32 +493,40 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
             for (int c = 0; c < 3; ++c)
                 sem2d::sem2d_adjoint_source<<<rj, TPB, 0, st>>>(gs[c], a.rec_G, a.rec_W, l1[c],
                                                                k, a.nt, a.nrec, a.m);
-        // rs = invM o (dt2 l1): the adjoint of the solid right-hand side
+        // the adjoint kick: l2 = P_s += dt2 l1, rs = invM P_s (the adjoint of the solid
+        // right-hand side); p2 = P_f += dt2 p1, afb = P_f (the fluid's, before coupling)
         for (int c = 0; c < 3; ++c)
-            sem2d::sem2d_scale2<<<blocks(a.ng), TPB, 0, st>>>(l1[c], a.inv_M, a.dt2, rs[c], a.ng);
+            globe_adj_kick<<<blocks(a.ng), TPB, 0, st>>>(l1[c], l2[c], a.inv_M, a.dt2, rs[c], a.ng);
         // the forward forces of step k again, from the tape (no chi update)
         if (a.nf > 0) {
-            globe_axpby<<<blocks(a.nf), TPB, 0, st>>>(p1, nullptr, a.dt2, 0.f, afb, a.nf);
+            globe_adj_kick<<<blocks(a.nf), TPB, 0, st>>>(p1, p2, nullptr, a.dt2, afb, a.nf);
             fluid_stiffness(a, svc + row * a.nf, 0, Kf, st);
             if (a.np > 0)
                 globe_couple_to_fluid<<<blocks(a.np), TPB, 0, st>>>(
                     uk[0], uk[1], uk[2], a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], -1.f, Kf, a.np);
             globe_fluid_update<<<blocks(a.nf), TPB, 0, st>>>(nullptr, nullptr, Kf, a.f_inv_M,
-                                                            a.dt2, af, a.nf);
+                                                            a.dt, af, a.nf);
         }
-        solid_stiffness(a, uk[0], uk[1], uk[2], K[0], K[1], K[2], st);
+        if (att) {      // the memory variables are not on the tape: the step's force is
+            for (int c = 0; c < 3; ++c)
+                cudaMemcpyAsync(K[c], svK[c] + row * a.ng, ngb, cudaMemcpyDeviceToDevice, st);
+        } else {
+            solid_stiffness(a, uk[0], uk[1], uk[2], K[0], K[1], K[2], st);
+            if (a.np > 0)
+                globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
+                    af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, K[0], K[1], K[2],
+                    a.np);
+        }
         if (a.np > 0) {
-            globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
-                af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, K[0], K[1], K[2], a.np);
             // the solid's coupling load in reverse: into the fluid's adjoint and grad rho
             globe_couple_adjoint<<<blocks(a.np), TPB, 0, st>>>(
                 rs[0], rs[1], rs[2], a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, af,
                 afb, grho, a.np);
         }
         // gradients of step k
-        globe_grad_inv_M<<<blocks(a.ng), TPB, 0, st>>>(l1[0], l1[1], l1[2], a.pat[0], a.pat[1],
+        globe_grad_inv_M<<<blocks(a.ng), TPB, 0, st>>>(l2[0], l2[1], l2[2], a.pat[0], a.pat[1],
                                                        a.pat[2], K[0], K[1], K[2], a.wav, k,
-                                                       a.dt2, gM, a.ng);
+                                                       1.f, gM, a.ng);
         globe_grad_wavelet<<<blocks(a.ng), TPB, 0, st>>>(a.pat[0], a.pat[1], a.pat[2], rs[0],
                                                          rs[1], rs[2], k, gW, a.ng);
         for (int c = 0; c < 3; ++c)
@@ -484,18 +544,21 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
                     a.F[3], a.F[4], a.F[5], a.F[6], a.F[7], a.F[8], ggl[0], ggl[1], ggl[2],
                     a.ngll, a.Ef);
         }
-        // the transposed step: l <- 2 l1 - l2 - (K_s rs - C^T rf), p <- 2 p1 - p2 - K_f^T rf
+        // the adjoint drift: l1 -= K_s rs - C^T rf - E^T sum c q,  p1 -= K_f^T rf
         solid_stiffness(a, rs[0], rs[1], rs[2], K[0], K[1], K[2], st);
+        if (att)
+            globe_att_adjoint_launch(a.att, rs[0], rs[1], rs[2], uk[0], uk[1], uk[2], arho, aB,
+                                     gC, K[0], K[1], K[2], st);
         if (a.nf > 0) {
             if (a.np > 0)
                 globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
                     rf, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], nullptr, -1.f, K[0], K[1],
                     K[2], a.np);
             fluid_stiffness(a, rf, 1, Kf, st);
-            globe_adj_update<<<blocks(a.nf), TPB, 0, st>>>(p1, p2, Kf, a.nf);
+            globe_adj_drift<<<blocks(a.nf), TPB, 0, st>>>(p1, Kf, a.nf);
         }
         for (int c = 0; c < 3; ++c)
-            globe_adj_update<<<blocks(a.ng), TPB, 0, st>>>(l1[c], l2[c], K[c], a.ng);
+            globe_adj_drift<<<blocks(a.ng), TPB, 0, st>>>(l1[c], K[c], a.ng);
     }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }

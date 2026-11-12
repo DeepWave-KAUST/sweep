@@ -261,4 +261,15 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/62_sem_global_prem.ipynb)
 
+-   ![SEM whole Earth with attenuation](../../figures/gallery/63_sem_global_attenuation.png){ loading=lazy }
+
+    **Whole Earth · seismograms with attenuation**
+
+    ---
+
+    PREM's shear Q as three standard linear solids (SPECFEM3D_GLOBE's
+    attenuation): the same earthquake with and without it at 30°, 60° and 90°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/63_sem_global_attenuation.ipynb)
+
 </div>

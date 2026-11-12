@@ -7,18 +7,37 @@ reruns each chunk from its checkpoint with the tape on (``u^n``, ``χ^n`` of its
 steps) and runs the adjoint through it, the adjoint state carried from chunk to
 chunk -- :mod:`sweep.sem.drivers.vs_chunks`' scheme.
 
-The adjoint is the discrete one of the forward's steps. With ``λ`` / ``φ`` the
-adjoints of ``u`` / ``χ``, step ``k`` in reverse takes ``ā_s = Δt² λ^{k+1}``,
-``ā_f = Δt² φ^{k+1}``:
+The time stepping is the leapfrog in kick-drift form, ``v^{k+½} = v^{k−½} + Δt a^k``,
+``u^{k+1} = u^k + Δt v^{k+½}`` (and the same for ``χ``): in exact arithmetic the
+two-level ``u^{k+1} = 2u^k − u^{k−1} + Δt² a^k``, but in fp32 the two-level form
+feeds each step's rounding of ``u`` into the velocity and loses the long periods
+over many steps (a 30-minute global run at a quarter of SPECFEM's step was off by
+0.6 % below 250 s). The adjoint is the discrete one of these steps. With ``λ`` / ``φ``
+the adjoints of ``u`` / ``χ`` and ``P_s`` / ``P_f`` ``Δt`` times those of ``v`` /
+``χ̇``, step ``k`` in reverse kicks ``P_s += Δt² λ^{k+1}``, ``P_f += Δt² φ^{k+1}`` and
+takes ``ā_s = P_s``, ``ā_f = P_f``:
 
     r̄_s = M⁻¹ ā_s;  q̄_p = wn_p·r̄_s[s(p)];  ā_f[f(p)] −= ρ_p q̄_p
     r̄_f = M_f⁻¹ ā_f
-    λ^k = 2λ^{k+1} − λ^{k+2} − K_s r̄_s + Cᵀ r̄_f (+ Gᵀ ∂L/∂seis[k−1])
-    φ^k = 2φ^{k+1} − φ^{k+2} − K_fᵀ r̄_f
+    λ^k = λ^{k+1} − K_s r̄_s + Cᵀ r̄_f (+ Gᵀ ∂L/∂seis[k−1])
+    φ^k = φ^{k+1} − K_fᵀ r̄_f
 
 and the gradients ``∂/∂M⁻¹ = ā_s·r_s``, ``∂/∂M_f⁻¹ = ā_f·r_f``, ``∂/∂w[k] = pat·r̄_s``,
 ``∂/∂ρ_p = −a_f[f(p)] q̄_p``, the moduli by the imaging of ``u^k`` with ``−r̄_s``, and
 ``∂/∂∇ln ρ = −Σ w|J| χ^k ∇r̄_f``.
+
+With attenuation the solid force of step ``k`` is ``K_U u^k − Dᵀ Σ_l R_l^{k−1}`` and
+``R_l^k = α_l R_l^{k−1} + c_l (β_l e^{k−1} + γ_l e^k)``, ``e^k = E u^k`` the deviatoric
+strain (element-local, ``Dᵀ R`` the assembled ``∫ ∇w : R``). ``ρ_l^k``, the adjoint of
+``R_l^k``, takes ``R^k``'s two uses (``R^{k+1}`` and the force of step ``k+1``):
+
+    ρ_l^{k−1} = α_l ρ_l^k + D r̄_s,     q_l^k = γ_l ρ_l^k + β_l ρ_l^{k+1}
+    λ^k  +=  Eᵀ Σ_l c_l q_l^k,          ∂/∂c_l = Σ_k e^k · q_l^k
+
+(``D r̄_s`` the R-components of ``w|J| ∇r̄_s``). ``ρ`` and ``B_l = β_l ρ_l^{k+1}``
+carry between the steps and the chunks. The memory variables (and ``e^{k−1}``) are
+part of the checkpoints but not of the tape: the tape keeps each step's force
+instead, for ``∂/∂M⁻¹``.
 """
 
 from __future__ import annotations
@@ -33,8 +52,9 @@ from ..cdrive import (Alloc, METRIC_NAMES, apply_recorded, check_filled, dims, f
 _FMETRIC = ("fxx", "fxy", "fxz", "fex", "fey", "fez", "fgx", "fgy", "fgz")
 _CONSTS = (("ibool", "D", "wJ") + METRIC_NAMES + ("pat_x", "pat_y", "pat_z", "rec_G", "rec_W",
            "f_ibool", "f_wJ") + _FMETRIC + ("ifc_s", "ifc_f", "ifc_wnx", "ifc_wny", "ifc_wnz"))
-_SOLID_STATE = ("ux", "uy", "uz", "ux_prev", "uy_prev", "uz_prev")
-_FLUID_STATE = ("chi", "chi_prev")
+_SOLID_STATE = ("ux", "uy", "uz", "vx", "vy", "vz")       # v: the half-step velocity
+_FLUID_STATE = ("chi", "chi_v")
+_ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma")
 
 
 def globe_consts(eq, stamps, patterns, nt, dt):
@@ -69,6 +89,15 @@ def globe_consts(eq, stamps, patterns, nt, dt):
     c["ifc_f"] = ifc.fluid_node.to(dev, torch.int64).contiguous()
     wn = eq._ifc_wn
     c["ifc_wnx"], c["ifc_wny"], c["ifc_wnz"] = (f32(wn[:, j]) for j in range(3))
+    if eq._mem:
+        coef = eq.attenuation.coefficients(dt, dev, torch.float64)
+        for nm, v in zip(_ATT_CONSTS, coef):
+            c[nm] = f32(v)
+        c["n_sls"] = eq.attenuation.n_sls
+    else:
+        for nm in _ATT_CONSTS:
+            c[nm] = torch.empty(0, device=dev)
+        c["n_sls"] = 0
     c.update(dt=float(dt), nt=int(nt), ngll=eq.mesh.ngll, n_elements=E,
              n_global=eq.mesh.n_global, n_rec=len(stamps) if stamps else 0,
              f_n_elements=Ef, f_n_global=int(eq.fluid_node.numel()), n_ifc=ifc.n_points)
@@ -84,51 +113,84 @@ def _pow2_exponent(amax):
 
 def _ints(c):
     return {"f_n_elements": c["f_n_elements"], "f_n_global": c["f_n_global"],
-            "n_ifc": c["n_ifc"], "batch": 1}
+            "n_ifc": c["n_ifc"], "batch": 1, "n_sls": c["n_sls"]}
+
+
+def _em(c):
+    """Element-local length ``E ngll³``."""
+    return c["n_elements"] * c["ngll"] ** 3
+
+
+def _state_names(c):
+    """The forward state a checkpoint keeps."""
+    return _SOLID_STATE + _FLUID_STATE + (("att_R", "att_e") if c["n_sls"] else ())
 
 
 def _forward_struct(c, A, Af, leaves, tape_rows):
     import sweep._C as _C
     s = _C.Sem3dGlobeForwardInput()
-    fill(s, c, _CONSTS)
+    fill(s, c, _CONSTS + _ATT_CONSTS)
     (s.lam, s.mu, s.lam2mu, s.inv_M, s.f_inv_M, s.glx, s.gly, s.glz, s.ifc_rho,
-     s.wavelet) = leaves
+     s.att_c, s.wavelet) = leaves
     put(s, _SOLID_STATE + ("Kx", "Ky", "Kz"), A.zeros)
     put(s, _FLUID_STATE + ("Kf", "af"), Af.zeros)
     for nm in ("seis_x", "seis_y", "seis_z"):
         setattr(s, nm, A.zeros(max(c["n_rec"], 0) * c["nt"]))
+    L = c["n_sls"]
+    s.att_R = A.zeros(L * 5 * _em(c)) if L else A.empty
+    s.att_e = A.zeros(5 * _em(c)) if L else A.empty
     if tape_rows:
         s.save_ux, s.save_uy, s.save_uz = (A.zeros(tape_rows * c["n_global"]) for _ in range(3))
         s.save_chi = Af.zeros(tape_rows * c["f_n_global"])
     else:
         put(s, ("save_ux", "save_uy", "save_uz", "save_chi"), A.empty)
+    if tape_rows and L:
+        s.save_Kx, s.save_Ky, s.save_Kz = (A.zeros(tape_rows * c["n_global"]) for _ in range(3))
+    else:
+        put(s, ("save_Kx", "save_Ky", "save_Kz"), A.empty)
     dims(s, c, 3, **_ints(c))
     return s
 
 
+def default_chunk(c):
+    """The chunk length that minimises checkpoints + one chunk's tape:
+    ``sqrt(nt * state / tape-per-step)`` (``sqrt(2 nt)`` without attenuation, the
+    state two time levels; the memory variables make the state larger and the
+    tape keeps the force as well)."""
+    ng, nf = c["n_global"], c["f_n_global"]
+    state = 6 * ng + 2 * nf + (c["n_sls"] + 1) * 5 * _em(c) * (c["n_sls"] > 0)
+    tape = 3 * ng + nf + (3 * ng if c["n_sls"] else 0)
+    return max(1, math.ceil(math.sqrt(c["nt"] * state / max(tape, 1))))
+
+
 class _GlobeC(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, wavelet, c):
+    def forward(ctx, lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, wavelet, c):
         import sweep._C as _C
-        leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, wavelet)
+        leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, wavelet)
         need_bwd = need_backward(c)
         nt = c["nt"]
         A = Alloc(wavelet.device, c["n_global"], nt)
         Af = Alloc(wavelet.device, c["f_n_global"], nt)
         s = _forward_struct(c, A, Af, leaves, 0)
-        K = c.get("ckpt") or max(1, math.ceil(math.sqrt(2 * nt)))
+        K = c.get("ckpt") or default_chunk(c)
+        names = _state_names(c)
         ckpts = []
         for t in range(0, nt, K):
             if need_bwd:
-                ckpts.append(tuple(getattr(s, nm).clone() for nm in _SOLID_STATE + _FLUID_STATE))
+                ckpts.append(tuple(getattr(s, nm).clone() for nm in names))
             s.t0, s.t1 = t, min(t + K, nt)
             _C.sem3d_globe_forward(check_filled(s))
         nr = c["n_rec"]
         seis = tuple(getattr(s, nm).reshape(nr, nt) for nm in ("seis_x", "seis_y", "seis_z"))
         if need_bwd:
             ctx.save_for_backward(*leaves)
+            # the scale of the recompute: the wavefields (R, a stress, is ~mu/lambda
+            # larger and follows them)
+            nw = len(_SOLID_STATE + _FLUID_STATE)
             amax = max([float(t.abs().max()) for t in seis if t.numel()]
-                       + [float(t.abs().max()) for ck in ckpts for t in ck if t.numel()] + [0.0])
+                       + [float(t.abs().max()) for ck in ckpts for t in ck[:nw] if t.numel()]
+                       + [0.0])
             ctx.c, ctx.K, ctx.ckpts, ctx.amax = c, K, ckpts, amax
         return seis
 
@@ -153,9 +215,15 @@ class _GlobeC(torch.autograd.Function):
         wav_s = leaves[-1] * sa
         f = _forward_struct(c, A, Af, leaves[:-1] + (wav_s,), K)
         b = _C.Sem3dGlobeBackwardInput()
-        fill(b, c, _CONSTS)
-        (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho) = leaves[:-1]
+        fill(b, c, _CONSTS + _ATT_CONSTS)
+        (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,
+         b.att_c) = leaves[:-1]
         b.wavelet = wav_s
+        L = c["n_sls"]
+        b.save_Kx, b.save_Ky, b.save_Kz = f.save_Kx, f.save_Ky, f.save_Kz
+        b.att_rho = A.zeros(L * 5 * _em(c)) if L else A.empty
+        b.att_B = A.zeros(L * 5 * _em(c)) if L else A.empty
+        b.grad_att_c = torch.zeros_like(leaves[9]) if L else A.empty
         zero = lambda g: (torch.zeros(c["n_rec"] * nt, device=dev) if g is None
                           else (g.detach().reshape(-1).float() * sb).contiguous())
         b.grad_sx, b.grad_sy, b.grad_sz = zero(gsx), zero(gsy), zero(gsz)
@@ -169,7 +237,7 @@ class _GlobeC(torch.autograd.Function):
         b.grad_ifc_rho = torch.zeros_like(leaves[8])
         b.grad_wavelet = torch.zeros(nt, device=dev)
         dims(b, c, 3, **_ints(c))
-        names = _SOLID_STATE + _FLUID_STATE
+        names = _state_names(c)
         starts = list(range(0, nt, K))
         for t, ck in zip(reversed(starts), reversed(ckpts)):
             for nm, v in zip(names, ck):
@@ -182,7 +250,8 @@ class _GlobeC(torch.autograd.Function):
         grads = tuple(None if g is None else g * un for g in (
             b.grad_lam, b.grad_mu, b.grad_lam2mu, b.grad_inv_M, b.grad_f_inv_M,
             b.grad_glx if has_gl else None, b.grad_gly if has_gl else None,
-            b.grad_glz if has_gl else None, b.grad_ifc_rho)) + (b.grad_wavelet / sb,)
+            b.grad_glz if has_gl else None, b.grad_ifc_rho,
+            b.grad_att_c if L else None)) + (b.grad_wavelet / sb,)
         out = []
         for t, g in zip(leaves, grads):
             out.append(g.reshape(t.shape).to(t.dtype) if (g is not None and t.requires_grad)
@@ -194,8 +263,9 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
     """Seismograms ``(sx, sy, sz)``, each ``(nrec, nt)`` fp32, of ``eq`` driven by
     ``patterns · wavelet`` with step ``dt`` -- on the GPU, differentiable (through
     autograd from ``eq``'s own tensors) in the moduli, the masses, ``∇ln ρ``, the
-    CMB/ICB densities and the wavelet. ``ckpt``: the chunk length (default
-    ``ceil(sqrt(2 nt))``, which balances the checkpoints against one chunk's tape)."""
+    CMB/ICB densities and the wavelet (with attenuation through ``mu_U`` and the
+    memory-variable rates as well). ``ckpt``: the chunk length (default
+    :func:`default_chunk`, which balances the checkpoints against one chunk's tape)."""
     nt = int(wavelet.shape[0])
     c = globe_consts(eq, stamps, patterns, nt, dt)
     c["ckpt"] = ckpt
@@ -205,7 +275,7 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
     f32 = lambda t: t.to(dev, torch.float32).contiguous().reshape(-1)
     E, m = eq.mesh.n_elements, eq.mesh.ngll ** 3
     lam, mu, l2m = (t.to(dev, torch.float32).contiguous().reshape(E, m)
-                    for t in (eq._lam, eq.mu, eq._l2m))
+                    for t in (eq._lam, eq._mu_s, eq._l2m))
     if eq.fluid_mesh is not None:
         f_inv_M = f32(eq._inv_Mf)
         gl = (eq.grad_ln_rho if eq.grad_ln_rho is not None else None)
@@ -216,5 +286,8 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
         f_inv_M = torch.empty(0, device=dev)
         glx = gly = glz = torch.empty(0, device=dev)
         ifc_rho = torch.empty(0, device=dev)
+    # attenuation: c_l = f_l / (1 - sum beta) mu_U, a leaf so that mu gets its gradient
+    att_c = (eq._c.to(dev, torch.float32).contiguous().reshape(-1) if eq._mem
+             else torch.empty(0, device=dev))
     return apply_recorded(_GlobeC, lam, mu, l2m, f32(eq._inv_M), f_inv_M, glx, gly, glz,
-                          ifc_rho, f32(wavelet), c)
+                          ifc_rho, att_c, f32(wavelet), c)

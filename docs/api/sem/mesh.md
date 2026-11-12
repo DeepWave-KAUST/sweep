@@ -84,6 +84,14 @@ is built on it.
 
 ::: sweep.sem.globe.simulate
 
+::: sweep.sem.globe.GlobeAttenuation
+
+::: sweep.sem.globe.q_attenuation
+
+::: sweep.sem.globe.specfem_period_band
+
+::: sweep.sem.globe.specfem_attenuation
+
 ::: sweep.sem.boundary_element_faces
 
 ## Mass matrix

@@ -1,11 +1,14 @@
 """The whole Earth as one coupled SEM problem: solid crust, mantle and inner core
 (displacement ``u``), fluid outer core (potential ``χ``), on an unstructured hex
-mesh -- SPECFEM3D_GLOBE's forward problem without gravity, rotation or
-attenuation, which come later.
+mesh -- SPECFEM3D_GLOBE's forward problem with its shear attenuation, without
+gravity or rotation, which come later.
 
 Solid (``compute_forces_crust_mantle``)::
 
     ∫ ρ w·ü = −∫ ∇w : σ(u) + ∮_CMB,ICB w·(p n) + ∫ w·f,     σ = λ tr ε I + 2μ ε,  λ = κ − 2/3 μ
+
+With attenuation (:mod:`~sweep.sem.globe.attenuation`) ``μ`` is the unrelaxed modulus
+and the stress subtracts the memory variables of the step before.
 
 Fluid, SPECFEM's non-gravitating outer core (``compute_forces_outer_core``)::
 
@@ -18,10 +21,11 @@ and rotation terms are added to; it differs from sweep's ``AcousticSEM3D``
 potential (``ρχ``) only by where the density's variation enters, a
 discretisation-level difference.
 
-Time stepping is the leapfrog ``u⁺ = 2u − u⁻ + Δt² ü``, algebraically SPECFEM's
-explicit Newmark (β = 0, γ = 1/2) for the displacement, in SPECFEM's order: the
-fluid first, from the solid's displacement at this step; then the solid, from the
-fluid's new ``χ̈``.
+Time stepping is the leapfrog in kick-drift form, ``v += Δt ü``, ``u += Δt v`` (``v``
+at the half step), algebraically SPECFEM's explicit Newmark (β = 0, γ = 1/2) for the
+displacement and the two-level ``u⁺ = 2u − u⁻ + Δt² ü``, which in fp32 loses the long
+periods over many steps. SPECFEM's order: the fluid first, from the solid's
+displacement at this step; then the solid, from the fluid's new ``χ̈``.
 
 Each medium has its own compact node numbering (the solid sub-mesh is ``mesh``,
 where sources and receivers live; the outer core is ``fluid_mesh``); the CMB and
@@ -39,6 +43,7 @@ import torch
 from .._assembly import contract
 from ..fields import FieldSpec
 from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
+from .attenuation import GlobeAttenuation
 
 
 def _dxi(D, f):   return contract("xX,ezyX->ezyx", D, f)
@@ -133,10 +138,10 @@ class GlobeSEM3D:
         FieldSpec("u_y", supports_source=True, supports_receiver=True, seis_key="seis_y"),
         FieldSpec("u_z", supports_source=True, supports_receiver=True, seis_key="seis_z"),
         FieldSpec("chi", internal=True),
-        FieldSpec("u_x_prev", internal=True),
-        FieldSpec("u_y_prev", internal=True),
-        FieldSpec("u_z_prev", internal=True),
-        FieldSpec("chi_prev", internal=True),
+        FieldSpec("v_x", internal=True),          # the half-step velocities (kick-drift)
+        FieldSpec("v_y", internal=True),
+        FieldSpec("v_z", internal=True),
+        FieldSpec("chi_v", internal=True),
     ]
 
     mesh: HexMesh                     # the solid part: sources and receivers live here
@@ -155,13 +160,23 @@ class GlobeSEM3D:
 
     mass: torch.Tensor                # (n_solid,)  sum rho w|J|
     mass_f: torch.Tensor              # (n_fluid,)  sum (rho/kappa) w|J|
+    attenuation: Optional[GlobeAttenuation] = None   # on the solid elements
 
     def __post_init__(self):
         self._D = self.mesh.deriv
         self._I = _metric(self.mesh)
         self._wJ = self.mesh.w_jac
-        self._l2m = self.kappa + (4.0 / 3.0) * self.mu
-        self._lam = self._l2m - 2.0 * self.mu
+        att = self.attenuation
+        self._mem = att is not None and att.memory
+        # the modulus that multiplies the strain: with attenuation the unrelaxed one,
+        # mu(1 Hz) -> relaxed -> unrelaxed (SPECFEM's prepare_attenuation, then
+        # prepare_elastic_elements), with or without memory variables
+        self._mu_s = (self.mu if att is None else
+                      self.mu * att.scale_factor * att.one_minus_sum_beta)
+        if self._mem:            # c_l = factor_common_l / (1 - sum beta) * mu_U
+            self._c = att.factor_common / att.one_minus_sum_beta * self._mu_s
+        self._l2m = self.kappa + (4.0 / 3.0) * self._mu_s
+        self._lam = self._l2m - 2.0 * self._mu_s
         self._inv_M = 1.0 / self.mass
         if self.fluid_mesh is not None:
             self._If = _metric(self.fluid_mesh)
@@ -175,7 +190,7 @@ class GlobeSEM3D:
     # ------------------------------------------------------------------ #
     @classmethod
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
-              grad_ln_rho="mesh", interface_rho="fluid") -> "GlobeSEM3D":
+              grad_ln_rho="mesh", interface_rho="fluid", attenuation=None) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
 
@@ -185,7 +200,9 @@ class GlobeSEM3D:
         the term. ``interface_rho`` -- the density in ``p = −ρ χ̈`` on the CMB/ICB:
         ``"fluid"`` (the fluid's own at the point), or ``(rho_cmb, rho_icb)``
         constants as SPECFEM uses them (the interface whose fluid normal points
-        away from the centre is the CMB).
+        away from the centre is the CMB). ``attenuation`` -- a :class:`GlobeAttenuation`
+        whose per-node arrays cover the SOLID elements, in the solid sub-mesh's order
+        (the elements of ``mesh`` with ``fluid`` false), or ``None``.
         """
         dev = mesh.ibool.device
         fluid = (fluid.to(dev, torch.bool) if torch.is_tensor(fluid)
@@ -231,16 +248,28 @@ class GlobeSEM3D:
             ir = rho.new_zeros(0)
         return cls(mesh=smesh, fluid_mesh=fmesh, solid_node=solid_node, fluid_node=fluid_node,
                    ifc=ifc, rho=rho_s, kappa=kappa_s, mu=mu_s, rho_f=rho_f, kappa_f=kappa_f,
-                   grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f)
+                   grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f,
+                   attenuation=attenuation)
 
     # ------------------------------------------------------------------ #
     def init_state(self, dt, device, dtype):
+        """``(u_x, u_y, u_z, χ, v_x, v_y, v_z, χ̇)`` (``v`` at the half step), and with
+        memory variables also
+        ``R (L, 5, E_s, n, n, n)`` and the previous deviatoric strain ``(5, E_s, n, n, n)``
+        (components xx, yy, xy, xz, yz; zz = −xx − yy)."""
         zs = lambda: torch.zeros(self.mesh.n_global, device=device, dtype=dtype)
         zf = lambda: torch.zeros(self.fluid_node.numel(), device=device, dtype=dtype)
-        return (zs(), zs(), zs(), zf(), zs(), zs(), zs(), zf())
+        state = (zs(), zs(), zs(), zf(), zs(), zs(), zs(), zf())
+        if self._mem:
+            e = self.mesh.ibool.shape
+            state += (torch.zeros((self.attenuation.n_sls, 5) + tuple(e), device=device, dtype=dtype),
+                      torch.zeros((5,) + tuple(e), device=device, dtype=dtype))
+        return state
 
-    def solid_force(self, ux, uy, uz):
-        """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``."""
+    def solid_force(self, ux, uy, uz, R=None, want_strain=False):
+        """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``; with memory variables
+        ``R`` they are subtracted from the stress, and ``want_strain`` also returns the
+        deviatoric strain ``(5, E_s, n, n, n)``."""
         D, ib = self._D, self.mesh.ibool
         (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._I
 
@@ -252,13 +281,21 @@ class GlobeSEM3D:
         gxx, gxy, gxz = grad(ux[ib])
         gyx, gyy, gyz = grad(uy[ib])
         gzx, gzy, gzz = grad(uz[ib])
-        l2m, lam, mu = self._l2m, self._lam, self.mu
+        l2m, lam, mu = self._l2m, self._lam, self._mu_s
         sxx = l2m * gxx + lam * (gyy + gzz)
         syy = l2m * gyy + lam * (gxx + gzz)
         szz = l2m * gzz + lam * (gxx + gyy)
         sxy = mu * (gxy + gyx)
         sxz = mu * (gzx + gxz)
         syz = mu * (gzy + gyz)
+        if R is not None:            # SPECFEM's stress_attenuation_contrib, one SLS at a time
+            for Rl in R:
+                sxx = sxx - Rl[0]
+                syy = syy - Rl[1]
+                szz = szz + Rl[0] + Rl[1]
+                sxy = sxy - Rl[2]
+                sxz = sxz - Rl[3]
+                syz = syz - Rl[4]
         wJ = self._wJ
 
         def div(qx, qy, qz):
@@ -270,7 +307,12 @@ class GlobeSEM3D:
         out = []
         for r in (div(sxx, sxy, sxz), div(sxy, syy, syz), div(sxz, syz, szz)):
             out.append(torch.zeros_like(ux).index_add(0, idx, r.reshape(-1)))
-        return tuple(out)
+        if not want_strain:
+            return tuple(out)
+        third = (1.0 / 3.0) * (gxx + gyy + gzz)             # compute_element_deviatoric_strain
+        e = torch.stack([gxx - third, gyy - third, 0.5 * (gxy + gyx), 0.5 * (gzx + gxz),
+                         0.5 * (gzy + gyz)])
+        return out[0], out[1], out[2], e
 
     def fluid_force(self, chi):
         """``∫ ∇w · (∇χ + χ ∇ln ρ)`` assembled on the fluid nodes."""
@@ -292,8 +334,9 @@ class GlobeSEM3D:
              + _DTgam(D, wJ * (Igx * gx + Igy * gy + Igz * gz)))
         return torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
 
-    def accelerations(self, ux, uy, uz, chi, src):
-        """``(ü_x, ü_y, ü_z, χ̈)`` at one time level (fluid first, as SPECFEM)."""
+    def accelerations(self, ux, uy, uz, chi, src, R=None):
+        """``(ü_x, ü_y, ü_z, χ̈, e)`` at one time level (fluid first, as SPECFEM); ``e``
+        the deviatoric strain when memory variables ``R`` are given, else ``None``."""
         ifc = self.ifc
         if self.fluid_mesh is not None:
             un = (self._ifc_wn[:, 0] * ux[ifc.solid_node] + self._ifc_wn[:, 1] * uy[ifc.solid_node]
@@ -303,7 +346,11 @@ class GlobeSEM3D:
             p = -self.ifc_rho * chi_dd[ifc.fluid_node]
         else:
             chi_dd = chi
-        Kx, Ky, Kz = self.solid_force(ux, uy, uz)
+        if R is None:
+            Kx, Ky, Kz = self.solid_force(ux, uy, uz)
+            e = None
+        else:
+            Kx, Ky, Kz, e = self.solid_force(ux, uy, uz, R=R, want_strain=True)
         acc = []
         for c, (K, b) in enumerate(zip((Kx, Ky, Kz), src)):
             rhs = b - K
@@ -420,12 +467,25 @@ class GlobeSEM3D:
                 + tuple(rest[2:]) + tuple(rot))
 
     def step(self, fields, src, dt):
-        ux, uy, uz, chi, uxp, uyp, uzp, chip = fields
-        ax, ay, az, achi = self.accelerations(ux, uy, uz, chi, src)
-        dt2 = dt * dt
-        return (2.0 * ux - uxp + dt2 * ax, 2.0 * uy - uyp + dt2 * ay,
-                2.0 * uz - uzp + dt2 * az, 2.0 * chi - chip + dt2 * achi,
-                ux, uy, uz, chi)
+        """One leapfrog step in kick-drift form, ``v += dt a(u)``, ``u += dt v`` (the
+        two-level ``u⁺ = 2u − u⁻ + dt² a`` in exact arithmetic; in fp32 this form keeps
+        the long periods over many steps)."""
+        ux, uy, uz, chi, vx, vy, vz, chiv = fields[:8]
+        R = eprev = None
+        if self._mem:
+            R, eprev = fields[8], fields[9]
+        ax, ay, az, achi, e = self.accelerations(ux, uy, uz, chi, src, R=R)
+        vx, vy, vz, chiv = vx + dt * ax, vy + dt * ay, vz + dt * az, chiv + dt * achi
+        out = (ux + dt * vx, uy + dt * vy, uz + dt * vz, chi + dt * chiv, vx, vy, vz, chiv)
+        if not self._mem:
+            return out
+        # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
+        # R^{n-1} (compute_element_att_memory, after the element's forces)
+        al, be, ga = self.attenuation.coefficients(dt, R.device, R.dtype)
+        sh = (-1,) + (1,) * (R.dim() - 1)
+        R = (al.view(sh) * R
+             + self._c[:, None] * (be.view(sh) * eprev[None] + ga.view(sh) * e[None]))
+        return out + (R, e)
 
 
 def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):

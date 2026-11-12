@@ -156,13 +156,29 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
     mesh = hex_mesh_from_nodes(ibool, nodes_xyz, dtype=dtype, device=device, labels=labels)
 
     specfem = {}
+    att = [os.path.join(databases, f"proc{d['proc']:06d}_reg{d['reg']}_attenuation.bin")
+           for d in parts]
+    if keep_specfem_arrays and all(os.path.exists(f) for f in att):
+        # tau_e / Qmu per GLL node (SPECFEM's 3-D attenuation storage), written per
+        # element as (N_SLS, ngll^3) blocks; tau_s and f_c_source are run constants
+        tau_e, qmu = [], []
+        for d, f in zip(parts, att):
+            a = read_attenuation_bin(f)
+            n_sls = a["tau_s"].size
+            te = a["tau_e"].reshape(d["nspec"], n_sls, *d["ibool"].shape[1:])
+            tau_e.append(te[d["keep"]])
+            qmu.append(a["Qmu"].reshape(d["ibool"].shape)[d["keep"]])
+        specfem["tau_s"] = a["tau_s"]                  # as in the file (see the spec of its units)
+        specfem["tau_e"] = np.concatenate(tau_e)
+        specfem["Qmu"] = np.concatenate(qmu)
+        specfem["f_c_source"] = a["f_c_source"]
     if keep_specfem_arrays:
         inv = np.stack([np.stack([cat(a + "x"), cat(a + "y"), cat(a + "z")], -1)
                         for a in ("xi", "eta", "gamma")], -2) / EARTH_R
         mu = np.concatenate([d["muv"][d["keep"]] if "muv" in d else
                              np.zeros_like(d["rho"][d["keep"]]) for d in parts])
-        specfem = {"inv_J": inv, "rho": cat("rho") * RHOAV,
-                   "kappa": cat("kappav") * SCALE_MODULUS, "mu": mu * SCALE_MODULUS}
+        specfem.update({"inv_J": inv, "rho": cat("rho") * RHOAV,
+                        "kappa": cat("kappav") * SCALE_MODULUS, "mu": mu * SCALE_MODULUS})
         node_of = np.full(len(label), -1, dtype=np.int64)            # slice node -> mesh node
         node_of_unique = np.full(n_unique, -1, dtype=np.int64)
         node_of_unique[used] = np.arange(len(used))
@@ -178,6 +194,23 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
             specfem[name] = m
     return SpecfemMesh(mesh=mesh, region=region, idoubling=labels["idoubling"],
                        proc=labels["proc"], ispec=labels["ispec"], specfem=specfem)
+
+
+def specfem_attenuation(sm: SpecfemMesh, *, memory: bool, dtype: torch.dtype = torch.float64,
+                        device=None):
+    """The solid's :class:`~sweep.sem.globe.attenuation.GlobeAttenuation` from the run's
+    ``attenuation.bin`` files (read by :func:`read_specfem_mesh`): SPECFEM's ``tau_s``,
+    per-node ``tau_e`` and ``Q_mu``, and band centre, in the solid sub-mesh's order.
+    ``memory`` -- not the run's ``PARTIAL_PHYS_DISPERSION_ONLY``."""
+    from .attenuation import GlobeAttenuation
+    s = sm.specfem
+    if "tau_e" not in s:
+        raise ValueError("this mesh was read without attenuation.bin files")
+    solid = sm.solid
+    device = sm.mesh.x_e.device if device is None else device
+    return GlobeAttenuation.from_arrays(s["tau_s"], np.moveaxis(s["tau_e"][solid], 1, 0),
+                                        s["Qmu"][solid], float(s["f_c_source"]), memory=memory,
+                                        dtype=dtype, device=device)
 
 
 # --------------------------------------------------------------------------- #
@@ -196,8 +229,9 @@ def read_par_file(path) -> dict:
 
 def read_solver_output(path) -> dict:
     """What ``OUTPUT_FILES/output_solver.txt`` reports that a comparison needs:
-    ``NSTEP``, ``t0`` (the run starts at ``-t0``), and per source the slice, the
-    element (0-based) and ``(xi, eta, gamma)`` it was located at. (Its ``time step``
+    ``NSTEP``, ``t0`` (the run starts at ``-t0``), per source the slice, the element
+    (0-based) and ``(xi, eta, gamma)`` it was located at, the attenuation flags, and the
+    ``stability`` lines (step, max displacement norm, max deviatoric strain). (Its ``time step``
     line is printed in single precision; take ``DT`` from the seismograms.)"""
     txt = open(path).read()
     num = r"([-+0-9.EeDd]+)"
@@ -209,6 +243,17 @@ def read_solver_output(path) -> dict:
     m = re.search(r"start time\s*:\s*" + num, txt)
     if m:
         out["t0"] = -f(m.group(1))
+    out["attenuation"] = "incorporating attenuation" in txt
+    m = re.search(r"partial attenuation, physical dispersion only:\s*([TF])", txt)
+    out["partial_phys_dispersion_only"] = bool(m) and m.group(1) == "T"
+    # check_stability at the top of step `it`: the state at the end of step it-1, i.e.
+    # displacement u^{it-2} and deviatoric strain e(u^{it-2}) of the crust/mantle
+    out["stability"] = [
+        {"it": int(it), "max_u": f(u), "max_strain": f(e) if e else None}
+        for it, u, e in re.findall(
+            r"Time step #\s*(\d+).*?Max norm displacement vector U in solid in all slices"
+            r"[^=]*=\s*" + num + r"(?:(?:(?!Time step #).)*?Max of strain, epsilondev_crust_mantle"
+            r"\s*=\s*" + num + r")?", txt, re.S)]
     out["sources"] = [
         {"slice": int(a), "ispec": int(b) - 1, "loc": (f(x), f(y), f(z))}
         for a, b, x, y, z in re.findall(
@@ -315,3 +360,22 @@ def specfem_locate(sm: SpecfemMesh, xyz, *, region: int = IREGION_CRUST_MANTLE):
     if (np.abs(loc) > 1.099).any():
         raise NotImplementedError("a point needs SPECFEM's neighbour search (|xi| > 1.099)")
     return elem, loc
+
+
+def read_attenuation_bin(path):
+    """One ``proc*_reg*_attenuation.bin`` (``save_arrays_solver`` with ATTENUATION):
+    ``dict(tau_s (N_SLS,), tau_e (flat), Qmu (flat), f_c_source)`` in SPECFEM's units,
+    the per-node arrays as written (reshape with the slice's ``nspec``)."""
+    raw = open(path, "rb").read()
+    sizes, pos = [], 0
+    while pos < len(raw):
+        n = int(np.frombuffer(raw, np.int32, 1, pos)[0])
+        sizes.append(n)
+        pos += n + 8
+    n_sls = sizes[1] // sizes[2]                       # tau_e has N_SLS values per Qmu value
+    real = np.float64 if sizes[0] == 8 * n_sls else np.float32
+    r = _Records(path)
+    out = {"tau_s": r.next(real).copy(), "tau_e": r.next(real).copy(),
+           "Qmu": r.next(real).copy()}
+    out["f_c_source"] = float(r.next(np.float64)[0])
+    return out

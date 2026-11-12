@@ -12,6 +12,10 @@ import pytest
 import torch
 
 from sweep.sem.equations.elastic3d_deformed import ElasticSEM3DDeformed
+from sweep.sem.globe.attenuation import (attenuation_factors, fit_tau_e, memory_coefficients,
+                                         sls_inverse_q,
+                                         q_attenuation, relaxation_times, source_frequency,
+                                         specfem_period_band)
 from sweep.sem.globe.constants import EARTH_R, NRAD_GRAVITY, RCMB, RICB, TOPO_MAXIMUM
 from sweep.sem.globe.geo import (geocentric_colatitude, latlon_to_xyz, local_nez,
                                  moment_tensor_to_cartesian)
@@ -133,15 +137,81 @@ def test_coupled_box_stays_bounded():
     eq = GlobeSEM3D.build(mesh, fluid, rho, kappa, mu)
     g = torch.Generator().manual_seed(2)
     state = list(eq.init_state(0.0, "cpu", torch.float64))
-    for i in range(3):
+    for i in range(3):                       # displaced, at rest (state[4:7] the velocity)
         state[i] = 1e-3 * torch.randn(eq.mesh.n_global, generator=g, dtype=torch.float64)
-        state[4 + i] = state[i].clone()
     zero = [torch.zeros(eq.mesh.n_global, dtype=torch.float64)] * 3
     peak0 = max(float(state[i].abs().max()) for i in range(3))
     for _ in range(600):
         state = eq.step(tuple(state), zero, 2e-3)
     assert all(torch.isfinite(t).all() for t in state)
     assert max(float(state[i].abs().max()) for i in range(3)) < 10 * peak0
+
+
+def test_attenuation_reproduces_specfem():
+    """SPECFEM3D_GLOBE v8.1 for a NEX=32 PREM run: the band and tau_s as its attenuation.bin
+    holds them (bit for bit), a Q(ω) of the fitted tau_e as flat as its fit and within 0.4 %
+    of it, the solver's factors (the scale factor to 1e-10: SPECFEM's arithmetic cancels and
+    is off by 1e-11 at Q = 600, 8e-9 at Q = 9000; ours is exact to 1e-15) and the
+    memory-variable coefficients for DT = 0.19 s as its formulas give them."""
+    band = specfem_period_band(32)
+    assert band[0] == 138.99365830569843
+    ts = relaxation_times(*band)
+    assert [t.hex() for t in ts] == ["0x1.36ff09011a07cp+10", "0x1.4bc6af40ac18bp+7",
+                                     "0x1.61f1c71c71c72p+4"]
+    assert math.isclose(source_frequency(*band), float.fromhex("0x1.f7020f4c7f70dp-11"), rel_tol=1e-15)
+    tau_e = {600.0: ["0x1.37d3bdbcb646dp+10", "0x1.4c718af6e3153p+7", "0x1.62e5315aa9978p+4"],
+             80.0: ["0x1.3d4029815b2f8p+10", "0x1.50e9eb71b51b6p+7", "0x1.695b9216dc81cp+4"],
+             84.6: ["0x1.3ce861a7d4fb9p+10", "0x1.50a0777f78bc6p+7", "0x1.68f0006dcd558p+4"]}
+    om = 2 * math.pi * np.logspace(math.log10(1 / band[1]), math.log10(1 / band[0]), 400)
+    for q, want in tau_e.items():          # our least-squares fit against SPECFEM's simplex one
+        ours = fit_tau_e(q, *band)
+        theirs = np.array([float.fromhex(h) for h in want])
+        q_ours = 1 / sls_inverse_q(om, ts, ours)
+        q_theirs = 1 / sls_inverse_q(om, ts, theirs)
+        assert np.abs(q_ours / q - 1).max() < 0.021 and np.abs(q_theirs / q - 1).max() < 0.022
+        assert np.abs(q_ours / q_theirs - 1).max() < 4e-3
+    te = np.array([[float.fromhex(h)] for h in tau_e[600.0]])
+    f = attenuation_factors(ts, te, np.array([600.0]), source_frequency(*band))
+    assert math.isclose(f["one_minus_sum_beta"][0], 1.0073697339518835, rel_tol=1e-15)
+    assert math.isclose(f["scale_factor"][0], 0.98898334320090564, rel_tol=2e-10)
+    assert not math.isclose(f["scale_factor"][0], 0.98898334320090564, rel_tol=1e-12)   # SPECFEM's cancellation
+    al, _, _ = memory_coefficients(ts, 0.19)
+    assert [a.hex() for a in al] == ["0x1.ffebfb74c9581p-1", "0x1.ff69f6688e274p-1",
+                                     "0x1.fb9f0dd41542cp-1"]
+
+
+def test_memory_variables_relax_to_the_relaxed_modulus():
+    """Under a held deviatoric strain e the memory variables settle at
+    sum R = 2 (mu_U - mu_R) e: the stress 2 mu_U e - sum R relaxes to 2 mu_R e."""
+    band = (5.0, 500.0)
+    att = q_attenuation(np.full((1, 1, 1, 1), 50.0), band)
+    mu = 7e10
+    mu_r = mu * float(att.scale_factor)
+    mu_u = mu_r * float(att.one_minus_sum_beta)
+    c = (att.factor_common / att.one_minus_sum_beta * mu_u).reshape(-1).numpy()
+    dt = 0.05
+    al, be, ga = memory_coefficients(att.tau_s, dt)
+    e, R = 1e-6, np.zeros(3)
+    for _ in range(int(20 * att.tau_s.max() / dt)):
+        R = al * R + c * (be * e + ga * e)
+    assert R.sum() == pytest.approx(2 * (mu_u - mu_r) * e, rel=1e-6)
+    assert 2 * mu_u * e - R.sum() == pytest.approx(2 * mu_r * e, rel=1e-6)
+
+
+def test_dispersion_only_is_elastic_with_the_unrelaxed_modulus():
+    """memory=False (SPECFEM's PARTIAL_PHYS_DISPERSION_ONLY): the elastic force with
+    mu_U = mu * scale_factor * one_minus_sum_beta, kappa untouched."""
+    mesh, fluid, rho, kappa, mu, _ = _box()
+    q = torch.full_like(rho[~fluid], 80.0)
+    att = q_attenuation(q, (1.0, 50.0), memory=False)
+    eq = GlobeSEM3D.build(mesh, fluid, rho, kappa, mu, attenuation=att)
+    mu_u = mu.clone()
+    mu_u[~fluid] = mu[~fluid] * att.scale_factor * att.one_minus_sum_beta
+    ref = GlobeSEM3D.build(mesh, fluid, rho, kappa, mu_u)
+    g = torch.Generator().manual_seed(3)
+    u = [torch.randn(eq.mesh.n_global, generator=g, dtype=torch.float64) for _ in range(3)]
+    for a, b in zip(eq.solid_force(*u), ref.solid_force(*u)):
+        assert torch.allclose(a, b, rtol=1e-14, atol=0)
 
 
 def test_tiny_globe_end_to_end():

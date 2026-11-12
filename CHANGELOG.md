@@ -275,8 +275,22 @@ and this project adheres to
   `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
   conventions the 30-minute records of 129 stations agree with its
   double-precision run to 3e-12; the CUDA step takes 1 ms there. Gravity,
-  rotation, attenuation, ellipticity, transverse isotropy and 3-D models are
-  to come. Notebook `62_sem_global_prem`, user guide "Whole Earth".
+  rotation, ellipticity, transverse isotropy and 3-D models are to come.
+  Notebook `62_sem_global_prem`, user guide "Whole Earth".
+- **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
+  SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
+  (memory variables in the stress and their discrete adjoint, checkpointed).
+  `q_attenuation` fits `Q_mu` over the band by least squares (SPECFEM fits by a
+  simplex search; the two `Q(ω)` agree within 0.4 %), `specfem_period_band(nex)` gives its band, `memory=False` is its
+  `PARTIAL_PHYS_DISPERSION_ONLY`, `specfem_attenuation` reads a run's files. On
+  SPECFEM's NEX = 32 mesh with its relaxation times the 30-minute records agree with its
+  double-precision run to 1e-10 (median) with and without the memory variables. Notebook
+  `63_sem_global_attenuation`.
+- The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
+  eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
+  two-level form lost the long periods over many steps (a 30-minute run at a
+  quarter of SPECFEM's step was off by 0.6 % below 250 s). The CUDA records on
+  SPECFEM's mesh moved from 1.7e-4 to 1.0e-5 of SPECFEM's.
 - **`sweep.sem.mesh.hexn.HexMesh`**: an unstructured hex mesh of any order
   (connectivity plus node positions, the metric from the GLL nodes, coincident
   nodes merged by a KD-tree, faces matched by their nodes). `SEMPropagator`

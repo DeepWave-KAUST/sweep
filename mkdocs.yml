@@ -172,6 +172,7 @@ nav:
               - Anisotropy · VTI and TTI in 3-D: notebooks/60_sem_tti3d.ipynb
               - Interfaces · a curved sea floor in 3-D: notebooks/61_sem_seafloor3d.ipynb
               - Whole Earth · PREM seismograms on a cubed sphere: notebooks/62_sem_global_prem.ipynb
+              - Whole Earth · seismograms with attenuation: notebooks/63_sem_global_attenuation.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/08_rtm_acoustic_marmousi.ipynb
