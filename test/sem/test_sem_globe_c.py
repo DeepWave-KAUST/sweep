@@ -4,8 +4,10 @@ and mu at every GLL node, on a solid-fluid-solid box whose fluid density varies
 (so the chi grad ln rho term and its adjoint are exercised), elastic and with
 shear attenuation (memory variables, globe_att.cu; or the dispersion alone), and
 with transversely isotropic elements (globe_ti.cu), whose kappah, muh, eta get
-gradients too; and Cowling gravity (globe_grav.cu) on a coarse whole Earth, where g
-matters (on the small box it would not). The equation is
+gradients too; rotation (globe_rot.cu: the Coriolis kick and the fluid's memory
+arrays) at a rate that matters within the box's second; and Cowling gravity
+(globe_grav.cu) on a coarse whole Earth, where g matters (on the small box it would
+not). The equation is
 built in float64 and the CUDA driver casts to float32, the global solver's
 intended use (a whole-Earth mesh built in float32 loses its Jacobian)."""
 
@@ -33,7 +35,7 @@ def _stamp(mesh, p):
     return int(e[0]), w
 
 
-def _run(impl, att=None, ti=False):
+def _run(impl, att=None, ti=False, rot=None):
     m27 = build_topography_hex27(3, 3, 6, 3000.0, 3000.0, 6000.0,
                                  lambda x, y: 80 * torch.sin(x / 700) + 120,
                                  n_order=4, dtype=torch.float64)
@@ -61,7 +63,8 @@ def _run(impl, att=None, ti=False):
     if att is not None:     # Q = 30 over a band around the 2 Hz wavelet, the solid's order
         attn = q_attenuation(torch.full_like(rho[~fluid], 30.0), (0.05, 5.0),
                              memory=(att == "memory"))
-    eq = GlobeSEM3D.build(mesh, fluid, *leaves[:3], attenuation=attn, transverse=transverse)
+    eq = GlobeSEM3D.build(mesh, fluid, *leaves[:3], attenuation=attn, transverse=transverse,
+                          rotation=rot)
     e, w = _stamp(eq.mesh, [1500.0, 1400.0, 1700.0])
     outer = torch.einsum("k,j,i->kji", w[2], w[1], w[0])
     F = torch.stack([outer, -0.5 * outer, 0.8 * outer])
@@ -128,7 +131,24 @@ def test_c_matches_eager_transverse_isotropy(att):
     assert rel(iso, ref) > 1e-3
 
 
-def _globe_run(impl, gravity, full=False):
+@pytest.mark.parametrize("att", [None, "memory"])
+def test_c_matches_eager_rotation(att):
+    """Omega = 0.5 rad/s: a quarter turn of the Coriolis phase over the run, the
+    fluid's memory arrays and their adjoint carried across the checkpoint chunks."""
+    ref, gref, fluid = _run("eager", att, rot=0.5)
+    out, gc, _ = _run("c", att, rot=0.5)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    f = fluid.cuda()
+    for a, b in zip(gc[:2], gref[:2]):
+        assert rel(a[f], b[f]) < 1e-3
+    still, _, _ = _run("eager", att)
+    assert rel(still, ref) > 1e-2                    # the rotation acts
+
+
+def _globe_run(impl, gravity, full=False, rot=None):
     """A coarse whole Earth (nex = 4), records and the gradients of a fixed functional
     w.r.t. rho, kappa, mu: whole-Earth scales (w|J| ~ 1e16) are where fp32 products
     of the gradients can leave the normal range. ``full``: also PREM's Q (memory
@@ -147,7 +167,7 @@ def _globe_run(impl, gravity, full=False):
         kw["transverse"] = {"elements": p["tiso"], "kappah": lv["kappah"], "muh": lv["muh"],
                             "eta": lv["eta"]}
     eq = GlobeSEM3D.build(mesh, region == 2, lv["rho"], lv["kappa"], lv["mu"], gravity=gravity,
-                          **kw)
+                          rotation=rot, **kw)
     cmt = CMTSolution("bolivia", 0.0, 120.0, -13.82, -67.25, 647.1,
                       -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
     st = [Station("XX", "A", -30.0, -60.0, 0.0, 0.0), Station("XX", "B", 40.0, 30.0, 0.0, 0.0),
@@ -163,11 +183,14 @@ def _globe_run(impl, gravity, full=False):
 
 @pytest.mark.parametrize("full", [False, True])
 def test_c_matches_eager_whole_earth(full):
-    """Gravity (and with ``full`` attenuation and TI) on a whole Earth: records and
-    every modulus gradient (before the imaging kernels multiplied the weight in first,
-    the moduli gradients underflowed to zero almost everywhere at these scales)."""
-    ref, gref = _globe_run("eager", True, full)
-    out, gc = _globe_run("c", True, full)
+    """Gravity (and with ``full`` attenuation, TI and rotation, ten times the Earth's
+    rate) on a whole Earth: records and every modulus gradient (before the imaging
+    kernels multiplied the weight in first, the moduli gradients underflowed to zero
+    almost everywhere at these scales)."""
+    from sweep.sem.globe.constants import OMEGA_EARTH
+    rot = 10 * OMEGA_EARTH if full else None
+    ref, gref = _globe_run("eager", True, full, rot)
+    out, gc = _globe_run("c", True, full, rot)
     rel = lambda a, b: float((a - b).norm() / b.norm())
     assert rel(out, ref) < 3e-5
     for a, b in zip(gc, gref):

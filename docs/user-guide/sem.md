@@ -2109,11 +2109,12 @@ solid inner core in displacement, the fluid outer core in a potential, coupled a
 core-mantle boundary (CMB) and the inner-core boundary (ICB), on an unstructured hex mesh
 (`sweep.sem.mesh.hexn.HexMesh`: any conforming connectivity `ibool (E, n, n, n)` plus node
 positions). It is SPECFEM3D_GLOBE's forward problem, with its shear attenuation, its
-transverse isotropy and its gravity; rotation, ellipticity, 3-D models and mesh doubling are to
-come, in eager and CUDA. The notebooks [A whole Earth](../notebooks/62_sem_global_prem.ipynb),
+transverse isotropy, its gravity and its rotation; ellipticity, 3-D models and mesh doubling
+are to come, in eager and CUDA. The notebooks [A whole Earth](../notebooks/62_sem_global_prem.ipynb),
 [with attenuation](../notebooks/63_sem_global_attenuation.ipynb),
-[with transverse isotropy](../notebooks/64_sem_global_transverse_isotropy.ipynb) and
-[with gravity](../notebooks/65_sem_global_gravity.ipynb) run one.
+[with transverse isotropy](../notebooks/64_sem_global_transverse_isotropy.ipynb),
+[with gravity](../notebooks/65_sem_global_gravity.ipynb) and
+[with rotation](../notebooks/66_sem_global_rotation.ipynb) run one.
 
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
 its discretisation -- the cubed sphere, the coupling across the core boundaries, the
@@ -2150,8 +2151,9 @@ ti = prem_ti_on_mesh(mesh)
 eq = GlobeSEM3D.build(mesh, fluid, ti["rho"], ti["kappa"], ti["mu"], transverse={
     "elements": ti["tiso"], "kappah": ti["kappah"], "muh": ti["muh"], "eta": ti["eta"]})
 
-# gravity in the Cowling approximation (PREM's background field)
-eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"], gravity=True)
+# gravity in the Cowling approximation (PREM's background field), and the Earth's rotation
+eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"], gravity=True,
+                      rotation=True)
 ```
 
 - **Mesh.** `cubed_sphere_mesh(nex)` puts six chunks of an equiangular cubed sphere around a
@@ -2293,7 +2295,8 @@ eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"], gr
 
 SPECFEM3D_GLOBE v8.1.0, built in double precision: six chunks, `NEX_XI = NEX_ETA = 32`
 (56 224 elements), `1D_isotropic_prem` (`1D_transversely_isotropic_prem` for the TI runs), no
-rotation, ellipticity, topography or ocean, gravity only where the run says so; the 1994 Bolivia CMT (647 km deep) with a 50 s half duration, 129 II/IU stations, 9900
+ellipticity, topography or ocean, gravity and rotation only where the run says so; the 1994
+Bolivia CMT (647 km deep) with a 50 s half duration, 129 II/IU stations, 9900
 steps of 0.19 s (30 minutes, with the core phases). Our run reads its `DATABASES_MPI` (and
 its `attenuation.bin`) and records at the same stations; no shift or scale is fitted.
 Relative L2 over each trace, median and maximum over the 387 traces:
@@ -2315,6 +2318,10 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 | transverse isotropy, `impl='c'`, sweep's own (`--mode native`, PREM TI evaluated by sweep) | 1.3e-4 | 1.6e-2 |
 | gravity, eager fp64 | 1.8e-13 | 4.8e-13 |
 | gravity, `impl='c'` | 9.0e-6 | 6.5e-5 |
+| rotation, eager fp64 | 2.5e-13 | 1.2e-12 |
+| rotation, `impl='c'` | 1.0e-5 | 7.1e-5 |
+| rotation and gravity, eager fp64 | 1.8e-13 | 4.8e-13 |
+| rotation and gravity, `impl='c'` | 9.6e-6 | 5.9e-5 |
 
 ![sweep and SPECFEM3D_GLOBE records on the same mesh](../figures/sem_global_vs_specfem.png)
 
@@ -2322,7 +2329,8 @@ The vertical record at II.BFO (95°) for five of the runs: SPECFEM, sweep eager 
 CUDA overlap; on the right their difference relative to the trace's peak, about 1e-13 for
 eager fp64 and 1e-5 for CUDA fp32. For scale, SPECFEM's own runs differ from each other by
 0.13 (with and without the memory variables) to 0.24 (elastic and dispersion only) in median,
-and by 0.18 with and without gravity (0.67 at most). The native TI run differs from
+by 0.18 with and without gravity (0.67 at most) and by 0.037 with and without rotation (0.79 at
+most). The native TI run differs from
 SPECFEM's as much as the native isotropic one (the conventions below), so the TI itself adds
 nothing. SPECFEM also prints the
 largest displacement over the solid every 500 steps; ours matches it to 4e-13 at all 21.
@@ -2369,13 +2377,16 @@ not of the mesh.
 ### On CUDA
 
 `impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`,
-`globe_grav.cu`) runs the time loop on the GPU in fp32: the solid stiffness of the deformed
+`globe_grav.cu`, `globe_rot.cu`) runs the time loop on the GPU in fp32: the solid stiffness of the deformed
 elastic kernels (with attenuation a kernel that subtracts the memory variables from the stress
 and advances them in place; TI elements add the part of their `c_ij` beyond the isotropic one,
 `Δc = c − c_iso`, whose gradient autograd takes to all five moduli; gravity adds a kernel for
 the `ρ g` stress and the `ρ (∇g) u` force, and its transpose), a fluid kernel with the
 `χ ∇ln ρ` term (with gravity the `∇χ · g / vp²` term) and its transpose, and the CMB/ICB
-couplings both ways, with gravity's `g u_r`. The backward is the discrete adjoint of the same steps, checkpointed in
+couplings both ways, with gravity's `g u_r`. Rotation adds the Coriolis term to the solid's
+kick (one kernel for the three components, since it mixes `v_x` and `v_y`) and a fluid kernel
+that adds the memory arrays' term and advances them; their adjoints carry from chunk to chunk,
+and the tape keeps each step's fluid force rather than the arrays. The backward is the discrete adjoint of the same steps, checkpointed in
 chunks (`checkpoint_chunk=`; the default balances the checkpoints against one chunk's
 tape, about `sqrt(2 nt)` steps elastic); the gradients reach `ρ`, `κ`, `μ` (solid and fluid,
 with attenuation through `μ_U` and the memory variables' rates), `∇ln ρ`, the interface
@@ -2388,10 +2399,11 @@ weight `w|J|` (up to 1e16 on the whole Earth) into the strain before the adjoint
 the other order the product alone underflows, and most of a whole Earth's `κ` and `μ`
 gradients came out zero. On a small solid-fluid-solid box the records agree with eager fp64 to
 3e-5 and the gradients to 1e-4, elastic, with attenuation and with TI; on a coarse whole Earth
-(`nex = 4`) with gravity, alone and with attenuation and TI, the records agree to 3e-5 and the
-gradients of every modulus to 1e-4. On SPECFEM's NEX = 32 mesh (A100) a step takes 0.95 ms
-elastic, 1.3 ms with TI, 1.4 ms with gravity, 1.8 ms with the memory variables and 2.2 ms with
-TI and the memory variables, against 34 ms for eager fp64 (SPECFEM on six CPU cores: 77 ms),
+(`nex = 4`) with gravity, alone and with attenuation, TI and rotation (at ten times the Earth's
+rate), the records agree to 3e-5 and the gradients of every modulus to 1e-4. On SPECFEM's NEX =
+32 mesh (A100) a step takes 0.95 ms elastic (rotation adds nothing measurable), 1.3 ms with TI,
+1.4 ms with gravity, 1.8 ms with the memory variables and 2.2 ms with TI and the memory
+variables, against 34 ms for eager fp64 (SPECFEM on six CPU cores: 77 ms),
 and the gradient
 of a misfit of 30-minute records with respect to `ρ`, `κ` and `μ` at every node takes 9 s
 forward and 28 s backward in 14.5 GiB elastic, 18 s and 81 s in 47 GiB with the memory

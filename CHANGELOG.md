@@ -274,8 +274,8 @@ and this project adheres to
   (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
   `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
   conventions the 30-minute records of 129 stations agree with its
-  double-precision run to 3e-12; the CUDA step takes 1 ms there. Rotation,
-  ellipticity and 3-D models are to come. Notebook `62_sem_global_prem`, user
+  double-precision run to 3e-12; the CUDA step takes 1 ms there. Ellipticity
+  and 3-D models are to come. Notebook `62_sem_global_prem`, user
   guide "Whole Earth".
 - **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
   SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
@@ -301,6 +301,13 @@ and this project adheres to
   TI too. `GlobeSEM3D.build(..., gravity=True)`, `gravity_tables()`. On
   SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
   run to 5e-13. Notebook `65_sem_global_gravity`.
+- **Rotation of the whole Earth**: SPECFEM3D_GLOBE's `ROTATION`, the Coriolis
+  term in the solid (from the half-step velocity) and the outer core's memory
+  arrays, eager and CUDA (its discrete adjoint too), with gravity, attenuation
+  and TI. `GlobeSEM3D.build(..., rotation=True)` (`Ω = 2π / 24 h`, or a rate in
+  rad/s). On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
+  double-precision run to 1.2e-12, with gravity to 5e-13. Notebook
+  `66_sem_global_rotation`.
 - The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
   eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
   two-level form lost the long periods over many steps (a 30-minute run at a

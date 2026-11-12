@@ -44,6 +44,19 @@ strain (element-local, ``Dᵀ R`` the assembled ``∫ ∇w : R``). ``ρ_l^k``, t
 carry between the steps and the chunks. The memory variables (and ``e^{k−1}``) are
 part of the checkpoints but not of the tape: the tape keeps each step's force
 instead, for ``∂/∂M⁻¹``.
+
+Rotation adds ``2Ω J v^{k−½}`` to the solid's acceleration (``J v = (v_y, −v_x, 0)``,
+the velocity before the kick) and to the fluid's force ``−Q N_k a^k``, with the
+memory arrays ``a = (A, B)`` advancing as ``a^{k+1} = a^k + f M_k G χ^k`` (``f = 2Ω Δt``,
+``N_k``, ``M_k`` the rotations of the phase ``2Ω k Δt``, ``G χ`` the element-local
+``(∂_x χ, ∂_y χ)``, ``Q u = Dᵀ[w|J| ∇ξ (u_x, u_y, 0)]`` plus the gravity term). The
+adjoint ``b`` of ``a`` carries between steps and chunks:
+
+    φ^k += f Gᵀ M_kᵀ b^{k+1},   b^k = b^{k+1} − N_kᵀ Qᵀ r̄_f
+    P_s ← P_s + f Jᵀ P_s   (after the step's uses of ā_s = P_s)
+
+``A``, ``B`` are part of the checkpoints but not of the tape: the tape keeps each
+step's fluid force instead (for ``a_f`` and ``∂/∂M_f⁻¹``).
 """
 
 from __future__ import annotations
@@ -122,6 +135,8 @@ def globe_consts(eq, stamps, patterns, nt, dt):
         for nm in ("grav_g", "grav_H", "grav_mgw"):
             c[nm] = torch.empty(0, device=dev)
         c["gravity"] = 0
+    c["rot"] = eq.rotation is not None
+    c["rot_two_omega"] = 2.0 * float(eq.rotation) if c["rot"] else 0.0
     c.update(dt=float(dt), nt=int(nt), ngll=eq.mesh.ngll, n_elements=E,
              n_global=eq.mesh.n_global, n_rec=len(stamps) if stamps else 0,
              f_n_elements=Ef, f_n_global=int(eq.fluid_node.numel()), n_ifc=ifc.n_points)
@@ -146,9 +161,15 @@ def _em(c):
     return c["n_elements"] * c["ngll"] ** 3
 
 
+def _fem(c):
+    """Fluid element-local length ``E_f ngll³``."""
+    return c["f_n_elements"] * c["ngll"] ** 3
+
+
 def _state_names(c):
     """The forward state a checkpoint keeps."""
-    return _SOLID_STATE + _FLUID_STATE + (("att_R", "att_e") if c["n_sls"] else ())
+    return (_SOLID_STATE + _FLUID_STATE + (("att_R", "att_e") if c["n_sls"] else ())
+            + (("rot_A", "rot_B") if c["rot"] else ()))
 
 
 def _forward_struct(c, A, Af, leaves, tape_rows):
@@ -173,7 +194,12 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
         s.save_Kx, s.save_Ky, s.save_Kz = (A.zeros(tape_rows * c["n_global"]) for _ in range(3))
     else:
         put(s, ("save_Kx", "save_Ky", "save_Kz"), A.empty)
+    rot = c["rot"]
+    s.rot_A = A.zeros(_fem(c)) if rot else A.empty
+    s.rot_B = A.zeros(_fem(c)) if rot else A.empty
+    s.save_Kf = Af.zeros(tape_rows * c["f_n_global"]) if (tape_rows and rot) else A.empty
     dims(s, c, 3, **_ints(c))
+    s.rot_two_omega = c["rot_two_omega"]
     return s
 
 
@@ -183,8 +209,9 @@ def default_chunk(c):
     state two time levels; the memory variables make the state larger and the
     tape keeps the force as well)."""
     ng, nf = c["n_global"], c["f_n_global"]
-    state = 6 * ng + 2 * nf + (c["n_sls"] + 1) * 5 * _em(c) * (c["n_sls"] > 0)
-    tape = 3 * ng + nf + (3 * ng if c["n_sls"] else 0)
+    state = (6 * ng + 2 * nf + (c["n_sls"] + 1) * 5 * _em(c) * (c["n_sls"] > 0)
+             + 2 * _fem(c) * c["rot"])
+    tape = 3 * ng + nf + (3 * ng if c["n_sls"] else 0) + (nf if c["rot"] else 0)
     return max(1, math.ceil(math.sqrt(c["nt"] * state / max(tape, 1))))
 
 
@@ -251,6 +278,9 @@ class _GlobeC(torch.autograd.Function):
         b.att_B = A.zeros(L * 5 * _em(c)) if L else A.empty
         b.grad_att_c = torch.zeros_like(leaves[9]) if L else A.empty
         b.grad_ti_dc = torch.zeros_like(leaves[10]) if c["n_ti"] else A.empty
+        b.save_Kf = f.save_Kf
+        b.rot_bA = A.zeros(_fem(c)) if c["rot"] else A.empty
+        b.rot_bB = A.zeros(_fem(c)) if c["rot"] else A.empty
         zero = lambda g: (torch.zeros(c["n_rec"] * nt, device=dev) if g is None
                           else (g.detach().reshape(-1).float() * sb).contiguous())
         b.grad_sx, b.grad_sy, b.grad_sz = zero(gsx), zero(gsy), zero(gsz)
@@ -264,6 +294,7 @@ class _GlobeC(torch.autograd.Function):
         b.grad_ifc_rho = torch.zeros_like(leaves[8])
         b.grad_wavelet = torch.zeros(nt, device=dev)
         dims(b, c, 3, **_ints(c))
+        b.rot_two_omega = c["rot_two_omega"]
         names = _state_names(c)
         starts = list(range(0, nt, K))
         for t, ck in zip(reversed(starts), reversed(ckpts)):
@@ -292,7 +323,7 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
     ``patterns · wavelet`` with step ``dt`` -- on the GPU, differentiable (through
     autograd from ``eq``'s own tensors) in the moduli, the masses, ``∇ln ρ``, the
     CMB/ICB densities and the wavelet (with attenuation through ``mu_U`` and the
-    memory-variable rates as well). ``ckpt``: the chunk length (default
+    memory-variable rates as well; with gravity and rotation as SPECFEM). ``ckpt``: the chunk length (default
     :func:`default_chunk`, which balances the checkpoints against one chunk's tape)."""
     nt = int(wavelet.shape[0])
     c = globe_consts(eq, stamps, patterns, nt, dt)

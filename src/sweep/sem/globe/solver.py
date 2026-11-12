@@ -1,7 +1,7 @@
 """The whole Earth as one coupled SEM problem: solid crust, mantle and inner core
 (displacement ``u``), fluid outer core (potential ``χ``), on an unstructured hex
 mesh -- SPECFEM3D_GLOBE's forward problem with its shear attenuation, transverse
-isotropy and Cowling gravity, without rotation, which comes later.
+isotropy, Cowling gravity and rotation.
 
 Solid (``compute_forces_crust_mantle``)::
 
@@ -13,7 +13,12 @@ isotropic elements (:mod:`~sweep.sem.globe.anisotropy`) take ``σ = c : ε`` wit
 ``c_ij`` of a radial symmetry axis instead of the isotropic law. With gravity
 (:mod:`~sweep.sem.globe.gravity`, Cowling) the stress gains SPECFEM's non-symmetric
 ``ρ g`` terms and the body force ``ρ H u``; the fluid drops ``χ ∇ln ρ`` for
-``∫ w ∇χ · (−g/vp²) r̂``, and the CMB/ICB pressure gains ``−ρ g u_r``.
+``∫ w ∇χ · (−g/vp²) r̂``, and the CMB/ICB pressure gains ``−ρ g u_r``. With rotation
+(``Ω`` about +z) the solid's acceleration gains the Coriolis term ``−2Ω × v`` from the
+half-step velocity, and the fluid's ``∇χ`` gains SPECFEM's horizontal
+``R(−2Ωt) (A, B)``, whose memory arrays advance by ``2Ω Δt R(2Ωt) (∂_y χ, −∂_x χ)``
+after each step (its Euler scheme; the result depends only on time differences, so
+``t`` counts from the start of the run).
 
 Fluid, SPECFEM's non-gravitating outer core (``compute_forces_outer_core``)::
 
@@ -170,6 +175,7 @@ class GlobeSEM3D:
     attenuation: Optional[GlobeAttenuation] = None   # on the solid elements
     ti: Optional[GlobeTI] = None                     # transversely isotropic solid elements
     gravity: Optional[GlobeGravity] = None           # Cowling gravity on the nodes
+    rotation: Optional[float] = None                 # Ω (rad/s) about +z, or None
 
     def __post_init__(self):
         self._D = self.mesh.deriv
@@ -203,12 +209,13 @@ class GlobeSEM3D:
                           tuple(self.gravity.fluid_g[c][self.fluid_mesh.ibool] for c in range(3)))
         ifc = self.ifc
         self._ifc_wn = ifc.weight[:, None] * ifc.normal          # (P, 3)
+        self._two_omega = None if self.rotation is None else 2.0 * float(self.rotation)
 
     # ------------------------------------------------------------------ #
     @classmethod
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
               grad_ln_rho="mesh", interface_rho="fluid", attenuation=None,
-              transverse=None, gravity: bool = False) -> "GlobeSEM3D":
+              transverse=None, gravity: bool = False, rotation=False) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
 
@@ -225,7 +232,9 @@ class GlobeSEM3D:
         elements, solid), ``kappah``, ``muh``, ``eta`` ``(E, n, n, n)``; ``kappa`` and
         ``mu`` are then the vertical moduli ``κ_v``, ``μ_v``. ``gravity`` -- SPECFEM's
         Cowling gravity from PREM's density (:class:`GlobeGravity`); the fluid then has
-        no ``χ ∇ln ρ`` term (``grad_ln_rho`` is not used).
+        no ``χ ∇ln ρ`` term (``grad_ln_rho`` is not used). ``rotation`` -- ``True`` for
+        SPECFEM's ``ROTATION`` (``Ω = 2π / 24 h`` about +z), a float for another ``Ω``
+        in rad/s, ``False`` for none.
         """
         dev = mesh.ibool.device
         fluid = (fluid.to(dev, torch.bool) if torch.is_tensor(fluid)
@@ -289,17 +298,24 @@ class GlobeSEM3D:
             is_cmb = ((ifc.normal * xyz_p).sum(-1) > 0).cpu().numpy()
             grav = GlobeGravity.specfem(sx, np.linalg.norm(sx, axis=1) < 0.5 * (RICB + RCMB), fx,
                                         is_cmb, dtype=rho.dtype, device=dev)
+        if rotation is True:
+            from .constants import OMEGA_EARTH
+            omega = OMEGA_EARTH
+        else:
+            omega = float(rotation) if rotation else None
         return cls(mesh=smesh, fluid_mesh=fmesh, solid_node=solid_node, fluid_node=fluid_node,
                    ifc=ifc, rho=rho_s, kappa=kappa_s, mu=mu_s, rho_f=rho_f, kappa_f=kappa_f,
                    grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f,
-                   attenuation=attenuation, ti=ti, gravity=grav)
+                   attenuation=attenuation, ti=ti, gravity=grav, rotation=omega)
 
     # ------------------------------------------------------------------ #
     def init_state(self, dt, device, dtype):
         """``(u_x, u_y, u_z, χ, v_x, v_y, v_z, χ̇)`` (``v`` at the half step), and with
         memory variables also
         ``R (L, 5, E_s, n, n, n)`` and the previous deviatoric strain ``(5, E_s, n, n, n)``
-        (components xx, yy, xy, xz, yz; zz = −xx − yy)."""
+        (components xx, yy, xy, xz, yz; zz = −xx − yy), and with rotation the fluid's
+        memory arrays ``A``, ``B`` ``(E_f, n, n, n)`` and the step count (a float64
+        scalar)."""
         zs = lambda: torch.zeros(self.mesh.n_global, device=device, dtype=dtype)
         zf = lambda: torch.zeros(self.fluid_node.numel(), device=device, dtype=dtype)
         state = (zs(), zs(), zs(), zf(), zs(), zs(), zs(), zf())
@@ -307,6 +323,12 @@ class GlobeSEM3D:
             e = self.mesh.ibool.shape
             state += (torch.zeros((self.attenuation.n_sls, 5) + tuple(e), device=device, dtype=dtype),
                       torch.zeros((5,) + tuple(e), device=device, dtype=dtype))
+        if self._two_omega is not None:
+            ef = ((0,) + tuple(self.mesh.ibool.shape[1:]) if self.fluid_mesh is None
+                  else tuple(self.fluid_mesh.ibool.shape))
+            state += (torch.zeros(ef, device=device, dtype=dtype),
+                      torch.zeros(ef, device=device, dtype=dtype),
+                      torch.zeros((), device=device, dtype=torch.float64))
         return state
 
     def solid_force(self, ux, uy, uz, R=None, want_strain=False):
@@ -400,8 +422,10 @@ class GlobeSEM3D:
                          0.5 * (gzy + gyz)])
         return out[0], out[1], out[2], e
 
-    def fluid_force(self, chi):
-        """``∫ ∇w · (∇χ + χ ∇ln ρ)`` assembled on the fluid nodes."""
+    def fluid_force(self, chi, urot=None):
+        """``∫ ∇w · (∇χ + χ ∇ln ρ)`` assembled on the fluid nodes. ``urot``: the
+        rotation's horizontal ``(u_x, u_y)`` ``(E_f, n, n, n)`` added to ``∇χ`` (SPECFEM's
+        ``dpotentialdx_with_rot``); then also returns the plain ``(∂_x χ, ∂_y χ)``."""
         fm = self.fluid_mesh
         D, ib = fm.deriv, fm.ibool
         (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._If
@@ -410,6 +434,10 @@ class GlobeSEM3D:
         gx = Ixx * a + Iex * b + Igx * g
         gy = Ixy * a + Iey * b + Igy * g
         gz = Ixz * a + Iez * b + Igz * g
+        plain = (gx, gy)
+        if urot is not None:
+            gx = gx + urot[0]
+            gy = gy + urot[1]
         if self._gl_e is not None:
             gx = gx + c * self._gl_e[0]
             gy = gy + c * self._gl_e[1]
@@ -421,17 +449,25 @@ class GlobeSEM3D:
         if self._fg_e is not None:       # gravity: sum_terms += wJ grad(chi) . (-g/vp^2) r
             fx, fy, fz = self._fg_e
             r = r - wJ * (gx * fx + gy * fy + gz * fz)
-        return torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
+        K = torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
+        return K if urot is None else (K, plain)
 
-    def accelerations(self, ux, uy, uz, chi, src, R=None):
-        """``(ü_x, ü_y, ü_z, χ̈, e)`` at one time level (fluid first, as SPECFEM); ``e``
-        the deviatoric strain when memory variables ``R`` are given, else ``None``."""
+    def accelerations(self, ux, uy, uz, chi, src, R=None, urot=None):
+        """``(ü_x, ü_y, ü_z, χ̈, e, ∇χ)`` at one time level (fluid first, as SPECFEM),
+        without the Coriolis term; ``e`` the deviatoric strain when memory variables ``R``
+        are given, ``∇χ`` the fluid's plain ``(∂_x χ, ∂_y χ)`` with the rotation's
+        ``urot``, else ``None``."""
         ifc = self.ifc
+        g0 = None
         if self.fluid_mesh is not None:
             un = (self._ifc_wn[:, 0] * ux[ifc.solid_node] + self._ifc_wn[:, 1] * uy[ifc.solid_node]
                   + self._ifc_wn[:, 2] * uz[ifc.solid_node])
             s_f = torch.zeros_like(chi).index_add(0, ifc.fluid_node, un)
-            chi_dd = self._inv_Mf * (s_f - self.fluid_force(chi))
+            if urot is None:
+                Kf = self.fluid_force(chi)
+            else:
+                Kf, g0 = self.fluid_force(chi, urot)
+            chi_dd = self._inv_Mf * (s_f - Kf)
             if self.gravity is None:
                 p = -self.ifc_rho * chi_dd[ifc.fluid_node]
             else:                        # SPECFEM: rho (-chi_dd - g u_r)
@@ -567,20 +603,37 @@ class GlobeSEM3D:
         the long periods over many steps)."""
         ux, uy, uz, chi, vx, vy, vz, chiv = fields[:8]
         R = eprev = None
+        k = 8
         if self._mem:
             R, eprev = fields[8], fields[9]
-        ax, ay, az, achi, e = self.accelerations(ux, uy, uz, chi, src, R=R)
+            k = 10
+        urot = None
+        if self._two_omega is not None:  # SPECFEM's compute_forces_outer_core rotation
+            A, B, count = fields[k], fields[k + 1], fields[k + 2]
+            th = (self._two_omega * dt) * count.detach()
+            co, si = torch.cos(th).to(A.dtype), torch.sin(th).to(A.dtype)
+            urot = (A * co + B * si, -A * si + B * co)
+        ax, ay, az, achi, e, g0 = self.accelerations(ux, uy, uz, chi, src, R=R, urot=urot)
+        if urot is not None:             # multiply_accel_elastic: + 2 Omega v (half step)
+            ax = ax + self._two_omega * vy
+            ay = ay - self._two_omega * vx
         vx, vy, vz, chiv = vx + dt * ax, vy + dt * ay, vz + dt * az, chiv + dt * achi
         out = (ux + dt * vx, uy + dt * vy, uz + dt * vz, chi + dt * chiv, vx, vy, vz, chiv)
-        if not self._mem:
-            return out
-        # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
-        # R^{n-1} (compute_element_att_memory, after the element's forces)
-        al, be, ga = self.attenuation.coefficients(dt, R.device, R.dtype)
-        sh = (-1,) + (1,) * (R.dim() - 1)
-        R = (al.view(sh) * R
-             + self._c[:, None] * (be.view(sh) * eprev[None] + ga.view(sh) * e[None]))
-        return out + (R, e)
+        if self._mem:
+            # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
+            # R^{n-1} (compute_element_att_memory, after the element's forces)
+            al, be, ga = self.attenuation.coefficients(dt, R.device, R.dtype)
+            sh = (-1,) + (1,) * (R.dim() - 1)
+            R = (al.view(sh) * R
+                 + self._c[:, None] * (be.view(sh) * eprev[None] + ga.view(sh) * e[None]))
+            out = out + (R, e)
+        if urot is not None:             # the Euler step of A, B from this step's grad chi
+            if g0 is not None:
+                f = self._two_omega * dt
+                A = A + f * (co * g0[1] + si * g0[0])
+                B = B + f * (si * g0[1] - co * g0[0])
+            out = out + (A, B, count.detach() + 1.0)
+        return out
 
 
 def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):

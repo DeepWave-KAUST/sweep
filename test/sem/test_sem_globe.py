@@ -303,6 +303,28 @@ def test_tiny_globe_with_gravity_runs():
     assert np.abs(recs[1] - recs[0]).max() > 1e-6 * np.abs(recs[0]).max()
 
 
+def test_rotation_coriolis_kick():
+    """SPECFEM's ROTATION: from rest (no force), a uniform horizontal velocity turns by
+    the Coriolis term 2 Omega (v_y, -v_x, 0) of the velocity before the kick; the
+    fluid's memory arrays stay zero while chi does, and the step counter advances."""
+    from sweep.sem.globe.constants import OMEGA_EARTH
+    mesh, region = cubed_sphere_mesh(2)
+    p = prem_on_mesh(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"], rotation=True)
+    assert eq.rotation == OMEGA_EARTH
+    st = list(eq.init_state(10.0, "cpu", torch.float64))
+    assert len(st) == 11 and st[8].shape == eq.fluid_mesh.ibool.shape
+    st[4] = torch.full_like(st[4], 2.0)              # v_x
+    st[5] = torch.full_like(st[5], -1.0)             # v_y
+    zero = [torch.zeros_like(st[0])] * 3
+    out = eq.step(tuple(st), zero, 10.0)
+    f = 2 * OMEGA_EARTH * 10.0
+    assert torch.allclose(out[4], torch.full_like(st[4], 2.0 + f * -1.0), rtol=0, atol=1e-15)
+    assert torch.allclose(out[5], torch.full_like(st[5], -1.0 - f * 2.0), rtol=0, atol=1e-15)
+    assert torch.equal(out[6], torch.zeros_like(st[6]))
+    assert not out[8].any() and not out[9].any() and float(out[10]) == 1.0
+
+
 def test_tiny_globe_end_to_end():
     """A coarse Earth, PREM, a deep CMT and two stations: the records move and the
     time axis is SPECFEM's ((k + 1) dt - t0). (nex=2 is too coarse to be a sphere:

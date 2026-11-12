@@ -2302,7 +2302,11 @@ struct Sem3dGlobeForwardInputCore {
     Buf grav_g;
     Buf grav_H;
     Buf grav_mgw;
+    Buf rot_A;
+    Buf rot_B;
+    Buf save_Kf;
     double dt = 0.0;
+    double rot_two_omega = 0.0;
     int nt = 0;
     int ngll = 0;
     int n_elements = 0;
@@ -2418,7 +2422,11 @@ struct Sem3dGlobeBackwardInputCore {
     Buf grav_g;   // gravity, as the forward
     Buf grav_H;
     Buf grav_mgw;
+    Buf save_Kf;
+    Buf rot_bA;
+    Buf rot_bB;
     double dt = 0.0;
+    double rot_two_omega = 0.0;
     int nt = 0;
     int ngll = 0;
     int n_elements = 0;

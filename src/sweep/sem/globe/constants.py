@@ -31,3 +31,7 @@ RHO_TOP_OC = 9903.4384765625
 RHO_BOTTOM_OC = 12166.5888671875
 
 SOURCE_DECAY_MIMIC_TRIANGLE = 1.628         # hdur_Gaussian = hdur / this
+
+# the rotation rate SPECFEM uses: one turn in EARTH_HOURS_PER_DAY = 24 h (a solar day,
+# not the sidereal 23.934 h)
+OMEGA_EARTH = 2.0 * 3.141592653589793 / (24.0 * 3600.0)       # rad/s

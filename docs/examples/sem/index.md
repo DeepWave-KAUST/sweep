@@ -294,4 +294,15 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/65_sem_global_gravity.ipynb)
 
+-   ![SEM whole Earth with rotation](../../figures/gallery/66_sem_global_rotation.png){ loading=lazy }
+
+    **Whole Earth · seismograms with rotation**
+
+    ---
+
+    The Coriolis force of the Earth's rotation (SPECFEM3D_GLOBE's `ROTATION`):
+    three hours at 30°, 60° and 90° with and without it.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/66_sem_global_rotation.ipynb)
+
 </div>

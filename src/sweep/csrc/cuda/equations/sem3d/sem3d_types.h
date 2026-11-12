@@ -470,7 +470,11 @@ struct Sem3dGlobeForwardInput {
     // rho_t H (6, n_global; xx yy zz xy xz yz), and per CMB/ICB point the factor of u.n
     // over the weight (n_ifc,); gl* then hold -(-g/vp^2) r^ on the fluid nodes
     torch::Tensor grav_g, grav_H, grav_mgw;
-    double dt = 0.0;
+    // rotation (rot_two_omega = 2 Omega != 0; empty otherwise): the fluid's memory
+    // arrays A, B (E_f, ngll^3), carried in and out; with the tape on also the fluid
+    // force of each step (K, n_fluid)
+    torch::Tensor rot_A, rot_B, save_Kf;
+    double dt = 0.0; double rot_two_omega = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
@@ -505,7 +509,9 @@ struct Sem3dGlobeBackwardInput {
     torch::Tensor att_rho, att_B, grad_att_c;
     torch::Tensor ti_elements, ti_dc, grad_ti_dc;    // anisotropic elements, as the forward
     torch::Tensor grav_g, grav_H, grav_mgw;          // gravity, as the forward
-    double dt = 0.0;
+    // rotation: the chunk's fluid force tape and the adjoints of A, B (carried)
+    torch::Tensor save_Kf, rot_bA, rot_bB;
+    double dt = 0.0; double rot_two_omega = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
