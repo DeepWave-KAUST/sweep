@@ -8,7 +8,9 @@ Solid (``compute_forces_crust_mantle``)::
     ∫ ρ w·ü = −∫ ∇w : σ(u) + ∮_CMB,ICB w·(p n) + ∫ w·f,     σ = λ tr ε I + 2μ ε,  λ = κ − 2/3 μ
 
 With attenuation (:mod:`~sweep.sem.globe.attenuation`) ``μ`` is the unrelaxed modulus
-and the stress subtracts the memory variables of the step before.
+and the stress subtracts the memory variables of the step before. Transversely
+isotropic elements (:mod:`~sweep.sem.globe.anisotropy`) take ``σ = c : ε`` with the 21
+``c_ij`` of a radial symmetry axis instead of the isotropic law.
 
 Fluid, SPECFEM's non-gravitating outer core (``compute_forces_outer_core``)::
 
@@ -43,6 +45,7 @@ import torch
 from .._assembly import contract
 from ..fields import FieldSpec
 from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
+from .anisotropy import CIJ, GlobeTI, love_cij
 from .attenuation import GlobeAttenuation
 
 
@@ -161,6 +164,7 @@ class GlobeSEM3D:
     mass: torch.Tensor                # (n_solid,)  sum rho w|J|
     mass_f: torch.Tensor              # (n_fluid,)  sum (rho/kappa) w|J|
     attenuation: Optional[GlobeAttenuation] = None   # on the solid elements
+    ti: Optional[GlobeTI] = None                     # transversely isotropic solid elements
 
     def __post_init__(self):
         self._D = self.mesh.deriv
@@ -177,6 +181,12 @@ class GlobeSEM3D:
             self._c = att.factor_common / att.one_minus_sum_beta * self._mu_s
         self._l2m = self.kappa + (4.0 / 3.0) * self._mu_s
         self._lam = self._l2m - 2.0 * self._mu_s
+        ti = self.ti
+        if ti is not None:       # SPECFEM: muv and muh both unrelaxed, then the c_ij
+            el = ti.elements
+            muh = (ti.muh if att is None else
+                   ti.muh * att.scale_factor[el] * att.one_minus_sum_beta[el])
+            self._cij = love_cij(self.kappa[el], ti.kappah, self._mu_s[el], muh, ti.eta, ti.bond)
         self._inv_M = 1.0 / self.mass
         if self.fluid_mesh is not None:
             self._If = _metric(self.fluid_mesh)
@@ -190,7 +200,8 @@ class GlobeSEM3D:
     # ------------------------------------------------------------------ #
     @classmethod
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
-              grad_ln_rho="mesh", interface_rho="fluid", attenuation=None) -> "GlobeSEM3D":
+              grad_ln_rho="mesh", interface_rho="fluid", attenuation=None,
+              transverse=None) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
 
@@ -202,7 +213,10 @@ class GlobeSEM3D:
         constants as SPECFEM uses them (the interface whose fluid normal points
         away from the centre is the CMB). ``attenuation`` -- a :class:`GlobeAttenuation`
         whose per-node arrays cover the SOLID elements, in the solid sub-mesh's order
-        (the elements of ``mesh`` with ``fluid`` false), or ``None``.
+        (the elements of ``mesh`` with ``fluid`` false), or ``None``. ``transverse`` --
+        transverse isotropy with a radial axis: a dict ``elements`` ``(E,)`` bool (the TI
+        elements, solid), ``kappah``, ``muh``, ``eta`` ``(E, n, n, n)``; ``kappa`` and
+        ``mu`` are then the vertical moduli ``κ_v``, ``μ_v``.
         """
         dev = mesh.ibool.device
         fluid = (fluid.to(dev, torch.bool) if torch.is_tensor(fluid)
@@ -246,10 +260,20 @@ class GlobeSEM3D:
             mass_f = rho.new_zeros(0)
             gl = None
             ir = rho.new_zeros(0)
+        ti = None
+        if transverse is not None:
+            tel = torch.as_tensor(np.asarray(transverse["elements"]) if not torch.is_tensor(
+                transverse["elements"]) else transverse["elements"], device=dev).to(torch.bool)
+            if bool((tel & fluid).any()):
+                raise ValueError("transverse isotropy on a fluid element")
+            on_solid = tel[~fluid]                            # in the solid sub-mesh's order
+            pick = lambda t: torch.as_tensor(t, device=dev)[tel]
+            ti = GlobeTI.build(smesh, on_solid, pick(transverse["kappah"]), pick(transverse["muh"]),
+                               pick(transverse["eta"]))
         return cls(mesh=smesh, fluid_mesh=fmesh, solid_node=solid_node, fluid_node=fluid_node,
                    ifc=ifc, rho=rho_s, kappa=kappa_s, mu=mu_s, rho_f=rho_f, kappa_f=kappa_f,
                    grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f,
-                   attenuation=attenuation)
+                   attenuation=attenuation, ti=ti)
 
     # ------------------------------------------------------------------ #
     def init_state(self, dt, device, dtype):
@@ -288,6 +312,28 @@ class GlobeSEM3D:
         sxy = mu * (gxy + gyx)
         sxz = mu * (gzx + gxz)
         syz = mu * (gzy + gyz)
+        if self.ti is not None:      # SPECFEM's compute_element_tiso, its operation order
+            el = self.ti.elements
+            c = dict(zip(CIJ, self._cij))
+            k = lambda i, j: c[(i - 1, j - 1)]
+            dxx, dyy, dzz = gxx[el], gyy[el], gzz[el]
+            exy, exz, eyz = gxy[el] + gyx[el], gzx[el] + gxz[el], gzy[el] + gyz[el]
+            rows = {}
+            for name, (a, b, cc, d, e, f) in {
+                    "xx": ((1, 1), (1, 6), (1, 2), (1, 5), (1, 4), (1, 3)),
+                    "yy": ((1, 2), (2, 6), (2, 2), (2, 5), (2, 4), (2, 3)),
+                    "zz": ((1, 3), (3, 6), (2, 3), (3, 5), (3, 4), (3, 3)),
+                    "xy": ((1, 6), (6, 6), (2, 6), (5, 6), (4, 6), (3, 6)),
+                    "xz": ((1, 5), (5, 6), (2, 5), (5, 5), (4, 5), (3, 5)),
+                    "yz": ((1, 4), (4, 6), (2, 4), (4, 5), (4, 4), (3, 4))}.items():
+                rows[name] = (k(*a) * dxx + k(*b) * exy + k(*cc) * dyy + k(*d) * exz
+                              + k(*e) * eyz + k(*f) * dzz)
+            sxx = sxx.index_copy(0, el, rows["xx"])
+            syy = syy.index_copy(0, el, rows["yy"])
+            szz = szz.index_copy(0, el, rows["zz"])
+            sxy = sxy.index_copy(0, el, rows["xy"])
+            sxz = sxz.index_copy(0, el, rows["xz"])
+            syz = syz.index_copy(0, el, rows["yz"])
         if R is not None:            # SPECFEM's stress_attenuation_contrib, one SLS at a time
             for Rl in R:
                 sxx = sxx - Rl[0]

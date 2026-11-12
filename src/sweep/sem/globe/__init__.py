@@ -1,7 +1,8 @@
 """Global (whole-Earth) seismic wave propagation with the SEM: a solid crust and
 mantle, a fluid outer core and a solid inner core, coupled across the CMB and the
 ICB, on an unstructured hex mesh (:class:`~sweep.sem.mesh.hexn.HexMesh`) --
-SPECFEM3D_GLOBE's forward problem (shear attenuation; no gravity or rotation yet).
+SPECFEM3D_GLOBE's forward problem (shear attenuation, transverse isotropy; no gravity or
+rotation yet).
 
 * :func:`cubed_sphere_mesh` -- six chunks around a central cube, PREM's
   discontinuities as element boundaries; :func:`read_specfem_mesh` imports
@@ -15,17 +16,19 @@ SPECFEM3D_GLOBE's forward problem (shear attenuation; no gravity or rotation yet
 See ``docs/user-guide/sem.md`` ("Whole Earth").
 """
 
+from .anisotropy import GlobeTI, love_cij
 from .attenuation import (GlobeAttenuation, fit_tau_e, memory_coefficients, q_attenuation,
                           relaxation_times, specfem_period_band)
 from .constants import EARTH_R, RCMB, RICB
 from .geo import latlon_to_xyz, local_nez, moment_tensor_to_cartesian
 from .mesher import cubed_sphere_mesh, radial_layers, time_step
-from .prem import prem_iso, prem_on_mesh
+from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
 from .simulate import GlobeRecord, simulate
 from .solver import GlobeSEM3D, specfem_grad_ln_rho
 from .sources import (CMTSolution, Station, cmt_source_array, heaviside_stf,
                       read_cmtsolution, read_stations, source_timing)
-from .specfem import read_seismograms, read_specfem_mesh, specfem_attenuation, specfem_locate
+from .specfem import (read_seismograms, read_specfem_mesh, specfem_attenuation, specfem_locate,
+                      specfem_transverse)
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
@@ -34,5 +37,6 @@ __all__ = [
     "cmt_source_array", "heaviside_stf", "read_cmtsolution", "read_stations", "source_timing",
     "read_seismograms", "read_specfem_mesh", "specfem_locate", "specfem_attenuation",
     "GlobeAttenuation", "q_attenuation", "fit_tau_e", "relaxation_times", "memory_coefficients",
-    "specfem_period_band",
+    "specfem_period_band", "GlobeTI", "love_cij", "prem_ti", "prem_ti_on_mesh",
+    "specfem_transverse",
 ]

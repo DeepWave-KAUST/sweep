@@ -10,7 +10,8 @@
 // form u <- 2u - u_prev + dt^2 a loses the low frequencies over many steps).
 // (C u)_i = sum over the interface points p at fluid node i of wn_p . u_{s(p)};
 // C_w^T q puts wn_p q_p at the solid node s(p). With attenuation (n_sls > 0) K_s u
-// is the memory-variable stiffness of globe_att.cu. The backward is the discrete
+// is the memory-variable stiffness of globe_att.cu; anisotropic elements (n_ti > 0)
+// add their dc = c - c_iso part (globe_ti.cu). The backward is the discrete
 // adjoint of exactly these steps (derivation in sweep/sem/globe/cdriver.py).
 #include "../../../core/device.h"
 #include "../../../core/sem_input_core.h"
@@ -19,6 +20,7 @@
 
 #include "sem3d.h"
 #include "globe_att.h"
+#include "globe_ti.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
 
@@ -279,6 +281,7 @@ struct GlobeArgs {
     const float *f_inv_M, *gl[3];
     const long *is, *if_; const float *wn[3], *rho;
     GlobeAttLaunch att;                              // att.L == 0: elastic
+    GlobeTiLaunch ti;                                // ti.Et == 0: isotropic
     explicit GlobeArgs(const In& in) {
         E = in.n_elements; ng = in.n_global; ngll = in.ngll; m = ngll * ngll * ngll;
         nrec = in.n_rec; nt = in.nt; Ef = in.f_n_elements; nf = in.f_n_global; np = in.n_ifc;
@@ -320,6 +323,11 @@ struct GlobeArgs {
         att.alpha = has_att ? in.att_alpha.template data_ptr<float>() : nullptr;
         att.beta = has_att ? in.att_beta.template data_ptr<float>() : nullptr;
         att.gamma = has_att ? in.att_gamma.template data_ptr<float>() : nullptr;
+        ti.Et = in.n_ti; ti.m = m; ti.ngll = ngll;
+        ti.elist = in.n_ti > 0 ? in.ti_elements.template data_ptr<int32_t>() : nullptr;
+        ti.ibool = ibool; ti.D = D; ti.wJ = wJ;
+        for (int j = 0; j < 9; ++j) ti.I[j] = I[j];
+        ti.dc = in.n_ti > 0 ? in.ti_dc.template data_ptr<float>() : nullptr;
     }
 };
 
@@ -334,13 +342,14 @@ void solid_stiffness(const A& a, const float* ux, const float* uy, const float* 
     cudaMemsetAsync(Kx, 0, b, st); cudaMemsetAsync(Ky, 0, b, st); cudaMemsetAsync(Kz, 0, b, st);
     if (R) {
         globe_att_stiffness_launch(a.att, ux, uy, uz, R, eprev, Kx, Ky, Kz, st);
-        return;
+    } else {
+        const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
+        SEM3D_LAUNCH_SLAB(false, sem3d_elastic_stiffness_deformed, dim3(a.E, 1), a.m, shm, st,
+            ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ,
+            a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8], 0.f, 0.f,
+            Kx, Ky, Kz, a.ngll, a.E, static_cast<long>(a.ng));
     }
-    const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
-    SEM3D_LAUNCH_SLAB(false, sem3d_elastic_stiffness_deformed, dim3(a.E, 1), a.m, shm, st,
-        ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ,
-        a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8], 0.f, 0.f,
-        Kx, Ky, Kz, a.ngll, a.E, static_cast<long>(a.ng));
+    globe_ti_stiffness_launch(a.ti, ux, uy, uz, Kx, Ky, Kz, st);   // no-op without TI
 }
 
 template <class A>
@@ -481,6 +490,7 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
     float* arho = att ? in.att_rho.data_ptr<float>() : nullptr;
     float* aB = att ? in.att_B.data_ptr<float>() : nullptr;
     float* gC = att ? in.grad_att_c.data_ptr<float>() : nullptr;
+    float* gDc = a.ti.Et > 0 ? in.grad_ti_dc.data_ptr<float>() : nullptr;
     const size_t ngb = static_cast<size_t>(a.ng) * sizeof(float);
     const int rj = a.nrec > 0 ? blocks(static_cast<long>(a.nrec) * a.m) : 0;
     const size_t sh_im = static_cast<size_t>(6 * a.m) * sizeof(float);
@@ -535,6 +545,7 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
             uk[0], uk[1], uk[2], y[0], y[1], y[2], a.ibool, a.D, a.wJ,
             a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8], 0.f, 0.f,
             gL2m, gLam, gMu, a.ngll, a.E, static_cast<long>(a.ng));
+        if (gDc) globe_ti_imaging_launch(a.ti, uk[0], uk[1], uk[2], y[0], y[1], y[2], gDc, st);
         if (a.nf > 0) {
             globe_grad_f_inv_M<<<blocks(a.nf), TPB, 0, st>>>(afb, Kf, gfM, a.nf);
             sem2d::sem2d_scale2<<<blocks(a.nf), TPB, 0, st>>>(afb, a.f_inv_M, 1.f, rf, a.nf);

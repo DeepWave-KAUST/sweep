@@ -2297,6 +2297,8 @@ struct Sem3dGlobeForwardInputCore {
     Buf save_Kx;
     Buf save_Ky;
     Buf save_Kz;
+    Buf ti_elements;
+    Buf ti_dc;
     double dt = 0.0;
     int nt = 0;
     int ngll = 0;
@@ -2311,6 +2313,7 @@ struct Sem3dGlobeForwardInputCore {
     int t0 = 0;
     int t1 = 0;
     int n_sls = 0;
+    int n_ti = 0;
 };
 
 struct Sem3dGlobeBackwardInputCore {
@@ -2405,6 +2408,9 @@ struct Sem3dGlobeBackwardInputCore {
     Buf att_rho;
     Buf att_B;
     Buf grad_att_c;
+    Buf ti_elements;   // anisotropic elements, as the forward
+    Buf ti_dc;
+    Buf grad_ti_dc;
     double dt = 0.0;
     int nt = 0;
     int ngll = 0;
@@ -2419,6 +2425,7 @@ struct Sem3dGlobeBackwardInputCore {
     int t0 = 0;
     int t1 = 0;
     int n_sls = 0;
+    int n_ti = 0;
 };
 
 #include <type_traits>

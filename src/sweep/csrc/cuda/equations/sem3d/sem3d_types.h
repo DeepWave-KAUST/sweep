@@ -463,12 +463,15 @@ struct Sem3dGlobeForwardInput {
     // carried in and out; with the tape on also the solid force of each step (K, n_global)
     torch::Tensor att_c, att_alpha, att_beta, att_gamma, att_R, att_e;
     torch::Tensor save_Kx, save_Ky, save_Kz;
+    // anisotropic elements (n_ti > 0; empty otherwise): their solid indices (n_ti,)
+    // int32 and dc = c - c_iso (21, n_ti, ngll^3), c11 c12 .. c66
+    torch::Tensor ti_elements, ti_dc;
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
-    int n_sls = 0;
+    int n_sls = 0, n_ti = 0;
 };
 
 // Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
@@ -496,10 +499,11 @@ struct Sem3dGlobeBackwardInput {
     torch::Tensor att_c, att_alpha, att_beta, att_gamma;
     torch::Tensor save_Kx, save_Ky, save_Kz;
     torch::Tensor att_rho, att_B, grad_att_c;
+    torch::Tensor ti_elements, ti_dc, grad_ti_dc;    // anisotropic elements, as the forward
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
-    int n_sls = 0;
+    int n_sls = 0, n_ti = 0;
 };

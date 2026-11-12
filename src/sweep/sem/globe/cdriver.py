@@ -24,7 +24,9 @@ takes ``ā_s = P_s``, ``ā_f = P_f``:
 
 and the gradients ``∂/∂M⁻¹ = ā_s·r_s``, ``∂/∂M_f⁻¹ = ā_f·r_f``, ``∂/∂w[k] = pat·r̄_s``,
 ``∂/∂ρ_p = −a_f[f(p)] q̄_p``, the moduli by the imaging of ``u^k`` with ``−r̄_s``, and
-``∂/∂∇ln ρ = −Σ w|J| χ^k ∇r̄_f``.
+``∂/∂∇ln ρ = −Σ w|J| χ^k ∇r̄_f``. Anisotropic (TI) elements add ``Dᵀ(Δc : ε)`` to the
+isotropic stiffness of their ``(κ_v, μ_v)``, ``Δc = c − c_iso``, a leaf whose gradient
+``Σ w|J| e(u^k) ⊗ e(−r̄_s)`` (Voigt, symmetrised) autograd takes to the moduli.
 
 With attenuation the solid force of step ``k`` is ``K_U u^k − Dᵀ Σ_l R_l^{k−1}`` and
 ``R_l^k = α_l R_l^{k−1} + c_l (β_l e^{k−1} + γ_l e^k)``, ``e^k = E u^k`` the deviatoric
@@ -48,13 +50,14 @@ import torch
 
 from ..cdrive import (Alloc, METRIC_NAMES, apply_recorded, check_filled, dims, fill,
                       need_backward, put)
+from .anisotropy import CIJ
 
 _FMETRIC = ("fxx", "fxy", "fxz", "fex", "fey", "fez", "fgx", "fgy", "fgz")
 _CONSTS = (("ibool", "D", "wJ") + METRIC_NAMES + ("pat_x", "pat_y", "pat_z", "rec_G", "rec_W",
            "f_ibool", "f_wJ") + _FMETRIC + ("ifc_s", "ifc_f", "ifc_wnx", "ifc_wny", "ifc_wnz"))
 _SOLID_STATE = ("ux", "uy", "uz", "vx", "vy", "vz")       # v: the half-step velocity
 _FLUID_STATE = ("chi", "chi_v")
-_ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma")
+_ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma", "ti_elements")
 
 
 def globe_consts(eq, stamps, patterns, nt, dt):
@@ -95,9 +98,15 @@ def globe_consts(eq, stamps, patterns, nt, dt):
             c[nm] = f32(v)
         c["n_sls"] = eq.attenuation.n_sls
     else:
-        for nm in _ATT_CONSTS:
+        for nm in _ATT_CONSTS[:3]:
             c[nm] = torch.empty(0, device=dev)
         c["n_sls"] = 0
+    if eq.ti is not None:
+        c["ti_elements"] = eq.ti.elements.to(dev, torch.int32).contiguous()
+        c["n_ti"] = int(eq.ti.elements.numel())
+    else:
+        c["ti_elements"] = torch.empty(0, dtype=torch.int32, device=dev)
+        c["n_ti"] = 0
     c.update(dt=float(dt), nt=int(nt), ngll=eq.mesh.ngll, n_elements=E,
              n_global=eq.mesh.n_global, n_rec=len(stamps) if stamps else 0,
              f_n_elements=Ef, f_n_global=int(eq.fluid_node.numel()), n_ifc=ifc.n_points)
@@ -113,7 +122,7 @@ def _pow2_exponent(amax):
 
 def _ints(c):
     return {"f_n_elements": c["f_n_elements"], "f_n_global": c["f_n_global"],
-            "n_ifc": c["n_ifc"], "batch": 1, "n_sls": c["n_sls"]}
+            "n_ifc": c["n_ifc"], "batch": 1, "n_sls": c["n_sls"], "n_ti": c["n_ti"]}
 
 
 def _em(c):
@@ -131,7 +140,7 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
     s = _C.Sem3dGlobeForwardInput()
     fill(s, c, _CONSTS + _ATT_CONSTS)
     (s.lam, s.mu, s.lam2mu, s.inv_M, s.f_inv_M, s.glx, s.gly, s.glz, s.ifc_rho,
-     s.att_c, s.wavelet) = leaves
+     s.att_c, s.ti_dc, s.wavelet) = leaves
     put(s, _SOLID_STATE + ("Kx", "Ky", "Kz"), A.zeros)
     put(s, _FLUID_STATE + ("Kf", "af"), Af.zeros)
     for nm in ("seis_x", "seis_y", "seis_z"):
@@ -165,9 +174,10 @@ def default_chunk(c):
 
 class _GlobeC(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, wavelet, c):
+    def forward(ctx, lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
+                wavelet, c):
         import sweep._C as _C
-        leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, wavelet)
+        leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc, wavelet)
         need_bwd = need_backward(c)
         nt = c["nt"]
         A = Alloc(wavelet.device, c["n_global"], nt)
@@ -217,13 +227,14 @@ class _GlobeC(torch.autograd.Function):
         b = _C.Sem3dGlobeBackwardInput()
         fill(b, c, _CONSTS + _ATT_CONSTS)
         (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,
-         b.att_c) = leaves[:-1]
+         b.att_c, b.ti_dc) = leaves[:-1]
         b.wavelet = wav_s
         L = c["n_sls"]
         b.save_Kx, b.save_Ky, b.save_Kz = f.save_Kx, f.save_Ky, f.save_Kz
         b.att_rho = A.zeros(L * 5 * _em(c)) if L else A.empty
         b.att_B = A.zeros(L * 5 * _em(c)) if L else A.empty
         b.grad_att_c = torch.zeros_like(leaves[9]) if L else A.empty
+        b.grad_ti_dc = torch.zeros_like(leaves[10]) if c["n_ti"] else A.empty
         zero = lambda g: (torch.zeros(c["n_rec"] * nt, device=dev) if g is None
                           else (g.detach().reshape(-1).float() * sb).contiguous())
         b.grad_sx, b.grad_sy, b.grad_sz = zero(gsx), zero(gsy), zero(gsz)
@@ -251,7 +262,8 @@ class _GlobeC(torch.autograd.Function):
             b.grad_lam, b.grad_mu, b.grad_lam2mu, b.grad_inv_M, b.grad_f_inv_M,
             b.grad_glx if has_gl else None, b.grad_gly if has_gl else None,
             b.grad_glz if has_gl else None, b.grad_ifc_rho,
-            b.grad_att_c if L else None)) + (b.grad_wavelet / sb,)
+            b.grad_att_c if L else None,
+            b.grad_ti_dc if c["n_ti"] else None)) + (b.grad_wavelet / sb,)
         out = []
         for t, g in zip(leaves, grads):
             out.append(g.reshape(t.shape).to(t.dtype) if (g is not None and t.requires_grad)
@@ -289,5 +301,17 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
     # attenuation: c_l = f_l / (1 - sum beta) mu_U, a leaf so that mu gets its gradient
     att_c = (eq._c.to(dev, torch.float32).contiguous().reshape(-1) if eq._mem
              else torch.empty(0, device=dev))
+    # anisotropic elements: the isotropic kernels take their (kappa_v, mu_v) part, the
+    # TI kernel the rest, dc = c - c_iso (a leaf: its gradient reaches every modulus)
+    if eq.ti is not None:
+        el = eq.ti.elements
+        l2m_t, lam_t, mu_t = eq._l2m[el], eq._lam[el], eq._mu_s[el]
+        zero = torch.zeros_like(l2m_t)
+        iso = {(0, 0): l2m_t, (1, 1): l2m_t, (2, 2): l2m_t, (0, 1): lam_t, (0, 2): lam_t,
+               (1, 2): lam_t, (3, 3): mu_t, (4, 4): mu_t, (5, 5): mu_t}
+        dc = eq._cij - torch.stack([iso.get(ij, zero) for ij in CIJ])
+        ti_dc = dc.to(dev, torch.float32).contiguous().reshape(-1)
+    else:
+        ti_dc = torch.empty(0, device=dev)
     return apply_recorded(_GlobeC, lam, mu, l2m, f32(eq._inv_M), f_inv_M, glx, gly, glz,
-                          ifc_rho, att_c, f32(wavelet), c)
+                          ifc_rho, att_c, ti_dc, f32(wavelet), c)

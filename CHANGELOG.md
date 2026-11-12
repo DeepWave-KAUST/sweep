@@ -286,6 +286,14 @@ and this project adheres to
   SPECFEM's NEX = 32 mesh with its relaxation times the 30-minute records agree with its
   double-precision run to 1e-10 (median) with and without the memory variables. Notebook
   `63_sem_global_attenuation`.
+- **Transverse isotropy of the whole Earth** (`sweep.sem.globe.anisotropy`):
+  SPECFEM3D_GLOBE's radial-axis TI (the 21 `c_ij` of the Love parameters rotated
+  to each node's radial frame), eager and CUDA, with attenuation too,
+  differentiable in `kappa`, `mu`, `kappah`, `muh` and `eta`. `prem_ti_on_mesh`
+  (PREM's TI upper mantle), `specfem_transverse` (a run's own arrays). On
+  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
+  run to 2e-12, with and without attenuation. Notebook
+  `64_sem_global_transverse_isotropy`.
 - The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
   eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
   two-level form lost the long periods over many steps (a 30-minute run at a

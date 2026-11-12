@@ -92,6 +92,12 @@ is built on it.
 
 ::: sweep.sem.globe.specfem_attenuation
 
+::: sweep.sem.globe.prem_ti_on_mesh
+
+::: sweep.sem.globe.GlobeTI
+
+::: sweep.sem.globe.specfem_transverse
+
 ::: sweep.sem.boundary_element_faces
 
 ## Mass matrix

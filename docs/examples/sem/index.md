@@ -272,4 +272,15 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/63_sem_global_attenuation.ipynb)
 
+-   ![SEM whole Earth with transverse isotropy](../../figures/gallery/64_sem_global_transverse_isotropy.png){ loading=lazy }
+
+    **Whole Earth · seismograms with transverse isotropy**
+
+    ---
+
+    PREM's radially anisotropic upper mantle (SPECFEM3D_GLOBE's transverse
+    isotropy): Love waves with and without it at 40°, 70° and 100°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/64_sem_global_transverse_isotropy.ipynb)
+
 </div>

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from sweep.sem.equations.elastic3d_deformed import ElasticSEM3DDeformed
+from sweep.sem.globe.anisotropy import CIJ, bond_matrix, love_cij, radial_angles
 from sweep.sem.globe.attenuation import (attenuation_factors, fit_tau_e, memory_coefficients,
                                          sls_inverse_q,
                                          q_attenuation, relaxation_times, source_frequency,
@@ -212,6 +213,51 @@ def test_dispersion_only_is_elastic_with_the_unrelaxed_modulus():
     u = [torch.randn(eq.mesh.n_global, generator=g, dtype=torch.float64) for _ in range(3)]
     for a, b in zip(eq.solid_force(*u), ref.solid_force(*u)):
         assert torch.allclose(a, b, rtol=1e-14, atol=0)
+
+
+def test_transverse_isotropy_tensor():
+    """The radial TI tensor in Cartesian axes: on the z axis the symmetry axis is z
+    (c33 = C, c11 = A, c44 = L, c66 = N, c12 = A - 2N, c13 = F); on the x axis it is
+    x; isotropic moduli give the isotropic tensor in any orientation."""
+    kv, kh, mv, mh, eta = 1.3, 1.1, 0.5, 0.6, 0.9
+    t = lambda v: torch.tensor([v], dtype=torch.float64)
+    A, C, L, N = kh + 4 / 3 * mh, kv + 4 / 3 * mv, mv, mh
+    F = eta * (A - 2 * L)
+    th, ph = radial_angles(np.array([[0.0, 0.0, 6.0e6], [6.0e6, 0.0, 0.0]]))
+    M = torch.as_tensor(bond_matrix(th, ph))
+    c = love_cij(t(kv).expand(2), t(kh).expand(2), t(mv).expand(2), t(mh).expand(2),
+                 t(eta).expand(2), M)
+    g = lambda i, j, p: float(c[CIJ.index((i - 1, j - 1)), p])
+    for (i, j), want in {(3, 3): C, (1, 1): A, (2, 2): A, (4, 4): L, (5, 5): L, (6, 6): N,
+                         (1, 2): A - 2 * N, (1, 3): F, (2, 3): F}.items():
+        assert g(i, j, 0) == pytest.approx(want, rel=1e-9)
+    for (i, j), want in {(1, 1): C, (2, 2): A, (3, 3): A, (6, 6): L, (5, 5): L, (4, 4): N,
+                         (2, 3): A - 2 * N, (1, 2): F, (1, 3): F}.items():
+        assert g(i, j, 1) == pytest.approx(want, rel=1e-9)
+    rng = np.random.default_rng(0)
+    th, ph = rng.uniform(0, np.pi, 5), rng.uniform(-np.pi, np.pi, 5)
+    ci = love_cij(t(kv).expand(5), t(kv).expand(5), t(mv).expand(5), t(mv).expand(5),
+                  torch.ones(5, dtype=torch.float64), torch.as_tensor(bond_matrix(th, ph)))
+    lam = kv - 2 / 3 * mv
+    iso = {(i, j): (lam + 2 * mv if i == j < 3 else lam if (i < 3 and j < 3) else
+                    mv if i == j else 0.0) for i, j in CIJ}
+    for k, ij in enumerate(CIJ):
+        assert torch.allclose(ci[k], torch.full((5,), iso[ij], dtype=torch.float64), atol=1e-14)
+
+
+def test_transverse_with_isotropic_moduli_is_the_isotropic_solver():
+    """TI elements whose horizontal moduli equal the vertical ones (eta = 1) give the
+    isotropic force (only the operation order differs)."""
+    mesh, fluid, rho, kappa, mu, _ = _box()
+    tel = ~fluid & (mesh.z_e.flatten(1).mean(1) < 2000)
+    ti = {"elements": tel, "kappah": kappa, "muh": mu, "eta": torch.ones_like(kappa)}
+    eq = GlobeSEM3D.build(mesh, fluid, rho, kappa, mu, transverse=ti)
+    ref = GlobeSEM3D.build(mesh, fluid, rho, kappa, mu)
+    assert eq.ti.elements.numel() == int(tel.sum())
+    g = torch.Generator().manual_seed(4)
+    u = [torch.randn(eq.mesh.n_global, generator=g, dtype=torch.float64) for _ in range(3)]
+    for a, b in zip(eq.solid_force(*u), ref.solid_force(*u)):
+        assert torch.allclose(a, b, rtol=0, atol=1e-12 * float(b.abs().max()))
 
 
 def test_tiny_globe_end_to_end():

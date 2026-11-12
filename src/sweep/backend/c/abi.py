@@ -2573,6 +2573,8 @@ class Sem3dGlobeForwardInputCore(Structure):
         ("save_Kx", Buf),
         ("save_Ky", Buf),
         ("save_Kz", Buf),
+        ("ti_elements", Buf),
+        ("ti_dc", Buf),
         ("dt", c_double),
         ("nt", c_int32),
         ("ngll", c_int32),
@@ -2587,6 +2589,7 @@ class Sem3dGlobeForwardInputCore(Structure):
         ("t0", c_int32),
         ("t1", c_int32),
         ("n_sls", c_int32),
+        ("n_ti", c_int32),
     ]
 
 
@@ -2683,6 +2686,9 @@ class Sem3dGlobeBackwardInputCore(Structure):
         ("att_rho", Buf),
         ("att_B", Buf),
         ("grad_att_c", Buf),
+        ("ti_elements", Buf),
+        ("ti_dc", Buf),
+        ("grad_ti_dc", Buf),
         ("dt", c_double),
         ("nt", c_int32),
         ("ngll", c_int32),
@@ -2697,6 +2703,7 @@ class Sem3dGlobeBackwardInputCore(Structure):
         ("t0", c_int32),
         ("t1", c_int32),
         ("n_sls", c_int32),
+        ("n_ti", c_int32),
     ]
 
 
@@ -5094,6 +5101,8 @@ FIELDS = {
         ("save_Kx", "Buf", None),
         ("save_Ky", "Buf", None),
         ("save_Kz", "Buf", None),
+        ("ti_elements", "Buf", None),
+        ("ti_dc", "Buf", None),
         ("dt", "double", 0.0),
         ("nt", "int", 0),
         ("ngll", "int", 0),
@@ -5108,6 +5117,7 @@ FIELDS = {
         ("t0", "int", 0),
         ("t1", "int", 0),
         ("n_sls", "int", 0),
+        ("n_ti", "int", 0),
     ],
     "Sem3dGlobeBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -5201,6 +5211,9 @@ FIELDS = {
         ("att_rho", "Buf", None),
         ("att_B", "Buf", None),
         ("grad_att_c", "Buf", None),
+        ("ti_elements", "Buf", None),
+        ("ti_dc", "Buf", None),
+        ("grad_ti_dc", "Buf", None),
         ("dt", "double", 0.0),
         ("nt", "int", 0),
         ("ngll", "int", 0),
@@ -5215,6 +5228,7 @@ FIELDS = {
         ("t0", "int", 0),
         ("t1", "int", 0),
         ("n_sls", "int", 0),
+        ("n_ti", "int", 0),
     ],
 }
 
@@ -7626,6 +7640,8 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeForwardInputCore", "save_Kx"),
     ("Sem3dGlobeForwardInputCore", "save_Ky"),
     ("Sem3dGlobeForwardInputCore", "save_Kz"),
+    ("Sem3dGlobeForwardInputCore", "ti_elements"),
+    ("Sem3dGlobeForwardInputCore", "ti_dc"),
     ("Sem3dGlobeForwardInputCore", "dt"),
     ("Sem3dGlobeForwardInputCore", "nt"),
     ("Sem3dGlobeForwardInputCore", "ngll"),
@@ -7640,6 +7656,7 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeForwardInputCore", "t0"),
     ("Sem3dGlobeForwardInputCore", "t1"),
     ("Sem3dGlobeForwardInputCore", "n_sls"),
+    ("Sem3dGlobeForwardInputCore", "n_ti"),
     ("Sem3dGlobeBackwardInputCore", None),
     ("Sem3dGlobeBackwardInputCore", "ibool"),
     ("Sem3dGlobeBackwardInputCore", "D"),
@@ -7732,6 +7749,9 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeBackwardInputCore", "att_rho"),
     ("Sem3dGlobeBackwardInputCore", "att_B"),
     ("Sem3dGlobeBackwardInputCore", "grad_att_c"),
+    ("Sem3dGlobeBackwardInputCore", "ti_elements"),
+    ("Sem3dGlobeBackwardInputCore", "ti_dc"),
+    ("Sem3dGlobeBackwardInputCore", "grad_ti_dc"),
     ("Sem3dGlobeBackwardInputCore", "dt"),
     ("Sem3dGlobeBackwardInputCore", "nt"),
     ("Sem3dGlobeBackwardInputCore", "ngll"),
@@ -7746,6 +7766,7 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeBackwardInputCore", "t0"),
     ("Sem3dGlobeBackwardInputCore", "t1"),
     ("Sem3dGlobeBackwardInputCore", "n_sls"),
+    ("Sem3dGlobeBackwardInputCore", "n_ti"),
     ("BoundaryDtype", "FP32"),
     ("BoundaryDtype", "FP16"),
     ("BoundaryDtype", "BF16"),

@@ -2,7 +2,9 @@
 records and the gradients of a fixed linear functional of them w.r.t. rho, kappa
 and mu at every GLL node, on a solid-fluid-solid box whose fluid density varies
 (so the chi grad ln rho term and its adjoint are exercised), elastic and with
-shear attenuation (memory variables, globe_att.cu; or the dispersion alone). The equation is
+shear attenuation (memory variables, globe_att.cu; or the dispersion alone), and
+with transversely isotropic elements (globe_ti.cu), whose kappah, muh, eta get
+gradients too. The equation is
 built in float64 and the CUDA driver casts to float32, the global solver's
 intended use (a whole-Earth mesh built in float32 loses its Jacobian)."""
 
@@ -30,7 +32,7 @@ def _stamp(mesh, p):
     return int(e[0]), w
 
 
-def _run(impl, att=None):
+def _run(impl, att=None, ti=False):
     m27 = build_topography_hex27(3, 3, 6, 3000.0, 3000.0, 6000.0,
                                  lambda x, y: 80 * torch.sin(x / 700) + 120,
                                  n_order=4, dtype=torch.float64)
@@ -46,11 +48,19 @@ def _run(impl, att=None):
     vs = torch.where(f4, torch.zeros_like(rho), 2300 * pert())
     mu0 = rho * vs * vs
     leaves = [t.clone().requires_grad_() for t in (rho, rho * vp * vp - 4 / 3 * mu0, mu0)]
+    transverse = None
+    if ti:                  # the top solid layer radially anisotropic about z-ish axes
+        tel = ~fluid & (zc < 2000)
+        th = [t.clone().requires_grad_() for t in (1.1 * leaves[1].detach(),
+                                                     1.15 * leaves[2].detach(),
+                                                     torch.full_like(rho, 0.92))]
+        transverse = {"elements": tel, "kappah": th[0], "muh": th[1], "eta": th[2]}
+        leaves = leaves + th
     attn = None
     if att is not None:     # Q = 30 over a band around the 2 Hz wavelet, the solid's order
         attn = q_attenuation(torch.full_like(rho[~fluid], 30.0), (0.05, 5.0),
                              memory=(att == "memory"))
-    eq = GlobeSEM3D.build(mesh, fluid, *leaves, attenuation=attn)
+    eq = GlobeSEM3D.build(mesh, fluid, *leaves[:3], attenuation=attn, transverse=transverse)
     e, w = _stamp(eq.mesh, [1500.0, 1400.0, 1700.0])
     outer = torch.einsum("k,j,i->kji", w[2], w[1], w[0])
     F = torch.stack([outer, -0.5 * outer, 0.8 * outer])
@@ -101,3 +111,17 @@ def test_c_matches_eager_attenuation(att):
     if att == "memory":
         el, _, _ = _run("eager")
         assert rel(el, ref) > 1e-2
+
+
+@pytest.mark.parametrize("att", [None, "memory"])
+def test_c_matches_eager_transverse_isotropy(att):
+    ref, gref, _ = _run("eager", att, ti=True)
+    out, gc, _ = _run("c", att, ti=True)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    assert len(gc) == 6
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    # the anisotropy acts
+    iso, _, _ = _run("eager", att)
+    assert rel(iso, ref) > 1e-3

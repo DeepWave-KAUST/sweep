@@ -80,6 +80,11 @@ def read_solver_data(path, region: int):
         out[k] = r.next(real).reshape(nspec, n, n, n)
     if region != IREGION_OUTER_CORE:
         out["muv"] = r.next(real).reshape(nspec, n, n, n)
+    if region == IREGION_CRUST_MANTLE and out["ispec_is_tiso"].any():
+        # TRANSVERSE_ISOTROPY (not ANISOTROPIC_3D_MANTLE): kappah, muh, eta for every
+        # element, the TI ones flagged in ispec_is_tiso (save_arrays_solver.f90)
+        for k in ("kappah", "muh", "eta"):
+            out[k] = r.next(real).reshape(nspec, n, n, n)
     rest = []
     while not r.done():
         rest.append(r.next(real))
@@ -179,6 +184,16 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
                              np.zeros_like(d["rho"][d["keep"]]) for d in parts])
         specfem.update({"inv_J": inv, "rho": cat("rho") * RHOAV,
                         "kappa": cat("kappav") * SCALE_MODULUS, "mu": mu * SCALE_MODULUS})
+        if any("kappah" in d for d in parts):
+            # transverse isotropy: kappah, muh, eta (the vertical moduli are kappa, mu);
+            # elements without TI values carry the isotropic ones
+            def ti(key, iso):
+                return np.concatenate([d[key][d["keep"]] if key in d else iso(d) for d in parts])
+            specfem["kappah"] = ti("kappah", lambda d: d["kappav"][d["keep"]]) * SCALE_MODULUS
+            specfem["muh"] = ti("muh", lambda d: (d["muv"] if "muv" in d else
+                                                   np.zeros_like(d["rho"]))[d["keep"]]) * SCALE_MODULUS
+            specfem["eta"] = ti("eta", lambda d: np.ones_like(d["rho"][d["keep"]]))
+            specfem["tiso"] = np.concatenate([d["ispec_is_tiso"][d["keep"]] for d in parts])
         node_of = np.full(len(label), -1, dtype=np.int64)            # slice node -> mesh node
         node_of_unique = np.full(n_unique, -1, dtype=np.int64)
         node_of_unique[used] = np.arange(len(used))
@@ -211,6 +226,17 @@ def specfem_attenuation(sm: SpecfemMesh, *, memory: bool, dtype: torch.dtype = t
     return GlobeAttenuation.from_arrays(s["tau_s"], np.moveaxis(s["tau_e"][solid], 1, 0),
                                         s["Qmu"][solid], float(s["f_c_source"]), memory=memory,
                                         dtype=dtype, device=device)
+
+
+def specfem_transverse(sm: SpecfemMesh) -> dict:
+    """The ``transverse=`` argument of :meth:`GlobeSEM3D.build` from a TI run's files:
+    SPECFEM's ``ispec_is_tiso`` elements (it flags every element above 220 km, the
+    crust too) and its ``kappah``, ``muh``, ``eta`` (SI)."""
+    s = sm.specfem
+    if "tiso" not in s:
+        raise ValueError("this mesh has no transverse isotropy (or was read without its arrays)")
+    t = lambda a: torch.as_tensor(a, dtype=sm.mesh.x_e.dtype, device=sm.mesh.x_e.device)
+    return {"elements": s["tiso"], "kappah": t(s["kappah"]), "muh": t(s["muh"]), "eta": t(s["eta"])}
 
 
 # --------------------------------------------------------------------------- #

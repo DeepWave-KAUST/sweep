@@ -2108,10 +2108,11 @@ numpy Bond rotation, and the comparison first checks that the classes build the 
 solid inner core in displacement, the fluid outer core in a potential, coupled across the
 core-mantle boundary (CMB) and the inner-core boundary (ICB), on an unstructured hex mesh
 (`sweep.sem.mesh.hexn.HexMesh`: any conforming connectivity `ibool (E, n, n, n)` plus node
-positions). It is SPECFEM3D_GLOBE's forward problem, with its shear attenuation; gravity,
-rotation, ellipticity, transverse isotropy, 3-D models and mesh doubling are to come, in eager
-and CUDA. The notebooks [A whole Earth](../notebooks/62_sem_global_prem.ipynb) and
-[with attenuation](../notebooks/63_sem_global_attenuation.ipynb) run one.
+positions). It is SPECFEM3D_GLOBE's forward problem, with its shear attenuation and its
+transverse isotropy; gravity, rotation, ellipticity, 3-D models and mesh doubling are to come,
+in eager and CUDA. The notebooks [A whole Earth](../notebooks/62_sem_global_prem.ipynb),
+[with attenuation](../notebooks/63_sem_global_attenuation.ipynb) and
+[with transverse isotropy](../notebooks/64_sem_global_transverse_isotropy.ipynb) run one.
 
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
 its discretisation -- the cubed sphere, the coupling across the core boundaries, the
@@ -2124,9 +2125,9 @@ the absorption band, the table sizes), kept so that the comparisons below are li
 
 ```python
 import torch
-from sweep.sem.globe import (GlobeSEM3D, cubed_sphere_mesh, prem_on_mesh, q_attenuation,
-                             read_cmtsolution, read_stations, simulate, specfem_period_band,
-                             time_step)
+from sweep.sem.globe import (GlobeSEM3D, cubed_sphere_mesh, prem_on_mesh, prem_ti_on_mesh,
+                             q_attenuation, read_cmtsolution, read_stations, simulate,
+                             specfem_period_band, time_step)
 
 mesh, region = cubed_sphere_mesh(24, device="cuda")      # region 2 = the outer core
 model = prem_on_mesh(mesh)                               # rho, kappa, mu on every GLL node
@@ -2142,6 +2143,11 @@ fluid = torch.as_tensor(region == 2, device="cuda")
 att = q_attenuation(model["qmu"][~fluid], specfem_period_band(24))
 eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"],
                       attenuation=att)
+
+# PREM's transversely isotropic upper mantle (vertical moduli in kappa, mu)
+ti = prem_ti_on_mesh(mesh)
+eq = GlobeSEM3D.build(mesh, fluid, ti["rho"], ti["kappa"], ti["mu"], transverse={
+    "elements": ti["tiso"], "kappah": ti["kappah"], "muh": ti["muh"], "eta": ti["eta"]})
 ```
 
 - **Mesh.** `cubed_sphere_mesh(nex)` puts six chunks of an equiangular cubed sphere around a
@@ -2168,6 +2174,15 @@ eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"],
   one_minus_sum_beta` and subtracts the memory variables of the step before, which advance
   by SPECFEM's truncated Runge-Kutta polynomials. `memory=False` keeps `μ_U` and drops the
   memory variables (SPECFEM's `PARTIAL_PHYS_DISPERSION_ONLY`, v8.1's default).
+- **Transverse isotropy.** `transverse=` takes the TI elements (bool over the mesh) and their
+  horizontal moduli `kappah`, `muh` and `eta` (the vertical ones are `kappa`, `mu`), as
+  SPECFEM3D_GLOBE's `TRANSVERSE_ISOTROPY`: per GLL node the Love parameters `A = κ_h + 4/3 μ_h`,
+  `C = κ_v + 4/3 μ_v`, `L = μ_v`, `N = μ_h`, `F = η (A − 2L)` about the node's radial
+  direction, turned into the 21 Cartesian `c_ij` by the Bond matrix of the frame (θ̂, φ̂, r̂),
+  and `σ = c : ε` in SPECFEM's operation order. With attenuation `μ_v` and `μ_h` both take the
+  unrelaxed shift and the memory variables use `μ_v`. `prem_ti_on_mesh` is PREM's TI upper
+  mantle (220 km to the Moho); `specfem_transverse` reads a run's own arrays (SPECFEM flags
+  every element above 220 km, the crust too).
 - **Time.** The leapfrog in kick-drift form, `v += Δt ü`, `u += Δt v` (`v` at the half step),
   fluid first: SPECFEM's explicit Newmark for the displacement, and in exact arithmetic the
   two-level `u⁺ = 2u − u⁻ + Δt² ü`. In fp32 the two-level form feeds each step's rounding of
@@ -2201,9 +2216,16 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 | attenuation, memory variables, eager fp64 | 3.9e-13 | 2.8e-12 |
 | attenuation, dispersion only, `impl='c'` | 1.0e-5 | 8.4e-5 |
 | attenuation, memory variables, `impl='c'` | 1.0e-5 | 1.1e-4 |
+| transverse isotropy, eager fp64 | 2.5e-13 | 1.4e-12 |
+| transverse isotropy and attenuation, eager fp64 | 2.5e-13 | 1.7e-12 |
+| transverse isotropy, `impl='c'` | 1.0e-5 | 9.1e-5 |
+| transverse isotropy and attenuation, `impl='c'` | 9.9e-6 | 1.1e-4 |
+| transverse isotropy, `impl='c'`, sweep's own (`--mode native`, PREM TI evaluated by sweep) | 1.3e-4 | 1.6e-2 |
 
-For scale, SPECFEM's own three runs differ from each other by 0.13 (with and without the
-memory variables) to 0.24 (elastic and dispersion only) in median. SPECFEM also prints the
+For scale, SPECFEM's own runs differ from each other by 0.13 (with and without the memory
+variables) to 0.24 (elastic and dispersion only) in median. The native TI run differs from
+SPECFEM's as much as the native isotropic one (the conventions below), so the TI itself adds
+nothing. SPECFEM also prints the
 largest displacement over the solid every 500 steps; ours matches it to 4e-13 at all 21.
 Before the records, the attenuation's inputs were checked one by one: the band, `tau_s`,
 `f_c` and the `tau_e` fitted for each of PREM's five `Q` equal SPECFEM's `attenuation.bin`
@@ -2244,10 +2266,11 @@ not of the mesh.
 
 ### On CUDA
 
-`impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`) runs the time loop on the
-GPU in fp32: the solid stiffness and imaging of the deformed elastic kernels (with
-attenuation a kernel that subtracts the memory variables from the stress and advances them
-in place), a fluid kernel with the `χ ∇ln ρ` term and its transpose, and the CMB/ICB
+`impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`) runs the
+time loop on the GPU in fp32: the solid stiffness and imaging of the deformed elastic kernels
+(with attenuation a kernel that subtracts the memory variables from the stress and advances
+them in place; TI elements add the part of their `c_ij` beyond the isotropic one, `Δc = c −
+c_iso`, whose gradient autograd takes to all five moduli), a fluid kernel with the `χ ∇ln ρ` term and its transpose, and the CMB/ICB
 couplings both ways. The backward is the discrete adjoint of the same steps, checkpointed in
 chunks (`checkpoint_chunk=`; the default balances the checkpoints against one chunk's
 tape, about `sqrt(2 nt)` steps elastic); the gradients reach `ρ`, `κ`, `μ` (solid and fluid,
@@ -2257,9 +2280,9 @@ not of the tape. In SI units the fields of a small source and their adjoints are
 the strain-times-adjoint-strain products of the gradients underflowed fp32 (the kernels flush
 denormals): the driver scales the forward and the adjoint by powers of two (exact for the
 linear steps) and scales the gradients back. On a small solid-fluid-solid box the records
-agree with eager fp64 to 3e-5 and the gradients to 1e-4, elastic and with attenuation. On
-SPECFEM's NEX = 32 mesh (A100) a step takes 0.95 ms elastic and 1.8 ms with the memory
-variables, against 34 ms for eager fp64 (SPECFEM on six CPU cores: 77 ms), and the gradient
+agree with eager fp64 to 3e-5 and the gradients to 1e-4, elastic, with attenuation and with
+TI. On SPECFEM's NEX = 32 mesh (A100) a step takes 0.95 ms elastic, 1.3 ms with TI, 1.8 ms
+with the memory variables and 2.2 ms with both, against 34 ms for eager fp64 (SPECFEM on six CPU cores: 77 ms), and the gradient
 of a misfit of 30-minute records with respect to `ρ`, `κ` and `μ` at every node takes 9 s
 forward and 28 s backward in 14.5 GiB elastic, 18 s and 81 s in 47 GiB with the memory
 variables (fifteen numbers per GLL node in every checkpoint).

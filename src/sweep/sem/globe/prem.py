@@ -161,3 +161,29 @@ def prem_ti(r, layer=None, *, one_crust: bool = False):
         for k, c in _TI.items():
             out[k][sel] = _poly(c, x) * (1.0 if k == "eta" else 1000.0)
     return out
+
+
+def prem_ti_on_mesh(mesh, *, one_crust: bool = False):
+    """Transversely isotropic PREM on every GLL node, as :func:`prem_on_mesh`:
+    ``dict(rho, kappa, mu, kappah, muh, eta, qmu, layer, tiso)`` with ``kappa``, ``mu``
+    the vertical moduli (``ρ(vpv² − 4/3 vsv²)``, ``ρ vsv²``), ``kappah``, ``muh`` the
+    horizontal ones, ``eta``, and ``tiso`` ``(E,)`` the elements of the two TI layers
+    (220 km to the Moho) -- pass ``transverse=`` those to :meth:`GlobeSEM3D.build`."""
+    layer = layer_of_elements(mesh)
+    r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+    lay = np.broadcast_to(layer[:, None, None, None], r.shape)
+    bot = np.array([L[1] for L in LAYERS])[lay]
+    top = np.minimum(np.array([L[2] for L in LAYERS]), EARTH_R)[lay]
+    r = np.clip(r, bot * 1.000001, top * 0.999999)
+    p = prem_ti(r, lay, one_crust=one_crust)
+    rho = p["rho"]
+    out = {"rho": rho, "kappa": rho * (p["vpv"] * p["vpv"] - 4.0 / 3.0 * p["vsv"] * p["vsv"]),
+           "mu": rho * p["vsv"] * p["vsv"],
+           "kappah": rho * (p["vph"] * p["vph"] - 4.0 / 3.0 * p["vsh"] * p["vsh"]),
+           "muh": rho * p["vsh"] * p["vsh"], "eta": p["eta"], "qmu": p["Qmu"]}
+    t = lambda a: torch.as_tensor(a, dtype=mesh.x_e.dtype, device=mesh.x_e.device)
+    out = {k: t(v) for k, v in out.items()}
+    out["layer"] = layer
+    out["tiso"] = np.isin(layer, TI_LAYERS)
+    return out
+
