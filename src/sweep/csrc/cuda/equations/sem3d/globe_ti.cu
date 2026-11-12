@@ -132,10 +132,11 @@ __global__ void globe_ti_delta_imaging(
     ti_voigt_strain(s[0], s[1], s[2], D, ngll, kx, ky, kz, M.I, off, eu);
     ti_voigt_strain(s[3], s[4], s[5], D, ngll, kx, ky, kz, M.I, off, ey);
     const float w = wJ[off];
+    for (int i = 0; i < 6; ++i) eu[i] *= w;     // w first: w e(u) e(y) stays in fp32 range
     for (int i = 0; i < 6; ++i)
         for (int j = i; j < 6; ++j) {
             const float v = (i == j) ? eu[i] * ey[i] : eu[i] * ey[j] + eu[j] * ey[i];
-            gdc[cij_index(i, j) * Tm + to] += w * v;
+            gdc[cij_index(i, j) * Tm + to] += v;
         }
 }
 

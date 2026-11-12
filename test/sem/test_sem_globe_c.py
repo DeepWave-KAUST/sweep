@@ -4,7 +4,8 @@ and mu at every GLL node, on a solid-fluid-solid box whose fluid density varies
 (so the chi grad ln rho term and its adjoint are exercised), elastic and with
 shear attenuation (memory variables, globe_att.cu; or the dispersion alone), and
 with transversely isotropic elements (globe_ti.cu), whose kappah, muh, eta get
-gradients too. The equation is
+gradients too; and Cowling gravity (globe_grav.cu) on a coarse whole Earth, where g
+matters (on the small box it would not). The equation is
 built in float64 and the CUDA driver casts to float32, the global solver's
 intended use (a whole-Earth mesh built in float32 loses its Jacobian)."""
 
@@ -125,3 +126,52 @@ def test_c_matches_eager_transverse_isotropy(att):
     # the anisotropy acts
     iso, _, _ = _run("eager", att)
     assert rel(iso, ref) > 1e-3
+
+
+def _globe_run(impl, gravity, full=False):
+    """A coarse whole Earth (nex = 4), records and the gradients of a fixed functional
+    w.r.t. rho, kappa, mu: whole-Earth scales (w|J| ~ 1e16) are where fp32 products
+    of the gradients can leave the normal range. ``full``: also PREM's Q (memory
+    variables) and its transversely isotropic upper mantle (kappah, muh, eta leaves)."""
+    from sweep.sem.globe import (CMTSolution, Station, cubed_sphere_mesh, prem_ti_on_mesh,
+                                 q_attenuation, simulate, specfem_period_band, time_step)
+    mesh, region = cubed_sphere_mesh(4, device="cuda")
+    p = prem_ti_on_mesh(mesh)
+    names = ("rho", "kappa", "mu") + (("kappah", "muh", "eta") if full else ())
+    lv = {k: p[k].clone().requires_grad_() for k in names}
+    leaves = [lv[k] for k in names]
+    kw = {}
+    if full:
+        fluid = torch.as_tensor(region == 2, device="cuda")
+        kw["attenuation"] = q_attenuation(p["qmu"][~fluid], specfem_period_band(4))
+        kw["transverse"] = {"elements": p["tiso"], "kappah": lv["kappah"], "muh": lv["muh"],
+                            "eta": lv["eta"]}
+    eq = GlobeSEM3D.build(mesh, region == 2, lv["rho"], lv["kappa"], lv["mu"], gravity=gravity,
+                          **kw)
+    cmt = CMTSolution("bolivia", 0.0, 120.0, -13.82, -67.25, 647.1,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    st = [Station("XX", "A", -30.0, -60.0, 0.0, 0.0), Station("XX", "B", 40.0, 30.0, 0.0, 0.0),
+          Station("XX", "C", 10.0, 120.0, 0.0, 0.0)]
+    vp = torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])
+    rec = simulate(eq, [cmt], st, dt=time_step(mesh, vp), nt=700, impl=impl)
+    seis = rec.seis.double()
+    W = torch.randn(seis.shape, generator=torch.Generator().manual_seed(7),
+                    dtype=torch.float64).cuda()
+    (seis * W).sum().backward()
+    return seis.detach(), [l.grad for l in leaves]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_c_matches_eager_whole_earth(full):
+    """Gravity (and with ``full`` attenuation and TI) on a whole Earth: records and
+    every modulus gradient (before the imaging kernels multiplied the weight in first,
+    the moduli gradients underflowed to zero almost everywhere at these scales)."""
+    ref, gref = _globe_run("eager", True, full)
+    out, gc = _globe_run("c", True, full)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    if not full:
+        nog, _ = _globe_run("eager", False)
+        assert rel(nog, ref) > 1e-3                  # gravity acts

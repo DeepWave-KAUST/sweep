@@ -283,4 +283,15 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/64_sem_global_transverse_isotropy.ipynb)
 
+-   ![SEM whole Earth with gravity](../../figures/gallery/65_sem_global_gravity.png){ loading=lazy }
+
+    **Whole Earth · seismograms with gravity**
+
+    ---
+
+    PREM's background gravity in the Cowling approximation (SPECFEM3D_GLOBE's
+    `GRAVITY`): the same earthquake with and without it at 30°, 60° and 90°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/65_sem_global_gravity.ipynb)
+
 </div>

@@ -1,7 +1,7 @@
 """The whole Earth as one coupled SEM problem: solid crust, mantle and inner core
 (displacement ``u``), fluid outer core (potential ``χ``), on an unstructured hex
-mesh -- SPECFEM3D_GLOBE's forward problem with its shear attenuation, without
-gravity or rotation, which come later.
+mesh -- SPECFEM3D_GLOBE's forward problem with its shear attenuation, transverse
+isotropy and Cowling gravity, without rotation, which comes later.
 
 Solid (``compute_forces_crust_mantle``)::
 
@@ -10,7 +10,10 @@ Solid (``compute_forces_crust_mantle``)::
 With attenuation (:mod:`~sweep.sem.globe.attenuation`) ``μ`` is the unrelaxed modulus
 and the stress subtracts the memory variables of the step before. Transversely
 isotropic elements (:mod:`~sweep.sem.globe.anisotropy`) take ``σ = c : ε`` with the 21
-``c_ij`` of a radial symmetry axis instead of the isotropic law.
+``c_ij`` of a radial symmetry axis instead of the isotropic law. With gravity
+(:mod:`~sweep.sem.globe.gravity`, Cowling) the stress gains SPECFEM's non-symmetric
+``ρ g`` terms and the body force ``ρ H u``; the fluid drops ``χ ∇ln ρ`` for
+``∫ w ∇χ · (−g/vp²) r̂``, and the CMB/ICB pressure gains ``−ρ g u_r``.
 
 Fluid, SPECFEM's non-gravitating outer core (``compute_forces_outer_core``)::
 
@@ -47,6 +50,7 @@ from ..fields import FieldSpec
 from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
 from .anisotropy import CIJ, GlobeTI, love_cij
 from .attenuation import GlobeAttenuation
+from .gravity import GlobeGravity
 
 
 def _dxi(D, f):   return contract("xX,ezyX->ezyx", D, f)
@@ -165,6 +169,7 @@ class GlobeSEM3D:
     mass_f: torch.Tensor              # (n_fluid,)  sum (rho/kappa) w|J|
     attenuation: Optional[GlobeAttenuation] = None   # on the solid elements
     ti: Optional[GlobeTI] = None                     # transversely isotropic solid elements
+    gravity: Optional[GlobeGravity] = None           # Cowling gravity on the nodes
 
     def __post_init__(self):
         self._D = self.mesh.deriv
@@ -192,8 +197,10 @@ class GlobeSEM3D:
             self._If = _metric(self.fluid_mesh)
             self._wJf = self.fluid_mesh.w_jac
             self._inv_Mf = 1.0 / self.mass_f
-            self._gl_e = (None if self.grad_ln_rho is None else
+            self._gl_e = (None if (self.grad_ln_rho is None or self.gravity is not None) else
                           tuple(self.grad_ln_rho[:, c][self.fluid_mesh.ibool] for c in range(3)))
+            self._fg_e = (None if self.gravity is None else
+                          tuple(self.gravity.fluid_g[c][self.fluid_mesh.ibool] for c in range(3)))
         ifc = self.ifc
         self._ifc_wn = ifc.weight[:, None] * ifc.normal          # (P, 3)
 
@@ -201,7 +208,7 @@ class GlobeSEM3D:
     @classmethod
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
               grad_ln_rho="mesh", interface_rho="fluid", attenuation=None,
-              transverse=None) -> "GlobeSEM3D":
+              transverse=None, gravity: bool = False) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
 
@@ -216,7 +223,9 @@ class GlobeSEM3D:
         (the elements of ``mesh`` with ``fluid`` false), or ``None``. ``transverse`` --
         transverse isotropy with a radial axis: a dict ``elements`` ``(E,)`` bool (the TI
         elements, solid), ``kappah``, ``muh``, ``eta`` ``(E, n, n, n)``; ``kappa`` and
-        ``mu`` are then the vertical moduli ``κ_v``, ``μ_v``.
+        ``mu`` are then the vertical moduli ``κ_v``, ``μ_v``. ``gravity`` -- SPECFEM's
+        Cowling gravity from PREM's density (:class:`GlobeGravity`); the fluid then has
+        no ``χ ∇ln ρ`` term (``grad_ln_rho`` is not used).
         """
         dev = mesh.ibool.device
         fluid = (fluid.to(dev, torch.bool) if torch.is_tensor(fluid)
@@ -270,10 +279,20 @@ class GlobeSEM3D:
             pick = lambda t: torch.as_tensor(t, device=dev)[tel]
             ti = GlobeTI.build(smesh, on_solid, pick(transverse["kappah"]), pick(transverse["muh"]),
                                pick(transverse["eta"]))
+        grav = None
+        if gravity:
+            from .constants import RCMB, RICB
+            sx = smesh.xyz_global.detach().cpu().double().numpy()
+            fx = (fmesh.xyz_global.detach().cpu().double().numpy() if has_fluid
+                  else np.zeros((0, 3)))
+            xyz_p = mesh.xyz_global[ifc.parent_node]
+            is_cmb = ((ifc.normal * xyz_p).sum(-1) > 0).cpu().numpy()
+            grav = GlobeGravity.specfem(sx, np.linalg.norm(sx, axis=1) < 0.5 * (RICB + RCMB), fx,
+                                        is_cmb, dtype=rho.dtype, device=dev)
         return cls(mesh=smesh, fluid_mesh=fmesh, solid_node=solid_node, fluid_node=fluid_node,
                    ifc=ifc, rho=rho_s, kappa=kappa_s, mu=mu_s, rho_f=rho_f, kappa_f=kappa_f,
                    grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f,
-                   attenuation=attenuation, ti=ti)
+                   attenuation=attenuation, ti=ti, gravity=grav)
 
     # ------------------------------------------------------------------ #
     def init_state(self, dt, device, dtype):
@@ -342,7 +361,25 @@ class GlobeSEM3D:
                 sxy = sxy - Rl[2]
                 sxz = sxz - Rl[3]
                 syz = syz - Rl[4]
+        syx, szx, szy = sxy, sxz, syz
         wJ = self._wJ
+        body = None
+        if self.gravity is not None:     # SPECFEM's compute_element_gravity
+            gv, Hv = self.gravity.solid_g, self.gravity.solid_H
+            sx, sy, sz = ux[ib], uy[ib], uz[ib]
+            gx, gy, gz = gv[0][ib], gv[1][ib], gv[2][ib]
+            sxx = sxx + sy * gy + sz * gz
+            syy = syy + sx * gx + sz * gz
+            szz = szz + sx * gx + sy * gy
+            sxy = sxy - sx * gy
+            syx = syx - sy * gx
+            sxz = sxz - sx * gz
+            szx = szx - sz * gx
+            syz = syz - sy * gz
+            szy = szy - sz * gy
+            Hxx, Hyy, Hzz, Hxy, Hxz, Hyz = (Hv[k][ib] for k in range(6))
+            body = (wJ * (sx * Hxx + sy * Hxy + sz * Hxz), wJ * (sx * Hxy + sy * Hyy + sz * Hyz),
+                    wJ * (sx * Hxz + sy * Hyz + sz * Hzz))
 
         def div(qx, qy, qz):
             return (_DTxi(D, wJ * (Ixx * qx + Ixy * qy + Ixz * qz))
@@ -351,7 +388,10 @@ class GlobeSEM3D:
 
         idx = ib.reshape(-1)
         out = []
-        for r in (div(sxx, sxy, sxz), div(sxy, syy, syz), div(sxz, syz, szz)):
+        # the equation of u_c takes the column c of sigma (sigma_dc, d = x, y, z)
+        for c, r in enumerate((div(sxx, syx, szx), div(sxy, syy, szy), div(sxz, syz, szz))):
+            if body is not None:          # sum_terms += rho_s_H: the force gets minus it
+                r = r - body[c]
             out.append(torch.zeros_like(ux).index_add(0, idx, r.reshape(-1)))
         if not want_strain:
             return tuple(out)
@@ -378,6 +418,9 @@ class GlobeSEM3D:
         r = (_DTxi(D, wJ * (Ixx * gx + Ixy * gy + Ixz * gz))
              + _DTeta(D, wJ * (Iex * gx + Iey * gy + Iez * gz))
              + _DTgam(D, wJ * (Igx * gx + Igy * gy + Igz * gz)))
+        if self._fg_e is not None:       # gravity: sum_terms += wJ grad(chi) . (-g/vp^2) r
+            fx, fy, fz = self._fg_e
+            r = r - wJ * (gx * fx + gy * fy + gz * fz)
         return torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
 
     def accelerations(self, ux, uy, uz, chi, src, R=None):
@@ -389,7 +432,13 @@ class GlobeSEM3D:
                   + self._ifc_wn[:, 2] * uz[ifc.solid_node])
             s_f = torch.zeros_like(chi).index_add(0, ifc.fluid_node, un)
             chi_dd = self._inv_Mf * (s_f - self.fluid_force(chi))
-            p = -self.ifc_rho * chi_dd[ifc.fluid_node]
+            if self.gravity is None:
+                p = -self.ifc_rho * chi_dd[ifc.fluid_node]
+            else:                        # SPECFEM: rho (-chi_dd - g u_r)
+                n = ifc.normal
+                udn = (ux[ifc.solid_node] * n[:, 0] + uy[ifc.solid_node] * n[:, 1]
+                       + uz[ifc.solid_node] * n[:, 2])
+                p = self.ifc_rho * (-chi_dd[ifc.fluid_node] + self.gravity.ifc_minus_g * udn)
         else:
             chi_dd = chi
         if R is None:

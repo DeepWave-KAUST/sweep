@@ -98,6 +98,10 @@ is built on it.
 
 ::: sweep.sem.globe.specfem_transverse
 
+::: sweep.sem.globe.GlobeGravity
+
+::: sweep.sem.globe.gravity_tables
+
 ::: sweep.sem.boundary_element_faces
 
 ## Mass matrix

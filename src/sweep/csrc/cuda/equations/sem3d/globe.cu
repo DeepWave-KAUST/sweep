@@ -11,7 +11,9 @@
 // (C u)_i = sum over the interface points p at fluid node i of wn_p . u_{s(p)};
 // C_w^T q puts wn_p q_p at the solid node s(p). With attenuation (n_sls > 0) K_s u
 // is the memory-variable stiffness of globe_att.cu; anisotropic elements (n_ti > 0)
-// add their dc = c - c_iso part (globe_ti.cu). The backward is the discrete
+// add their dc = c - c_iso part (globe_ti.cu); with gravity (globe_grav.cu) K_s gains
+// the non-symmetric Cowling operator G, the coupling the -rho g u_r term, and K_f the
+// gravity term, the transpose form of the gl kernel with gl = -(-g/vp^2) r^. The backward is the discrete
 // adjoint of exactly these steps (derivation in sweep/sem/globe/cdriver.py).
 #include "../../../core/device.h"
 #include "../../../core/sem_input_core.h"
@@ -21,6 +23,7 @@
 #include "sem3d.h"
 #include "globe_att.h"
 #include "globe_ti.h"
+#include "globe_grav.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
 
@@ -204,20 +207,25 @@ __global__ void globe_axpby(const float* __restrict__ x, const float* __restrict
 }
 
 // adjoint coupling: qbar_p = wn_p . rs[s(p)];  afb[f(p)] -= rho_p qbar_p;
-// grad_rho_p += -af[f(p)] qbar_p
+// grad_rho_p += (-af[f(p)] + mgw_p wn_p . u[s(p)]) qbar_p  (the second term: gravity,
+// mgw null without it)
 __global__ void globe_couple_adjoint(
     const float* __restrict__ rsx, const float* __restrict__ rsy, const float* __restrict__ rsz,
     const long* __restrict__ is, const long* __restrict__ if_,
     const float* __restrict__ wnx, const float* __restrict__ wny, const float* __restrict__ wnz,
     const float* __restrict__ rho, const float* __restrict__ af,
-    float* __restrict__ afb, float* __restrict__ grad_rho, int n)
+    float* __restrict__ afb, float* __restrict__ grad_rho,
+    const float* __restrict__ mgw, const float* __restrict__ ux, const float* __restrict__ uy,
+    const float* __restrict__ uz, int n)
 {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n) return;
     const long s = is[p], f = if_[p];
     const float qb = wnx[p] * rsx[s] + wny[p] * rsy[s] + wnz[p] * rsz[s];
     atomicAdd(afb + f, -rho[p] * qb);
-    grad_rho[p] += -af[f] * qb;
+    float pr = -af[f];
+    if (mgw) pr += mgw[p] * (wnx[p] * ux[s] + wny[p] * uy[s] + wnz[p] * uz[s]);
+    grad_rho[p] += pr * qb;
 }
 
 // grad_invM += dt2 sum_c l_c (pat_c w[k] - K_c)
@@ -270,6 +278,63 @@ __global__ void globe_grad_f_inv_M(const float* __restrict__ afb, const float* _
     if (i < n) g[i] -= afb[i] * Kf[i];
 }
 
+// grad (lam2mu, lam, mu) += the deformed elastic imaging of u with the adjoint y, as
+// sem3d_elastic_imaging_deformed but with the weight multiplied into grad u first: on a
+// whole-Earth mesh w|J| is ~1e16 and the product grad u * grad y alone is below fp32's
+// normal range (the kernels flush it to zero), while (w grad u) * grad y is not
+__global__ void globe_elastic_imaging(
+    const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
+    const float* __restrict__ yx, const float* __restrict__ yy, const float* __restrict__ yz,
+    const int* __restrict__ ibool, const float* __restrict__ D, const float* __restrict__ wJ,
+    const float* __restrict__ ixx, const float* __restrict__ ixy, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iey, const float* __restrict__ iez,
+    const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
+    float* __restrict__ gL2m, float* __restrict__ gLam, float* __restrict__ gMu, int ngll, int E)
+{
+    const int e = blockIdx.x;
+    const int m = ngll * ngll * ngll, tid = threadIdx.x;
+    if (e >= E || tid >= m) return;
+    const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
+    const int off = e * m + tid;
+    extern __shared__ float sh[];
+    float* s[6] = {sh, sh + m, sh + 2 * m, sh + 3 * m, sh + 4 * m, sh + 5 * m};
+    const int g = ibool[off];
+    s[0][tid] = ux[g]; s[1][tid] = uy[g]; s[2][tid] = uz[g];
+    s[3][tid] = yx[g]; s[4][tid] = yy[g]; s[5][tid] = yz[g];
+    __syncthreads();
+    const int zy = (kz * ngll + ky) * ngll;
+    float rxi[6], ret[6], rga[6];
+    for (int j = 0; j < 6; ++j) { rxi[j] = 0.f; ret[j] = 0.f; rga[j] = 0.f; }
+    for (int q = 0; q < ngll; ++q) {
+        const float Dx = D[kx * ngll + q], Dy = D[ky * ngll + q], Dz = D[kz * ngll + q];
+        const int iy = (kz * ngll + q) * ngll + kx, iz = (q * ngll + ky) * ngll + kx;
+        for (int j = 0; j < 6; ++j) {
+            rxi[j] += Dx * s[j][zy + q]; ret[j] += Dy * s[j][iy]; rga[j] += Dz * s[j][iz];
+        }
+    }
+    const float Ixx = ixx[off], Ixy = ixy[off], Ixz = ixz[off];
+    const float Iex = iex[off], Iey = iey[off], Iez = iez[off];
+    const float Igx = igx[off], Igy = igy[off], Igz = igz[off];
+    const float w = wJ[off];
+    float gd[6][3];
+    for (int j = 0; j < 6; ++j) {
+        const float sc = j < 3 ? w : 1.f;          // w into grad u first
+        gd[j][0] = sc * (Ixx * rxi[j] + Iex * ret[j] + Igx * rga[j]);
+        gd[j][1] = sc * (Ixy * rxi[j] + Iey * ret[j] + Igy * rga[j]);
+        gd[j][2] = sc * (Ixz * rxi[j] + Iez * ret[j] + Igz * rga[j]);
+    }
+    #define GU(p, a) gd[(p)][(a)]
+    #define GY(p, a) gd[3 + (p)][(a)]
+    gL2m[off] += GU(0, 0) * GY(0, 0) + GU(1, 1) * GY(1, 1) + GU(2, 2) * GY(2, 2);
+    gLam[off] += (GU(1, 1) + GU(2, 2)) * GY(0, 0) + (GU(0, 0) + GU(2, 2)) * GY(1, 1)
+               + (GU(0, 0) + GU(1, 1)) * GY(2, 2);
+    gMu[off] += (GU(0, 1) + GU(1, 0)) * (GY(0, 1) + GY(1, 0))
+              + (GU(0, 2) + GU(2, 0)) * (GY(0, 2) + GY(2, 0))
+              + (GU(1, 2) + GU(2, 1)) * (GY(1, 2) + GY(2, 1));
+    #undef GU
+    #undef GY
+}
+
 template <class In>
 struct GlobeArgs {
     int E, ng, ngll, m, nrec, nt, Ef, nf, np;
@@ -282,6 +347,7 @@ struct GlobeArgs {
     const long *is, *if_; const float *wn[3], *rho;
     GlobeAttLaunch att;                              // att.L == 0: elastic
     GlobeTiLaunch ti;                                // ti.Et == 0: isotropic
+    GlobeGravLaunch grav;                            // grav.on == 0: no gravity
     explicit GlobeArgs(const In& in) {
         E = in.n_elements; ng = in.n_global; ngll = in.ngll; m = ngll * ngll * ngll;
         nrec = in.n_rec; nt = in.nt; Ef = in.f_n_elements; nf = in.f_n_global; np = in.n_ifc;
@@ -328,6 +394,15 @@ struct GlobeArgs {
         ti.ibool = ibool; ti.D = D; ti.wJ = wJ;
         for (int j = 0; j < 9; ++j) ti.I[j] = I[j];
         ti.dc = in.n_ti > 0 ? in.ti_dc.template data_ptr<float>() : nullptr;
+        grav.on = in.gravity; grav.E = E; grav.m = m; grav.ngll = ngll; grav.ng = ng;
+        grav.np = np; grav.ibool = ibool; grav.D = D; grav.wJ = wJ;
+        for (int j = 0; j < 9; ++j) grav.I[j] = I[j];
+        const float* gg = in.gravity ? in.grav_g.template data_ptr<float>() : nullptr;
+        grav.gx = gg; grav.gy = gg ? gg + ng : nullptr; grav.gz = gg ? gg + 2L * ng : nullptr;
+        grav.H = in.gravity ? in.grav_H.template data_ptr<float>() : nullptr;
+        grav.is = is; grav.wn[0] = wn[0]; grav.wn[1] = wn[1]; grav.wn[2] = wn[2];
+        grav.rho = rho;
+        grav.mgw = (in.gravity && np > 0) ? in.grav_mgw.template data_ptr<float>() : nullptr;
     }
 };
 
@@ -336,7 +411,7 @@ struct GlobeArgs {
 template <class A>
 void solid_stiffness(const A& a, const float* ux, const float* uy, const float* uz,
                      float* Kx, float* Ky, float* Kz, cudaStream_t st,
-                     float* R = nullptr, float* eprev = nullptr)
+                     float* R = nullptr, float* eprev = nullptr, int transpose = 0)
 {
     const size_t b = static_cast<size_t>(a.ng) * sizeof(float);
     cudaMemsetAsync(Kx, 0, b, st); cudaMemsetAsync(Ky, 0, b, st); cudaMemsetAsync(Kz, 0, b, st);
@@ -350,16 +425,20 @@ void solid_stiffness(const A& a, const float* ux, const float* uy, const float* 
             Kx, Ky, Kz, a.ngll, a.E, static_cast<long>(a.ng));
     }
     globe_ti_stiffness_launch(a.ti, ux, uy, uz, Kx, Ky, Kz, st);   // no-op without TI
+    globe_grav_solid_launch(a.grav, ux, uy, uz, transpose, Kx, Ky, Kz, st);   // ditto gravity
 }
 
+// with gravity gl holds -(-g/vp^2) r^ and the gravity term is the gl term's transpose
+// form: the kernel's transpose flag is flipped
 template <class A>
 void fluid_stiffness(const A& a, const float* chi, int transpose, float* Kf, cudaStream_t st)
 {
     cudaMemsetAsync(Kf, 0, static_cast<size_t>(a.nf) * sizeof(float), st);
     if (a.Ef == 0) return;
+    const int tr = a.grav.on ? 1 - transpose : transpose;
     globe_fluid_stiffness<<<a.Ef, a.m, static_cast<size_t>(4 * a.m) * sizeof(float), st>>>(
         chi, a.f_ibool, a.D, a.f_wJ, a.F[0], a.F[1], a.F[2], a.F[3], a.F[4], a.F[5],
-        a.F[6], a.F[7], a.F[8], a.gl[0], a.gl[1], a.gl[2], transpose, Kf, a.ngll, a.Ef);
+        a.F[6], a.F[7], a.F[8], a.gl[0], a.gl[1], a.gl[2], tr, Kf, a.ngll, a.Ef);
 }
 
 // Kf = K_f chi - C u, af = invM_f (C u - K_f chi) [and the chi update];
@@ -379,9 +458,11 @@ void forward_forces(const A& a, const float* ux, const float* uy, const float* u
                                                         af, a.nf);
     }
     solid_stiffness(a, ux, uy, uz, Kx, Ky, Kz, st, R, eprev);
-    if (a.np > 0)
+    if (a.np > 0) {
         globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
             af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, Kx, Ky, Kz, a.np);
+        globe_grav_couple_launch(a.grav, ux, uy, uz, Kx, Ky, Kz, st);
+    }
 }
 
 } // namespace
@@ -522,16 +603,18 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
                 cudaMemcpyAsync(K[c], svK[c] + row * a.ng, ngb, cudaMemcpyDeviceToDevice, st);
         } else {
             solid_stiffness(a, uk[0], uk[1], uk[2], K[0], K[1], K[2], st);
-            if (a.np > 0)
+            if (a.np > 0) {
                 globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
                     af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, K[0], K[1], K[2],
                     a.np);
+                globe_grav_couple_launch(a.grav, uk[0], uk[1], uk[2], K[0], K[1], K[2], st);
+            }
         }
         if (a.np > 0) {
             // the solid's coupling load in reverse: into the fluid's adjoint and grad rho
             globe_couple_adjoint<<<blocks(a.np), TPB, 0, st>>>(
                 rs[0], rs[1], rs[2], a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, af,
-                afb, grho, a.np);
+                afb, grho, a.grav.mgw, uk[0], uk[1], uk[2], a.np);
         }
         // gradients of step k
         globe_grad_inv_M<<<blocks(a.ng), TPB, 0, st>>>(l2[0], l2[1], l2[2], a.pat[0], a.pat[1],
@@ -541,22 +624,23 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
                                                          rs[1], rs[2], k, gW, a.ng);
         for (int c = 0; c < 3; ++c)
             globe_axpby<<<blocks(a.ng), TPB, 0, st>>>(rs[c], nullptr, -1.f, 0.f, y[c], a.ng);
-        SEM3D_LAUNCH_SLAB(false, sem3d_elastic_imaging_deformed, dim3(a.E, 1), a.m, sh_im, st,
+        globe_elastic_imaging<<<a.E, a.m, sh_im, st>>>(
             uk[0], uk[1], uk[2], y[0], y[1], y[2], a.ibool, a.D, a.wJ,
-            a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8], 0.f, 0.f,
-            gL2m, gLam, gMu, a.ngll, a.E, static_cast<long>(a.ng));
+            a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8],
+            gL2m, gLam, gMu, a.ngll, a.E);
         if (gDc) globe_ti_imaging_launch(a.ti, uk[0], uk[1], uk[2], y[0], y[1], y[2], gDc, st);
         if (a.nf > 0) {
             globe_grad_f_inv_M<<<blocks(a.nf), TPB, 0, st>>>(afb, Kf, gfM, a.nf);
             sem2d::sem2d_scale2<<<blocks(a.nf), TPB, 0, st>>>(afb, a.f_inv_M, 1.f, rf, a.nf);
-            if (a.gl[0] && a.Ef > 0)
+            if (a.gl[0] && a.Ef > 0 && !a.grav.on)
                 globe_fluid_grad_gl<<<a.Ef, a.m, static_cast<size_t>(a.m) * sizeof(float), st>>>(
                     svc + row * a.nf, rf, a.f_ibool, a.D, a.f_wJ, a.F[0], a.F[1], a.F[2],
                     a.F[3], a.F[4], a.F[5], a.F[6], a.F[7], a.F[8], ggl[0], ggl[1], ggl[2],
                     a.ngll, a.Ef);
         }
         // the adjoint drift: l1 -= K_s rs - C^T rf - E^T sum c q,  p1 -= K_f^T rf
-        solid_stiffness(a, rs[0], rs[1], rs[2], K[0], K[1], K[2], st);
+        solid_stiffness(a, rs[0], rs[1], rs[2], K[0], K[1], K[2], st, nullptr, nullptr, 1);
+        if (a.np > 0) globe_grav_couple_launch(a.grav, rs[0], rs[1], rs[2], K[0], K[1], K[2], st);
         if (att)
             globe_att_adjoint_launch(a.att, rs[0], rs[1], rs[2], uk[0], uk[1], uk[2], arho, aB,
                                      gC, K[0], K[1], K[2], st);

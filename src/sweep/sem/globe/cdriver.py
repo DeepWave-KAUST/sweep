@@ -27,6 +27,10 @@ and the gradients ``∂/∂M⁻¹ = ā_s·r_s``, ``∂/∂M_f⁻¹ = ā_f·r_f``
 ``∂/∂∇ln ρ = −Σ w|J| χ^k ∇r̄_f``. Anisotropic (TI) elements add ``Dᵀ(Δc : ε)`` to the
 isotropic stiffness of their ``(κ_v, μ_v)``, ``Δc = c − c_iso``, a leaf whose gradient
 ``Σ w|J| e(u^k) ⊗ e(−r̄_s)`` (Voigt, symmetrised) autograd takes to the moduli.
+Gravity (Cowling) adds the non-symmetric solid operator ``G`` (``Gᵀ`` in the adjoint
+step), the fluid term ``∫ w ∇χ·f`` (``K_fᵀ`` then has it as ``χ f`` in the flux:
+the ``∇ln ρ`` kernel with the roles swapped) and the coupling term ``−ρ g u_r``
+(symmetric; its ``∂/∂ρ_p`` joins ``−a_f``).
 
 With attenuation the solid force of step ``k`` is ``K_U u^k − Dᵀ Σ_l R_l^{k−1}`` and
 ``R_l^k = α_l R_l^{k−1} + c_l (β_l e^{k−1} + γ_l e^k)``, ``e^k = E u^k`` the deviatoric
@@ -57,7 +61,8 @@ _CONSTS = (("ibool", "D", "wJ") + METRIC_NAMES + ("pat_x", "pat_y", "pat_z", "re
            "f_ibool", "f_wJ") + _FMETRIC + ("ifc_s", "ifc_f", "ifc_wnx", "ifc_wny", "ifc_wnz"))
 _SOLID_STATE = ("ux", "uy", "uz", "vx", "vy", "vz")       # v: the half-step velocity
 _FLUID_STATE = ("chi", "chi_v")
-_ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma", "ti_elements")
+_ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma", "ti_elements", "grav_g", "grav_H",
+               "grav_mgw")
 
 
 def globe_consts(eq, stamps, patterns, nt, dt):
@@ -107,6 +112,16 @@ def globe_consts(eq, stamps, patterns, nt, dt):
     else:
         c["ti_elements"] = torch.empty(0, dtype=torch.int32, device=dev)
         c["n_ti"] = 0
+    if eq.gravity is not None:   # constants: SPECFEM's tables on the nodes (no gradient)
+        gr = eq.gravity
+        c["grav_g"] = f32(gr.solid_g.reshape(-1))
+        c["grav_H"] = f32(gr.solid_H.reshape(-1))
+        c["grav_mgw"] = f32(gr.ifc_minus_g / ifc.weight)
+        c["gravity"] = 1
+    else:
+        for nm in ("grav_g", "grav_H", "grav_mgw"):
+            c[nm] = torch.empty(0, device=dev)
+        c["gravity"] = 0
     c.update(dt=float(dt), nt=int(nt), ngll=eq.mesh.ngll, n_elements=E,
              n_global=eq.mesh.n_global, n_rec=len(stamps) if stamps else 0,
              f_n_elements=Ef, f_n_global=int(eq.fluid_node.numel()), n_ifc=ifc.n_points)
@@ -122,7 +137,8 @@ def _pow2_exponent(amax):
 
 def _ints(c):
     return {"f_n_elements": c["f_n_elements"], "f_n_global": c["f_n_global"],
-            "n_ifc": c["n_ifc"], "batch": 1, "n_sls": c["n_sls"], "n_ti": c["n_ti"]}
+            "n_ifc": c["n_ifc"], "batch": 1, "n_sls": c["n_sls"], "n_ti": c["n_ti"],
+            "gravity": c["gravity"]}
 
 
 def _em(c):
@@ -290,9 +306,12 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
                     for t in (eq._lam, eq._mu_s, eq._l2m))
     if eq.fluid_mesh is not None:
         f_inv_M = f32(eq._inv_Mf)
-        gl = (eq.grad_ln_rho if eq.grad_ln_rho is not None else None)
-        glx, gly, glz = ((f32(gl[:, j]) for j in range(3)) if gl is not None
-                         else (torch.empty(0, device=dev),) * 3)
+        if eq.gravity is not None:   # the gravity term rides the gl kernel: gl = -(-g/vp^2) r^
+            glx, gly, glz = (f32(-eq.gravity.fluid_g[j]) for j in range(3))
+        else:
+            gl = (eq.grad_ln_rho if eq.grad_ln_rho is not None else None)
+            glx, gly, glz = ((f32(gl[:, j]) for j in range(3)) if gl is not None
+                             else (torch.empty(0, device=dev),) * 3)
         ifc_rho = f32(eq.ifc_rho)
     else:
         f_inv_M = torch.empty(0, device=dev)

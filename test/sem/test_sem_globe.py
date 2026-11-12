@@ -13,6 +13,7 @@ import torch
 
 from sweep.sem.equations.elastic3d_deformed import ElasticSEM3DDeformed
 from sweep.sem.globe.anisotropy import CIJ, bond_matrix, love_cij, radial_angles
+from sweep.sem.globe.gravity import gravity_tables
 from sweep.sem.globe.attenuation import (attenuation_factors, fit_tau_e, memory_coefficients,
                                          sls_inverse_q,
                                          q_attenuation, relaxation_times, source_frequency,
@@ -258,6 +259,48 @@ def test_transverse_with_isotropic_moduli_is_the_isotropic_solver():
     u = [torch.randn(eq.mesh.n_global, generator=g, dtype=torch.float64) for _ in range(3)]
     for a, b in zip(eq.solid_force(*u), ref.solid_force(*u)):
         assert torch.allclose(a, b, rtol=0, atol=1e-12 * float(b.abs().max()))
+
+
+def test_gravity_tables():
+    """g(r) of PREM's density on 70 000 radii: PREM's g at the surface, CMB and ICB,
+    dg/dr = 4 pi G rho - 2 g / r between, and g the integral of the density (quadrature)."""
+    tab = gravity_tables()
+    si = EARTH_R * math.pi * 6.67384e-11 * 5514.3          # g_nd -> m/s^2
+    i = tab.index(np.array([1.0, 3480e3 / EARTH_R, 1221.5e3 / EARTH_R]))
+    assert -tab.minus_g[i[0]] * si == pytest.approx(9.83, abs=0.01)
+    assert tab.g_cmb * si == pytest.approx(10.69, abs=0.01)
+    assert tab.g_icb * si == pytest.approx(4.40, abs=0.01)
+    j = tab.index(np.array([0.7]))[0]                       # mid-mantle
+    g = -tab.minus_g
+    num = (g[j + 1] - g[j - 1]) / (tab.r[j + 1] - tab.r[j - 1])
+    assert -tab.minus_dg[j] == pytest.approx(num, rel=1e-4)
+    from scipy.integrate import quad
+    from sweep.sem.globe.gravity import density_nd, gravity_nd
+    for x in (0.1, 0.3, 0.5462, 0.7, 0.95, 1.0):
+        pts = [b for b in (1221.5e3, 3480e3, 3630e3, 5600e3, 5701e3, 5771e3, 5971e3, 6151e3,
+                           6291e3, 6346.6e3, 6356e3) if b / EARTH_R < x]
+        m = quad(lambda s: float(density_nd(np.array([s]))[0]) * s * s, 0.0, x,
+                 points=[b / EARTH_R for b in pts] or None, limit=200, epsabs=0, epsrel=1e-12)[0]
+        assert gravity_nd(np.array([x]))[0][0] == pytest.approx(4 * m / x ** 2, rel=1e-11)
+
+
+def test_tiny_globe_with_gravity_runs():
+    """Cowling gravity on a coarse Earth: the step stays bounded and the records
+    differ from the run without gravity."""
+    mesh, region = cubed_sphere_mesh(4)
+    p = prem_on_mesh(mesh)
+    cmt = CMTSolution("bolivia", 0.0, 60.0, -13.82, -67.25, 647.1,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    st = [Station("XX", "A", -30.0, -60.0, 0.0, 0.0)]
+    vp = torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])
+    dt = time_step(mesh, vp)
+    recs = []
+    for grav in (False, True):
+        eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"], gravity=grav)
+        recs.append(simulate(eq, [cmt], st, dt=dt, nt=300).data)
+    assert np.isfinite(recs[1]).all()
+    assert np.abs(recs[1]).max() < 10 * np.abs(recs[0]).max()
+    assert np.abs(recs[1] - recs[0]).max() > 1e-6 * np.abs(recs[0]).max()
 
 
 def test_tiny_globe_end_to_end():

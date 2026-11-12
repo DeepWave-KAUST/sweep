@@ -466,12 +466,16 @@ struct Sem3dGlobeForwardInput {
     // anisotropic elements (n_ti > 0; empty otherwise): their solid indices (n_ti,)
     // int32 and dc = c - c_iso (21, n_ti, ngll^3), c11 c12 .. c66
     torch::Tensor ti_elements, ti_dc;
+    // Cowling gravity (gravity = 1; empty otherwise): rho_t (-g) r^ (3, n_global),
+    // rho_t H (6, n_global; xx yy zz xy xz yz), and per CMB/ICB point the factor of u.n
+    // over the weight (n_ifc,); gl* then hold -(-g/vp^2) r^ on the fluid nodes
+    torch::Tensor grav_g, grav_H, grav_mgw;
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
-    int n_sls = 0, n_ti = 0;
+    int n_sls = 0, n_ti = 0, gravity = 0;
 };
 
 // Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
@@ -500,10 +504,11 @@ struct Sem3dGlobeBackwardInput {
     torch::Tensor save_Kx, save_Ky, save_Kz;
     torch::Tensor att_rho, att_B, grad_att_c;
     torch::Tensor ti_elements, ti_dc, grad_ti_dc;    // anisotropic elements, as the forward
+    torch::Tensor grav_g, grav_H, grav_mgw;          // gravity, as the forward
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
-    int n_sls = 0, n_ti = 0;
+    int n_sls = 0, n_ti = 0, gravity = 0;
 };

@@ -2108,11 +2108,12 @@ numpy Bond rotation, and the comparison first checks that the classes build the 
 solid inner core in displacement, the fluid outer core in a potential, coupled across the
 core-mantle boundary (CMB) and the inner-core boundary (ICB), on an unstructured hex mesh
 (`sweep.sem.mesh.hexn.HexMesh`: any conforming connectivity `ibool (E, n, n, n)` plus node
-positions). It is SPECFEM3D_GLOBE's forward problem, with its shear attenuation and its
-transverse isotropy; gravity, rotation, ellipticity, 3-D models and mesh doubling are to come,
-in eager and CUDA. The notebooks [A whole Earth](../notebooks/62_sem_global_prem.ipynb),
-[with attenuation](../notebooks/63_sem_global_attenuation.ipynb) and
-[with transverse isotropy](../notebooks/64_sem_global_transverse_isotropy.ipynb) run one.
+positions). It is SPECFEM3D_GLOBE's forward problem, with its shear attenuation, its
+transverse isotropy and its gravity; rotation, ellipticity, 3-D models and mesh doubling are to
+come, in eager and CUDA. The notebooks [A whole Earth](../notebooks/62_sem_global_prem.ipynb),
+[with attenuation](../notebooks/63_sem_global_attenuation.ipynb),
+[with transverse isotropy](../notebooks/64_sem_global_transverse_isotropy.ipynb) and
+[with gravity](../notebooks/65_sem_global_gravity.ipynb) run one.
 
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
 its discretisation -- the cubed sphere, the coupling across the core boundaries, the
@@ -2148,6 +2149,9 @@ eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"],
 ti = prem_ti_on_mesh(mesh)
 eq = GlobeSEM3D.build(mesh, fluid, ti["rho"], ti["kappa"], ti["mu"], transverse={
     "elements": ti["tiso"], "kappah": ti["kappah"], "muh": ti["muh"], "eta": ti["eta"]})
+
+# gravity in the Cowling approximation (PREM's background field)
+eq = GlobeSEM3D.build(mesh, fluid, model["rho"], model["kappa"], model["mu"], gravity=True)
 ```
 
 - **Mesh.** `cubed_sphere_mesh(nex)` puts six chunks of an equiangular cubed sphere around a
@@ -2158,7 +2162,7 @@ eq = GlobeSEM3D.build(mesh, fluid, ti["rho"], ti["kappa"], ti["mu"], transverse=
   dropped). The Jacobian comes from the GLL node positions (SPECFEM's
   `recalc_jacobian_gll3D`); build it in float64: Earth coordinates are 6e6 m.
 - **Solid.** `σ = λ tr ε I + 2μ ε` with `λ = κ − 2/3 μ`, mass `Σ ρ w|J|`.
-- **Fluid.** SPECFEM's non-gravitating outer core: `u = ∇χ + χ ∇ln ρ`, `p = −ρ χ̈`, mass
+- **Fluid.** SPECFEM's outer core without gravity: `u = ∇χ + χ ∇ln ρ`, `p = −ρ χ̈`, mass
   `Σ (ρ/κ) w|J|`. `grad_ln_rho="mesh"` (default) differentiates `ln ρ` on the fluid
   elements; a tensor gives it per node; `specfem_grad_ln_rho` is SPECFEM's table.
 - **Coupling.** `∮ w (u·n)` into the fluid and `∮ w p n` into the solid, `n` out of the fluid,
@@ -2183,6 +2187,94 @@ eq = GlobeSEM3D.build(mesh, fluid, ti["rho"], ti["kappa"], ti["mu"], transverse=
   unrelaxed shift and the memory variables use `μ_v`. `prem_ti_on_mesh` is PREM's TI upper
   mantle (220 km to the Moho); `specfem_transverse` reads a run's own arrays (SPECFEM flags
   every element above 220 km, the crust too).
+- **Gravity.** `gravity=True` adds SPECFEM3D_GLOBE's `GRAVITY`, the Cowling approximation: the
+  background field `g` of PREM's density acts on the motion, the perturbation of the potential
+  is neglected. `g(r)` is the exact integral of PREM's density polynomials (SPECFEM integrates
+  a spline through 640 samples of it, up to 1.8e-3 off just above the CMB, 7e-4 at the surface),
+  tabulated at 70 000 radii and read at the nearest entry, as SPECFEM;
+  `gravity_tables()` returns the tables. In the solid the stress gains the non-symmetric
+  `ρ (u·g) I − ρ u gᵀ` and the force `ρ (∇g) u`, `g` pointing down; in the outer core the
+  `χ ∇ln ρ` term gives way to `∫ w ∇χ · g / vp²` (within 3 km of the CMB and ICB the value 3 km
+  inside, as SPECFEM); on both interfaces the pressure becomes `p = ρ (−χ̈ − g u_r)`, `u_r` the
+  solid's radial displacement. It combines with attenuation and transverse isotropy. With a
+  3-D crust SPECFEM sets `ONE_CRUST`, and its PREM density then gives the lower crust (15 to
+  24.4 km deep) the upper crust's 2.6 instead of 2.9 g/cm³ in `g(r)`, in the density of the
+  tables and in the ellipticity profile: `EarthShape(one_crust=True)` does the same, and
+  `specfem_shape` sets it from the Par_file's `MODEL` (`specfem_one_crust`, SPECFEM's rule
+  for its model names). Left at PREM's two crusts, the full-physics records of s362ani with
+  crust2.0 on SPECFEM's `NEX = 64` mesh differed from SPECFEM's double-precision run by 9e-4
+  after 30 minutes (median of 127 stations, eager fp64); with it by 3.5e-7, where SPECFEM's
+  own single- and double-precision runs differ by 3e-5.
+- **Full anisotropy.** `anisotropy=` takes the anisotropic elements (bool over the mesh) and
+  their 21 Cartesian `c_ij` (c11 .. c66) at the model's reference frequency: SPECFEM3D_GLOBE's
+  `ANISOTROPIC_3D_MANTLE` (models ending in `_ACM`, e.g. `3D_anisotropic`) and, on inner-core
+  elements, its `ANISOTROPIC_INNER_CORE` (`_AIC`: hexagonal about z, `c22 = c11`, `c23 = c13`,
+  `c55 = c44`, `c66 = (c11 − c12)/2`). The stress is `σ = c : ε` in SPECFEM's order (the TI
+  elements' path). With attenuation SPECFEM shifts the tensor twice to the unrelaxed one (by
+  `scale_factor − 1`, then by `one_minus_sum_beta − 1`): in the mantle through the transversely
+  isotropic part of the tensor in each node's radial frame (`A, N, L, F, η`), in the inner core
+  through `c44`; the memory variables use the radial `c44` after both shifts (its `muvstore`).
+  Differentiable in the `c_ij`; `kappa` and `mu` are not used on those elements. Any 3-D model
+  is values on the GLL nodes; `read_specfem_mesh` keeps a run's own (`rho`, `kappa`, `mu`, the
+  TI arrays or the `c_ij`, and the per-node attenuation of its 3-D Q).
+- **Shape.** `cubed_sphere_mesh(nex, shape=EarthShape(...))` puts the mesh on SPECFEM's
+  surface: `ellipticity=True` is its `ELLIPTICITY` (`ε(r)` of PREM's density by Radau's
+  approximation to Clairaut's equation, integrated exactly where SPECFEM integrates a spline:
+  surface flattening 1/301.53 against its 1/301.77, radii within 11 m; a point moves to
+  `r (1 − 2/3 ε(r) P2(cos θ))`),
+  `topography=read_topography(path)` its `TOPOGRAPHY` (an ETOPO grid; above 220 km depth a
+  node moves out by the fraction `(r − R220)/(R − R220)` of the elevation, as its
+  `add_topography`), `internal_topography=InternalTopography.transition_zone(subtopo)` its
+  `add_topography_410_650` for the s362ani family of models (`subtopo(colat, lon)` the model's
+  `model_s362ani_subtopo`, the 410 and 650 km topography in km, positive down: the 400 km
+  element faces move to `400 km + topo410`, the 670 km faces to `670 km + topo650`, the nodes
+  between linearly in the radius, to zero at 220 and 771 km; `InternalTopography.from_interfaces`
+  takes any interfaces and elevations), and `moho=MohoStretching(depth)` its
+  `moho_stretching_honor_crust` for the models with a 3-D crust (`depth(lat, lon)` the smoothed
+  Moho in metres, clamped to 5-90 km: a Moho deeper than the mesh's Moho face, `mesh_moho`, takes
+  the face, one shallower than 15 km the 15 km radius, linearly to the surface and to 220 km;
+  `middle_crust=None` leaves shallow Mohos alone, which on a one-crust mesh avoids squeezing the
+  top of the crust elements and the time step with them). The Moho stretching moves the 27
+  anchors and interpolates the other nodes, and comes before the models are read: on such a
+  mesh `labels['r_ref']` is the radius after it, and `labels['elem_in_crust']`,
+  `labels['elem_in_mantle']` are SPECFEM's element flags. SPECFEM meshes these models with fictitious crust faces, not PREM's:
+  its crust element layers end at 35 km (`SPECFEM_RMOHO_FICTITIOUS`, the `mesh_moho` its
+  stretching moves), with a face at 14.9975 km between its two crust layers
+  (`SPECFEM_RMIDDLE_CRUST_FICTITIOUS`, its `middle_crust`), and the next layer at 120 km
+  (`SPECFEM_R80_FICTITIOUS`); `cubed_sphere_mesh(..., honor_moho=False)` builds such layers, and
+  `labels['layer_bounds']` gives each element's layer for clamping the radius at which a model
+  is read. Keep the faces of the reference model's Q and velocity jumps (PREM's 80 km Q step,
+  for one) on element faces or under well-resolved layers: a jump read pointwise inside an
+  element shifts the waves that cross it. The GLL nodes move (internal topography, surface
+  topography, then the ellipticity, SPECFEM's order) and the metric is recomputed; 1-D and 3-D
+  models are read at the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates
+  them -- so the model's 400 and 670 km discontinuities move with the faces. The layers
+  may leave out PREM's 15 km discontinuity, one crust element layer from the Moho up as SPECFEM
+  meshes models with `ONE_CRUST`: its elements keep the PREM layer of their anchors' mean
+  radius (`labels['prem_layer']`), and PREM is read on such a mesh with `one_crust=True` (its two
+  crusts are refused). A spherical `EarthShape(one_crust=True)` stays on the mesh for the
+  gravity tables. Sources and
+  stations sit on the shape as SPECFEM places them (the source's depth below the topography,
+  the ellipticity read at `r0 − depth` for a source and at `r0` for a station), and with
+  gravity the radial tables are read at each node's spherical radius. A station above the
+  mesh's own surface (whose topography is the nodes' interpolant, not the grid's; an island
+  on a coarse mesh) is extrapolated from the element under it up to `|γ| = 1.1`
+  (`simulate(extrapolate=)`, SPECFEM's bound) and refused farther out, where SPECFEM clamps it.
+- **Ocean load.** `ocean=ocean_load(mesh, topo)` adds SPECFEM's `OCEANS`: the water is not
+  meshed; at each surface node it adds its mass `Σ w_a w_b |J_2D| ρ_w h` (`ρ_w = 1020 kg/m³`,
+  `h` the ocean depth from the topography grid, none where shallower than 50 m; PREM's 3 km
+  everywhere without topography) to the normal motion only: after the Coriolis term the
+  acceleration becomes `a + (1/(M + m_w) − 1/M)(M a·n) n` (`compute_coupling_ocean`). The
+  normal is the mean of the node's faces' normals; `specfem_ocean_load` reads a run's own
+  load and normals.
+- **Rotation.** `rotation=True` adds SPECFEM3D_GLOBE's `ROTATION` about +z at its rate,
+  `Ω = 2π / 24 h` (a float sets another rate in rad/s). The solid's acceleration gains the
+  Coriolis term `2Ω (v_y, −v_x, 0)` from the half-step velocity, the velocity SPECFEM's
+  Newmark predictor uses (its default `EXACT_MASS_MATRIX_FOR_ROTATION = .false.`, the mass
+  unchanged). In the outer core `∇χ` gains SPECFEM's horizontal term `R(−2Ωt) (A, B)`, its
+  memory arrays stepped by forward Euler, `(A, B) += 2Ω Δt R(2Ωt) (∂_y χ, −∂_x χ)`, after each
+  step's forces; the result depends only on time differences, so `t` counts from the start of
+  the run. Terms of order `Ω²` (centrifugal) are neglected, as in SPECFEM.
 - **Time.** The leapfrog in kick-drift form, `v += Δt ü`, `u += Δt v` (`v` at the half step),
   fluid first: SPECFEM's explicit Newmark for the displacement, and in exact arithmetic the
   two-level `u⁺ = 2u − u⁻ + Δt² ü`. In fp32 the two-level form feeds each step's rounding of
@@ -2200,8 +2292,8 @@ eq = GlobeSEM3D.build(mesh, fluid, ti["rho"], ti["kappa"], ti["mu"], transverse=
 ### Against SPECFEM3D_GLOBE
 
 SPECFEM3D_GLOBE v8.1.0, built in double precision: six chunks, `NEX_XI = NEX_ETA = 32`
-(56 224 elements), `1D_isotropic_prem`, no gravity, rotation, ellipticity, topography or
-ocean; the 1994 Bolivia CMT (647 km deep) with a 50 s half duration, 129 II/IU stations, 9900
+(56 224 elements), `1D_isotropic_prem` (`1D_transversely_isotropic_prem` for the TI runs), no
+rotation, ellipticity, topography or ocean, gravity only where the run says so; the 1994 Bolivia CMT (647 km deep) with a 50 s half duration, 129 II/IU stations, 9900
 steps of 0.19 s (30 minutes, with the core phases). Our run reads its `DATABASES_MPI` (and
 its `attenuation.bin`) and records at the same stations; no shift or scale is fitted.
 Relative L2 over each trace, median and maximum over the 387 traces:
@@ -2221,15 +2313,25 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 | transverse isotropy, `impl='c'` | 1.0e-5 | 9.1e-5 |
 | transverse isotropy and attenuation, `impl='c'` | 9.9e-6 | 1.1e-4 |
 | transverse isotropy, `impl='c'`, sweep's own (`--mode native`, PREM TI evaluated by sweep) | 1.3e-4 | 1.6e-2 |
+| gravity, eager fp64 | 1.8e-13 | 4.8e-13 |
+| gravity, `impl='c'` | 9.0e-6 | 6.5e-5 |
 
-For scale, SPECFEM's own runs differ from each other by 0.13 (with and without the memory
-variables) to 0.24 (elastic and dispersion only) in median. The native TI run differs from
+![sweep and SPECFEM3D_GLOBE records on the same mesh](../figures/sem_global_vs_specfem.png)
+
+The vertical record at II.BFO (95°) for five of the runs: SPECFEM, sweep eager and sweep on
+CUDA overlap; on the right their difference relative to the trace's peak, about 1e-13 for
+eager fp64 and 1e-5 for CUDA fp32. For scale, SPECFEM's own runs differ from each other by
+0.13 (with and without the memory variables) to 0.24 (elastic and dispersion only) in median,
+and by 0.18 with and without gravity (0.67 at most). The native TI run differs from
 SPECFEM's as much as the native isotropic one (the conventions below), so the TI itself adds
 nothing. SPECFEM also prints the
 largest displacement over the solid every 500 steps; ours matches it to 4e-13 at all 21.
 Before the records, the attenuation's inputs were checked one by one: the band, `tau_s`,
 `f_c` and the `tau_e` fitted for each of PREM's five `Q` equal SPECFEM's `attenuation.bin`
 bit for bit, and the solver's factors and step coefficients equal what its source computes.
+The gravity tables follow SPECFEM's arithmetic to the quirk: at a discontinuity its spline
+gives both copies of the radius the lower layer's density, so its `g` departs from the exact
+integral of PREM by about 1e-3, and ours does the same.
 
 The four places where the two codes may differ, each taken alone from SPECFEM's choice to ours:
 
@@ -2266,12 +2368,14 @@ not of the mesh.
 
 ### On CUDA
 
-`impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`) runs the
-time loop on the GPU in fp32: the solid stiffness and imaging of the deformed elastic kernels
-(with attenuation a kernel that subtracts the memory variables from the stress and advances
-them in place; TI elements add the part of their `c_ij` beyond the isotropic one, `Δc = c −
-c_iso`, whose gradient autograd takes to all five moduli), a fluid kernel with the `χ ∇ln ρ` term and its transpose, and the CMB/ICB
-couplings both ways. The backward is the discrete adjoint of the same steps, checkpointed in
+`impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`,
+`globe_grav.cu`) runs the time loop on the GPU in fp32: the solid stiffness of the deformed
+elastic kernels (with attenuation a kernel that subtracts the memory variables from the stress
+and advances them in place; TI elements add the part of their `c_ij` beyond the isotropic one,
+`Δc = c − c_iso`, whose gradient autograd takes to all five moduli; gravity adds a kernel for
+the `ρ g` stress and the `ρ (∇g) u` force, and its transpose), a fluid kernel with the
+`χ ∇ln ρ` term (with gravity the `∇χ · g / vp²` term) and its transpose, and the CMB/ICB
+couplings both ways, with gravity's `g u_r`. The backward is the discrete adjoint of the same steps, checkpointed in
 chunks (`checkpoint_chunk=`; the default balances the checkpoints against one chunk's
 tape, about `sqrt(2 nt)` steps elastic); the gradients reach `ρ`, `κ`, `μ` (solid and fluid,
 with attenuation through `μ_U` and the memory variables' rates), `∇ln ρ`, the interface
@@ -2279,10 +2383,16 @@ densities and the source time function. The memory variables are part of the che
 not of the tape. In SI units the fields of a small source and their adjoints are tiny, and
 the strain-times-adjoint-strain products of the gradients underflowed fp32 (the kernels flush
 denormals): the driver scales the forward and the adjoint by powers of two (exact for the
-linear steps) and scales the gradients back. On a small solid-fluid-solid box the records
-agree with eager fp64 to 3e-5 and the gradients to 1e-4, elastic, with attenuation and with
-TI. On SPECFEM's NEX = 32 mesh (A100) a step takes 0.95 ms elastic, 1.3 ms with TI, 1.8 ms
-with the memory variables and 2.2 ms with both, against 34 ms for eager fp64 (SPECFEM on six CPU cores: 77 ms), and the gradient
+linear steps) and scales the gradients back, and the imaging kernels multiply the quadrature
+weight `w|J|` (up to 1e16 on the whole Earth) into the strain before the adjoint strain: in
+the other order the product alone underflows, and most of a whole Earth's `κ` and `μ`
+gradients came out zero. On a small solid-fluid-solid box the records agree with eager fp64 to
+3e-5 and the gradients to 1e-4, elastic, with attenuation and with TI; on a coarse whole Earth
+(`nex = 4`) with gravity, alone and with attenuation and TI, the records agree to 3e-5 and the
+gradients of every modulus to 1e-4. On SPECFEM's NEX = 32 mesh (A100) a step takes 0.95 ms
+elastic, 1.3 ms with TI, 1.4 ms with gravity, 1.8 ms with the memory variables and 2.2 ms with
+TI and the memory variables, against 34 ms for eager fp64 (SPECFEM on six CPU cores: 77 ms),
+and the gradient
 of a misfit of 30-minute records with respect to `ρ`, `κ` and `μ` at every node takes 9 s
 forward and 28 s backward in 14.5 GiB elastic, 18 s and 81 s in 47 GiB with the memory
 variables (fifteen numbers per GLL node in every checkpoint).
