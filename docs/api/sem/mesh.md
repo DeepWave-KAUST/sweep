@@ -76,6 +76,8 @@ is built on it.
 
 ::: sweep.sem.globe.cubed_sphere_mesh
 
+::: sweep.sem.globe.doubling_template
+
 ::: sweep.sem.globe.read_specfem_mesh
 
 ::: sweep.sem.globe.prem_on_mesh

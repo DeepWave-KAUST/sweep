@@ -79,6 +79,67 @@ def test_cubed_sphere_mesh():
     assert set(np.unique(region)) == {1, 2, 3}
 
 
+def test_doubling_template():
+    """28 right-handed hexahedra tile [0,2] x [0,2] x [0,1] (volume 4) with 16 fine faces
+    on top, 4 coarse ones below, and one 6-quadrilateral pattern, symmetric about its
+    middle, on every side face (so templates and chunks meet whatever the orientation)."""
+    from sweep.sem.globe.mesher import _CORNERS, doubling_template
+    nodes, hexes = doubling_template()
+    assert hexes.shape == (28, 8) and nodes.shape == (58, 3)
+    faces = [(0, 2, 6, 4), (1, 3, 7, 5), (0, 1, 5, 4), (2, 3, 7, 6), (0, 1, 3, 2), (4, 5, 7, 6)]
+    inc = {}
+    for e, h in enumerate(hexes):
+        for f in faces:
+            inc.setdefault(tuple(sorted(h[list(f)])), []).append(e)
+    assert max(len(v) for v in inc.values()) == 2
+    bnd = [np.array(k) for k, v in inc.items() if len(v) == 1]
+    g, w = np.polynomial.legendre.leggauss(4)
+    g, w = 0.5 * (g + 1), 0.5 * w
+    uvw = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+    wq = np.einsum("i,j,k->ijk", w, w, w).reshape(-1)
+    sgn = np.where(_CORNERS == 1, 1.0, -1.0)
+    f = np.where(_CORNERS[None] == 1, uvw[:, None], 1 - uvw[:, None])          # (P, 8, 3)
+    dN = np.stack([sgn[None, :, a] * np.delete(f, a, axis=2).prod(-1) for a in range(3)], -1)
+    J = np.einsum("pka,hkd->hpda", dN, nodes[hexes])                          # (28, P, 3, 3)
+    det = np.linalg.det(J)
+    assert (det / np.prod(np.linalg.norm(J, axis=-2), axis=-1)).min() > 0.4
+    assert float((det * wq).sum()) == pytest.approx(4.0, rel=1e-12)
+    on = lambda ax, val: [q for q in bnd if np.allclose(nodes[q, ax], val)]
+    assert len(on(2, 1.0)) == 16 and len(on(2, 0.0)) == 4
+    patterns = []
+    for ax in (0, 1):
+        for val in (0.0, 2.0):
+            quads = on(ax, val)
+            assert len(quads) == 6
+            pat = {frozenset((round(float(nodes[i, 1 - ax]), 9), round(float(nodes[i, 2]), 9))
+                             for i in q) for q in quads}
+            mirror = {frozenset((round(2 - s, 9), r) for s, r in q) for q in pat}
+            assert pat == mirror
+            patterns.append(pat)
+    assert all(p == patterns[0] for p in patterns)
+
+
+def test_cubed_sphere_mesh_with_doubling():
+    """SPECFEM's three doublings: a conforming mesh (no face shared by three elements,
+    open only at the surface), positive Jacobians, the Earth's volume and mass, and
+    far fewer elements than without (47104 at nex=16)."""
+    from sweep.sem.globe.mesher import SPECFEM_DOUBLINGS
+    from sweep.sem.mesh.hexn import face_corners, match_faces
+    mesh, region = cubed_sphere_mesh(16, doubling=SPECFEM_DOUBLINGS)
+    _, boundary = match_faces(mesh)                       # refuses a face of three elements
+    assert len(boundary) == 6 * 16 * 16
+    nodes = face_corners(mesh)[boundary[:, 0], boundary[:, 1]].reshape(-1)
+    r = torch.linalg.vector_norm(mesh.xyz_global[torch.as_tensor(nodes)], dim=-1)
+    assert torch.allclose(r, torch.full_like(r, EARTH_R), rtol=0, atol=1e-3)
+    assert bool((mesh.det_J > 0).all())
+    assert float(mesh.w_jac.sum()) == pytest.approx(4 / 3 * math.pi * EARTH_R ** 3, rel=1e-6)
+    p = prem_on_mesh(mesh)
+    assert float((p["rho"] * mesh.w_jac).sum()) == pytest.approx(5.9756e24, rel=1e-3)
+    assert set(np.unique(region)) == {1, 2, 3} and mesh.n_elements < 47104 // 4
+    with pytest.raises(ValueError, match="multiple of 16"):
+        cubed_sphere_mesh(24, doubling=SPECFEM_DOUBLINGS)
+
+
 def _box(fluid_layers=(2, 4), nez=6):
     m27 = build_topography_hex27(3, 3, nez, 3000.0, 3000.0, 1000.0 * nez,
                                  lambda x, y: 80 * torch.sin(x / 700) + 120,

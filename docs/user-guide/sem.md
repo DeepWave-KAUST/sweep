@@ -2170,8 +2170,12 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
 
 - **Mesh.** `cubed_sphere_mesh(nex)` puts six chunks of an equiangular cubed sphere around a
   central cube, every PREM discontinuity an element boundary, Q2 geometry (control nodes on
-  the spheres, as SPECFEM). It has no mesh doubling yet: the lateral element size shrinks
-  with depth. `read_specfem_mesh(DATABASES_MPI)` imports SPECFEM3D_GLOBE's mesh, all slices
+  the spheres, as SPECFEM). Without doubling the lateral element size shrinks with depth;
+  `doubling=SPECFEM_DOUBLINGS` halves it under the Moho, 1650 km deep and 3860 km deep, as
+  SPECFEM does (`nex` a multiple of 16), with a conforming 2:1 layer of 28 hexahedra per
+  2 x 2 coarse cells (`doubling_template`; its four side faces carry one symmetric pattern,
+  so the chunks meet whatever their orientation): at `nex = 32` 38 560 elements instead of
+  327 680. `read_specfem_mesh(DATABASES_MPI)` imports SPECFEM3D_GLOBE's mesh, all slices
   of its three regions merged into one `HexMesh` (the inner core's fictitious elements
   dropped). The Jacobian comes from the GLL node positions (SPECFEM's
   `recalc_jacobian_gll3D`); build it in float64: Earth coordinates are 6e6 m.
@@ -2374,23 +2378,28 @@ checked on the way: the Jacobian against SPECFEM's stored `xix .. gammaz` to 4e-
 copies of a node differ by rounding in the thin crust elements), the masses to 2e-14, PREM
 outside the inner core to 1e-15, the source's `(ξ, η, γ)` to 1e-15.
 
-Our own mesh (`cubed_sphere_mesh`, no doubling) cannot be compared node for node, so the
-check is convergence: low-passed records (fourth-order zero-phase Butterworth) against
-SPECFEM at `NEX = 64`, median relative L2 over the traces with signal, `impl='c'`:
+Our own mesh (`cubed_sphere_mesh`) cannot be compared node for node, so the check is
+convergence: low-passed records (fourth-order zero-phase Butterworth) against SPECFEM at
+`NEX = 64`, median relative L2 over the traces with signal, `impl='c'`:
 
-| Run | T > 250 s | T > 150 s |
-| --- | --- | --- |
-| SPECFEM `NEX = 32` | 9.0e-4 | 5.9e-3 |
-| sweep `nex = 16` | 6.8e-4 | 2.8e-3 |
-| sweep `nex = 24` | 2.4e-4 | 5.2e-4 |
-| sweep `nex = 32` | 1.2e-4 | 2.0e-4 |
-| sweep `nex = 48` | 1.4e-4 | 2.6e-4 |
+| Run | Elements | T > 250 s | T > 150 s |
+| --- | --- | --- | --- |
+| SPECFEM `NEX = 32` (its doublings) | 56 224 | 9.0e-4 | 5.9e-3 |
+| sweep `nex = 16` | 47 104 | 6.8e-4 | 2.8e-3 |
+| sweep `nex = 24` | 148 608 | 2.4e-4 | 5.2e-4 |
+| sweep `nex = 32` | 327 680 | 1.2e-4 | 2.0e-4 |
+| sweep `nex = 48` | 1 022 976 | 1.4e-4 | 2.6e-4 |
+| sweep `nex = 16`, `SPECFEM_DOUBLINGS` | 9 128 | 2.1e-2 | 9.9e-2 |
+| sweep `nex = 32`, `SPECFEM_DOUBLINGS` | 38 560 | 8.9e-4 | 4.3e-3 |
+| sweep `nex = 48`, `SPECFEM_DOUBLINGS` | 91 584 | 2.4e-4 | 5.6e-4 |
+| sweep `nex = 64`, `SPECFEM_DOUBLINGS` | 166 784 | 1.2e-4 | 1.3e-4 |
 
-Our meshes converge to SPECFEM's finer solution, and at `nex = 32` sit about 30 times closer
-to it below 150 s than SPECFEM's own `NEX = 32` does (that mesh doubles twice, so its deep
-elements are four times wider than ours). From `nex = 32` on the difference stays at 1e-4 to
-3e-4: the size of the convention differences above (these runs use sweep's own, SPECFEM its),
-not of the mesh.
+Both kinds of mesh converge to SPECFEM's finer solution. Without doubling, `nex = 32` sits
+about 30 times closer to it below 150 s than SPECFEM's own `NEX = 32` (that mesh doubles three
+times, so its deep elements are up to eight times wider); with SPECFEM's doublings our
+`nex = 32` is where SPECFEM's `NEX = 32` is, with fewer elements. The difference then levels
+off at 1e-4 to 3e-4: the size of the convention differences above (these runs use sweep's
+own, SPECFEM its), not of the mesh.
 
 ### Gradients against SPECFEM's adjoint kernels
 

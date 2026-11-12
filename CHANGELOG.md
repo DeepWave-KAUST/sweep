@@ -267,7 +267,8 @@ and this project adheres to
   in displacement and the fluid outer core in SPECFEM3D_GLOBE's potential
   (`u = ∇χ + χ∇ln ρ`, `p = −ρχ̈`), coupled across the CMB and the ICB, on an
   unstructured hex mesh. `cubed_sphere_mesh` (six chunks around a central cube,
-  PREM's discontinuities as element boundaries; no mesh doubling yet),
+  PREM's discontinuities as element boundaries; `doubling=SPECFEM_DOUBLINGS` halves the
+  lateral resolution three times on the way down, as SPECFEM),
   `read_specfem_mesh` (SPECFEM3D_GLOBE's `DATABASES_MPI`, all slices and regions
   merged), `prem_on_mesh`, `GlobeSEM3D` and `simulate` (CMTSOLUTION sources to
   North/East/up seismograms at STATIONS, SPECFEM's time axis), eager and CUDA
@@ -277,6 +278,14 @@ and this project adheres to
   double-precision run to 3e-12; the CUDA step takes 1 ms there. 3-D models are
   to come. Notebook `62_sem_global_prem`, user
   guide "Whole Earth".
+- **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
+  the element layer under each given radius is a conforming 2:1 transition, 28
+  hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces
+  carry one symmetric pattern, so the six chunks meet at their edges whatever their
+  orientation. With `SPECFEM_DOUBLINGS` (under the Moho, 1650 km and 3860 km deep)
+  `nex = 32` has 38 560 elements instead of 327 680; against SPECFEM at `NEX = 64`
+  the records converge (median relative L2 below 150 s: 4.3e-3 at `nex = 32`, where
+  SPECFEM's own `NEX = 32` is at 5.9e-3; 1.3e-4 at `nex = 64`).
 - **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
   SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
   (memory variables in the stress and their discrete adjoint, checkpointed).

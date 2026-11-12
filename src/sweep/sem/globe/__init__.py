@@ -5,8 +5,8 @@ SPECFEM3D_GLOBE's forward problem (shear attenuation, transverse isotropy, Cowli
 rotation, ellipticity, topography and the ocean load).
 
 * :func:`cubed_sphere_mesh` -- six chunks around a central cube, PREM's
-  discontinuities as element boundaries; :func:`read_specfem_mesh` imports
-  SPECFEM3D_GLOBE's own.
+  discontinuities as element boundaries, optionally SPECFEM's mesh doublings
+  (:data:`SPECFEM_DOUBLINGS`); :func:`read_specfem_mesh` imports SPECFEM3D_GLOBE's own.
 * :func:`prem_on_mesh` -- isotropic PREM on every GLL node; :func:`q_attenuation`
   its ``Q_mu`` as standard linear solids (:class:`GlobeAttenuation`).
 * :class:`GlobeSEM3D` -- the coupled solver; :func:`simulate` runs it from
@@ -24,7 +24,8 @@ from .geo import latlon_to_xyz, local_nez, moment_tensor_to_cartesian
 from .gravity import GlobeGravity, gravity_tables
 from .ocean import GlobeOcean, ocean_load
 from .shape import EarthShape, Topography, read_topography
-from .mesher import cubed_sphere_mesh, radial_layers, time_step
+from .mesher import (SPECFEM_DOUBLINGS, cubed_sphere_mesh, doubling_template, radial_layers,
+                     time_step)
 from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
 from .simulate import GlobeRecord, simulate
 from .solver import GlobeSEM3D, specfem_grad_ln_rho
@@ -36,7 +37,7 @@ from .specfem import (read_seismograms, read_specfem_mesh, specfem_attenuation, 
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
-    "cubed_sphere_mesh", "radial_layers", "time_step", "prem_iso", "prem_on_mesh",
+    "cubed_sphere_mesh", "SPECFEM_DOUBLINGS", "doubling_template", "radial_layers", "time_step", "prem_iso", "prem_on_mesh",
     "GlobeRecord", "simulate", "GlobeSEM3D", "specfem_grad_ln_rho", "CMTSolution", "Station",
     "cmt_source_array", "heaviside_stf", "read_cmtsolution", "read_stations", "source_timing",
     "read_seismograms", "read_specfem_mesh", "specfem_locate", "specfem_attenuation",

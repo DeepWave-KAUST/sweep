@@ -1,17 +1,23 @@
 """A cubed-sphere mesh of the whole Earth: six chunks of an equiangular cubed
 sphere around a central cube, every PREM discontinuity an element boundary.
 
-This first version has no mesh doubling: the lateral element size shrinks with
-depth like the radius (SPECFEM halves the lateral resolution twice on the way
-down), so a mesh is larger than SPECFEM's at the same ``nex`` and its time step
-is set by the crust either way. Element geometry is Q2: the control nodes lie on
-the spheres (or the cube), the GLL nodes come from the 27-node map, as in SPECFEM.
+Without doubling the lateral element size shrinks with depth like the radius, so
+a mesh is much larger than SPECFEM's at the same ``nex`` (and finer at depth).
+``doubling`` halves the lateral resolution at given radii on the way down, as
+SPECFEM does three times (:data:`SPECFEM_DOUBLINGS`): the element layer under such
+a radius is a conforming 2:1 transition, tiled over the chunk by a template of
+28 hexahedra per 2 x 2 coarse cells (4 x 4 fine faces on its top). Each side face
+of the template carries the same quadrilateral pattern (2 fine edges over 1
+coarse edge), symmetric about its middle, so templates meet each other, and the
+chunks meet at their edges whatever their orientation.
 
-Chunk ``c`` maps ``(α, β) ∈ [−π/4, π/4]²`` to the direction
-``normalize(n_c + tan α t1_c + tan β t2_c)`` (``t1_c × t2_c = n_c``); the central cube
-of half side ``a`` has its nodes at ``a (tan α_i, tan α_j, tan α_k)``, so its faces
-carry the chunks' ``(α, β)`` grid, and ``n_transition`` element layers blend each
-cube face into the sphere of radius ``RICB`` (or the innermost radius given).
+Element geometry is Q2: the control nodes lie on the spheres (or the cube), the
+GLL nodes come from the 27-node map, as in SPECFEM. Chunk ``c`` maps
+``(α, β) ∈ [−π/4, π/4]²`` to the direction ``normalize(n_c + tan α t1_c + tan β t2_c)``
+(``t1_c × t2_c = n_c``); the central cube of half side ``a`` has its nodes at
+``a (tan α_i, tan α_j, tan α_k)``, so its faces carry the chunks' ``(α, β)`` grid, and
+``n_transition`` element layers blend each cube face into the sphere of radius
+``RICB`` (or the innermost radius given).
 """
 
 from __future__ import annotations
@@ -29,35 +35,152 @@ from .constants import (EARTH_R, R80, R220, R400, R600, R670, R771, RCMB, RICB,
 PREM_DISCONTINUITIES = (RICB, RCMB, R_TOP_DDOUBLEPRIME, R771, R670, R600, R400, R220, R80,
                         R_MOHO, R_MIDDLE_CRUST, EARTH_R)
 
+#: SPECFEM3D_GLOBE's doublings of its global mesh (m): under the Moho, 1650 km deep
+#: and 3860 km deep (in the outer core); with all three ``nex`` must be a multiple of 16
+SPECFEM_DOUBLINGS = (R_MOHO, EARTH_R - 1650e3, EARTH_R - 3860e3)
+
 #: the six chunks as (n, t1, t2) with t1 x t2 = n (right-handed elements)
 _CHUNKS = (((1, 0, 0), (0, 1, 0), (0, 0, 1)), ((-1, 0, 0), (0, 0, 1), (0, 1, 0)),
            ((0, 1, 0), (0, 0, 1), (1, 0, 0)), ((0, -1, 0), (1, 0, 0), (0, 0, 1)),
            ((0, 0, 1), (1, 0, 0), (0, 1, 0)), ((0, 0, -1), (0, 1, 0), (1, 0, 0)))
 
+#: hexahedron corners (u, v, w), corner index u + 2 v + 4 w
+_CORNERS = np.array([(u, v, w) for w in (0, 1) for v in (0, 1) for u in (0, 1)])
 
-def radial_layers(nex: int, radii=PREM_DISCONTINUITIES, *, aspect: float = 1.0):
+
+def doubling_template(hp: float = 0.38, hm: float = 0.34, hi1: float = 0.70,
+                      hi2: float = 0.68, hi3: float = 0.65, z1: float = 0.30,
+                      z2: float = 0.32):
+    """``(nodes (58, 3), hexes (28, 8))``: the 2:1 doubling template over
+    ``[0, 2]² × [0, 1]`` in ``(ξ, η, r)`` -- 2 x 2 coarse cells of side 1 on the
+    bottom (``r = 0``), 4 x 4 fine faces on the top (``r = 1``); corners in the
+    order ``u + 2 v + 4 w``, every hexahedron right-handed. The connectivity is that
+    of SPECFEM3D_GLOBE's one-layer doubling brick (with ξ and η exchanged); the
+    construction, node order and heights are sweep's own.
+
+    Construction: a surface ``S`` of 5 x 5 nodes under the fine top carries the 16
+    fine hexahedra; on each side face it runs ``0, hp, hm, hp, 0`` high, down to the
+    bottom corners, so each side face is the 2-D pattern of 6 quadrilaterals (the
+    two fine elements at each end reach the bottom corner, two trapezoids sit on
+    the coarse edges). Under ``S``: four hexahedra on the coarse faces up to a 3 x 3
+    grid ``M`` (its outer columns are the ``S`` nodes on the faces ``ξ = 0, 2``, the
+    middle ones at heights ``z1, z2, z1``), four between ``M`` and the central
+    ``S`` quads (whose side faces take the ``S`` quads next to ``ξ = 0, 2``), and
+    one under each pair of ``S`` quads at the ends of the faces ``η = 0, 2``. The
+    defaults (heights in units of the template) maximise the least scaled Jacobian
+    (0.48) with no edge shorter than 0.3."""
+    nodes, index, hexes = [], {}, []
+    side = (0.0, hp, hm, hp, 0.0)
+
+    def node(key, xyz):
+        if key not in index:
+            index[key] = len(nodes)
+            nodes.append(xyz)
+        return index[key]
+
+    def h_s(a, b):
+        if a in (0, 4):
+            return side[b]
+        if b in (0, 4):
+            return side[a]
+        if (a, b) == (2, 2):
+            return hi3
+        return hi1 if a % 2 and b % 2 else hi2
+
+    def S(a, b):
+        return node(("S", a, b), (a / 2, b / 2, h_s(a, b)))
+
+    def top(a, b):
+        return node(("T", a, b), (a / 2, b / 2, 1.0))
+
+    def bot(c, d):
+        if c in (0, 2) and d in (0, 2):
+            return S(2 * c, 2 * d)                     # the bottom corners are S's
+        return node(("B", c, d), (float(c), float(d), 0.0))
+
+    def M(k, l):
+        if k in (0, 2):
+            return S(2 * k, l + 1)
+        return node(("M", l), (1.0, 0.5 + 0.5 * l, z2 if l == 1 else z1))
+
+    def hexa(c):
+        hexes.append([c[tuple(k)] for k in _CORNERS])
+
+    for a in range(1, 5):                              # fine hexahedra under the top
+        for b in range(1, 5):
+            hexa({(0, 0, 0): S(a - 1, b - 1), (1, 0, 0): S(a, b - 1), (0, 1, 0): S(a - 1, b),
+                  (1, 1, 0): S(a, b), (0, 0, 1): top(a - 1, b - 1), (1, 0, 1): top(a, b - 1),
+                  (0, 1, 1): top(a - 1, b), (1, 1, 1): top(a, b)})
+    for k in (0, 1):
+        for l in (0, 1):                               # coarse faces to M, M to S
+            hexa({(0, 0, 0): bot(k, l), (1, 0, 0): bot(k + 1, l), (0, 1, 0): bot(k, l + 1),
+                  (1, 1, 0): bot(k + 1, l + 1), (0, 0, 1): M(k, l), (1, 0, 1): M(k + 1, l),
+                  (0, 1, 1): M(k, l + 1), (1, 1, 1): M(k + 1, l + 1)})
+            hexa({(0, 0, 0): M(k, l), (1, 0, 0): M(k + 1, l), (0, 1, 0): M(k, l + 1),
+                  (1, 1, 0): M(k + 1, l + 1), (0, 0, 1): S(1 + k, 1 + l),
+                  (1, 0, 1): S(2 + k, 1 + l), (0, 1, 1): S(1 + k, 2 + l),
+                  (1, 1, 1): S(2 + k, 2 + l)})
+    for mx in (0, 1):                                  # the ends of the faces eta = 0, 2
+        for my in (0, 1):
+            fa = (lambda a: 4 - a) if mx else (lambda a: a)
+            fb = (lambda b: 4 - b) if my else (lambda b: b)
+            s = lambda a, b: S(fa(a), fb(b))
+            hexa({(0, 0, 0): s(0, 0), (0, 0, 1): bot(fa(2) // 2, fb(0) // 2), (0, 1, 1): s(2, 0),
+                  (0, 1, 0): s(1, 0), (1, 1, 0): s(1, 1), (1, 1, 1): s(2, 1),
+                  (1, 0, 0): s(0, 1), (1, 0, 1): M(1, fb(1) - 1)})
+    nodes = np.array(nodes, dtype=np.float64)
+    hexes = np.array(hexes, dtype=np.int64)
+    for e in range(len(hexes)):                        # right-handed: mirror u if needed
+        if _trilinear_det(nodes[hexes[e]]) < 0:
+            hexes[e] = hexes[e][[1, 0, 3, 2, 5, 4, 7, 6]]
+    return nodes, hexes
+
+
+def _trilinear_det(X):
+    """det of the trilinear map of the corners ``X (8, 3)`` at the centre."""
+    s = np.where(_CORNERS == 1, 1.0, -1.0) * 0.25      # d/du, d/dv, d/dw weights at the centre
+    return float(np.linalg.det(X.T @ s))
+
+
+def _trilinear(X, uvw):
+    """Points of the trilinear map of the corners ``X (..., 8, 3)`` at ``uvw (P, 3)``:
+    ``(..., P, 3)``."""
+    f = np.where(_CORNERS[None] == 1, uvw[:, None], 1.0 - uvw[:, None]).prod(-1)   # (P, 8)
+    return np.einsum("pk,...kd->...pd", f, X)
+
+
+def radial_layers(nex: int, radii=PREM_DISCONTINUITIES, *, aspect: float = 1.0,
+                  doubling=()):
     """The layer radii (m) from ``radii[0]`` up: each interval between two given radii
-    is split into layers about as thick as the lateral element size there
-    (``aspect`` times ``r π / (2 nex)``), at least one."""
-    out = [float(radii[0])]
-    for lo, hi in zip(radii[:-1], radii[1:]):
-        lateral = 0.5 * (lo + hi) * math.pi / (2 * nex) * aspect
+    (and the ``doubling`` radii) is split into layers about as thick as the lateral
+    element size there (``aspect`` times ``r π / (2 nex')``, ``nex' = nex / 2^d`` under
+    ``d`` doublings), at least one."""
+    dbl = sorted(float(r) for r in doubling)
+    cuts = sorted(set(float(r) for r in radii) | set(dbl))
+    out = [cuts[0]]
+    for lo, hi in zip(cuts[:-1], cuts[1:]):
+        d = sum(r >= hi - 1.0 for r in dbl)
+        lateral = 0.5 * (lo + hi) * math.pi / (2 * (nex / 2 ** d)) * aspect
         n = max(1, int(round((hi - lo) / lateral)))
         out += list(np.linspace(lo, hi, n + 1)[1:])
     return np.array(out)
 
 
-def cubed_sphere_mesh(nex: int, *, layers=None, cube_half_side: float | None = None,
+def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: float | None = None,
                       n_transition: int | None = None, n_order: int = 4,
                       dtype: torch.dtype = torch.float64, device="cpu", shape=None):
     """``(mesh, region)``: a whole-Earth :class:`HexMesh` with ``nex`` elements along a
-    chunk side, and each element's region -- 1 crust and mantle, 2 outer core,
-    3 inner core (SPECFEM's codes; ``region == 2`` is the fluid).
+    chunk side at the surface, and each element's region -- 1 crust and mantle,
+    2 outer core, 3 inner core (SPECFEM's codes; ``region == 2`` is the fluid).
 
-    ``layers`` -- the shell radii (m) from the inner-core sphere up (default
-    :func:`radial_layers` through every PREM discontinuity). ``cube_half_side``
-    defaults to half the innermost radius, ``n_transition`` (cube to sphere
-    layers) to keep those elements about as thick as wide. ``shape`` -- an
+    ``doubling`` -- radii (m) under which the lateral resolution halves: the element
+    layer under each is a 2:1 transition (:func:`doubling_template`), so ``nex``
+    must be a multiple of ``2^(k+1)`` for ``k`` doublings; :data:`SPECFEM_DOUBLINGS`
+    are SPECFEM's three. ``layers`` -- the shell radii (m) from the inner-core
+    sphere up (default :func:`radial_layers` through every PREM discontinuity and
+    the doubling radii; given, it must contain the doubling radii).
+    ``cube_half_side`` defaults to half the innermost radius, ``n_transition`` (cube
+    to sphere layers) to keep those elements about as thick as wide. ``shape`` -- an
     :class:`~sweep.sem.globe.shape.EarthShape`: the GLL nodes are moved onto it
     (topography, then ellipticity, as SPECFEM's mesher) and the metric recomputed;
     the mesh keeps the spherical radii and PREM layers (``labels['r_ref']``,
@@ -66,16 +189,26 @@ def cubed_sphere_mesh(nex: int, *, layers=None, cube_half_side: float | None = N
     """
     if nex < 1:
         raise ValueError("nex >= 1")
-    layers = radial_layers(nex) if layers is None else np.asarray(layers, dtype=np.float64)
+    dbl = sorted((float(r) for r in doubling), reverse=True)
+    if dbl and nex % 2 ** (len(dbl) + 1):
+        raise ValueError(f"nex must be a multiple of {2 ** (len(dbl) + 1)} for {len(dbl)} doublings")
+    layers = (radial_layers(nex, doubling=dbl) if layers is None
+              else np.asarray(layers, dtype=np.float64))
+    for r in dbl:
+        if not np.isclose(layers, r, rtol=0, atol=1.0).any() or r <= layers[0] + 1.0:
+            raise ValueError(f"doubling radius {r} m must be a layer radius above the innermost")
     r1 = float(layers[0])
+    nex_b = nex >> len(dbl)                            # elements along a side at the bottom
     a = 0.5 * r1 if cube_half_side is None else float(cube_half_side)
     if not 0 < a * math.sqrt(3) < r1:
         raise ValueError("the central cube must fit inside the innermost sphere")
     if n_transition is None:
-        n_transition = max(1, int(round((r1 - a) / (r1 * math.pi / (2 * nex)))))
-    nc = 2 * nex + 1                                   # control nodes along a side
-    t = np.tan(np.linspace(-math.pi / 4, math.pi / 4, nc))       # tan of the angles
+        n_transition = max(1, int(round((r1 - a) / (r1 * math.pi / (2 * nex_b)))))
     ctrl, region = [], []
+    tq = np.linspace(0.0, 1.0, 3)
+    uvw = np.stack(np.meshgrid(tq, tq, tq, indexing="ij"), -1)[..., ::-1].reshape(-1, 3)  # [w, v, u]
+    tpl_nodes, tpl_hexes = doubling_template()
+    tpl_ctrl = _trilinear(tpl_nodes[tpl_hexes], uvw)   # (28, 27, 3) in (xi, eta, r)
 
     def pack(P, ne, nr, reg):
         """Element control nodes from a control grid P[(2nr+1), (2ne+1), (2ne+1), 3]
@@ -86,30 +219,51 @@ def cubed_sphere_mesh(nex: int, *, layers=None, cube_half_side: float | None = N
                     ctrl.append(P[2 * kr:2 * kr + 3, 2 * jb:2 * jb + 3, 2 * ia:2 * ia + 3])
                     region.append(reg)
 
+    def grid(ne):
+        return np.tan(np.linspace(-math.pi / 4, math.pi / 4, 2 * ne + 1))
+
     # the central cube: [k, j, i] = (z, y, x)
+    t = grid(nex_b)
     Z, Y, X = np.meshgrid(a * t, a * t, a * t, indexing="ij")
     cube = np.stack([X, Y, Z], -1)
-    for kz in range(nex):
-        for jy in range(nex):
-            for ix in range(nex):
+    for kz in range(nex_b):
+        for jy in range(nex_b):
+            for ix in range(nex_b):
                 ctrl.append(cube[2 * kz:2 * kz + 3, 2 * jy:2 * jy + 3, 2 * ix:2 * ix + 3])
                 region.append(3)
-    # the six chunks
-    B, A = np.meshgrid(t, t, indexing="ij")                      # [β, α]
     s_tr = np.linspace(0.0, 1.0, 2 * n_transition + 1)
     for n, t1, t2 in _CHUNKS:
         n, t1, t2 = (np.asarray(v, dtype=np.float64) for v in (n, t1, t2))
-        face = n + A[..., None] * t1 + B[..., None] * t2         # (nc, nc, 3) on the unit cube
-        d = face / np.linalg.norm(face, axis=-1, keepdims=True)
+
+        def directions(ne):
+            t = grid(ne)
+            B, A = np.meshgrid(t, t, indexing="ij")    # [β, α]
+            face = n + A[..., None] * t1 + B[..., None] * t2
+            return face, face / np.linalg.norm(face, axis=-1, keepdims=True)
+
         # transition: cube face (s=0) to the sphere r1 (s=1)
+        face, d = directions(nex_b)
         P = (1 - s_tr)[:, None, None, None] * (a * face)[None] + s_tr[:, None, None, None] * (r1 * d)[None]
-        pack(P, nex, n_transition, 3)
+        pack(P, nex_b, n_transition, 3)
         # the shells, control layers at the radii and their midpoints
         for lo, hi in zip(layers[:-1], layers[1:]):
-            rr = np.array([lo, 0.5 * (lo + hi), hi])
-            P = rr[:, None, None, None] * d[None]
             reg = 3 if hi <= RICB + 1.0 else (2 if hi <= RCMB + 1.0 else 1)
-            pack(P, nex, 1, reg)
+            ne = nex >> sum(r >= hi - 1.0 for r in dbl)
+            if any(abs(r - hi) <= 1.0 for r in dbl):   # a 2:1 transition, ne coarse cells
+                dalpha = (math.pi / 2) / ne
+                for q in range(ne // 2):
+                    for p in range(ne // 2):
+                        al = -math.pi / 4 + (2 * p + tpl_ctrl[..., 0]) * dalpha
+                        be = -math.pi / 4 + (2 * q + tpl_ctrl[..., 1]) * dalpha
+                        rr = lo + tpl_ctrl[..., 2] * (hi - lo)
+                        v = n + np.tan(al)[..., None] * t1 + np.tan(be)[..., None] * t2
+                        xyz = rr[..., None] * v / np.linalg.norm(v, axis=-1, keepdims=True)
+                        ctrl.extend(xyz.reshape(-1, 3, 3, 3, 3))
+                        region.extend([reg] * len(xyz))
+                continue
+            _, d = directions(ne)
+            rr = np.array([lo, 0.5 * (lo + hi), hi])
+            pack(rr[:, None, None, None] * d[None], ne, 1, reg)
     control = np.stack(ctrl)
     mesh = hex_mesh_from_control_nodes(control, n_order=n_order, tol=1e-6 * EARTH_R,
                                        dtype=dtype, device=device)
