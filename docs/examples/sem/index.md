@@ -327,4 +327,15 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/68_sem_global_kernels.ipynb)
 
+-   ![SEM whole-Earth mesh with doublings](../../figures/gallery/69_sem_global_mesh_doubling.png){ loading=lazy }
+
+    **Whole Earth · a mesh with SPECFEM's doublings**
+
+    ---
+
+    The cubed-sphere mesh with its lateral resolution halved three times on the way
+    down: eight times fewer elements at `nex = 32`, the same long-period records.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/69_sem_global_mesh_doubling.ipynb)
+
 </div>

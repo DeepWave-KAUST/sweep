@@ -178,6 +178,7 @@ nav:
               - Whole Earth · seismograms with rotation: notebooks/66_sem_global_rotation.ipynb
               - Whole Earth · an elliptical Earth with oceans: notebooks/67_sem_global_shape_ocean.ipynb
               - Whole Earth · sensitivity kernels by autograd: notebooks/68_sem_global_kernels.ipynb
+              - Whole Earth · a mesh with SPECFEM's doublings: notebooks/69_sem_global_mesh_doubling.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/08_rtm_acoustic_marmousi.ipynb
