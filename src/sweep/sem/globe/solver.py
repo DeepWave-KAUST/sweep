@@ -1,0 +1,470 @@
+"""The whole Earth as one coupled SEM problem: solid crust, mantle and inner core
+(displacement ``u``), fluid outer core (potential ``χ``), on an unstructured hex
+mesh -- SPECFEM3D_GLOBE's forward problem without gravity, rotation or
+attenuation, which come later.
+
+Solid (``compute_forces_crust_mantle``)::
+
+    ∫ ρ w·ü = −∫ ∇w : σ(u) + ∮_CMB,ICB w·(p n) + ∫ w·f,     σ = λ tr ε I + 2μ ε,  λ = κ − 2/3 μ
+
+Fluid, SPECFEM's non-gravitating outer core (``compute_forces_outer_core``)::
+
+    u = ∇χ + χ ∇ln ρ = ρ⁻¹∇(ρχ),   p = −ρ χ̈,
+    ∫ (ρ/κ) w χ̈ = −∫ ∇w · (∇χ + χ ∇ln ρ) + ∮_CMB,ICB w (u_s·n)
+
+with ``n`` the normal outward from the fluid on both interfaces, so both surface
+terms carry a plus (``compute_coupling``). This is the potential SPECFEM's gravity
+and rotation terms are added to; it differs from sweep's ``AcousticSEM3D``
+potential (``ρχ``) only by where the density's variation enters, a
+discretisation-level difference.
+
+Time stepping is the leapfrog ``u⁺ = 2u − u⁻ + Δt² ü``, algebraically SPECFEM's
+explicit Newmark (β = 0, γ = 1/2) for the displacement, in SPECFEM's order: the
+fluid first, from the solid's displacement at this step; then the solid, from the
+fluid's new ``χ̈``.
+
+Each medium has its own compact node numbering (the solid sub-mesh is ``mesh``,
+where sources and receivers live; the outer core is ``fluid_mesh``); the CMB and
+ICB points pair a fluid node with a solid node.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import ClassVar, Optional
+
+import numpy as np
+import torch
+
+from .._assembly import contract
+from ..fields import FieldSpec
+from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
+
+
+def _dxi(D, f):   return contract("xX,ezyX->ezyx", D, f)
+def _deta(D, f):  return contract("yY,ezYx->ezyx", D, f)
+def _dgam(D, f):  return contract("zZ,eZyx->ezyx", D, f)
+def _DTxi(D, F):  return contract("Xx,ezyX->ezyx", D, F)
+def _DTeta(D, F): return contract("Yy,ezYx->ezyx", D, F)
+def _DTgam(D, F): return contract("Zz,eZyx->ezyx", D, F)
+
+
+def _metric(mesh: HexMesh):
+    J = mesh.inv_J
+    return tuple(J[..., m, d] for m in range(3) for d in range(3))
+
+
+@dataclass
+class GlobeInterface:
+    """The CMB/ICB quadrature points: per point the fluid node, the solid node, the
+    weight ``w_a w_b |J| |∇ξ_m|`` on the fluid element's face and the unit normal
+    outward from the fluid. A point on a face edge appears once per face."""
+    fluid_node: torch.Tensor          # (P,)
+    solid_node: torch.Tensor          # (P,)
+    weight: torch.Tensor              # (P,)
+    normal: torch.Tensor              # (P, 3)
+    parent_node: torch.Tensor         # (P,) node of the full mesh
+    fluid_elem: torch.Tensor          # (P,) fluid element (in the fluid sub-mesh)
+    fluid_slot: torch.Tensor          # (P,) its flat (γ, η, ξ) GLL slot
+
+    @property
+    def n_points(self) -> int:
+        return int(self.fluid_node.numel())
+
+
+def find_interface(mesh: HexMesh, fluid, solid_local, fluid_local, fluid_elem_local):
+    """The fluid-solid faces of ``mesh`` (``fluid`` an ``(E,)`` bool), as a
+    :class:`GlobeInterface` on the media's compact numberings."""
+    pairs, _ = match_faces(mesh)
+    fl = np.asarray(fluid)
+    a_f, b_f = fl[pairs[:, 0]], fl[pairs[:, 2]]
+    cross = a_f != b_f
+    p = pairs[cross]
+    # (fluid elem, fluid face, solid elem, solid face)
+    fe = np.where(a_f[cross], p[:, 0], p[:, 2])
+    ff = np.where(a_f[cross], p[:, 1], p[:, 3])
+    se = np.where(a_f[cross], p[:, 2], p[:, 0])
+    sf = np.where(a_f[cross], p[:, 3], p[:, 1])
+    n = mesh.ngll
+    nodes, weights, normals, felem, fslot = [], [], [], [], []
+    slot_grid = torch.arange(n ** 3).reshape(n, n, n)
+    for f, (m, s) in enumerate(FACES):
+        sel = np.flatnonzero(ff == f)
+        if sel.size == 0:
+            continue
+        e = torch.as_tensor(fe[sel], device=mesh.ibool.device)
+        node, w, nrm = face_quadrature(mesh, e, m, s)
+        # the solid side must hold the same nodes (in its own orientation)
+        for sface in np.unique(sf[sel]):
+            ss = sel[sf[sel] == sface]
+            sm, sn = FACES[sface]
+            snode, _, _ = face_quadrature(mesh, torch.as_tensor(se[ss], device=mesh.ibool.device),
+                                          sm, sn)
+            fnode = node[np.searchsorted(sel, ss)]
+            if not torch.equal(torch.sort(fnode, 1)[0], torch.sort(snode, 1)[0]):
+                raise ValueError("a fluid-solid face does not share its nodes with the solid "
+                                 "face it matches: non-conforming interface")
+        sl = [slice(None)] * 3
+        sl[2 - m] = 0 if s < 0 else n - 1
+        slots = slot_grid[tuple(sl)].reshape(1, -1).expand(len(sel), -1)
+        nodes.append(node)
+        weights.append(w)
+        normals.append(nrm)
+        felem.append(fluid_elem_local[e][:, None].expand(-1, n * n))
+        fslot.append(slots.to(node.device))
+    if not nodes:
+        empty = torch.zeros(0, dtype=torch.long, device=mesh.ibool.device)
+        z = torch.zeros(0, dtype=mesh.x_e.dtype, device=mesh.x_e.device)
+        return GlobeInterface(empty, empty, z, z.reshape(0, 3), empty, empty, empty)
+    node = torch.cat(nodes).reshape(-1)
+    return GlobeInterface(fluid_node=fluid_local[node], solid_node=solid_local[node],
+                          weight=torch.cat(weights).reshape(-1),
+                          normal=torch.cat(normals).reshape(-1, 3), parent_node=node,
+                          fluid_elem=torch.cat(felem).reshape(-1),
+                          fluid_slot=torch.cat(fslot).reshape(-1))
+
+
+@dataclass
+class GlobeSEM3D:
+    """Cached operators of the coupled solid-fluid Earth (see the module note)."""
+
+    field_specs: ClassVar[list] = [
+        FieldSpec("u_x", supports_source=True, supports_receiver=True, seis_key="seis_x"),
+        FieldSpec("u_y", supports_source=True, supports_receiver=True, seis_key="seis_y"),
+        FieldSpec("u_z", supports_source=True, supports_receiver=True, seis_key="seis_z"),
+        FieldSpec("chi", internal=True),
+        FieldSpec("u_x_prev", internal=True),
+        FieldSpec("u_y_prev", internal=True),
+        FieldSpec("u_z_prev", internal=True),
+        FieldSpec("chi_prev", internal=True),
+    ]
+
+    mesh: HexMesh                     # the solid part: sources and receivers live here
+    fluid_mesh: Optional[HexMesh]     # the outer core
+    solid_node: torch.Tensor          # (n_solid,) node of the full mesh
+    fluid_node: torch.Tensor          # (n_fluid,)
+    ifc: GlobeInterface
+
+    rho: torch.Tensor                 # (E_s, n, n, n)
+    kappa: torch.Tensor
+    mu: torch.Tensor
+    rho_f: torch.Tensor               # (E_f, n, n, n)
+    kappa_f: torch.Tensor
+    grad_ln_rho: Optional[torch.Tensor]   # (n_fluid, 3)
+    ifc_rho: torch.Tensor             # (P,) density in p = -rho chi_dd at each CMB/ICB point
+
+    mass: torch.Tensor                # (n_solid,)  sum rho w|J|
+    mass_f: torch.Tensor              # (n_fluid,)  sum (rho/kappa) w|J|
+
+    def __post_init__(self):
+        self._D = self.mesh.deriv
+        self._I = _metric(self.mesh)
+        self._wJ = self.mesh.w_jac
+        self._l2m = self.kappa + (4.0 / 3.0) * self.mu
+        self._lam = self._l2m - 2.0 * self.mu
+        self._inv_M = 1.0 / self.mass
+        if self.fluid_mesh is not None:
+            self._If = _metric(self.fluid_mesh)
+            self._wJf = self.fluid_mesh.w_jac
+            self._inv_Mf = 1.0 / self.mass_f
+            self._gl_e = (None if self.grad_ln_rho is None else
+                          tuple(self.grad_ln_rho[:, c][self.fluid_mesh.ibool] for c in range(3)))
+        ifc = self.ifc
+        self._ifc_wn = ifc.weight[:, None] * ifc.normal          # (P, 3)
+
+    # ------------------------------------------------------------------ #
+    @classmethod
+    def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
+              grad_ln_rho="mesh", interface_rho="fluid") -> "GlobeSEM3D":
+        """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
+        ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
+
+        ``grad_ln_rho`` -- the outer core's ``∇ln ρ``: ``"mesh"`` differentiates
+        ``ln ρ`` on the fluid elements (|J|-weighted mean at shared nodes), an
+        ``(n_global, 3)`` tensor gives it on the nodes of ``mesh``, ``None`` drops
+        the term. ``interface_rho`` -- the density in ``p = −ρ χ̈`` on the CMB/ICB:
+        ``"fluid"`` (the fluid's own at the point), or ``(rho_cmb, rho_icb)``
+        constants as SPECFEM uses them (the interface whose fluid normal points
+        away from the centre is the CMB).
+        """
+        dev = mesh.ibool.device
+        fluid = (fluid.to(dev, torch.bool) if torch.is_tensor(fluid)
+                 else torch.as_tensor(np.asarray(fluid), dtype=torch.bool, device=dev))
+        smesh, solid_node = submesh(mesh, ~fluid)
+        has_fluid = bool(fluid.any())
+        fmesh, fluid_node = (submesh(mesh, fluid) if has_fluid else
+                             (None, torch.zeros(0, dtype=torch.long, device=dev)))
+        solid_local = torch.full((mesh.n_global,), -1, dtype=torch.long, device=dev)
+        solid_local[solid_node] = torch.arange(solid_node.numel(), device=dev)
+        fluid_local = torch.full((mesh.n_global,), -1, dtype=torch.long, device=dev)
+        fluid_local[fluid_node] = torch.arange(fluid_node.numel(), device=dev)
+        felem_local = torch.full((mesh.n_elements,), -1, dtype=torch.long, device=dev)
+        felem_local[fluid] = torch.arange(int(fluid.sum()), device=dev)
+        ifc = find_interface(mesh, fluid.cpu().numpy(), solid_local, fluid_local, felem_local)
+
+        rho_s, kappa_s, mu_s = rho[~fluid], kappa[~fluid], mu[~fluid]
+        mass = torch.zeros(smesh.n_global, dtype=rho.dtype, device=dev).index_add(
+            0, smesh.ibool.reshape(-1), (rho_s * smesh.w_jac).reshape(-1))
+        if has_fluid:
+            rho_f, kappa_f = rho[fluid], kappa[fluid]
+            mass_f = torch.zeros(fmesh.n_global, dtype=rho.dtype, device=dev).index_add(
+                0, fmesh.ibool.reshape(-1), (rho_f / kappa_f * fmesh.w_jac).reshape(-1))
+            if isinstance(grad_ln_rho, str) and grad_ln_rho == "mesh":
+                gl = _grad_ln_rho_from_mesh(fmesh, rho_f)
+            elif grad_ln_rho is None:
+                gl = None
+            else:
+                gl = torch.as_tensor(grad_ln_rho, dtype=rho.dtype, device=dev)[fluid_node]
+            if isinstance(interface_rho, str) and interface_rho == "fluid":
+                ir = rho_f.reshape(rho_f.shape[0], -1)[ifc.fluid_elem, ifc.fluid_slot]
+            else:
+                r_cmb, r_icb = interface_rho
+                xyz = mesh.xyz_global[ifc.parent_node]
+                outward = (ifc.normal * xyz).sum(-1) > 0
+                ir = torch.where(outward, torch.full_like(ifc.weight, float(r_cmb)),
+                                 torch.full_like(ifc.weight, float(r_icb)))
+        else:
+            empty = rho.new_zeros((0,) + rho.shape[1:])
+            rho_f = kappa_f = empty
+            mass_f = rho.new_zeros(0)
+            gl = None
+            ir = rho.new_zeros(0)
+        return cls(mesh=smesh, fluid_mesh=fmesh, solid_node=solid_node, fluid_node=fluid_node,
+                   ifc=ifc, rho=rho_s, kappa=kappa_s, mu=mu_s, rho_f=rho_f, kappa_f=kappa_f,
+                   grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f)
+
+    # ------------------------------------------------------------------ #
+    def init_state(self, dt, device, dtype):
+        zs = lambda: torch.zeros(self.mesh.n_global, device=device, dtype=dtype)
+        zf = lambda: torch.zeros(self.fluid_node.numel(), device=device, dtype=dtype)
+        return (zs(), zs(), zs(), zf(), zs(), zs(), zs(), zf())
+
+    def solid_force(self, ux, uy, uz):
+        """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``."""
+        D, ib = self._D, self.mesh.ibool
+        (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._I
+
+        def grad(f):
+            a, b, c = _dxi(D, f), _deta(D, f), _dgam(D, f)
+            return (Ixx * a + Iex * b + Igx * c, Ixy * a + Iey * b + Igy * c,
+                    Ixz * a + Iez * b + Igz * c)
+
+        gxx, gxy, gxz = grad(ux[ib])
+        gyx, gyy, gyz = grad(uy[ib])
+        gzx, gzy, gzz = grad(uz[ib])
+        l2m, lam, mu = self._l2m, self._lam, self.mu
+        sxx = l2m * gxx + lam * (gyy + gzz)
+        syy = l2m * gyy + lam * (gxx + gzz)
+        szz = l2m * gzz + lam * (gxx + gyy)
+        sxy = mu * (gxy + gyx)
+        sxz = mu * (gzx + gxz)
+        syz = mu * (gzy + gyz)
+        wJ = self._wJ
+
+        def div(qx, qy, qz):
+            return (_DTxi(D, wJ * (Ixx * qx + Ixy * qy + Ixz * qz))
+                    + _DTeta(D, wJ * (Iex * qx + Iey * qy + Iez * qz))
+                    + _DTgam(D, wJ * (Igx * qx + Igy * qy + Igz * qz)))
+
+        idx = ib.reshape(-1)
+        out = []
+        for r in (div(sxx, sxy, sxz), div(sxy, syy, syz), div(sxz, syz, szz)):
+            out.append(torch.zeros_like(ux).index_add(0, idx, r.reshape(-1)))
+        return tuple(out)
+
+    def fluid_force(self, chi):
+        """``∫ ∇w · (∇χ + χ ∇ln ρ)`` assembled on the fluid nodes."""
+        fm = self.fluid_mesh
+        D, ib = fm.deriv, fm.ibool
+        (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._If
+        c = chi[ib]
+        a, b, g = _dxi(D, c), _deta(D, c), _dgam(D, c)
+        gx = Ixx * a + Iex * b + Igx * g
+        gy = Ixy * a + Iey * b + Igy * g
+        gz = Ixz * a + Iez * b + Igz * g
+        if self._gl_e is not None:
+            gx = gx + c * self._gl_e[0]
+            gy = gy + c * self._gl_e[1]
+            gz = gz + c * self._gl_e[2]
+        wJ = self._wJf
+        r = (_DTxi(D, wJ * (Ixx * gx + Ixy * gy + Ixz * gz))
+             + _DTeta(D, wJ * (Iex * gx + Iey * gy + Iez * gz))
+             + _DTgam(D, wJ * (Igx * gx + Igy * gy + Igz * gz)))
+        return torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
+
+    def accelerations(self, ux, uy, uz, chi, src):
+        """``(ü_x, ü_y, ü_z, χ̈)`` at one time level (fluid first, as SPECFEM)."""
+        ifc = self.ifc
+        if self.fluid_mesh is not None:
+            un = (self._ifc_wn[:, 0] * ux[ifc.solid_node] + self._ifc_wn[:, 1] * uy[ifc.solid_node]
+                  + self._ifc_wn[:, 2] * uz[ifc.solid_node])
+            s_f = torch.zeros_like(chi).index_add(0, ifc.fluid_node, un)
+            chi_dd = self._inv_Mf * (s_f - self.fluid_force(chi))
+            p = -self.ifc_rho * chi_dd[ifc.fluid_node]
+        else:
+            chi_dd = chi
+        Kx, Ky, Kz = self.solid_force(ux, uy, uz)
+        acc = []
+        for c, (K, b) in enumerate(zip((Kx, Ky, Kz), src)):
+            rhs = b - K
+            if self.fluid_mesh is not None:
+                K = K.index_add(0, ifc.solid_node, -(self._ifc_wn[:, c] * p))
+            if isinstance(b, NodeLoad):
+                rs.append(-(K.index_add(0, b.idx, -b.val)))
+            else:
+                rs.append(b - K)
+        return tuple(rs), e
+
+    def accelerations(self, ux, uy, uz, chi, src, R=None, urot=None):
+        """``(ü_x, ü_y, ü_z, χ̈, e, ∇χ)`` at one time level (fluid first, as SPECFEM),
+        without the Coriolis term; ``e`` the deviatoric strain when memory variables ``R``
+        are given, ``∇χ`` the fluid's plain ``(∂_x χ, ∂_y χ)`` with the rotation's
+        ``urot``, else ``None``. ``src``: the solid's three source terms, each an ``(n,)``
+        array or a :class:`NodeLoad`."""
+        g0 = None
+        if self.fluid_mesh is not None:
+            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
+            chi_dd = self._inv_Mf * rf
+        else:
+            chi_dd = chi
+        rs, e = self.solid_residual(ux, uy, uz, chi_dd, src, R)
+        return (self._inv_M * rs[0], self._inv_M * rs[1], self._inv_M * rs[2], chi_dd, e, g0)
+
+    # ---- the step, in the three phases a partition sums its shared nodes between ---- #
+    def _memory(self, fields):
+        """``(R, e^{n-1}, k)``: the memory variables ``R[l][j]``, the previous strain and
+        the index of the first field after them (``(None, None, 8)`` without)."""
+        if not self._mem:
+            return None, None, 8
+        L = self.attenuation.n_sls
+        return ([fields[8 + 5 * l: 13 + 5 * l] for l in range(L)], fields[8 + 5 * L: 13 + 5 * L],
+                13 + 5 * L)
+
+    def _rotation(self, fields, dt):
+        """``(urot, cos, sin)`` of the outer core's rotation terms at this step, or Nones."""
+        if self._two_omega is None:
+            return None, None, None
+        k = self._memory(fields)[2]
+        A, B, count = fields[k], fields[k + 1], fields[k + 2]
+        th = (self._two_omega * dt) * count.detach()
+        co, si = torch.cos(th).to(A.dtype), torch.sin(th).to(A.dtype)
+        return (A * co + B * si, -A * si + B * co), co, si
+
+    def phase_fluid(self, fields, dt):
+        """The step's first phase: the fluid's right-hand side (:meth:`fluid_residual`) at
+        ``fields``, and with rotation the outer core's memory arrays stepped by this
+        step's ``∇χ`` -> ``(r_f, (A, B, count))`` (``r_f`` ``None`` without a fluid, the
+        arrays ``()`` without rotation)."""
+        urot, co, si = self._rotation(fields, dt)
+        rf = g0 = None
+        if self.fluid_mesh is not None:
+            ux, uy, uz, chi = fields[:4]
+            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
+        if urot is None:
+            return rf, ()
+        k = self._memory(fields)[2]
+        A, B, count = fields[k], fields[k + 1], fields[k + 2]
+        if g0 is not None:               # the Euler step of A, B from this step's grad chi
+            f = self._two_omega * dt
+            A = A + f * (co * g0[1] + si * g0[0])
+            B = B + f * (si * g0[1] - co * g0[0])
+        return rf, (A, B, count.detach() + 1.0)
+
+    def phase_solid(self, fields, rf, src, dt):
+        """The second phase, from the fluid's summed ``r_f``: the solid's right-hand side
+        (:meth:`solid_residual`), and what of the next state does not wait for its sum --
+        the fluid's kick-drift and, with memory variables, their update from this step's
+        strain -> ``(r_s, (χ, χ̇, R.., e))``. (Updated here, the memory variables join the
+        stress's kernel when the phase is compiled on its own, as in a whole step; left
+        to the third phase they made the second write the strain out, and Inductor fused
+        the rest into one kernel that spilled its registers: on a part of SPECFEM's
+        NEX = 32 mesh, fp64, 10 ms of a 14 ms step.)"""
+        ux, uy, uz, chi = fields[:4]
+        chiv = fields[7]
+        R, eprev, _ = self._memory(fields)
+        chi_dd = self._inv_Mf * rf if self.fluid_mesh is not None else chi
+        rs, e = self.solid_residual(ux, uy, uz, chi_dd, src, R)
+        chiv = chiv + dt * chi_dd
+        rest = (chi + dt * chiv, chiv)
+        if self._mem:
+            # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
+            # R^{n-1} (compute_element_att_memory, after the element's forces)
+            L = len(R)
+            al, be, ga = self.attenuation.coefficients(dt, ux.device, ux.dtype)
+            # c_l = (factor_common_l / (1 - sum beta)) mu_U in the step, as __post_init__'s
+            # self._c: in a gradient the steps' shares then add up in mu_U's alone
+            cl = [self._c_ratio[l] * self._mu_s for l in range(L)]
+            rest = rest + tuple(al[l] * R[l][j] + cl[l] * (be[l] * eprev[j] + ga[l] * e[j])
+                                for l in range(L) for j in range(5)) + tuple(e)
+        return rs, rest
+
+    def phase_update(self, fields, rs, rest, rot, dt):
+        """The third phase, from the solid's summed ``r_s``: the accelerations with the
+        Coriolis and ocean terms, the solid's kick-drift -> the next ``fields``."""
+        ux, uy, uz = fields[:3]
+        vx, vy, vz = fields[4:7]
+        ax, ay, az = self._inv_M * rs[0], self._inv_M * rs[1], self._inv_M * rs[2]
+        if self._two_omega is not None:  # multiply_accel_elastic: + 2 Omega v (half step)
+            ax = ax + self._two_omega * vy
+            ay = ay - self._two_omega * vx
+        if self.ocean is not None:       # ocean load: the normal force sees the water's mass too
+            nd, n = self.ocean.nodes, self.ocean.normal
+            im = self._inv_M[nd]
+            fnc = (ax[nd] * n[:, 0] + ay[nd] * n[:, 1] + az[nd] * n[:, 2]) / im
+            add = (self._inv_Mo - im) * fnc
+            ax = ax.index_add(0, nd, add * n[:, 0])
+            ay = ay.index_add(0, nd, add * n[:, 1])
+            az = az.index_add(0, nd, add * n[:, 2])
+        vx, vy, vz = vx + dt * ax, vy + dt * ay, vz + dt * az
+        return ((ux + dt * vx, uy + dt * vy, uz + dt * vz, rest[0], vx, vy, vz, rest[1])
+                + tuple(rest[2:]) + tuple(rot))
+
+    def step(self, fields, src, dt):
+        ux, uy, uz, chi, uxp, uyp, uzp, chip = fields
+        ax, ay, az, achi = self.accelerations(ux, uy, uz, chi, src)
+        dt2 = dt * dt
+        return (2.0 * ux - uxp + dt2 * ax, 2.0 * uy - uyp + dt2 * ay,
+                2.0 * uz - uzp + dt2 * az, 2.0 * chi - chip + dt2 * achi,
+                ux, uy, uz, chi)
+
+
+def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):
+    """``∇ln ρ`` on the fluid nodes ``(n_fluid, 3)``: the element-wise GLL derivative
+    of ``ln ρ``, the |J|-weighted mean of the element copies at a shared node.
+
+    Computed in float64 whatever the mesh dtype: ``ln ρ`` barely changes across an
+    element (PREM's outer core: 1e-3 relative), so in float32 its derivative keeps
+    one or two digits, and that noise in the operator's non-symmetric part grows
+    over a long run."""
+    D, ib = fmesh.deriv.double(), fmesh.ibool
+    (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = (t.double() for t in _metric(fmesh))
+    L = torch.log(rho_f.double())
+    a, b, g = _dxi(D, L), _deta(D, L), _dgam(D, L)
+    comps = (Ixx * a + Iex * b + Igx * g, Ixy * a + Iey * b + Igy * g,
+             Ixz * a + Iez * b + Igz * g)
+    w = fmesh.w_jac.double()
+    idx = ib.reshape(-1)
+    den = torch.zeros(fmesh.n_global, dtype=w.dtype, device=w.device).index_add(
+        0, idx, w.reshape(-1))
+    return torch.stack([torch.zeros_like(den).index_add(0, idx, (w * c).reshape(-1)) / den
+                        for c in comps], -1).to(rho_f.dtype)
+
+
+def specfem_grad_ln_rho(xyz):
+    """``∇ln ρ`` (1/m) at outer-core nodes ``xyz (P, 3)`` (m) exactly as SPECFEM3D_GLOBE
+    builds it without gravity (``prepare_gravity.f90``): ``d ln ρ / dr`` of PREM read
+    from its 70000-entry radial table at the nearest entry -- whose radius, for a
+    node on the CMB or the ICB, can fall just outside the outer core and take the
+    mantle's or the inner core's value -- times ``r̂``."""
+    from .constants import EARTH_R, NRAD_GRAVITY, TOPO_MAXIMUM
+    from .prem import prem_iso
+    xyz = np.asarray(xyz, dtype=np.float64)
+    r = np.sqrt((xyz ** 2).sum(-1)) / EARTH_R
+    range_max = (EARTH_R + TOPO_MAXIMUM) / EARTH_R
+    idx = np.clip(np.floor(r / range_max * NRAD_GRAVITY + 0.5).astype(np.int64), 1,
+                  NRAD_GRAVITY)                       # Fortran nint
+    r_tab = idx.astype(np.float64) / NRAD_GRAVITY * range_max
+    p = prem_iso(r_tab * EARTH_R)
+    dlnr = p["drho_dr"] / p["rho"]                      # 1/m
+    rhat = xyz / np.where(r > 0, r * EARTH_R, 1.0)[:, None]
+    return dlnr[:, None] * rhat

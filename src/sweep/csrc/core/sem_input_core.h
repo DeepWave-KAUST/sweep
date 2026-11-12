@@ -2224,6 +2224,182 @@ struct Sem3dBiotBackwardInputCore {
     int t1 = 0;
 };
 
+struct Sem3dGlobeForwardInputCore {
+    Buf ibool;   // solid (E, ngll^3)
+    Buf D;
+    Buf wJ;
+    Buf ixx;
+    Buf ixy;
+    Buf ixz;
+    Buf iex;
+    Buf iey;
+    Buf iez;
+    Buf igx;
+    Buf igy;
+    Buf igz;
+    Buf lam;   // (E, ngll^3) x3, (n_global,)
+    Buf mu;
+    Buf lam2mu;
+    Buf inv_M;
+    Buf pat_x;
+    Buf pat_y;
+    Buf pat_z;
+    Buf wavelet;
+    Buf rec_G;
+    Buf rec_W;
+    Buf f_ibool;   // fluid (E_f, ngll^3)
+    Buf f_wJ;
+    Buf fxx;
+    Buf fxy;
+    Buf fxz;
+    Buf fex;
+    Buf fey;
+    Buf fez;
+    Buf fgx;
+    Buf fgy;
+    Buf fgz;
+    Buf f_inv_M;   // (n_fluid,); gl* empty = no grad ln rho term
+    Buf glx;
+    Buf gly;
+    Buf glz;
+    Buf ifc_s;   // (n_ifc,) int64 solid / fluid node
+    Buf ifc_f;
+    Buf ifc_wnx;   // (n_ifc,)
+    Buf ifc_wny;
+    Buf ifc_wnz;
+    Buf ifc_rho;
+    Buf ux;   // (n_global,)
+    Buf uy;
+    Buf uz;
+    Buf ux_prev;
+    Buf uy_prev;
+    Buf uz_prev;
+    Buf Kx;
+    Buf Ky;
+    Buf Kz;
+    Buf chi;   // (n_fluid,)
+    Buf chi_prev;
+    Buf Kf;
+    Buf af;
+    Buf seis_x;   // (n_rec, nt)
+    Buf seis_y;
+    Buf seis_z;
+    Buf save_ux;   // (K, n) OPTIONAL
+    Buf save_uy;
+    Buf save_uz;
+    Buf save_chi;
+    double dt = 0.0;
+    int nt = 0;
+    int ngll = 0;
+    int n_elements = 0;
+    int n_global = 0;
+    int n_rec = 0;
+    int f_n_elements = 0;
+    int f_n_global = 0;
+    int n_ifc = 0;
+    int ndim = 3;
+    int batch = 1;
+    int t0 = 0;
+    int t1 = 0;
+};
+
+struct Sem3dGlobeBackwardInputCore {
+    Buf ibool;
+    Buf D;
+    Buf wJ;
+    Buf ixx;
+    Buf ixy;
+    Buf ixz;
+    Buf iex;
+    Buf iey;
+    Buf iez;
+    Buf igx;
+    Buf igy;
+    Buf igz;
+    Buf lam;
+    Buf mu;
+    Buf lam2mu;
+    Buf inv_M;
+    Buf pat_x;
+    Buf pat_y;
+    Buf pat_z;
+    Buf wavelet;
+    Buf rec_G;
+    Buf rec_W;
+    Buf f_ibool;
+    Buf f_wJ;
+    Buf fxx;
+    Buf fxy;
+    Buf fxz;
+    Buf fex;
+    Buf fey;
+    Buf fez;
+    Buf fgx;
+    Buf fgy;
+    Buf fgz;
+    Buf f_inv_M;
+    Buf glx;
+    Buf gly;
+    Buf glz;
+    Buf ifc_s;
+    Buf ifc_f;
+    Buf ifc_wnx;
+    Buf ifc_wny;
+    Buf ifc_wnz;
+    Buf ifc_rho;
+    Buf grad_sx;   // (n_rec, nt) upstream
+    Buf grad_sy;
+    Buf grad_sz;
+    Buf save_ux;   // the chunk's tape
+    Buf save_uy;
+    Buf save_uz;
+    Buf save_chi;
+    Buf lx1;   // adjoint state (carried)
+    Buf ly1;
+    Buf lz1;
+    Buf lx2;
+    Buf ly2;
+    Buf lz2;
+    Buf p1;
+    Buf p2;
+    Buf rsx;   // solid scratch (n_global,)
+    Buf rsy;
+    Buf rsz;
+    Buf Kx;
+    Buf Ky;
+    Buf Kz;
+    Buf yx;
+    Buf yy;
+    Buf yz;
+    Buf Kf;   // fluid scratch (n_fluid,)
+    Buf af;
+    Buf rf;
+    Buf afb;
+    Buf grad_lam;
+    Buf grad_mu;
+    Buf grad_lam2mu;
+    Buf grad_inv_M;
+    Buf grad_f_inv_M;
+    Buf grad_glx;
+    Buf grad_gly;
+    Buf grad_glz;
+    Buf grad_ifc_rho;
+    Buf grad_wavelet;
+    double dt = 0.0;
+    int nt = 0;
+    int ngll = 0;
+    int n_elements = 0;
+    int n_global = 0;
+    int n_rec = 0;
+    int f_n_elements = 0;
+    int f_n_global = 0;
+    int n_ifc = 0;
+    int ndim = 3;
+    int batch = 1;
+    int t0 = 0;
+    int t1 = 0;
+};
+
 #include <type_traits>
 // These cross the C boundary (core/capi.h): plain memory, no std:: members.
 static_assert(std::is_standard_layout<SemForwardInputCore>::value, "SemForwardInputCore crosses the C boundary");
@@ -2250,3 +2426,5 @@ static_assert(std::is_standard_layout<Sem3dVsForwardInputCore>::value, "Sem3dVsF
 static_assert(std::is_standard_layout<Sem3dVsBackwardInputCore>::value, "Sem3dVsBackwardInputCore crosses the C boundary");
 static_assert(std::is_standard_layout<Sem3dBiotForwardInputCore>::value, "Sem3dBiotForwardInputCore crosses the C boundary");
 static_assert(std::is_standard_layout<Sem3dBiotBackwardInputCore>::value, "Sem3dBiotBackwardInputCore crosses the C boundary");
+static_assert(std::is_standard_layout<Sem3dGlobeForwardInputCore>::value, "Sem3dGlobeForwardInputCore crosses the C boundary");
+static_assert(std::is_standard_layout<Sem3dGlobeBackwardInputCore>::value, "Sem3dGlobeBackwardInputCore crosses the C boundary");

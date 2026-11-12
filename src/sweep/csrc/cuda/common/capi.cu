@@ -223,9 +223,11 @@ const char* const ENTRY_NAMES[SWEEP_ENTRY_COUNT] = {
     "sem2d_biot_forward",
     "sem2d_biot_backward",
     "sem3d_biot_forward",
-    "sem3d_biot_backward"
+    "sem3d_biot_backward",
+    "sem3d_globe_forward",
+    "sem3d_globe_backward"
 };
-const int ENTRY_KINDS[SWEEP_ENTRY_COUNT] = { 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3 };
+const int ENTRY_KINDS[SWEEP_ENTRY_COUNT] = { 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3 };
 
 void fill_err(char* err, int cap, const char* what)
 {
@@ -248,14 +250,16 @@ int guarded(F f, char* err, int cap)
 constexpr int SEM_FIRST = SWEEP_ENTRY_SEM2D_ACOUSTIC_FORWARD;
 constexpr int SEM_END = SWEEP_ENTRY_SEM3D_ELASTIC_VS_BACKWARD + 1;
 constexpr int SEM2_FIRST = SWEEP_ENTRY_SEM2D_ELASTIC_VS_FORWARD;
-constexpr int SEM2_END = SWEEP_ENTRY_SEM3D_BIOT_BACKWARD + 1;
+constexpr int SEM2_END = SWEEP_ENTRY_SEM3D_GLOBE_BACKWARD + 1;
 const char* const SEM2_STRUCTS[SEM2_END - SEM2_FIRST] = {
     "Sem2dVsForwardInputCore",
     "Sem2dVsBackwardInputCore",
     "Sem2dBiotForwardInputCore",
     "Sem2dBiotBackwardInputCore",
     "Sem3dBiotForwardInputCore",
-    "Sem3dBiotBackwardInputCore"
+    "Sem3dBiotBackwardInputCore",
+    "Sem3dGlobeForwardInputCore",
+    "Sem3dGlobeBackwardInputCore"
 };
 inline bool is_sem_entry(int entry)
 {
@@ -360,6 +364,8 @@ void sem_dispatch(int entry, const void* in, int64_t arg)
         case SWEEP_ENTRY_SEM2D_BIOT_BACKWARD: sem2d::biot2d_backward(*static_cast<const Sem2dBiotBackwardInputCore*>(in)); return;
         case SWEEP_ENTRY_SEM3D_BIOT_FORWARD: sem3d::biot3d_forward(*static_cast<const Sem3dBiotForwardInputCore*>(in)); return;
         case SWEEP_ENTRY_SEM3D_BIOT_BACKWARD: sem3d::biot3d_backward(*static_cast<const Sem3dBiotBackwardInputCore*>(in)); return;
+        case SWEEP_ENTRY_SEM3D_GLOBE_FORWARD: sem3d::globe_forward(*static_cast<const Sem3dGlobeForwardInputCore*>(in)); return;
+        case SWEEP_ENTRY_SEM3D_GLOBE_BACKWARD: sem3d::globe_backward(*static_cast<const Sem3dGlobeBackwardInputCore*>(in)); return;
         default: SWEEP_CHECK(false, "sweep_sem_call: entry ", entry, " is not a SEM entry");
     }
 }

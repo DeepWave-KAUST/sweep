@@ -435,3 +435,56 @@ struct Sem3dBiotBackwardInput {
     int g0_k = 0, g0_n = 0, g1_k = 0, g1_n = 0, g2_k = 0, g2_n = 0, g3_k = 0, g3_n = 0;
     int t0 = 0, t1 = 0;
 };
+
+// The coupled solid-fluid Earth (sweep.sem.globe.GlobeSEM3D): displacement on the
+// solid sub-mesh (any ibool, full per-node inv_J), SPECFEM3D_GLOBE's non-gravitating
+// outer-core potential chi on the fluid sub-mesh (u = grad chi + chi grad ln rho,
+// p = -rho chi_dd, mass rho/kappa), the CMB/ICB quadrature points pairing a fluid
+// node with a solid node (ifc_wn = weight * normal outward from the fluid). Leapfrog,
+// fluid first. Chunked: runs steps [t0, t1) (t1 = 0: all nt); records and the
+// wavelet keep the global step index. The state stays in ux.. / chi, chi_prev
+// between chunks (updated in place). save_* (OPTIONAL, K rows) take u^n, chi^n at
+// the start of every step n of the chunk, row n - t0. See sem3d/globe.cu.
+struct Sem3dGlobeForwardInput {
+    torch::Tensor ibool, D, wJ, ixx, ixy, ixz, iex, iey, iez, igx, igy, igz;  // solid (E, ngll^3)
+    torch::Tensor lam, mu, lam2mu, inv_M;            // (E, ngll^3) x3, (n_global,)
+    torch::Tensor pat_x, pat_y, pat_z, wavelet, rec_G, rec_W;
+    torch::Tensor f_ibool, f_wJ, fxx, fxy, fxz, fex, fey, fez, fgx, fgy, fgz;  // fluid (E_f, ngll^3)
+    torch::Tensor f_inv_M, glx, gly, glz;            // (n_fluid,); gl* empty = no grad ln rho term
+    torch::Tensor ifc_s, ifc_f;                      // (n_ifc,) int64 solid / fluid node
+    torch::Tensor ifc_wnx, ifc_wny, ifc_wnz, ifc_rho;   // (n_ifc,)
+    torch::Tensor ux, uy, uz, ux_prev, uy_prev, uz_prev, Kx, Ky, Kz;   // (n_global,)
+    torch::Tensor chi, chi_prev, Kf, af;             // (n_fluid,)
+    torch::Tensor seis_x, seis_y, seis_z;            // (n_rec, nt)
+    torch::Tensor save_ux, save_uy, save_uz, save_chi;   // (K, n) OPTIONAL
+    double dt = 0.0;
+    int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
+    int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
+    int ndim = 3, batch = 1;
+    int t0 = 0, t1 = 0;
+};
+
+// Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
+// chunk's tape save_*. The adjoint state carries between chunks: l*1 = adjoint of
+// u^{k+1} before the record of step k is added, l*2 = adjoint of u^{k+2}, p1 / p2 the
+// same for chi (zeros before the last chunk). The gradients accumulate.
+struct Sem3dGlobeBackwardInput {
+    torch::Tensor ibool, D, wJ, ixx, ixy, ixz, iex, iey, iez, igx, igy, igz;
+    torch::Tensor lam, mu, lam2mu, inv_M;
+    torch::Tensor pat_x, pat_y, pat_z, wavelet, rec_G, rec_W;
+    torch::Tensor f_ibool, f_wJ, fxx, fxy, fxz, fex, fey, fez, fgx, fgy, fgz;
+    torch::Tensor f_inv_M, glx, gly, glz;
+    torch::Tensor ifc_s, ifc_f, ifc_wnx, ifc_wny, ifc_wnz, ifc_rho;
+    torch::Tensor grad_sx, grad_sy, grad_sz;         // (n_rec, nt) upstream
+    torch::Tensor save_ux, save_uy, save_uz, save_chi;   // the chunk's tape
+    torch::Tensor lx1, ly1, lz1, lx2, ly2, lz2, p1, p2;  // adjoint state (carried)
+    torch::Tensor rsx, rsy, rsz, Kx, Ky, Kz, yx, yy, yz;   // solid scratch (n_global,)
+    torch::Tensor Kf, af, rf, afb;                   // fluid scratch (n_fluid,)
+    torch::Tensor grad_lam, grad_mu, grad_lam2mu, grad_inv_M;
+    torch::Tensor grad_f_inv_M, grad_glx, grad_gly, grad_glz, grad_ifc_rho, grad_wavelet;
+    double dt = 0.0;
+    int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
+    int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
+    int ndim = 3, batch = 1;
+    int t0 = 0, t1 = 0;
+};

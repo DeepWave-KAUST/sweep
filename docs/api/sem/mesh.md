@@ -52,6 +52,38 @@ is the curved one (biquadratic elements) that follows a topography and, with
 
 ::: sweep.sem.hex27_from_control_nodes
 
+## Unstructured hex meshes
+
+`HexMesh` takes any conforming hex mesh as connectivity plus node positions -- a cubed
+sphere, SPECFEM's databases, an external mesher -- with the metric from the GLL nodes.
+The displacement-form equations and `SEMPropagator` run on it as on a `Hex27Mesh`; the
+whole-Earth solver (`sweep.sem.globe`, see [the user guide](../../user-guide/sem.md#whole-earth))
+is built on it.
+
+::: sweep.sem.mesh.hexn.HexMesh
+
+::: sweep.sem.mesh.hexn.hex_mesh_from_nodes
+
+::: sweep.sem.mesh.hexn.hex_mesh_from_control_nodes
+
+::: sweep.sem.mesh.hexn.submesh
+
+::: sweep.sem.mesh.hexn.match_faces
+
+::: sweep.sem.mesh.hexn.locate_hex_points
+
+## The whole Earth
+
+::: sweep.sem.globe.cubed_sphere_mesh
+
+::: sweep.sem.globe.read_specfem_mesh
+
+::: sweep.sem.globe.prem_on_mesh
+
+::: sweep.sem.globe.GlobeSEM3D
+
+::: sweep.sem.globe.simulate
+
 ::: sweep.sem.boundary_element_faces
 
 ## Mass matrix

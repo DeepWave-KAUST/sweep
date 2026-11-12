@@ -205,7 +205,9 @@ enum SweepEntry {
     SWEEP_ENTRY_SEM2D_BIOT_BACKWARD = 166,
     SWEEP_ENTRY_SEM3D_BIOT_FORWARD = 167,
     SWEEP_ENTRY_SEM3D_BIOT_BACKWARD = 168,
-    SWEEP_ENTRY_COUNT = 169
+    SWEEP_ENTRY_SEM3D_GLOBE_FORWARD = 169,
+    SWEEP_ENTRY_SEM3D_GLOBE_BACKWARD = 170,
+    SWEEP_ENTRY_COUNT = 171
 };
 SWEEP_CAPI int sweep_entry_count(void);
 SWEEP_CAPI const char* sweep_entry_name(int entry);   // NULL when out of range

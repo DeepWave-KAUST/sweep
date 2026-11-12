@@ -1,0 +1,83 @@
+"""impl='c' of the whole-Earth solver (sem3d/globe.cu) against the eager one: the
+records and the gradients of a fixed linear functional of them w.r.t. rho, kappa
+and mu at every GLL node, on a solid-fluid-solid box whose fluid density varies
+(so the chi grad ln rho term and its adjoint are exercised). The equation is
+built in float64 and the CUDA driver casts to float32, the global solver's
+intended use (a whole-Earth mesh built in float32 loses its Jacobian)."""
+
+import numpy as np
+import pytest
+import torch
+
+from conftest import requires_binding
+from sweep.sem.globe.cdriver import run_globe_c
+from sweep.sem.globe.simulate import _GlobePropagator
+from sweep.sem.globe.solver import GlobeSEM3D
+from sweep.sem.mesh.hex27 import build_topography_hex27
+from sweep.sem.mesh.hexn import hex_mesh_from_nodes, lagrange_np, locate_hex_points
+from sweep.sem.propagator import PointStamp3D
+
+pytestmark = requires_binding("sem3d_globe_forward", "sem3d_globe_backward")
+
+
+def _stamp(mesh, p):
+    e, loc, _ = locate_hex_points(mesh, np.asarray([p], dtype=np.float64))
+    nodes = mesh.xi.detach().cpu().double().numpy()
+    w = [torch.as_tensor(lagrange_np(nodes, [loc[0, c]])[0][0], dtype=torch.float64,
+                         device="cuda") for c in range(3)]
+    return int(e[0]), w
+
+
+def _run(impl):
+    m27 = build_topography_hex27(3, 3, 6, 3000.0, 3000.0, 6000.0,
+                                 lambda x, y: 80 * torch.sin(x / 700) + 120,
+                                 n_order=4, dtype=torch.float64)
+    mesh = hex_mesh_from_nodes(m27.ibool, torch.stack([m27.x_global, m27.y_global,
+                                                       m27.z_global], -1), device="cuda")
+    zc = mesh.z_e.flatten(1).mean(1)
+    fluid = (zc > 2000) & (zc < 4000)
+    sh, f4 = mesh.x_e.shape, fluid[:, None, None, None]
+    g = torch.Generator().manual_seed(1)
+    pert = lambda: (1 + 0.05 * torch.rand(sh, generator=g, dtype=torch.float64)).cuda()
+    rho = torch.where(f4, 1000 + 0.05 * mesh.z_e, 2600 * pert())
+    vp = torch.where(f4, torch.full_like(rho, 1500.0), 4000 * pert())
+    vs = torch.where(f4, torch.zeros_like(rho), 2300 * pert())
+    mu0 = rho * vs * vs
+    leaves = [t.clone().requires_grad_() for t in (rho, rho * vp * vp - 4 / 3 * mu0, mu0)]
+    eq = GlobeSEM3D.build(mesh, fluid, *leaves)
+    e, w = _stamp(eq.mesh, [1500.0, 1400.0, 1700.0])
+    outer = torch.einsum("k,j,i->kji", w[2], w[1], w[0])
+    F = torch.stack([outer, -0.5 * outer, 0.8 * outer])
+    stamps = []
+    for p in ([700.0, 800.0, 900.0], [2200.0, 1900.0, 1300.0], [1500.0, 2500.0, 5300.0]):
+        er, wr = _stamp(eq.mesh, p)
+        stamps.append(PointStamp3D(elem_id=er, w_gamma=wr[2], w_eta=wr[1], w_xi=wr[0]))
+    nt, dt = 600, 2e-3
+    t = torch.arange(nt, dtype=torch.float64, device="cuda") * dt - 0.4
+    wav = (1 - 2 * (np.pi * 2 * t) ** 2) * torch.exp(-(np.pi * 2 * t) ** 2)
+    prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=[0], receivers=stamps,
+                            source_kinds=["array"], source_payloads=[None],
+                            receiver_type=["u_x", "u_y", "u_z"], source_arrays=[(e, F)])
+    if impl == "c":
+        pats = prop._build_source_patterns(eq.mesh.n_global, wav.device, torch.float64)
+        sx, sy, sz = run_globe_c(eq, stamps, pats, wav, dt, ckpt=37)
+        seis = torch.stack([sx, sy, sz], -1).transpose(0, 1).double()
+    else:
+        seis = prop.forward(wav)
+    W = torch.randn(seis.shape, generator=torch.Generator().manual_seed(5),
+                    dtype=torch.float64).cuda()
+    (seis * W).sum().backward()
+    return seis.detach(), [l.grad for l in leaves], fluid
+
+
+def test_c_matches_eager():
+    ref, gref, fluid = _run("eager")
+    out, gc, _ = _run("c")
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    # the fluid's own gradients (much smaller than the solid's) too
+    f = fluid.cpu()
+    for a, b in zip(gc[:2], gref[:2]):
+        assert rel(a[f.cuda()], b[f.cuda()]) < 1e-3

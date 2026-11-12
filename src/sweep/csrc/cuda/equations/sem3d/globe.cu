@@ -1,0 +1,503 @@
+// sweep.sem CUDA (impl='c') backend -- the coupled solid-fluid Earth
+// (sweep.sem.globe.GlobeSEM3D): solid displacement on an unstructured hex mesh
+// (the deformed elastic stiffness / imaging kernels of kernels.cu), the outer
+// core's potential chi with SPECFEM3D_GLOBE's non-gravitating form
+//     (rho/kappa) chi_dd = -K_f chi + C u,   K_f chi = int grad w . (grad chi + chi grad ln rho)
+// and the CMB/ICB coupling, fluid first:
+//     a_f = invM_f (C u - K_f chi),   a_s = invM (pat w(t) - K_s u + C_w^T(-rho a_f)),
+//     u <- 2u - u_prev + dt^2 a_s,    chi <- 2chi - chi_prev + dt^2 a_f.
+// (C u)_i = sum over the interface points p at fluid node i of wn_p . u_{s(p)};
+// C_w^T q puts wn_p q_p at the solid node s(p). The backward is the discrete
+// adjoint of exactly these steps (derivation in sweep/sem/globe/cdriver.py).
+#include "../../../core/device.h"
+#include "../../../core/sem_input_core.h"
+#include <cuda_runtime.h>
+#include <cstdint>
+
+#include "sem3d.h"
+#include "kernels.cuh"
+#include "../sem2d/kernels.cuh"
+
+namespace sem3d {
+
+namespace {
+
+constexpr int TPB = 256;
+
+inline int blocks(long n) { return static_cast<int>((n + TPB - 1) / TPB); }
+
+// Fluid stiffness on the fluid elements, assembled into out (atomics):
+//   transpose = 0:  out += K_f chi        = D^T[wJ invJ (grad chi + chi gl)]
+//   transpose = 1:  out += K_f^T y        = D^T[wJ invJ grad y] + wJ (grad y . gl)
+// gl (per fluid node) may be null: then both are the symmetric part only.
+__global__ void globe_fluid_stiffness(
+    const float* __restrict__ chi, const int* __restrict__ ibool,
+    const float* __restrict__ D, const float* __restrict__ wJ,
+    const float* __restrict__ ixx, const float* __restrict__ ixy, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iey, const float* __restrict__ iez,
+    const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
+    const float* __restrict__ glx, const float* __restrict__ gly, const float* __restrict__ glz,
+    int transpose, float* __restrict__ out, int ngll, int E)
+{
+    const int e = blockIdx.x;
+    const int m = ngll * ngll * ngll, tid = threadIdx.x;
+    if (e >= E || tid >= m) return;            // the launch is exactly m threads: block-uniform
+    const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
+    const int off = e * m + tid;
+    extern __shared__ float sh[];
+    float* sc = sh; float* s1 = sh + m; float* s2 = sh + 2 * m; float* s3 = sh + 3 * m;
+    const int g = ibool[off];
+    const float c = chi[g];
+    sc[tid] = c;
+    __syncthreads();
+    const int zy = (kz * ngll + ky) * ngll;
+    float a = 0.f, b = 0.f, d = 0.f;
+    for (int q = 0; q < ngll; ++q) {
+        a += D[kx * ngll + q] * sc[zy + q];
+        b += D[ky * ngll + q] * sc[(kz * ngll + q) * ngll + kx];
+        d += D[kz * ngll + q] * sc[(q * ngll + ky) * ngll + kx];
+    }
+    const float Ixx = ixx[off], Ixy = ixy[off], Ixz = ixz[off];
+    const float Iex = iex[off], Iey = iey[off], Iez = iez[off];
+    const float Igx = igx[off], Igy = igy[off], Igz = igz[off];
+    float gx = Ixx * a + Iex * b + Igx * d;
+    float gy = Ixy * a + Iey * b + Igy * d;
+    float gz = Ixz * a + Iez * b + Igz * d;
+    float lx = 0.f, ly = 0.f, lz = 0.f;
+    if (glx) { lx = glx[g]; ly = gly[g]; lz = glz[g]; }
+    if (!transpose) { gx += c * lx; gy += c * ly; gz += c * lz; }
+    const float w = wJ[off];
+    s1[tid] = w * (Ixx * gx + Ixy * gy + Ixz * gz);
+    s2[tid] = w * (Iex * gx + Iey * gy + Iez * gz);
+    s3[tid] = w * (Igx * gx + Igy * gy + Igz * gz);
+    __syncthreads();
+    float r = 0.f;
+    for (int q = 0; q < ngll; ++q)
+        r += D[q * ngll + kx] * s1[zy + q]
+           + D[q * ngll + ky] * s2[(kz * ngll + q) * ngll + kx]
+           + D[q * ngll + kz] * s3[(q * ngll + ky) * ngll + kx];
+    if (transpose) r += w * (gx * lx + gy * ly + gz * lz);
+    atomicAdd(out + g, r);
+}
+
+// grad_gl += -wJ chi grad(y) at every element node (the gl term of K_f chi,
+// differentiated and contracted with the adjoint y).
+__global__ void globe_fluid_grad_gl(
+    const float* __restrict__ chi, const float* __restrict__ y, const int* __restrict__ ibool,
+    const float* __restrict__ D, const float* __restrict__ wJ,
+    const float* __restrict__ ixx, const float* __restrict__ ixy, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iey, const float* __restrict__ iez,
+    const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
+    float* __restrict__ ggx, float* __restrict__ ggy, float* __restrict__ ggz, int ngll, int E)
+{
+    const int e = blockIdx.x;
+    const int m = ngll * ngll * ngll, tid = threadIdx.x;
+    if (e >= E || tid >= m) return;
+    const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
+    const int off = e * m + tid;
+    extern __shared__ float sh[];
+    const int g = ibool[off];
+    sh[tid] = y[g];
+    __syncthreads();
+    const int zy = (kz * ngll + ky) * ngll;
+    float a = 0.f, b = 0.f, d = 0.f;
+    for (int q = 0; q < ngll; ++q) {
+        a += D[kx * ngll + q] * sh[zy + q];
+        b += D[ky * ngll + q] * sh[(kz * ngll + q) * ngll + kx];
+        d += D[kz * ngll + q] * sh[(q * ngll + ky) * ngll + kx];
+    }
+    const float gx = ixx[off] * a + iex[off] * b + igx[off] * d;
+    const float gy = ixy[off] * a + iey[off] * b + igy[off] * d;
+    const float gz = ixz[off] * a + iez[off] * b + igz[off] * d;
+    const float cw = -wJ[off] * chi[g];
+    atomicAdd(ggx + g, cw * gx);
+    atomicAdd(ggy + g, cw * gy);
+    atomicAdd(ggz + g, cw * gz);
+}
+
+// out_f[f(p)] += c * wn_p . u[s(p)]
+__global__ void globe_couple_to_fluid(
+    const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
+    const long* __restrict__ is, const long* __restrict__ if_,
+    const float* __restrict__ wnx, const float* __restrict__ wny, const float* __restrict__ wnz,
+    float c, float* __restrict__ out_f, int n)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    const long s = is[p];
+    atomicAdd(out_f + if_[p], c * (wnx[p] * ux[s] + wny[p] * uy[s] + wnz[p] * uz[s]));
+}
+
+// K[s(p)] += c * rho_p * af[f(p)] * wn_p   (rho null: 1)
+__global__ void globe_couple_to_solid(
+    const float* __restrict__ af, const long* __restrict__ is, const long* __restrict__ if_,
+    const float* __restrict__ wnx, const float* __restrict__ wny, const float* __restrict__ wnz,
+    const float* __restrict__ rho, float c,
+    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int n)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    const float v = c * (rho ? rho[p] : 1.f) * af[if_[p]];
+    const long s = is[p];
+    atomicAdd(Kx + s, v * wnx[p]);
+    atomicAdd(Ky + s, v * wny[p]);
+    atomicAdd(Kz + s, v * wnz[p]);
+}
+
+// a_f = -invM_f * Kf (Kf holds K_f chi - C u); with chi non-null, also the update
+__global__ void globe_fluid_update(
+    float* __restrict__ chi, float* __restrict__ chi_prev, const float* __restrict__ Kf,
+    const float* __restrict__ inv_M, float dt2, float* __restrict__ af, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = -inv_M[i] * Kf[i];
+    af[i] = a;
+    if (chi) {
+        const float c = chi[i];
+        chi[i] = 2.f * c - chi_prev[i] + dt2 * a;
+        chi_prev[i] = c;
+    }
+}
+
+// u <- 2u - u_prev + dt2 invM (pat w[n] - K), u_prev <- u (in place)
+__global__ void globe_solid_update(
+    float* __restrict__ u, float* __restrict__ u_prev, const float* __restrict__ K,
+    const float* __restrict__ pat, const float* __restrict__ inv_M,
+    const float* __restrict__ wav, int n, float dt2, int ng)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const float a = inv_M[i] * (pat[i] * wav[n] - K[i]);
+    const float c = u[i];
+    u[i] = 2.f * c - u_prev[i] + dt2 * a;
+    u_prev[i] = c;
+}
+
+// out = a x + b y   (y null: a x)
+__global__ void globe_axpby(const float* __restrict__ x, const float* __restrict__ y,
+                            float a, float b, float* __restrict__ out, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = a * x[i] + (y ? b * y[i] : 0.f);
+}
+
+// adjoint coupling: qbar_p = wn_p . rs[s(p)];  afb[f(p)] -= rho_p qbar_p;
+// grad_rho_p += -af[f(p)] qbar_p
+__global__ void globe_couple_adjoint(
+    const float* __restrict__ rsx, const float* __restrict__ rsy, const float* __restrict__ rsz,
+    const long* __restrict__ is, const long* __restrict__ if_,
+    const float* __restrict__ wnx, const float* __restrict__ wny, const float* __restrict__ wnz,
+    const float* __restrict__ rho, const float* __restrict__ af,
+    float* __restrict__ afb, float* __restrict__ grad_rho, int n)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    const long s = is[p], f = if_[p];
+    const float qb = wnx[p] * rsx[s] + wny[p] * rsy[s] + wnz[p] * rsz[s];
+    atomicAdd(afb + f, -rho[p] * qb);
+    grad_rho[p] += -af[f] * qb;
+}
+
+// grad_invM += dt2 sum_c l_c (pat_c w[k] - K_c)
+__global__ void globe_grad_inv_M(
+    const float* __restrict__ lx, const float* __restrict__ ly, const float* __restrict__ lz,
+    const float* __restrict__ px, const float* __restrict__ py, const float* __restrict__ pz,
+    const float* __restrict__ Kx, const float* __restrict__ Ky, const float* __restrict__ Kz,
+    const float* __restrict__ wav, int k, float dt2, float* __restrict__ gM, int ng)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const float w = wav[k];
+    gM[i] += dt2 * (lx[i] * (px[i] * w - Kx[i]) + ly[i] * (py[i] * w - Ky[i])
+                    + lz[i] * (pz[i] * w - Kz[i]));
+}
+
+// grad_w[k] += sum_i (px rsx + py rsy + pz rsz)
+__global__ void globe_grad_wavelet(
+    const float* __restrict__ px, const float* __restrict__ py, const float* __restrict__ pz,
+    const float* __restrict__ rsx, const float* __restrict__ rsy, const float* __restrict__ rsz,
+    int k, float* __restrict__ gW, int ng)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v = 0.f;
+    if (i < ng) v = px[i] * rsx[i] + py[i] * rsy[i] + pz[i] * rsz[i];
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    __shared__ float s[TPB / 32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) s[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < (TPB / 32) ? s[lane] : 0.f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) atomicAdd(gW + k, v);
+    }
+}
+
+// new = 2 l1 - l2 - K; l2 <- l1; l1 <- new
+__global__ void globe_adj_update(float* __restrict__ l1, float* __restrict__ l2,
+                                 const float* __restrict__ K, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = l1[i];
+    l1[i] = 2.f * a - l2[i] - K[i];
+    l2[i] = a;
+}
+
+// grad_finvM += afb * (-Kf)   (Kf holds -r_f)
+__global__ void globe_grad_f_inv_M(const float* __restrict__ afb, const float* __restrict__ Kf,
+                                   float* __restrict__ g, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] -= afb[i] * Kf[i];
+}
+
+template <class In>
+struct GlobeArgs {
+    int E, ng, ngll, m, nrec, nt, Ef, nf, np;
+    float dt2;
+    const int* ibool; const float* D; const float* wJ; const float* I[9];
+    const float *lam, *mu, *l2m, *inv_M, *pat[3], *wav;
+    const long* rec_G; const float* rec_W;
+    const int* f_ibool; const float* f_wJ; const float* F[9];
+    const float *f_inv_M, *gl[3];
+    const long *is, *if_; const float *wn[3], *rho;
+    explicit GlobeArgs(const In& in) {
+        E = in.n_elements; ng = in.n_global; ngll = in.ngll; m = ngll * ngll * ngll;
+        nrec = in.n_rec; nt = in.nt; Ef = in.f_n_elements; nf = in.f_n_global; np = in.n_ifc;
+        dt2 = static_cast<float>(in.dt * in.dt);
+        ibool = in.ibool.template data_ptr<int32_t>(); D = in.D.template data_ptr<float>();
+        wJ = in.wJ.template data_ptr<float>();
+        const decltype(in.ixx)* im[9] = {&in.ixx, &in.ixy, &in.ixz, &in.iex, &in.iey, &in.iez,
+                                         &in.igx, &in.igy, &in.igz};
+        for (int j = 0; j < 9; ++j) I[j] = im[j]->template data_ptr<float>();
+        lam = in.lam.template data_ptr<float>(); mu = in.mu.template data_ptr<float>();
+        l2m = in.lam2mu.template data_ptr<float>(); inv_M = in.inv_M.template data_ptr<float>();
+        pat[0] = in.pat_x.template data_ptr<float>(); pat[1] = in.pat_y.template data_ptr<float>();
+        pat[2] = in.pat_z.template data_ptr<float>(); wav = in.wavelet.template data_ptr<float>();
+        rec_G = nrec > 0 ? in.rec_G.template data_ptr<int64_t>() : nullptr;
+        rec_W = nrec > 0 ? in.rec_W.template data_ptr<float>() : nullptr;
+        f_ibool = Ef > 0 ? in.f_ibool.template data_ptr<int32_t>() : nullptr;
+        f_wJ = Ef > 0 ? in.f_wJ.template data_ptr<float>() : nullptr;
+        const decltype(in.fxx)* fm[9] = {&in.fxx, &in.fxy, &in.fxz, &in.fex, &in.fey, &in.fez,
+                                         &in.fgx, &in.fgy, &in.fgz};
+        for (int j = 0; j < 9; ++j) F[j] = Ef > 0 ? fm[j]->template data_ptr<float>() : nullptr;
+        f_inv_M = nf > 0 ? in.f_inv_M.template data_ptr<float>() : nullptr;
+        const bool has_gl = in.glx.numel() > 0;
+        gl[0] = has_gl ? in.glx.template data_ptr<float>() : nullptr;
+        gl[1] = has_gl ? in.gly.template data_ptr<float>() : nullptr;
+        gl[2] = has_gl ? in.glz.template data_ptr<float>() : nullptr;
+        is = np > 0 ? in.ifc_s.template data_ptr<int64_t>() : nullptr;
+        if_ = np > 0 ? in.ifc_f.template data_ptr<int64_t>() : nullptr;
+        wn[0] = np > 0 ? in.ifc_wnx.template data_ptr<float>() : nullptr;
+        wn[1] = np > 0 ? in.ifc_wny.template data_ptr<float>() : nullptr;
+        wn[2] = np > 0 ? in.ifc_wnz.template data_ptr<float>() : nullptr;
+        rho = np > 0 ? in.ifc_rho.template data_ptr<float>() : nullptr;
+    }
+};
+
+template <class A>
+void solid_stiffness(const A& a, const float* ux, const float* uy, const float* uz,
+                     float* Kx, float* Ky, float* Kz, cudaStream_t st)
+{
+    const size_t b = static_cast<size_t>(a.ng) * sizeof(float);
+    cudaMemsetAsync(Kx, 0, b, st); cudaMemsetAsync(Ky, 0, b, st); cudaMemsetAsync(Kz, 0, b, st);
+    const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
+    SEM3D_LAUNCH_SLAB(false, sem3d_elastic_stiffness_deformed, dim3(a.E, 1), a.m, shm, st,
+        ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ,
+        a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8], 0.f, 0.f,
+        Kx, Ky, Kz, a.ngll, a.E, static_cast<long>(a.ng));
+}
+
+template <class A>
+void fluid_stiffness(const A& a, const float* chi, int transpose, float* Kf, cudaStream_t st)
+{
+    cudaMemsetAsync(Kf, 0, static_cast<size_t>(a.nf) * sizeof(float), st);
+    if (a.Ef == 0) return;
+    globe_fluid_stiffness<<<a.Ef, a.m, static_cast<size_t>(4 * a.m) * sizeof(float), st>>>(
+        chi, a.f_ibool, a.D, a.f_wJ, a.F[0], a.F[1], a.F[2], a.F[3], a.F[4], a.F[5],
+        a.F[6], a.F[7], a.F[8], a.gl[0], a.gl[1], a.gl[2], transpose, Kf, a.ngll, a.Ef);
+}
+
+// Kf = K_f chi - C u, af = invM_f (C u - K_f chi) [and the chi update];
+// K = K_s u - C_w^T(-rho af)
+template <class A>
+void forward_forces(const A& a, const float* ux, const float* uy, const float* uz,
+                    float* chi, float* chi_prev, float* Kf, float* af,
+                    float* Kx, float* Ky, float* Kz, cudaStream_t st)
+{
+    if (a.nf > 0) {
+        fluid_stiffness(a, chi, 0, Kf, st);
+        if (a.np > 0)
+            globe_couple_to_fluid<<<blocks(a.np), TPB, 0, st>>>(
+                ux, uy, uz, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], -1.f, Kf, a.np);
+        globe_fluid_update<<<blocks(a.nf), TPB, 0, st>>>(chi, chi_prev, Kf, a.f_inv_M, a.dt2,
+                                                        af, a.nf);
+    }
+    solid_stiffness(a, ux, uy, uz, Kx, Ky, Kz, st);
+    if (a.np > 0)
+        globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
+            af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, Kx, Ky, Kz, a.np);
+}
+
+} // namespace
+
+void globe_forward(const Sem3dGlobeForwardInputCore& in)
+{
+    sweep::DeviceGuard guard(in.ux.device_index());
+    cudaStream_t st = sweep::current_stream();
+    const GlobeArgs<Sem3dGlobeForwardInputCore> a(in);
+    SWEEP_CHECK(in.batch == 1, "sem3d globe runs batch=1");
+    const int t0 = in.t0, t1 = in.t1 > 0 ? in.t1 : a.nt;
+    SWEEP_CHECK(0 <= t0 && t0 < t1 && t1 <= a.nt, "sem3d globe: bad step range");
+    float* u[3] = {in.ux.data_ptr<float>(), in.uy.data_ptr<float>(), in.uz.data_ptr<float>()};
+    float* up[3] = {in.ux_prev.data_ptr<float>(), in.uy_prev.data_ptr<float>(),
+                    in.uz_prev.data_ptr<float>()};
+    float* K[3] = {in.Kx.data_ptr<float>(), in.Ky.data_ptr<float>(), in.Kz.data_ptr<float>()};
+    float* chi = a.nf > 0 ? in.chi.data_ptr<float>() : nullptr;
+    float* chip = a.nf > 0 ? in.chi_prev.data_ptr<float>() : nullptr;
+    float* Kf = a.nf > 0 ? in.Kf.data_ptr<float>() : nullptr;
+    float* af = a.nf > 0 ? in.af.data_ptr<float>() : nullptr;
+    float* seis[3] = {nullptr, nullptr, nullptr};
+    if (a.nrec > 0) {
+        seis[0] = in.seis_x.data_ptr<float>(); seis[1] = in.seis_y.data_ptr<float>();
+        seis[2] = in.seis_z.data_ptr<float>();
+    }
+    const bool save = in.save_ux.numel() > 0;
+    float* sv[3] = {save ? in.save_ux.data_ptr<float>() : nullptr,
+                    save ? in.save_uy.data_ptr<float>() : nullptr,
+                    save ? in.save_uz.data_ptr<float>() : nullptr};
+    float* svc = (save && a.nf > 0) ? in.save_chi.data_ptr<float>() : nullptr;
+    const size_t ngb = static_cast<size_t>(a.ng) * sizeof(float);
+    const size_t nfb = static_cast<size_t>(a.nf) * sizeof(float);
+    for (int n = t0; n < t1; ++n) {
+        if (save) {
+            const size_t row = static_cast<size_t>(n - t0);
+            for (int c = 0; c < 3; ++c)
+                cudaMemcpyAsync(sv[c] + row * a.ng, u[c], ngb, cudaMemcpyDeviceToDevice, st);
+            if (svc) cudaMemcpyAsync(svc + row * a.nf, chi, nfb, cudaMemcpyDeviceToDevice, st);
+        }
+        forward_forces(a, u[0], u[1], u[2], chi, chip, Kf, af, K[0], K[1], K[2], st);
+        for (int c = 0; c < 3; ++c)
+            globe_solid_update<<<blocks(a.ng), TPB, 0, st>>>(u[c], up[c], K[c], a.pat[c],
+                                                            a.inv_M, a.wav, n, a.dt2, a.ng);
+        if (a.nrec > 0)
+            for (int c = 0; c < 3; ++c)
+                sem2d::sem2d_record<<<dim3(blocks(a.nrec), 1), TPB, 0, st>>>(
+                    u[c], a.rec_G, a.rec_W, seis[c], n, a.nt, a.nrec, a.m, a.ng);
+    }
+    SWEEP_CUDA_CHECK(cudaGetLastError());
+}
+
+void globe_backward(const Sem3dGlobeBackwardInputCore& in)
+{
+    sweep::DeviceGuard guard(in.inv_M.device_index());
+    cudaStream_t st = sweep::current_stream();
+    const GlobeArgs<Sem3dGlobeBackwardInputCore> a(in);
+    SWEEP_CHECK(in.batch == 1, "sem3d globe runs batch=1");
+    const int t0 = in.t0, t1 = in.t1 > 0 ? in.t1 : a.nt;
+    SWEEP_CHECK(0 <= t0 && t0 < t1 && t1 <= a.nt, "sem3d globe: bad step range");
+    const float* gs[3] = {nullptr, nullptr, nullptr};
+    if (a.nrec > 0) {
+        gs[0] = in.grad_sx.data_ptr<float>(); gs[1] = in.grad_sy.data_ptr<float>();
+        gs[2] = in.grad_sz.data_ptr<float>();
+    }
+    const float* sv[3] = {in.save_ux.data_ptr<float>(), in.save_uy.data_ptr<float>(),
+                          in.save_uz.data_ptr<float>()};
+    const float* svc = a.nf > 0 ? in.save_chi.data_ptr<float>() : nullptr;
+    float* l1[3] = {in.lx1.data_ptr<float>(), in.ly1.data_ptr<float>(), in.lz1.data_ptr<float>()};
+    float* l2[3] = {in.lx2.data_ptr<float>(), in.ly2.data_ptr<float>(), in.lz2.data_ptr<float>()};
+    float* rs[3] = {in.rsx.data_ptr<float>(), in.rsy.data_ptr<float>(), in.rsz.data_ptr<float>()};
+    float* K[3] = {in.Kx.data_ptr<float>(), in.Ky.data_ptr<float>(), in.Kz.data_ptr<float>()};
+    float* y[3] = {in.yx.data_ptr<float>(), in.yy.data_ptr<float>(), in.yz.data_ptr<float>()};
+    float *p1 = nullptr, *p2 = nullptr, *Kf = nullptr, *af = nullptr, *rf = nullptr, *afb = nullptr;
+    float *gfM = nullptr, *ggl[3] = {nullptr, nullptr, nullptr}, *grho = nullptr;
+    if (a.nf > 0) {
+        p1 = in.p1.data_ptr<float>(); p2 = in.p2.data_ptr<float>();
+        Kf = in.Kf.data_ptr<float>(); af = in.af.data_ptr<float>();
+        rf = in.rf.data_ptr<float>(); afb = in.afb.data_ptr<float>();
+        gfM = in.grad_f_inv_M.data_ptr<float>();
+        if (a.gl[0]) {
+            ggl[0] = in.grad_glx.data_ptr<float>(); ggl[1] = in.grad_gly.data_ptr<float>();
+            ggl[2] = in.grad_glz.data_ptr<float>();
+        }
+    }
+    if (a.np > 0) grho = in.grad_ifc_rho.data_ptr<float>();
+    float* gL2m = in.grad_lam2mu.data_ptr<float>();
+    float* gLam = in.grad_lam.data_ptr<float>();
+    float* gMu = in.grad_mu.data_ptr<float>();
+    float* gM = in.grad_inv_M.data_ptr<float>();
+    float* gW = in.grad_wavelet.data_ptr<float>();
+    const int rj = a.nrec > 0 ? blocks(static_cast<long>(a.nrec) * a.m) : 0;
+    const size_t sh_im = static_cast<size_t>(6 * a.m) * sizeof(float);
+
+    for (int k = t1 - 1; k >= t0; --k) {
+        const size_t row = static_cast<size_t>(k - t0);
+        const float* uk[3] = {sv[0] + row * a.ng, sv[1] + row * a.ng, sv[2] + row * a.ng};
+        // the record of step k is G u^{k+1}: its adjoint completes l1 = adjoint of u^{k+1}
+        if (a.nrec > 0)
+            for (int c = 0; c < 3; ++c)
+                sem2d::sem2d_adjoint_source<<<rj, TPB, 0, st>>>(gs[c], a.rec_G, a.rec_W, l1[c],
+                                                               k, a.nt, a.nrec, a.m);
+        // rs = invM o (dt2 l1): the adjoint of the solid right-hand side
+        for (int c = 0; c < 3; ++c)
+            sem2d::sem2d_scale2<<<blocks(a.ng), TPB, 0, st>>>(l1[c], a.inv_M, a.dt2, rs[c], a.ng);
+        // the forward forces of step k again, from the tape (no chi update)
+        if (a.nf > 0) {
+            globe_axpby<<<blocks(a.nf), TPB, 0, st>>>(p1, nullptr, a.dt2, 0.f, afb, a.nf);
+            fluid_stiffness(a, svc + row * a.nf, 0, Kf, st);
+            if (a.np > 0)
+                globe_couple_to_fluid<<<blocks(a.np), TPB, 0, st>>>(
+                    uk[0], uk[1], uk[2], a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], -1.f, Kf, a.np);
+            globe_fluid_update<<<blocks(a.nf), TPB, 0, st>>>(nullptr, nullptr, Kf, a.f_inv_M,
+                                                            a.dt2, af, a.nf);
+        }
+        solid_stiffness(a, uk[0], uk[1], uk[2], K[0], K[1], K[2], st);
+        if (a.np > 0) {
+            globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
+                af, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, 1.f, K[0], K[1], K[2], a.np);
+            // the solid's coupling load in reverse: into the fluid's adjoint and grad rho
+            globe_couple_adjoint<<<blocks(a.np), TPB, 0, st>>>(
+                rs[0], rs[1], rs[2], a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], a.rho, af,
+                afb, grho, a.np);
+        }
+        // gradients of step k
+        globe_grad_inv_M<<<blocks(a.ng), TPB, 0, st>>>(l1[0], l1[1], l1[2], a.pat[0], a.pat[1],
+                                                       a.pat[2], K[0], K[1], K[2], a.wav, k,
+                                                       a.dt2, gM, a.ng);
+        globe_grad_wavelet<<<blocks(a.ng), TPB, 0, st>>>(a.pat[0], a.pat[1], a.pat[2], rs[0],
+                                                         rs[1], rs[2], k, gW, a.ng);
+        for (int c = 0; c < 3; ++c)
+            globe_axpby<<<blocks(a.ng), TPB, 0, st>>>(rs[c], nullptr, -1.f, 0.f, y[c], a.ng);
+        SEM3D_LAUNCH_SLAB(false, sem3d_elastic_imaging_deformed, dim3(a.E, 1), a.m, sh_im, st,
+            uk[0], uk[1], uk[2], y[0], y[1], y[2], a.ibool, a.D, a.wJ,
+            a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8], 0.f, 0.f,
+            gL2m, gLam, gMu, a.ngll, a.E, static_cast<long>(a.ng));
+        if (a.nf > 0) {
+            globe_grad_f_inv_M<<<blocks(a.nf), TPB, 0, st>>>(afb, Kf, gfM, a.nf);
+            sem2d::sem2d_scale2<<<blocks(a.nf), TPB, 0, st>>>(afb, a.f_inv_M, 1.f, rf, a.nf);
+            if (a.gl[0] && a.Ef > 0)
+                globe_fluid_grad_gl<<<a.Ef, a.m, static_cast<size_t>(a.m) * sizeof(float), st>>>(
+                    svc + row * a.nf, rf, a.f_ibool, a.D, a.f_wJ, a.F[0], a.F[1], a.F[2],
+                    a.F[3], a.F[4], a.F[5], a.F[6], a.F[7], a.F[8], ggl[0], ggl[1], ggl[2],
+                    a.ngll, a.Ef);
+        }
+        // the transposed step: l <- 2 l1 - l2 - (K_s rs - C^T rf), p <- 2 p1 - p2 - K_f^T rf
+        solid_stiffness(a, rs[0], rs[1], rs[2], K[0], K[1], K[2], st);
+        if (a.nf > 0) {
+            if (a.np > 0)
+                globe_couple_to_solid<<<blocks(a.np), TPB, 0, st>>>(
+                    rf, a.is, a.if_, a.wn[0], a.wn[1], a.wn[2], nullptr, -1.f, K[0], K[1],
+                    K[2], a.np);
+            fluid_stiffness(a, rf, 1, Kf, st);
+            globe_adj_update<<<blocks(a.nf), TPB, 0, st>>>(p1, p2, Kf, a.nf);
+        }
+        for (int c = 0; c < 3; ++c)
+            globe_adj_update<<<blocks(a.ng), TPB, 0, st>>>(l1[c], l2[c], K[c], a.ng);
+    }
+    SWEEP_CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace sem3d

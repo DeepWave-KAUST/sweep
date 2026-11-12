@@ -36,6 +36,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
 import torch
 
 from .mesh.edges import edge_metric, orient_normal
@@ -319,7 +320,11 @@ class FluidSolidInterface3D:
     def detect(cls, mesh, fluid) -> "FluidSolidInterface3D":
         """Every face between a fluid element (``fluid``, ``(E,)`` bool) and a solid one,
         from the structured ``(nez, ney, nex)`` element grid; the two sides must see the
-        same global nodes in the same order."""
+        same global nodes in the same order. On an unstructured
+        :class:`~sweep.sem.mesh.hexn.HexMesh` the faces are matched by their nodes
+        (:func:`~sweep.sem.mesh.hexn.match_faces`) instead."""
+        if not hasattr(mesh, "nex"):
+            return cls._detect_unstructured(mesh, fluid)
         dev = mesh.ibool.device
         ids = torch.arange(mesh.n_elements, device=dev).reshape(mesh.nez, mesh.ney, mesh.nex)
         fl = fluid.reshape(mesh.nez, mesh.ney, mesh.nex)
@@ -344,6 +349,32 @@ class FluidSolidInterface3D:
                 idx.append(node)
                 w.append(weight)
                 n.append(normal)
+        if not idx:
+            empty = torch.zeros((0, mesh.ngll ** 2), dtype=torch.long, device=dev)
+            z = torch.zeros((0, mesh.ngll ** 2), dtype=mesh.x_e.dtype, device=dev)
+            return cls(empty, z, z, z, z, mesh.n_global)
+        n = torch.cat(n)
+        return cls(torch.cat(idx), torch.cat(w), n[..., 0], n[..., 1], n[..., 2],
+                   mesh.n_global)
+
+    @classmethod
+    def _detect_unstructured(cls, mesh, fluid) -> "FluidSolidInterface3D":
+        from .mesh.hexn import FACES, face_quadrature, match_faces
+        dev = mesh.ibool.device
+        pairs, _ = match_faces(mesh)
+        fl = torch.as_tensor(fluid).cpu().numpy().astype(bool)
+        a, b = fl[pairs[:, 0]], fl[pairs[:, 2]]
+        cross = a != b
+        p = pairs[cross]
+        fe = np.where(a[cross], p[:, 0], p[:, 2])
+        ff = np.where(a[cross], p[:, 1], p[:, 3])
+        idx, w, n = [], [], []
+        for f, (m, s) in enumerate(FACES):
+            sel = np.flatnonzero(ff == f)
+            if sel.size:
+                node, weight, normal = face_quadrature(
+                    mesh, torch.as_tensor(fe[sel], device=dev), m, s)
+                idx.append(node); w.append(weight); n.append(normal)
         if not idx:
             empty = torch.zeros((0, mesh.ngll ** 2), dtype=torch.long, device=dev)
             z = torch.zeros((0, mesh.ngll ** 2), dtype=mesh.x_e.dtype, device=dev)

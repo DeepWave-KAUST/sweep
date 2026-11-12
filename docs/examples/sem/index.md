@@ -249,4 +249,16 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/61_sem_seafloor3d.ipynb)
 
+-   ![SEM whole Earth](../../figures/gallery/62_sem_global_prem.png){ loading=lazy }
+
+    **Whole Earth · PREM seismograms on a cubed sphere**
+
+    ---
+
+    `sweep.sem.globe`: a cubed-sphere mesh with PREM, the solid mantle and
+    inner core coupled to the fluid outer core, and the deep 1994 Bolivia
+    earthquake recorded along a profile to 175°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/62_sem_global_prem.ipynb)
+
 </div>

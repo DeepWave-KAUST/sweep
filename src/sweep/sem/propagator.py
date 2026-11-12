@@ -41,6 +41,7 @@ from .mesh.quad4 import Quad4Mesh
 from .mesh.quad9 import Quad9Mesh
 from .mesh.hex8 import Hex8Mesh
 from .mesh.hex27 import Hex27Mesh
+from .mesh.hexn import HexMesh, element_jacobian_at, locate_hex_points
 from .basis.quad9 import q2_basis_at, q2_basis_deriv_at
 from .._compile import SettledSteps, compile_or_fallback
 from ._assembly import element_mean, scatter_point_sources
@@ -431,6 +432,9 @@ def locate_points(mesh, points):
         return [_locate_quad(mesh, *p) for p in points]
     if isinstance(mesh, Hex8Mesh):
         return [_hex8_local(mesh, *p) for p in points]
+    if isinstance(mesh, HexMesh):
+        elem, loc, _ = locate_hex_points(mesh, np.asarray(points, dtype=np.float64).reshape(-1, 3))
+        return [(int(e),) + tuple(float(v) for v in l) for e, l in zip(elem, loc)]
     rec = _record(mesh, "_located")
     keys = [tuple(map(float, p)) for p in points]
     found = {}
@@ -627,7 +631,7 @@ def _build_point_stamps(mesh, coords):
     """Uncached :func:`build_point_stamps`."""
     loc = np.array(locate_points(mesh, coords), dtype=np.float64)
     elem = loc[:, 0].astype(np.int64)
-    if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
+    if isinstance(mesh, (Hex8Mesh, Hex27Mesh, HexMesh)):
         return _hex_stamps(mesh, elem, loc[:, 1], loc[:, 2], loc[:, 3])
     return _quad_stamps(mesh, elem, loc[:, 1], loc[:, 2])
 
@@ -672,6 +676,10 @@ def _hex_jacobian(mesh, elem, xi, eta, gam):
     if isinstance(mesh, Hex8Mesh):
         J = np.diag([0.5 * mesh.dx_e, 0.5 * mesh.dy_e, 0.5 * mesh.dz_e])
         return np.broadcast_to(J, (len(elem), 3, 3)).copy()
+    if isinstance(mesh, HexMesh):
+        return element_jacobian_at(mesh, np.asarray(elem, dtype=np.int64),
+                                   np.stack([np.asarray(t, dtype=np.float64)
+                                             for t in (xi, eta, gam)], -1))
     c = _locate_geometry(mesh)["control"][np.asarray(elem, dtype=np.int64)]
     (px, dpx), (pe, dpe), (pg, dpg) = (_q2_np(np.asarray(t, dtype=np.float64))
                                        for t in (xi, eta, gam))
@@ -892,7 +900,38 @@ def _build_moment_stamp3(mesh, x, y, z):
     return EdgeStamp(parts=parts, weights=[a / total for a in angles])
 
 
+def _build_moment_stamp_hexn(mesh, x, y, z):
+    """:func:`_build_moment_stamp3` on an unstructured :class:`HexMesh`: the elements
+    whose closure holds the point are the candidates around its nearest nodes that
+    locate it within the reference cube, shared by solid angle."""
+    from .mesh.hexn import _locator, _newton_gll
+    stamp = build_point_stamp(mesh, x, y, z)
+    tol = _on_edge_tol(mesh)
+    (e0, *loc0), = locate_points(mesh, [(x, y, z)])
+    if max(abs(v) for v in loc0) < 1 - tol:
+        return stamp
+    geo = _locator(mesh)
+    target = np.array([[x, y, z]], dtype=np.float64)
+    _, near = geo["tree"].query(target, k=8)
+    cand = sorted({int(e) for nd in np.atleast_1d(near[0])
+                   for e in geo["elem_of"][geo["start"][nd]:geo["start"][nd + 1]]})
+    got, ok = _newton_gll(geo["xyz_e"][cand], geo["nodes"], np.repeat(target, len(cand), 0),
+                          np.zeros((len(cand), 3)))
+    snap = lambda v: max(-1.0, min(1.0, v)) if abs(v) < 1 - tol else (1.0 if v > 0 else -1.0)
+    found = [(e, tuple(snap(v) for v in g)) for e, g, k in zip(cand, got, ok)
+             if k and np.abs(g).max() <= 1 + 10 * tol]
+    if len(found) < 2:
+        return stamp
+    angles = [_solid_angle(mesh, e, local) for e, local in found]
+    total = sum(angles)
+    parts = _hex_stamps(mesh, [e for e, _ in found],
+                        *([local[m] for _, local in found] for m in range(3)))
+    return EdgeStamp(parts=parts, weights=[a / total for a in angles])
+
+
 def _build_moment_stamp(mesh, *coords):
+    if isinstance(mesh, HexMesh):
+        return _build_moment_stamp_hexn(mesh, *coords)
     if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
         return _build_moment_stamp3(mesh, *coords)
     if not isinstance(mesh, (Quad4Mesh, Quad9Mesh)):

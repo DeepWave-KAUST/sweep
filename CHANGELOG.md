@@ -263,6 +263,26 @@ and this project adheres to
   backward on the same model. It assembles the full Hessian and the Gauss-Newton
   matrix of a small model with `hessian_vector_products`. The user guide
   (*Propagators*, "Second derivatives") and the Agent Skill describe the routes.
+- **Whole-Earth SEM, `sweep.sem.globe`**: the solid crust, mantle and inner core
+  in displacement and the fluid outer core in SPECFEM3D_GLOBE's potential
+  (`u = ∇χ + χ∇ln ρ`, `p = −ρχ̈`), coupled across the CMB and the ICB, on an
+  unstructured hex mesh. `cubed_sphere_mesh` (six chunks around a central cube,
+  PREM's discontinuities as element boundaries; no mesh doubling yet),
+  `read_specfem_mesh` (SPECFEM3D_GLOBE's `DATABASES_MPI`, all slices and regions
+  merged), `prem_on_mesh`, `GlobeSEM3D` and `simulate` (CMTSOLUTION sources to
+  North/East/up seismograms at STATIONS, SPECFEM's time axis), eager and CUDA
+  (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
+  `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
+  conventions the 30-minute records of 129 stations agree with its
+  double-precision run to 3e-12; the CUDA step takes 1 ms there. Gravity,
+  rotation, attenuation, ellipticity, transverse isotropy and 3-D models are
+  to come. Notebook `62_sem_global_prem`, user guide "Whole Earth".
+- **`sweep.sem.mesh.hexn.HexMesh`**: an unstructured hex mesh of any order
+  (connectivity plus node positions, the metric from the GLL nodes, coincident
+  nodes merged by a KD-tree, faces matched by their nodes). `SEMPropagator`
+  locates and stamps points on it (a moment tensor on a shared face split by
+  solid angle) and `FluidSolidInterface3D.detect` finds its fluid-solid faces,
+  so the existing displacement-form classes run on it unchanged.
 - **Agent Skill for AI coding assistants** in `skills/sweep-solver/`
   ([agentskills.io](https://agentskills.io) format): a `SKILL.md` entry point
   plus on-demand references (equations, propagators, boundaries, gradients,

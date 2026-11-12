@@ -1,0 +1,137 @@
+"""PREM (Dziewonski & Anderson 1981), isotropic, as SPECFEM3D_GLOBE's
+``model_prem_iso`` evaluates it: the 3 km ocean replaced by the upper crust,
+optionally one crust (``one_crust``: the lower crust takes the upper crust's
+values), SI units.
+
+Each layer is ``(r_bottom, r_top]`` in metres with polynomials in ``x = r / R``
+for density (g/cm³), vp and vs (km/s). On a mesh, evaluate an element with its
+own layer (:func:`layer_of_elements`), not by radius: a node on a discontinuity
+belongs to the elements on both sides with different values.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from .constants import (EARTH_R, R80, R220, R400, R600, R670, R771, RCMB, RICB,
+                        R_MIDDLE_CRUST, R_MOHO, R_TOP_DDOUBLEPRIME)
+
+_DM = (7.9565, -6.4761, 5.5283, -3.0807)            # density, CMB to 670 km
+_LID = ((2.6910, 0.6924), (4.1875, 3.9382), (2.1519, 2.3481))
+
+#: (name, r_bottom, r_top, rho, vp, vs, Qmu, Qkappa); polynomial coefficients in x
+LAYERS = [
+    ("inner_core", 0.0, RICB, (13.0885, 0.0, -8.8381), (11.2622, 0.0, -6.3640),
+     (3.6678, 0.0, -4.4475), 84.6, 1327.7),
+    ("outer_core", RICB, RCMB, (12.5815, -1.2638, -3.6426, -5.5281),
+     (11.0487, -4.0362, 4.8023, -13.5732), (0.0,), 0.0, 57827.0),
+    ("d_double_prime", RCMB, R_TOP_DDOUBLEPRIME, _DM, (15.3891, -5.3181, 5.5242, -2.5514),
+     (6.9254, 1.4672, -2.0834, 0.9783), 312.0, 57827.0),
+    ("lower_mantle", R_TOP_DDOUBLEPRIME, R771, _DM, (24.9520, -40.4673, 51.4832, -26.6419),
+     (11.1671, -13.7818, 17.4575, -9.2777), 312.0, 57827.0),
+    ("lower_mantle_top", R771, R670, _DM, (29.2766, -23.6027, 5.5242, -2.5514),
+     (22.3459, -17.2473, -2.0834, 0.9783), 312.0, 57827.0),
+    ("transition_670_600", R670, R600, (5.3197, -1.4836), (19.0957, -9.8672),
+     (9.9839, -4.9324), 143.0, 57827.0),
+    ("transition_600_400", R600, R400, (11.2494, -8.0298), (39.7027, -32.6166),
+     (22.3512, -18.5856), 143.0, 57827.0),
+    ("upper_mantle_400_220", R400, R220, (7.1089, -3.8045), (20.3926, -12.2569),
+     (8.9496, -4.4597), 143.0, 57827.0),
+    ("lvz_220_80", R220, R80, *_LID, 80.0, 57827.0),
+    ("lid_80_moho", R80, R_MOHO, *_LID, 600.0, 57827.0),
+    ("lower_crust", R_MOHO, R_MIDDLE_CRUST, (2.9,), (6.8,), (3.9,), 600.0, 57827.0),
+    ("upper_crust", R_MIDDLE_CRUST, np.inf, (2.6,), (5.8,), (3.2,), 600.0, 57827.0),
+]
+LAYER_INDEX = {name: i for i, (name, *_) in enumerate(LAYERS)}
+OUTER_CORE = LAYER_INDEX["outer_core"]
+
+
+def _poly(c, x):
+    out = np.zeros_like(x)
+    for k, a in enumerate(c):
+        out = out + a * x ** k
+    return out
+
+
+def _dpoly(c, x):
+    out = np.zeros_like(x)
+    for k, a in enumerate(c[1:], start=1):
+        out = out + k * a * x ** (k - 1)
+    return out
+
+
+def layer_of_radius(r):
+    """PREM layer index of radius ``r`` (m), SPECFEM's ``(r_bottom, r_top]`` rule."""
+    r = np.asarray(r, dtype=np.float64)
+    tops = np.array([L[2] for L in LAYERS])
+    return np.minimum(np.searchsorted(tops, r, side="left"), len(LAYERS) - 1)
+
+
+def prem_iso(r, layer=None, *, one_crust: bool = False):
+    """``dict(rho, vp, vs, drho_dr, Qmu, Qkappa)`` of isotropic PREM at radius ``r`` (m),
+    SI (kg/m³, m/s, kg/m⁴). ``layer`` (same shape) picks each point's layer;
+    by default it is the layer the radius falls in."""
+    r = np.asarray(r, dtype=np.float64)
+    layer = layer_of_radius(r) if layer is None else np.asarray(layer)
+    x = r / EARTH_R
+    out = {k: np.zeros_like(r) for k in ("rho", "vp", "vs", "drho_dr", "Qmu", "Qkappa")}
+    for i, (name, _, _, rho, vp, vs, qmu, qk) in enumerate(LAYERS):
+        sel = layer == i
+        if not sel.any():
+            continue
+        if one_crust and name == "lower_crust":
+            rho, vp, vs = LAYERS[-1][3:6]
+        xs = x[sel]
+        out["rho"][sel] = 1000.0 * _poly(rho, xs)
+        out["drho_dr"][sel] = 1000.0 * _dpoly(rho, xs) / EARTH_R
+        out["vp"][sel] = 1000.0 * _poly(vp, xs)
+        out["vs"][sel] = 1000.0 * _poly(vs, xs)
+        out["Qmu"][sel] = qmu
+        out["Qkappa"][sel] = qk
+    return out
+
+
+def layer_of_elements(mesh, *, tol: float = 1.0):
+    """``(E,)`` PREM layer of each element of a spherical mesh, from its 27 anchor
+    nodes (the Q2 control points, which lie on the spheres even where the GLL
+    nodes between them stray by the geometry error): the layer of their mean
+    radius. Refuses an element whose anchors reach more than ``tol`` metres past a
+    discontinuity of its layer -- a mesh that does not honour it."""
+    A = mesh.control_xyz if mesh.n_order % 2 == 0 else torch.stack(
+        [mesh.x_e, mesh.y_e, mesh.z_e], -1)
+    r = torch.linalg.vector_norm(A, dim=-1).flatten(1).detach().cpu().double().numpy()
+    layer = layer_of_radius(r.mean(1))
+    tops = np.array([L[2] for L in LAYERS])
+    bots = np.array([L[1] for L in LAYERS])
+    over = (r.max(1) - tops[layer] > tol) | (bots[layer] - r.min(1) > tol)
+    first_order = ("inner_core", "outer_core", "d_double_prime", "transition_670_600",
+                   "upper_mantle_400_220", "lvz_220_80", "lower_crust", "upper_crust")
+    # only the discontinuities in rho/vp/vs matter; 600, 771 km, the D'' top and
+    # 80 km are continuous in isotropic PREM
+    bad = over & np.isin(layer, [LAYER_INDEX[n] for n in first_order])
+    if bad.any():
+        e = int(np.flatnonzero(bad)[0])
+        raise ValueError(f"element {e} (anchor radii {r[e].min():.0f}-{r[e].max():.0f} m) "
+                         f"crosses a PREM discontinuity: the mesh does not honour it")
+    return layer
+
+
+def prem_on_mesh(mesh, *, one_crust: bool = False):
+    """``dict(rho, kappa, mu, layer)`` of isotropic PREM at every GLL node
+    ``(E, n, n, n)``, each element in its own layer, its radius kept inside the
+    layer as SPECFEM keeps it."""
+    layer = layer_of_elements(mesh)
+    r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+    lay = np.broadcast_to(layer[:, None, None, None], r.shape)
+    # SPECFEM evaluates a node of a layer inside that layer (get_model.F90 pushes the
+    # radius to [rmin * 1.000001, rmax * 0.999999]): a face node a curved element
+    # puts past its discontinuity still takes its own layer's value there
+    bot = np.array([L[1] for L in LAYERS])[lay]
+    top = np.minimum(np.array([L[2] for L in LAYERS]), EARTH_R)[lay]
+    r = np.clip(r, bot * 1.000001, top * 0.999999)
+    p = prem_iso(r, lay, one_crust=one_crust)
+    mu = p["rho"] * p["vs"] ** 2
+    kappa = p["rho"] * p["vp"] ** 2 - 4.0 / 3.0 * mu
+    t = lambda a: torch.as_tensor(a, dtype=mesh.x_e.dtype, device=mesh.x_e.device)
+    return {"rho": t(p["rho"]), "kappa": t(kappa), "mu": t(mu), "layer": layer}
