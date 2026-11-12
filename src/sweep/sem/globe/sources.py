@@ -1,11 +1,13 @@
-"""Earthquake sources (CMTSOLUTION) and seismic stations (STATIONS) on a global
-mesh, with SPECFEM3D_GLOBE's conventions.
+"""Earthquake sources (CMTSOLUTION), point forces (FORCESOLUTION) and seismic stations
+(STATIONS) on a global mesh, with SPECFEM3D_GLOBE's conventions.
 
 A CMT source is a moment tensor ``M`` (given in the local ``(r, θ, φ)`` frame, in
 dyne·cm) whose moment grows as a smooth step ``H(t) = ½(1 + erf(t / h))`` with
 ``h = hdur / 1.628``; its load on the solid is ``+M : ∇φ_a(x_s)`` (the physical
-sign; ``PointStamp3D.moment_tensor_stamp`` returns ``−M : ∇φ_a``). A station
-records the displacement at its position rotated to North, East and up.
+sign; ``PointStamp3D.moment_tensor_stamp`` returns ``−M : ∇φ_a``). A point force is
+``f d φ_a(x_s)`` (``d`` its unit direction from East, North and up) times one of
+SPECFEM's force time functions. A station records the displacement at its position
+rotated to North, East and up.
 """
 
 from __future__ import annotations
@@ -19,7 +21,10 @@ from scipy.special import erf
 from ..mesh.hexn import HexMesh, element_jacobian_at, lagrange_np, locate_hex_points
 from ..propagator import PointStamp3D
 from .constants import SOURCE_DECAY_MIMIC_TRIANGLE
+
+_TAPER_MONOCHROMATIC_SOURCE = 200.0       # SPECFEM's taper of a monochromatic source (s)
 from .geo import angles, latlon_to_xyz, local_nez, moment_tensor_to_cartesian
+from .shape import mesh_shape
 
 
 @dataclass
@@ -62,19 +67,54 @@ def read_cmtsolution(path) -> list[CMTSolution]:
     return out
 
 
+@dataclass
+class ForceSolution:
+    """One FORCESOLUTION entry: a point force of ``factor`` newtons along the direction
+    (``east``, ``north``, ``up``) (normalised), at ``depth_km``, with SPECFEM's time
+    function ``stf``: 0 Gaussian (``half_duration`` in s), 1 Ricker (``half_duration``
+    is its frequency in Hz, as SPECFEM reads it), 2 the CMT's erf step, 3 a tapered
+    sine (``half_duration`` its period), 4 the second Gaussian."""
+    name: str
+    time_shift: float
+    half_duration: float
+    latitude: float
+    longitude: float
+    depth_km: float
+    stf: int
+    factor: float
+    east: float
+    north: float
+    up: float
+
+
+def read_forcesolution(path) -> list[ForceSolution]:
+    """Every force of a FORCESOLUTION file (11 lines each: the header, time shift, half
+    duration, latitude, longitude, depth, time function, factor, E, N, Z_UP)."""
+    lines = [ln.rstrip("\n") for ln in open(path) if ln.strip()]
+    if len(lines) % 11:
+        raise ValueError(f"{path}: {len(lines)} lines, not a multiple of 11")
+    out = []
+    for k in range(0, len(lines), 11):
+        b = lines[k:k + 11]
+        f = lambda i: float(b[i].split(":", 1)[1].split()[0].lower().replace("d", "e"))
+        out.append(ForceSolution(name=b[0].strip(), time_shift=f(1), half_duration=f(2),
+                                 latitude=f(3), longitude=f(4), depth_km=f(5),
+                                 stf=int(f(6)), factor=f(7), east=f(8), north=f(9), up=f(10)))
+    return out
+
+
 def source_timing(cmts, dt):
-    """``(t0, hdur, tshift)`` as SPECFEM sets them up: half durations below ``5 dt``
-    raised to ``5 dt`` (``get_cmt``), time shifts made relative to the earliest, and
-    the simulation starting at ``-t0`` with ``t0 = -1.5 min(tshift - hdur)``."""
-    hdur = np.array([max(c.half_duration, 5.0 * dt) for c in cmts])
-    tshift = np.array([c.time_shift for c in cmts])
+    """``(t0, hdur, tshift)`` as SPECFEM sets them up: time shifts made relative to the
+    earliest; CMTs: half durations below ``5 dt`` raised to it (``get_cmt``) and the run
+    starting at ``-t0``, ``t0 = -1.5 min(tshift - hdur)``; forces (``get_force``): the
+    Gaussians' and the step's half durations raised to ``5 dt``, and ``t0`` the largest
+    of ``1.5 (hdur - tshift)`` (Gaussians, step), ``1.2 (1/f0 - tshift)`` (Ricker), 0."""
+    forces = [isinstance(c, ForceSolution) for c in cmts]
+    tshift = np.array([c.time_shift for c in cmts], dtype=np.float64)
     tshift = tshift - tshift.min()
     if not any(forces):
         hdur = np.array([max(c.half_duration, 5.0 * dt) for c in cmts])
-        mono = {bool(c.monochromatic) for c in cmts}
-        if len(mono) > 1:
-            raise ValueError("SPECFEM's CMT sources are all monochromatic or none")
-        t0 = 0.0 if mono.pop() else -1.5 * float(np.min(tshift - hdur))
+        t0 = -1.5 * float(np.min(tshift - hdur))
         return t0, hdur, tshift
     if not all(forces):
         raise ValueError("SPECFEM runs either CMTSOLUTION sources or FORCESOLUTION forces, "
@@ -101,8 +141,6 @@ def source_time_function(src, t, hdur):
     """The time function of a source at times ``t`` (relative to its own origin):
     the CMT's erf step, or a force's SPECFEM time function."""
     t = np.asarray(t, dtype=np.float64)
-    if not isinstance(src, ForceSolution) and src.monochromatic:
-        return _mono_stf(t, 1.0 / hdur)            # SPECFEM: the half duration read as a period
     if not isinstance(src, ForceSolution) or src.stf == 2:
         return heaviside_stf(t, hdur)
     if src.stf == 0:                             # comp_source_time_function_gauss
@@ -111,8 +149,12 @@ def source_time_function(src, t, hdur):
     if src.stf == 1:                             # comp_source_time_function_rickr, f0 = hdur
         a = np.pi * np.pi * hdur * hdur
         return (1.0 - 2.0 * a * t * t) * np.exp(-a * t * t)
-    if src.stf == 3:                             # a tapered sine, f0 = 1/hdur
-        return _mono_stf(t, 1.0 / hdur)
+    if src.stf == 3:                             # comp_source_time_function_mono, f0 = 1/hdur
+        f0 = 1.0 / hdur
+        tt = 2 * np.pi * f0 * t
+        taper = np.ceil(_TAPER_MONOCHROMATIC_SOURCE * f0)
+        return np.where(t < taper / f0, np.sin(tt) * (0.5 - 0.5 * np.cos(tt / taper / 2.0)),
+                        np.sin(tt))
     if src.stf == 4:                             # comp_source_time_function_gauss_2
         return np.sqrt(np.pi / hdur ** 2) * np.exp(-np.pi ** 2 * t ** 2 / hdur ** 2)
     raise ValueError(f"unsupported force time function {src.stf}")
@@ -130,17 +172,14 @@ def _mono_stf(t, f0):
 def force_source_array(mesh: HexMesh, force: ForceSolution, *, located=None):
     """``(elem, F, info)``: the element holding the force and its load ``F (3, n, n, n)``
     (newtons per unit of the time function): ``factor`` times the Lagrange weights at the
-    point times the unit direction, its East/North/up rotated as SPECFEM's ``nu_source``.
-    ``located`` -- ``(elem, (ξ, η, γ))`` on ``mesh`` to use instead of locating the point (a
-    point on an element face belongs to either side; SPECFEM's choice:
-    :func:`~sweep.sem.globe.specfem.specfem_locate`)."""
+    point times the unit direction, its East/North/up rotated as SPECFEM's ``nu_source``."""
     shape = mesh_shape(mesh)
     if shape.spherical:
         xyz = latlon_to_xyz(force.latitude, force.longitude, force.depth_km * 1000.0)
     else:
         xyz = shape.point_xyz(force.latitude, force.longitude, force.depth_km * 1000.0,
                               source=True)
-    elem, loc, dist = _locate(mesh, xyz, located)
+    elem, loc, dist = locate_hex_points(mesh, xyz[None])
     e, (xi, eta, gam) = int(elem[0]), loc[0]
     nodes = mesh.xi.detach().cpu().double().numpy()
     hx, he, hg = (lagrange_np(nodes, [v])[0][0] for v in (xi, eta, gam))
@@ -172,7 +211,11 @@ def cmt_source_array(mesh: HexMesh, cmt: CMTSolution, *, jacobian: str = "exact"
     GLL nodes' inverse Jacobians, as SPECFEM's ``compute_arrays_source`` does. They
     differ by the element's distortion, a discretisation-level amount.
     """
-    xyz = latlon_to_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0)
+    shape = mesh_shape(mesh)
+    if shape.spherical:
+        xyz = latlon_to_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0)
+    else:                          # below the topography, on the ellipsoid (locate_sources)
+        xyz = shape.point_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0, source=True)
     elem, loc, dist = locate_hex_points(mesh, xyz[None])
     e, (xi, eta, gam) = int(elem[0]), loc[0]
     th, ph = angles(cmt.latitude, cmt.longitude)
@@ -224,7 +267,8 @@ def read_stations(path) -> list[Station]:
 
 def station_receivers(mesh: HexMesh, stations, *, extrapolate: float = 1.1, located=None):
     """``(stamps, nez, info)``: one :class:`PointStamp3D` of Lagrange weights per
-    station (at its burial depth below the spherical surface), the ``(nrec, 3, 3)``
+    station (at its burial depth below the surface of the mesh's
+    :class:`~sweep.sem.globe.shape.EarthShape`), the ``(nrec, 3, 3)``
     North/East/up rows, and where each was found. A station just outside the
     curved mesh surface is extrapolated from the element below up to
     ``|ξ| <= extrapolate`` (SPECFEM's ``locate_point`` allows 1.1); 1.0 moves it onto
@@ -232,7 +276,11 @@ def station_receivers(mesh: HexMesh, stations, *, extrapolate: float = 1.1, loca
     :func:`~sweep.sem.globe.specfem.specfem_locate`) -- skips the search."""
     lat = np.array([s.latitude for s in stations])
     lon = np.array([s.longitude for s in stations])
-    xyz = latlon_to_xyz(lat, lon, np.array([s.burial for s in stations]))
+    shape = mesh_shape(mesh)
+    if shape.spherical:
+        xyz = latlon_to_xyz(lat, lon, np.array([s.burial for s in stations]))
+    else:                          # the surface of the mesh's shape (locate_receivers)
+        xyz = shape.point_xyz(lat, lon, np.array([s.burial for s in stations]), source=False)
     if located is None:
         elem, loc, dist = locate_hex_points(mesh, xyz, clamp=extrapolate)
     else:

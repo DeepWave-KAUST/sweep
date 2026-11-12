@@ -305,4 +305,26 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/66_sem_global_rotation.ipynb)
 
+-   ![SEM whole Earth on an ellipsoid with oceans](../../figures/gallery/67_sem_global_shape_ocean.png){ loading=lazy }
+
+    **Whole Earth · an elliptical Earth with oceans**
+
+    ---
+
+    SPECFEM3D_GLOBE's ellipticity and ocean load: what each changes in the records
+    at 30°, 60° and 90°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/67_sem_global_shape_ocean.ipynb)
+
+-   ![SEM whole-Earth sensitivity kernel](../../figures/gallery/68_sem_global_kernels.png){ loading=lazy }
+
+    **Whole Earth · sensitivity kernels by autograd**
+
+    ---
+
+    One `backward()` through a whole-Earth simulation on CUDA: the shear-modulus
+    kernel of a record's energy, as SPECFEM3D_GLOBE's adjoint runs compute it.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/68_sem_global_kernels.ipynb)
+
 </div>

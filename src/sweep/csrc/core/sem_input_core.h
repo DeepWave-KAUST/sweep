@@ -2305,6 +2305,12 @@ struct Sem3dGlobeForwardInputCore {
     Buf rot_A;
     Buf rot_B;
     Buf save_Kf;
+    Buf ocean_nodes;
+    Buf ocean_nx;
+    Buf ocean_ny;
+    Buf ocean_nz;
+    Buf ocean_rmo;
+    Buf save_ocean_fnc;
     double dt = 0.0;
     double rot_two_omega = 0.0;
     int nt = 0;
@@ -2322,6 +2328,7 @@ struct Sem3dGlobeForwardInputCore {
     int n_sls = 0;
     int n_ti = 0;
     int gravity = 0;
+    int n_ocean = 0;
 };
 
 struct Sem3dGlobeBackwardInputCore {
@@ -2425,6 +2432,13 @@ struct Sem3dGlobeBackwardInputCore {
     Buf save_Kf;
     Buf rot_bA;
     Buf rot_bB;
+    Buf ocean_nodes;
+    Buf ocean_nx;
+    Buf ocean_ny;
+    Buf ocean_nz;
+    Buf ocean_rmo;
+    Buf save_ocean_fnc;
+    Buf grad_ocean_rmo;
     double dt = 0.0;
     double rot_two_omega = 0.0;
     int nt = 0;
@@ -2442,6 +2456,7 @@ struct Sem3dGlobeBackwardInputCore {
     int n_sls = 0;
     int n_ti = 0;
     int gravity = 0;
+    int n_ocean = 0;
 };
 
 #include <type_traits>

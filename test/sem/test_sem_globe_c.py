@@ -5,7 +5,8 @@ and mu at every GLL node, on a solid-fluid-solid box whose fluid density varies
 shear attenuation (memory variables, globe_att.cu; or the dispersion alone), and
 with transversely isotropic elements (globe_ti.cu), whose kappah, muh, eta get
 gradients too; rotation (globe_rot.cu: the Coriolis kick and the fluid's memory
-arrays) at a rate that matters within the box's second; and Cowling gravity
+arrays) at a rate that matters within the box's second; an ocean load on the box's
+boundary (globe_ocean.cu: the normal acceleration with the water's mass); and Cowling gravity
 (globe_grav.cu) on a coarse whole Earth, where g matters (on the small box it would
 not). The equation is
 built in float64 and the CUDA driver casts to float32, the global solver's
@@ -35,7 +36,7 @@ def _stamp(mesh, p):
     return int(e[0]), w
 
 
-def _run(impl, att=None, ti=False, rot=None):
+def _run(impl, att=None, ti=False, rot=None, ocean=False, aniso=False):
     m27 = build_topography_hex27(3, 3, 6, 3000.0, 3000.0, 6000.0,
                                  lambda x, y: 80 * torch.sin(x / 700) + 120,
                                  n_order=4, dtype=torch.float64)
@@ -59,12 +60,30 @@ def _run(impl, att=None, ti=False, rot=None):
                                                      torch.full_like(rho, 0.92))]
         transverse = {"elements": tel, "kappah": th[0], "muh": th[1], "eta": th[2]}
         leaves = leaves + th
+    anisotropy = None
+    if aniso:               # the top solid layer fully anisotropic: isotropic + 5% random c_ij
+        from sweep.sem.globe.anisotropy import CIJ
+        ael = ~fluid & (zc < 2000)
+        k, m = leaves[1].detach(), leaves[2].detach()
+        iso = {(0, 0): k + 4 / 3 * m, (1, 1): k + 4 / 3 * m, (2, 2): k + 4 / 3 * m,
+               (0, 1): k - 2 / 3 * m, (0, 2): k - 2 / 3 * m, (1, 2): k - 2 / 3 * m,
+               (3, 3): m, (4, 4): m, (5, 5): m}
+        ga = torch.Generator().manual_seed(3)
+        cij = torch.stack([iso.get(ij, torch.zeros_like(k)) + 0.05 * m * (2 * torch.rand(
+            k.shape, generator=ga, dtype=torch.float64).cuda() - 1) for ij in CIJ])
+        cij = cij.clone().requires_grad_()
+        anisotropy = {"elements": ael, "cij": cij}
+        leaves = leaves + [cij]
     attn = None
     if att is not None:     # Q = 30 over a band around the 2 Hz wavelet, the solid's order
         attn = q_attenuation(torch.full_like(rho[~fluid], 30.0), (0.05, 5.0),
                              memory=(att == "memory"))
+    oc = None
+    if ocean:               # 3 km of water on every boundary face of the box's solid
+        from sweep.sem.globe.ocean import ocean_load
+        oc = ocean_load(mesh, elements=~fluid)
     eq = GlobeSEM3D.build(mesh, fluid, *leaves[:3], attenuation=attn, transverse=transverse,
-                          rotation=rot)
+                          rotation=rot, ocean=oc, anisotropy=anisotropy)
     e, w = _stamp(eq.mesh, [1500.0, 1400.0, 1700.0])
     outer = torch.einsum("k,j,i->kji", w[2], w[1], w[0])
     F = torch.stack([outer, -0.5 * outer, 0.8 * outer])
@@ -148,6 +167,35 @@ def test_c_matches_eager_rotation(att):
     assert rel(still, ref) > 1e-2                    # the rotation acts
 
 
+@pytest.mark.parametrize("att", [None, "memory"])
+def test_c_matches_eager_full_anisotropy(att):
+    """21 independent c_ij (with attenuation SPECFEM's two shifts through each node's
+    radial-frame TI part), their gradient included."""
+    ref, gref, _ = _run("eager", att, aniso=True)
+    out, gc, _ = _run("c", att, aniso=True)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    assert len(gc) == 4
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    iso, _, _ = _run("eager", att)
+    assert rel(iso, ref) > 1e-3                      # the anisotropy acts
+
+
+@pytest.mark.parametrize("rot", [None, 0.5])
+def test_c_matches_eager_ocean(rot):
+    """The ocean load (and with rotation the order: Coriolis, then the ocean's normal
+    correction, and the adjoint of both)."""
+    ref, gref, fluid = _run("eager", rot=rot, ocean=True)
+    out, gc, _ = _run("c", rot=rot, ocean=True)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out, ref) < 3e-5
+    for a, b in zip(gc, gref):
+        assert rel(a, b) < 1e-4
+    dry, _, _ = _run("eager", rot=rot)
+    assert rel(dry, ref) > 1e-2                      # the water acts
+
+
 def _globe_run(impl, gravity, full=False, rot=None):
     """A coarse whole Earth (nex = 4), records and the gradients of a fixed functional
     w.r.t. rho, kappa, mu: whole-Earth scales (w|J| ~ 1e16) are where fp32 products
@@ -166,6 +214,8 @@ def _globe_run(impl, gravity, full=False, rot=None):
         kw["attenuation"] = q_attenuation(p["qmu"][~fluid], specfem_period_band(4))
         kw["transverse"] = {"elements": p["tiso"], "kappah": lv["kappah"], "muh": lv["muh"],
                             "eta": lv["eta"]}
+        from sweep.sem.globe.ocean import ocean_load
+        kw["ocean"] = ocean_load(mesh)
     eq = GlobeSEM3D.build(mesh, region == 2, lv["rho"], lv["kappa"], lv["mu"], gravity=gravity,
                           rotation=rot, **kw)
     cmt = CMTSolution("bolivia", 0.0, 120.0, -13.82, -67.25, 647.1,
@@ -183,8 +233,9 @@ def _globe_run(impl, gravity, full=False, rot=None):
 
 @pytest.mark.parametrize("full", [False, True])
 def test_c_matches_eager_whole_earth(full):
-    """Gravity (and with ``full`` attenuation, TI and rotation, ten times the Earth's
-    rate) on a whole Earth: records and every modulus gradient (before the imaging
+    """Gravity (and with ``full`` attenuation, TI, rotation at ten times the Earth's
+    rate and PREM's 3 km ocean load) on a whole Earth: records and every modulus
+    gradient (before the imaging
     kernels multiplied the weight in first, the moduli gradients underflowed to zero
     almost everywhere at these scales)."""
     from sweep.sem.globe.constants import OMEGA_EARTH

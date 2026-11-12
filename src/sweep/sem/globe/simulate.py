@@ -10,7 +10,8 @@ import torch
 
 from ..propagator import SEMPropagator
 from .solver import GlobeSEM3D
-from .sources import cmt_source_array, heaviside_stf, source_timing, station_receivers
+from .sources import (ForceSolution, cmt_source_array, force_source_array, source_time_function,
+                      source_timing, station_receivers)
 
 
 @dataclass
@@ -50,7 +51,8 @@ class GlobeRecord:
 def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
              compile_options=None, checkpoint_chunk=None, snapshot_times=None):
-    """Run ``nt`` steps of ``dt`` from rest with the CMT sources ``cmts`` and record at
+    """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
+    point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
     :func:`~sweep.sem.globe.sources.source_timing`); step ``n`` applies the time
     functions at ``n dt - t0`` and records the displacement at ``(n + 1) dt - t0``, so
@@ -67,11 +69,14 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     t0, hdur, tshift = source_timing(cmts, dt)
     arrays, src_info = [], []
     for c in cmts:
-        e, F, inf = cmt_source_array(eq.mesh, c, jacobian=source_jacobian)
+        if isinstance(c, ForceSolution):
+            e, F, inf = force_source_array(eq.mesh, c)
+        else:
+            e, F, inf = cmt_source_array(eq.mesh, c, jacobian=source_jacobian)
         arrays.append((e, F))
         src_info.append(inf)
     t = np.arange(nt) * dt - t0
-    stf = np.stack([heaviside_stf(t - ts, h) for ts, h in zip(tshift, hdur)])
+    stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
     ref = eq.mass
     wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
                               device=ref.device)
@@ -86,9 +91,9 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
         from .cdriver import run_globe_c
         if snapshot_times is not None:
             raise ValueError("snapshot_times needs impl='eager'")
-        if len(cmts) > 1 and not (np.allclose(hdur, hdur[0]) and np.allclose(tshift, tshift[0])):
+        if len(cmts) > 1 and not np.allclose(stf, stf[0]):
             raise NotImplementedError("impl='c' takes one source time function; these sources "
-                                      "have different half durations or time shifts")
+                                      "have different ones")
         pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
         w1 = wavelet if wavelet.dim() == 1 else wavelet[0]
         sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk)

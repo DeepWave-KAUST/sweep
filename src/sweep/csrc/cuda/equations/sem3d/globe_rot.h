@@ -26,7 +26,9 @@ void globe_solid_update_rot_launch(float* const u[3], float* const v[3],
                                    const float* const K[3], const float* const pat[3],
                                    const float* inv_M, const float* wav, int n, float dt,
                                    float two_omega, int ng, cudaStream_t st);
-// the adjoint of the Coriolis kick on P (= dt x the adjoint of v): P += f (-P_y, P_x, 0)
-void globe_adj_coriolis_launch(float* Px, float* Py, float f, int ng, cudaStream_t st);
+// the adjoint of the Coriolis kick on P (= dt x the adjoint of v): P += f (-Q_y, Q_x, 0),
+// Q the adjoint of the acceleration the Coriolis term entered (Q = P without an ocean)
+void globe_adj_coriolis_launch(float* Px, float* Py, const float* Qx, const float* Qy, float f,
+                               int ng, cudaStream_t st);
 
 } // namespace sem3d

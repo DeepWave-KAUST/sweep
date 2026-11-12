@@ -18,7 +18,9 @@ isotropic elements (:mod:`~sweep.sem.globe.anisotropy`) take ``σ = c : ε`` wit
 half-step velocity, and the fluid's ``∇χ`` gains SPECFEM's horizontal
 ``R(−2Ωt) (A, B)``, whose memory arrays advance by ``2Ω Δt R(2Ωt) (∂_y χ, −∂_x χ)``
 after each step (its Euler scheme; the result depends only on time differences, so
-``t`` counts from the start of the run).
+``t`` counts from the start of the run). With an ocean load
+(:mod:`~sweep.sem.globe.ocean`) the surface nodes then take the normal part of their
+acceleration with the water's mass added (``compute_coupling_ocean``).
 
 Fluid, SPECFEM's non-gravitating outer core (``compute_forces_outer_core``)::
 
@@ -53,9 +55,11 @@ import torch
 from .._assembly import contract
 from ..fields import FieldSpec
 from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
-from .anisotropy import CIJ, GlobeTI, love_cij
+from .anisotropy import CIJ, GlobeAniso, GlobeTI, aniso_attenuation, love_cij
 from .attenuation import GlobeAttenuation
 from .gravity import GlobeGravity
+from .shape import mesh_shape
+from .ocean import GlobeOcean
 
 
 def _dxi(D, f):   return contract("xX,ezyX->ezyx", D, f)
@@ -176,6 +180,8 @@ class GlobeSEM3D:
     ti: Optional[GlobeTI] = None                     # transversely isotropic solid elements
     gravity: Optional[GlobeGravity] = None           # Cowling gravity on the nodes
     rotation: Optional[float] = None                 # Ω (rad/s) about +z, or None
+    ocean: Optional["GlobeOcean"] = None             # ocean load, on solid nodes
+    aniso: Optional[GlobeAniso] = None               # fully anisotropic solid elements
 
     def __post_init__(self):
         self._D = self.mesh.deriv
@@ -190,14 +196,35 @@ class GlobeSEM3D:
                       self.mu * att.scale_factor * att.one_minus_sum_beta)
         if self._mem:            # c_l = factor_common_l / (1 - sum beta) * mu_U
             self._c = att.factor_common / att.one_minus_sum_beta * self._mu_s
+        an = self.aniso
+        c_an = None
+        if an is not None:       # SPECFEM: the c_ij shifted twice; muvstore their radial c44
+            if att is None:
+                c_an = an.cij
+            else:
+                el = an.elements
+                c_an, mu_an = aniso_attenuation(an.cij, att.scale_factor[el],
+                                                att.one_minus_sum_beta[el], an.ic, an.bond,
+                                                an.bond_inv)
+                self._mu_s = self._mu_s.index_copy(0, el, mu_an)
+                if self._mem:
+                    self._c = att.factor_common / att.one_minus_sum_beta * self._mu_s
         self._l2m = self.kappa + (4.0 / 3.0) * self._mu_s
         self._lam = self._l2m - 2.0 * self._mu_s
         ti = self.ti
+        els, cs = [], []
         if ti is not None:       # SPECFEM: muv and muh both unrelaxed, then the c_ij
             el = ti.elements
             muh = (ti.muh if att is None else
                    ti.muh * att.scale_factor[el] * att.one_minus_sum_beta[el])
-            self._cij = love_cij(self.kappa[el], ti.kappah, self._mu_s[el], muh, ti.eta, ti.bond)
+            els.append(el)
+            cs.append(love_cij(self.kappa[el], ti.kappah, self._mu_s[el], muh, ti.eta, ti.bond))
+        if an is not None:
+            els.append(an.elements)
+            cs.append(c_an)
+        # the elements whose stress is c : eps (TI and fully anisotropic), and their c_ij
+        self._aniso_el = torch.cat(els) if els else None
+        self._cij = torch.cat(cs, 1) if cs else None
         self._inv_M = 1.0 / self.mass
         if self.fluid_mesh is not None:
             self._If = _metric(self.fluid_mesh)
@@ -210,12 +237,15 @@ class GlobeSEM3D:
         ifc = self.ifc
         self._ifc_wn = ifc.weight[:, None] * ifc.normal          # (P, 3)
         self._two_omega = None if self.rotation is None else 2.0 * float(self.rotation)
+        if self.ocean is not None:  # SPECFEM's rmass_ocean_load: 1 / (M + water)
+            self._inv_Mo = 1.0 / (self.mass[self.ocean.nodes] + self.ocean.water)
 
     # ------------------------------------------------------------------ #
     @classmethod
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
               grad_ln_rho="mesh", interface_rho="fluid", attenuation=None,
-              transverse=None, gravity: bool = False, rotation=False) -> "GlobeSEM3D":
+              transverse=None, gravity: bool = False, rotation=False,
+              ocean=None, anisotropy=None) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
 
@@ -234,7 +264,15 @@ class GlobeSEM3D:
         Cowling gravity from PREM's density (:class:`GlobeGravity`); the fluid then has
         no ``χ ∇ln ρ`` term (``grad_ln_rho`` is not used). ``rotation`` -- ``True`` for
         SPECFEM's ``ROTATION`` (``Ω = 2π / 24 h`` about +z), a float for another ``Ω``
-        in rad/s, ``False`` for none.
+        in rad/s, ``False`` for none. ``ocean`` -- a :class:`GlobeOcean` on nodes of
+        ``mesh`` (:func:`~sweep.sem.globe.ocean.ocean_load`), or ``None``.
+        ``anisotropy`` -- full anisotropy: a dict ``elements`` ``(E,)`` bool (solid, not
+        TI) and ``cij`` ``(21, E, n, n, n)`` the Cartesian c11 .. c66 at the model's
+        reference frequency; inner-core elements must be hexagonal about z (SPECFEM's
+        ``ANISOTROPIC_INNER_CORE``), the others are any (``ANISOTROPIC_3D_MANTLE``);
+        ``kappa`` and ``mu`` are not used there. The sources
+        and stations sit on the mesh's :class:`~sweep.sem.globe.shape.EarthShape`, and
+        with gravity its ellipticity is removed before the radial tables are read.
         """
         dev = mesh.ibool.device
         fluid = (fluid.to(dev, torch.bool) if torch.is_tensor(fluid)
@@ -288,6 +326,22 @@ class GlobeSEM3D:
             pick = lambda t: torch.as_tensor(t, device=dev)[tel]
             ti = GlobeTI.build(smesh, on_solid, pick(transverse["kappah"]), pick(transverse["muh"]),
                                pick(transverse["eta"]))
+        an = None
+        if anisotropy is not None:
+            from .constants import RCMB, RICB
+            ael = torch.as_tensor(np.asarray(anisotropy["elements"]) if not torch.is_tensor(
+                anisotropy["elements"]) else anisotropy["elements"], device=dev).to(torch.bool)
+            if bool((ael & fluid).any()):
+                raise ValueError("anisotropy on a fluid element")
+            if transverse is not None and bool((ael & tel).any()):
+                raise ValueError("an element is both transversely isotropic and anisotropic")
+            on_solid = ael[~fluid]
+            cij = torch.as_tensor(anisotropy["cij"], device=dev)
+            if cij.shape[1] == mesh.n_elements:
+                cij = cij[:, ael]
+            rmid = torch.sqrt(smesh.x_e ** 2 + smesh.y_e ** 2 + smesh.z_e ** 2).flatten(1).mean(1)
+            ic = (rmid < 0.5 * (RICB + RCMB))[on_solid].cpu().numpy()
+            an = GlobeAniso.build(smesh, on_solid, cij, ic)
         grav = None
         if gravity:
             from .constants import RCMB, RICB
@@ -297,16 +351,27 @@ class GlobeSEM3D:
             xyz_p = mesh.xyz_global[ifc.parent_node]
             is_cmb = ((ifc.normal * xyz_p).sum(-1) > 0).cpu().numpy()
             grav = GlobeGravity.specfem(sx, np.linalg.norm(sx, axis=1) < 0.5 * (RICB + RCMB), fx,
-                                        is_cmb, dtype=rho.dtype, device=dev)
+                                        is_cmb, dtype=rho.dtype, device=dev,
+                                        ellipticity=mesh_shape(mesh).ellipticity)
         if rotation is True:
             from .constants import OMEGA_EARTH
             omega = OMEGA_EARTH
         else:
             omega = float(rotation) if rotation else None
+        oc = None
+        if ocean is not None:
+            from .ocean import GlobeOcean
+            nd = solid_local[torch.as_tensor(ocean.nodes, device=dev)]
+            if bool((nd < 0).any()):
+                raise ValueError("ocean load on a node that is not in the solid")
+            oc = GlobeOcean(nodes=nd, normal=torch.as_tensor(ocean.normal, dtype=rho.dtype,
+                                                            device=dev),
+                            water=torch.as_tensor(ocean.water, dtype=rho.dtype, device=dev))
         return cls(mesh=smesh, fluid_mesh=fmesh, solid_node=solid_node, fluid_node=fluid_node,
                    ifc=ifc, rho=rho_s, kappa=kappa_s, mu=mu_s, rho_f=rho_f, kappa_f=kappa_f,
                    grad_ln_rho=gl, ifc_rho=ir, mass=mass, mass_f=mass_f,
-                   attenuation=attenuation, ti=ti, gravity=grav, rotation=omega)
+                   attenuation=attenuation, ti=ti, gravity=grav, rotation=omega, ocean=oc,
+                   aniso=an)
 
     # ------------------------------------------------------------------ #
     def init_state(self, dt, device, dtype):
@@ -353,8 +418,8 @@ class GlobeSEM3D:
         sxy = mu * (gxy + gyx)
         sxz = mu * (gzx + gxz)
         syz = mu * (gzy + gyz)
-        if self.ti is not None:      # SPECFEM's compute_element_tiso, its operation order
-            el = self.ti.elements
+        if self._aniso_el is not None:   # compute_element_tiso / _aniso: one order for both
+            el = self._aniso_el
             c = dict(zip(CIJ, self._cij))
             k = lambda i, j: c[(i - 1, j - 1)]
             dxx, dyy, dzz = gxx[el], gyy[el], gzz[el]
@@ -486,116 +551,9 @@ class GlobeSEM3D:
         for c, (K, b) in enumerate(zip((Kx, Ky, Kz), src)):
             rhs = b - K
             if self.fluid_mesh is not None:
-                K = K.index_add(0, ifc.solid_node, -(self._ifc_wn[:, c] * p))
-            if isinstance(b, NodeLoad):
-                rs.append(-(K.index_add(0, b.idx, -b.val)))
-            else:
-                rs.append(b - K)
-        return tuple(rs), e
-
-    def accelerations(self, ux, uy, uz, chi, src, R=None, urot=None):
-        """``(ü_x, ü_y, ü_z, χ̈, e, ∇χ)`` at one time level (fluid first, as SPECFEM),
-        without the Coriolis term; ``e`` the deviatoric strain when memory variables ``R``
-        are given, ``∇χ`` the fluid's plain ``(∂_x χ, ∂_y χ)`` with the rotation's
-        ``urot``, else ``None``. ``src``: the solid's three source terms, each an ``(n,)``
-        array or a :class:`NodeLoad`."""
-        g0 = None
-        if self.fluid_mesh is not None:
-            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
-            chi_dd = self._inv_Mf * rf
-        else:
-            chi_dd = chi
-        rs, e = self.solid_residual(ux, uy, uz, chi_dd, src, R)
-        return (self._inv_M * rs[0], self._inv_M * rs[1], self._inv_M * rs[2], chi_dd, e, g0)
-
-    # ---- the step, in the three phases a partition sums its shared nodes between ---- #
-    def _memory(self, fields):
-        """``(R, e^{n-1}, k)``: the memory variables ``R[l][j]``, the previous strain and
-        the index of the first field after them (``(None, None, 8)`` without)."""
-        if not self._mem:
-            return None, None, 8
-        L = self.attenuation.n_sls
-        return ([fields[8 + 5 * l: 13 + 5 * l] for l in range(L)], fields[8 + 5 * L: 13 + 5 * L],
-                13 + 5 * L)
-
-    def _rotation(self, fields, dt):
-        """``(urot, cos, sin)`` of the outer core's rotation terms at this step, or Nones."""
-        if self._two_omega is None:
-            return None, None, None
-        k = self._memory(fields)[2]
-        A, B, count = fields[k], fields[k + 1], fields[k + 2]
-        th = (self._two_omega * dt) * count.detach()
-        co, si = torch.cos(th).to(A.dtype), torch.sin(th).to(A.dtype)
-        return (A * co + B * si, -A * si + B * co), co, si
-
-    def phase_fluid(self, fields, dt):
-        """The step's first phase: the fluid's right-hand side (:meth:`fluid_residual`) at
-        ``fields``, and with rotation the outer core's memory arrays stepped by this
-        step's ``∇χ`` -> ``(r_f, (A, B, count))`` (``r_f`` ``None`` without a fluid, the
-        arrays ``()`` without rotation)."""
-        urot, co, si = self._rotation(fields, dt)
-        rf = g0 = None
-        if self.fluid_mesh is not None:
-            ux, uy, uz, chi = fields[:4]
-            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
-        if urot is None:
-            return rf, ()
-        k = self._memory(fields)[2]
-        A, B, count = fields[k], fields[k + 1], fields[k + 2]
-        if g0 is not None:               # the Euler step of A, B from this step's grad chi
-            f = self._two_omega * dt
-            A = A + f * (co * g0[1] + si * g0[0])
-            B = B + f * (si * g0[1] - co * g0[0])
-        return rf, (A, B, count.detach() + 1.0)
-
-    def phase_solid(self, fields, rf, src, dt):
-        """The second phase, from the fluid's summed ``r_f``: the solid's right-hand side
-        (:meth:`solid_residual`), and what of the next state does not wait for its sum --
-        the fluid's kick-drift and, with memory variables, their update from this step's
-        strain -> ``(r_s, (χ, χ̇, R.., e))``. (Updated here, the memory variables join the
-        stress's kernel when the phase is compiled on its own, as in a whole step; left
-        to the third phase they made the second write the strain out, and Inductor fused
-        the rest into one kernel that spilled its registers: on a part of SPECFEM's
-        NEX = 32 mesh, fp64, 10 ms of a 14 ms step.)"""
-        ux, uy, uz, chi = fields[:4]
-        chiv = fields[7]
-        R, eprev, _ = self._memory(fields)
-        chi_dd = self._inv_Mf * rf if self.fluid_mesh is not None else chi
-        rs, e = self.solid_residual(ux, uy, uz, chi_dd, src, R)
-        chiv = chiv + dt * chi_dd
-        rest = (chi + dt * chiv, chiv)
-        if self._mem:
-            # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
-            # R^{n-1} (compute_element_att_memory, after the element's forces)
-            L = len(R)
-            al, be, ga = self.attenuation.coefficients(dt, ux.device, ux.dtype)
-            # c_l = (factor_common_l / (1 - sum beta)) mu_U in the step, as __post_init__'s
-            # self._c: in a gradient the steps' shares then add up in mu_U's alone
-            cl = [self._c_ratio[l] * self._mu_s for l in range(L)]
-            rest = rest + tuple(al[l] * R[l][j] + cl[l] * (be[l] * eprev[j] + ga[l] * e[j])
-                                for l in range(L) for j in range(5)) + tuple(e)
-        return rs, rest
-
-    def phase_update(self, fields, rs, rest, rot, dt):
-        """The third phase, from the solid's summed ``r_s``: the accelerations with the
-        Coriolis and ocean terms, the solid's kick-drift -> the next ``fields``."""
-        ux, uy, uz = fields[:3]
-        vx, vy, vz = fields[4:7]
-        ax, ay, az = self._inv_M * rs[0], self._inv_M * rs[1], self._inv_M * rs[2]
-        if self._two_omega is not None:  # multiply_accel_elastic: + 2 Omega v (half step)
-            ax = ax + self._two_omega * vy
-            ay = ay - self._two_omega * vx
-        if self.ocean is not None:       # ocean load: the normal force sees the water's mass too
-            nd, n = self.ocean.nodes, self.ocean.normal
-            im = self._inv_M[nd]
-            fnc = (ax[nd] * n[:, 0] + ay[nd] * n[:, 1] + az[nd] * n[:, 2]) / im
-            add = (self._inv_Mo - im) * fnc
-            ax = ax.index_add(0, nd, add * n[:, 0])
-            ay = ay.index_add(0, nd, add * n[:, 1])
-            az = az.index_add(0, nd, add * n[:, 2])
-        vx, vy, vz = vx + dt * ax, vy + dt * ay, vz + dt * az
-        return ((ux + dt * vx, uy + dt * vy, uz + dt * vz, rest[0], vx, vy, vz, rest[1])
-                + tuple(rest[2:]) + tuple(rot))
+                rhs = rhs.index_add(0, ifc.solid_node, self._ifc_wn[:, c] * p)
+            acc.append(self._inv_M * rhs)
+        return acc[0], acc[1], acc[2], chi_dd, e, g0
 
     def step(self, fields, src, dt):
         """One leapfrog step in kick-drift form, ``v += dt a(u)``, ``u += dt v`` (the
@@ -617,6 +575,14 @@ class GlobeSEM3D:
         if urot is not None:             # multiply_accel_elastic: + 2 Omega v (half step)
             ax = ax + self._two_omega * vy
             ay = ay - self._two_omega * vx
+        if self.ocean is not None:       # ocean load: the normal force sees the water's mass too
+            nd, n = self.ocean.nodes, self.ocean.normal
+            im = self._inv_M[nd]
+            fnc = (ax[nd] * n[:, 0] + ay[nd] * n[:, 1] + az[nd] * n[:, 2]) / im
+            add = (self._inv_Mo - im) * fnc
+            ax = ax.index_add(0, nd, add * n[:, 0])
+            ay = ay.index_add(0, nd, add * n[:, 1])
+            az = az.index_add(0, nd, add * n[:, 2])
         vx, vy, vz, chiv = vx + dt * ax, vy + dt * ay, vz + dt * az, chiv + dt * achi
         out = (ux + dt * vx, uy + dt * vy, uz + dt * vz, chi + dt * chiv, vx, vy, vz, chiv)
         if self._mem:
@@ -658,18 +624,25 @@ def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):
                         for c in comps], -1).to(rho_f.dtype)
 
 
-def specfem_grad_ln_rho(xyz):
+def specfem_grad_ln_rho(xyz, *, ellipticity: bool = False):
     """``∇ln ρ`` (1/m) at outer-core nodes ``xyz (P, 3)`` (m) exactly as SPECFEM3D_GLOBE
     builds it without gravity (``prepare_gravity.f90``): ``d ln ρ / dr`` of PREM read
     from its 70000-entry radial table at the nearest entry -- whose radius, for a
     node on the CMB or the ICB, can fall just outside the outer core and take the
-    mantle's or the inner core's value -- times ``r̂``."""
+    mantle's or the inner core's value -- times ``r̂``; with ``ellipticity`` the table
+    is read at the node's spherical radius."""
+    from .anisotropy import radial_angles
     from .constants import EARTH_R, NRAD_GRAVITY, TOPO_MAXIMUM
     from .prem import prem_iso
+    from .shape import revert_ellipticity
     xyz = np.asarray(xyz, dtype=np.float64)
     r = np.sqrt((xyz ** 2).sum(-1)) / EARTH_R
+    r_look = r
+    if ellipticity:
+        th, _, rg = radial_angles(xyz, with_radius=True)
+        r_look = revert_ellipticity(rg, th)
     range_max = (EARTH_R + TOPO_MAXIMUM) / EARTH_R
-    idx = np.clip(np.floor(r / range_max * NRAD_GRAVITY + 0.5).astype(np.int64), 1,
+    idx = np.clip(np.floor(r_look / range_max * NRAD_GRAVITY + 0.5).astype(np.int64), 1,
                   NRAD_GRAVITY)                       # Fortran nint
     r_tab = idx.astype(np.float64) / NRAD_GRAVITY * range_max
     p = prem_iso(r_tab * EARTH_R)

@@ -102,6 +102,20 @@ is built on it.
 
 ::: sweep.sem.globe.gravity_tables
 
+::: sweep.sem.globe.EarthShape
+
+::: sweep.sem.globe.Topography
+
+::: sweep.sem.globe.read_topography
+
+::: sweep.sem.globe.GlobeOcean
+
+::: sweep.sem.globe.ocean_load
+
+::: sweep.sem.globe.specfem_shape
+
+::: sweep.sem.globe.specfem_ocean_load
+
 ::: sweep.sem.boundary_element_faces
 
 ## Mass matrix

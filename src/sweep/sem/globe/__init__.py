@@ -1,8 +1,8 @@
 """Global (whole-Earth) seismic wave propagation with the SEM: a solid crust and
 mantle, a fluid outer core and a solid inner core, coupled across the CMB and the
 ICB, on an unstructured hex mesh (:class:`~sweep.sem.mesh.hexn.HexMesh`) --
-SPECFEM3D_GLOBE's forward problem (shear attenuation, transverse isotropy, Cowling gravity;
-no rotation yet).
+SPECFEM3D_GLOBE's forward problem (shear attenuation, transverse isotropy, Cowling gravity,
+rotation, ellipticity, topography and the ocean load).
 
 * :func:`cubed_sphere_mesh` -- six chunks around a central cube, PREM's
   discontinuities as element boundaries; :func:`read_specfem_mesh` imports
@@ -22,14 +22,17 @@ from .attenuation import (GlobeAttenuation, fit_tau_e, memory_coefficients, q_at
 from .constants import EARTH_R, RCMB, RICB
 from .geo import latlon_to_xyz, local_nez, moment_tensor_to_cartesian
 from .gravity import GlobeGravity, gravity_tables
+from .ocean import GlobeOcean, ocean_load
+from .shape import EarthShape, Topography, read_topography
 from .mesher import cubed_sphere_mesh, radial_layers, time_step
 from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
 from .simulate import GlobeRecord, simulate
 from .solver import GlobeSEM3D, specfem_grad_ln_rho
-from .sources import (CMTSolution, Station, cmt_source_array, heaviside_stf,
-                      read_cmtsolution, read_stations, source_timing)
+from .sources import (CMTSolution, ForceSolution, Station, cmt_source_array,
+                      force_source_array, heaviside_stf, read_cmtsolution, read_forcesolution,
+                      read_stations, source_time_function, source_timing)
 from .specfem import (read_seismograms, read_specfem_mesh, specfem_attenuation, specfem_locate,
-                      specfem_transverse)
+                      specfem_ocean_load, specfem_shape, specfem_transverse)
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
@@ -39,5 +42,7 @@ __all__ = [
     "read_seismograms", "read_specfem_mesh", "specfem_locate", "specfem_attenuation",
     "GlobeAttenuation", "q_attenuation", "fit_tau_e", "relaxation_times", "memory_coefficients",
     "specfem_period_band", "GlobeTI", "love_cij", "prem_ti", "prem_ti_on_mesh",
-    "specfem_transverse", "GlobeGravity", "gravity_tables",
+    "specfem_transverse", "GlobeGravity", "gravity_tables", "GlobeOcean", "ocean_load",
+    "EarthShape", "Topography", "read_topography", "specfem_ocean_load", "specfem_shape",
+    "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
 ]

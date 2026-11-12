@@ -49,7 +49,7 @@ def radial_layers(nex: int, radii=PREM_DISCONTINUITIES, *, aspect: float = 1.0):
 
 def cubed_sphere_mesh(nex: int, *, layers=None, cube_half_side: float | None = None,
                       n_transition: int | None = None, n_order: int = 4,
-                      dtype: torch.dtype = torch.float64, device="cpu"):
+                      dtype: torch.dtype = torch.float64, device="cpu", shape=None):
     """``(mesh, region)``: a whole-Earth :class:`HexMesh` with ``nex`` elements along a
     chunk side, and each element's region -- 1 crust and mantle, 2 outer core,
     3 inner core (SPECFEM's codes; ``region == 2`` is the fluid).
@@ -57,7 +57,12 @@ def cubed_sphere_mesh(nex: int, *, layers=None, cube_half_side: float | None = N
     ``layers`` -- the shell radii (m) from the inner-core sphere up (default
     :func:`radial_layers` through every PREM discontinuity). ``cube_half_side``
     defaults to half the innermost radius, ``n_transition`` (cube to sphere
-    layers) to keep those elements about as thick as wide.
+    layers) to keep those elements about as thick as wide. ``shape`` -- an
+    :class:`~sweep.sem.globe.shape.EarthShape`: the GLL nodes are moved onto it
+    (topography, then ellipticity, as SPECFEM's mesher) and the metric recomputed;
+    the mesh keeps the spherical radii and PREM layers (``labels['r_ref']``,
+    ``labels['prem_layer']``) for evaluating 1-D models where SPECFEM does, before
+    the stretching.
     """
     if nex < 1:
         raise ValueError("nex >= 1")
@@ -110,6 +115,16 @@ def cubed_sphere_mesh(nex: int, *, layers=None, cube_half_side: float | None = N
                                        dtype=dtype, device=device)
     region = np.asarray(region)
     mesh.labels["region"] = region
+    if shape is not None and not shape.spherical:
+        from ..mesh.hexn import hex_mesh_from_nodes
+        from .prem import layer_of_elements
+        from .shape import stretch_points
+        layer = layer_of_elements(mesh)
+        r_ref = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+        xyz = torch.stack([mesh.x_global, mesh.y_global, mesh.z_global], -1).detach().cpu().double().numpy()
+        labels = dict(mesh.labels, earth_shape=shape, prem_layer=layer, r_ref=r_ref)
+        mesh = hex_mesh_from_nodes(mesh.ibool.cpu().numpy(), stretch_points(xyz, shape),
+                                   n_order=n_order, dtype=dtype, device=device, labels=labels)
     return mesh, region
 
 

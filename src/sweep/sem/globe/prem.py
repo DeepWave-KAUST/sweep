@@ -92,6 +92,16 @@ def prem_iso(r, layer=None, *, one_crust: bool = False):
     return out
 
 
+def _layers_and_radii(mesh):
+    """``(layer (E,), r (E, n, n, n))``: each element's PREM layer and its nodes' radii
+    where 1-D models are read -- a stretched mesh's spherical ones (``r_ref``), as
+    SPECFEM evaluates its models before adding topography and ellipticity."""
+    if "r_ref" in mesh.labels and "prem_layer" in mesh.labels:
+        return np.asarray(mesh.labels["prem_layer"]), np.asarray(mesh.labels["r_ref"])
+    r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+    return layer_of_elements(mesh), r
+
+
 def layer_of_elements(mesh, *, tol: float = 1.0):
     """``(E,)`` PREM layer of each element of a spherical mesh, from its 27 anchor
     nodes (the Q2 control points, which lie on the spheres even where the GLL
@@ -121,8 +131,7 @@ def prem_on_mesh(mesh, *, one_crust: bool = False):
     """``dict(rho, kappa, mu, qmu, layer)`` of isotropic PREM at every GLL node
     ``(E, n, n, n)`` (``mu``, ``kappa`` at 1 Hz, ``qmu`` 0 in the fluid), each element
     in its own layer, its radius kept inside the layer as SPECFEM keeps it."""
-    layer = layer_of_elements(mesh)
-    r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+    layer, r = _layers_and_radii(mesh)
     lay = np.broadcast_to(layer[:, None, None, None], r.shape)
     # SPECFEM evaluates a node of a layer inside that layer (get_model.F90 pushes the
     # radius to [rmin * 1.000001, rmax * 0.999999]): a face node a curved element
@@ -169,8 +178,7 @@ def prem_ti_on_mesh(mesh, *, one_crust: bool = False):
     the vertical moduli (``ρ(vpv² − 4/3 vsv²)``, ``ρ vsv²``), ``kappah``, ``muh`` the
     horizontal ones, ``eta``, and ``tiso`` ``(E,)`` the elements of the two TI layers
     (220 km to the Moho) -- pass ``transverse=`` those to :meth:`GlobeSEM3D.build`."""
-    layer = layer_of_elements(mesh)
-    r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+    layer, r = _layers_and_radii(mesh)
     lay = np.broadcast_to(layer[:, None, None, None], r.shape)
     bot = np.array([L[1] for L in LAYERS])[lay]
     top = np.minimum(np.array([L[2] for L in LAYERS]), EARTH_R)[lay]

@@ -391,31 +391,19 @@ def locate_hex_points(mesh: HexMesh, xyz, *, k_nodes: int = 4, max_overshoot: fl
     geo = _locator(mesh)
     xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
     P = len(xyz)
-    _, near = geo["tree"].query(xyz, k=k_nodes)
-    near = np.asarray(near).reshape(P, -1)
     n = mesh.ngll
     elem = np.full(P, -1, dtype=np.int64)
     loc = np.zeros((P, 3))
     best = np.full(P, np.inf)
-    for p in range(P):
-        cand = []
-        for node in near[p]:
-            for e in geo["elem_of"][geo["start"][node]:geo["start"][node + 1]]:
-                if e not in cand:
-                    cand.append(int(e))
-        cand = np.array(cand)
-        # start each from its nearest node's local coordinates
-        slots = [int(np.flatnonzero(geo["ib"][e] == near[p][0])[0])
-                 if (geo["ib"][e] == near[p][0]).any() else n ** 3 // 2 for e in cand]
-        k, j, i = np.unravel_index(np.array(slots), (n, n, n))
-        start = np.stack([geo["nodes"][i], geo["nodes"][j], geo["nodes"][k]], -1)
-        got, ok = _newton_gll(geo["xyz_e"][cand], geo["nodes"], np.repeat(xyz[p:p + 1], len(cand), 0),
-                              start)
-        over = np.where(ok, np.maximum(np.abs(got) - 1.0, 0.0).max(-1), np.inf)
-        inside = np.flatnonzero(over <= 1e-9)
-        pick = inside[0] if inside.size else int(np.argmin(over))
-        best[p] = over[pick]
-        elem[p], loc[p] = cand[pick], got[pick]
+    # the nearest nodes can all belong to finer elements next to the one holding the point
+    # (a thin layer over a thick one): a point no candidate holds is tried again with more
+    for k in (k_nodes, 64, 256):
+        todo = np.flatnonzero(best > max_overshoot)
+        if todo.size == 0:
+            break
+        _locate_pass(geo, xyz, todo, min(k, mesh.n_global), n, elem, loc, best)
+        if k >= mesh.n_global:
+            break
     if (best > max_overshoot).any():
         bad = int(np.flatnonzero(best > max_overshoot)[0])
         raise RuntimeError(f"point {xyz[bad].tolist()} is not inside the mesh "
@@ -423,6 +411,33 @@ def locate_hex_points(mesh: HexMesh, xyz, *, k_nodes: int = 4, max_overshoot: fl
     loc = np.clip(loc, -clamp, clamp)
     pos, _ = _map_and_jacobian(geo["xyz_e"][elem], geo["nodes"], loc)
     return elem, loc, np.sqrt(((pos - xyz) ** 2).sum(-1))
+
+
+def _locate_pass(geo, xyz, todo, k_nodes, n, elem, loc, best):
+    """One pass of :func:`locate_hex_points` over the points ``todo`` with the elements
+    around their ``k_nodes`` nearest nodes as candidates (updates in place)."""
+    _, near = geo["tree"].query(xyz[todo], k=k_nodes)
+    near = np.asarray(near).reshape(len(todo), -1)
+    for q, p in enumerate(todo):
+        cand = []
+        for node in near[q]:
+            for e in geo["elem_of"][geo["start"][node]:geo["start"][node + 1]]:
+                if e not in cand:
+                    cand.append(int(e))
+        cand = np.array(cand)
+        # start each from its nearest node's local coordinates (the centre if it has none)
+        slots = [int(np.flatnonzero(geo["ib"][e] == near[q][0])[0])
+                 if (geo["ib"][e] == near[q][0]).any() else n ** 3 // 2 for e in cand]
+        kk, j, i = np.unravel_index(np.array(slots), (n, n, n))
+        start = np.stack([geo["nodes"][i], geo["nodes"][j], geo["nodes"][kk]], -1)
+        got, ok = _newton_gll(geo["xyz_e"][cand], geo["nodes"], np.repeat(xyz[p:p + 1], len(cand), 0),
+                              start)
+        over = np.where(ok, np.maximum(np.abs(got) - 1.0, 0.0).max(-1), np.inf)
+        inside = np.flatnonzero(over <= 1e-9)
+        pick = inside[0] if inside.size else int(np.argmin(over))
+        if over[pick] < best[p]:
+            best[p] = over[pick]
+            elem[p], loc[p] = cand[pick], got[pick]
 
 
 def element_jacobian_at(mesh: HexMesh, elem, loc):

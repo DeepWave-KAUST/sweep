@@ -474,12 +474,16 @@ struct Sem3dGlobeForwardInput {
     // arrays A, B (E_f, ngll^3), carried in and out; with the tape on also the fluid
     // force of each step (K, n_fluid)
     torch::Tensor rot_A, rot_B, save_Kf;
+    // ocean load (n_ocean > 0; empty otherwise): the surface nodes (n_ocean,) int64,
+    // their unit normals and 1 / (M + water) (n_ocean,); with the tape on also the
+    // normal force over the mass of each step (K, n_ocean)
+    torch::Tensor ocean_nodes, ocean_nx, ocean_ny, ocean_nz, ocean_rmo, save_ocean_fnc;
     double dt = 0.0; double rot_two_omega = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
-    int n_sls = 0, n_ti = 0, gravity = 0;
+    int n_sls = 0, n_ti = 0, gravity = 0, n_ocean = 0;
 };
 
 // Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
@@ -511,10 +515,13 @@ struct Sem3dGlobeBackwardInput {
     torch::Tensor grav_g, grav_H, grav_mgw;          // gravity, as the forward
     // rotation: the chunk's fluid force tape and the adjoints of A, B (carried)
     torch::Tensor save_Kf, rot_bA, rot_bB;
+    // ocean load: as the forward, its tape and the gradient of ocean_rmo
+    torch::Tensor ocean_nodes, ocean_nx, ocean_ny, ocean_nz, ocean_rmo, save_ocean_fnc;
+    torch::Tensor grad_ocean_rmo;
     double dt = 0.0; double rot_two_omega = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
-    int n_sls = 0, n_ti = 0, gravity = 0;
+    int n_sls = 0, n_ti = 0, gravity = 0, n_ocean = 0;
 };

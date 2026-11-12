@@ -28,6 +28,7 @@
 #include "globe_ti.h"
 #include "globe_grav.h"
 #include "globe_rot.h"
+#include "globe_ocean.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
 
@@ -353,6 +354,7 @@ struct GlobeArgs {
     GlobeTiLaunch ti;                                // ti.Et == 0: isotropic
     GlobeGravLaunch grav;                            // grav.on == 0: no gravity
     GlobeRotLaunch rot;                              // rot.on == 0: no rotation
+    GlobeOceanLaunch ocean;                          // ocean.np == 0: no ocean load
     double two_omega;                                // 2 Omega (rad/s)
     explicit GlobeArgs(const In& in) {
         E = in.n_elements; ng = in.n_global; ngll = in.ngll; m = ngll * ngll * ngll;
@@ -416,6 +418,13 @@ struct GlobeArgs {
         for (int j = 0; j < 9; ++j) rot.F[j] = F[j];
         rot.glx = in.gravity ? gl[0] : nullptr;      // the gravity term sees grad chi + u
         rot.gly = in.gravity ? gl[1] : nullptr;
+        ocean.np = in.n_ocean;
+        const bool oc = in.n_ocean > 0;
+        ocean.nodes = oc ? in.ocean_nodes.template data_ptr<int64_t>() : nullptr;
+        ocean.nx = oc ? in.ocean_nx.template data_ptr<float>() : nullptr;
+        ocean.ny = oc ? in.ocean_ny.template data_ptr<float>() : nullptr;
+        ocean.nz = oc ? in.ocean_nz.template data_ptr<float>() : nullptr;
+        ocean.rmo = oc ? in.ocean_rmo.template data_ptr<float>() : nullptr;
     }
     // the rotation's phase of step n: cos, sin of 2 Omega n dt, and 2 Omega dt
     void phase(int n, float& c, float& s, float& f) const {
@@ -534,6 +543,10 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
     float* rB = (rot && a.Ef > 0) ? in.rot_B.data_ptr<float>() : nullptr;
     float* svKf = (save && rot && a.nf > 0) ? in.save_Kf.data_ptr<float>() : nullptr;
     const float tw = static_cast<float>(a.two_omega);
+    // ocean load: the acceleration is formed in K (Coriolis included), corrected at the
+    // surface nodes, then the kick; the tape keeps each step's normal force / mass
+    const bool ocean = a.ocean.np > 0;
+    float* svOc = (save && ocean) ? in.save_ocean_fnc.data_ptr<float>() : nullptr;
     for (int n = t0; n < t1; ++n) {
         const size_t row = static_cast<size_t>(n - t0);
         if (save) {
@@ -549,7 +562,13 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
             for (int c = 0; c < 3; ++c)
                 cudaMemcpyAsync(svK[c] + row * a.ng, K[c], ngb, cudaMemcpyDeviceToDevice, st);
         if (svKf) cudaMemcpyAsync(svKf + row * a.nf, Kf, nfb, cudaMemcpyDeviceToDevice, st);
-        if (rot)
+        if (ocean) {
+            globe_accel_inplace_launch(K, rot ? vel : nullptr, a.pat, a.inv_M, a.wav, n, tw,
+                                       a.ng, st);
+            globe_ocean_forward_launch(a.ocean, K, a.inv_M,
+                                       svOc ? svOc + row * a.ocean.np : nullptr, st);
+            globe_kick_drift_launch(u, vel, K, a.dt, a.ng, st);
+        } else if (rot)
             globe_solid_update_rot_launch(u, vel, K, a.pat, a.inv_M, a.wav, n, a.dt, tw, a.ng, st);
         else
             for (int c = 0; c < 3; ++c)
@@ -614,6 +633,9 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
     const float* svKf = (rot && a.nf > 0) ? in.save_Kf.data_ptr<float>() : nullptr;
     float* bA = (rot && a.Ef > 0) ? in.rot_bA.data_ptr<float>() : nullptr;
     float* bB = (rot && a.Ef > 0) ? in.rot_bB.data_ptr<float>() : nullptr;
+    const bool ocean = a.ocean.np > 0;
+    const float* svOc = ocean ? in.save_ocean_fnc.data_ptr<float>() : nullptr;
+    float* gRmo = ocean ? in.grad_ocean_rmo.data_ptr<float>() : nullptr;
     const size_t ngb = static_cast<size_t>(a.ng) * sizeof(float);
     const size_t nfb = static_cast<size_t>(a.nf) * sizeof(float);
     const int rj = a.nrec > 0 ? blocks(static_cast<long>(a.nrec) * a.m) : 0;
@@ -633,6 +655,17 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
         // right-hand side); p2 = P_f += dt2 p1, afb = P_f (the fluid's, before coupling)
         for (int c = 0; c < 3; ++c)
             globe_adj_kick<<<blocks(a.ng), TPB, 0, st>>>(l1[c], l2[c], a.inv_M, a.dt2, rs[c], a.ng);
+        // the adjoint of the acceleration before the ocean correction, Q (in y until the
+        // imaging needs y): l2 itself without an ocean load; rs = invM Q follows it
+        float* Q[3] = {l2[0], l2[1], l2[2]};
+        if (ocean) {
+            for (int c = 0; c < 3; ++c) {
+                cudaMemcpyAsync(y[c], l2[c], ngb, cudaMemcpyDeviceToDevice, st);
+                Q[c] = y[c];
+            }
+            globe_ocean_adjoint_launch(a.ocean, Q, rs, a.inv_M, svOc + row * a.ocean.np, gRmo,
+                                       gM, st);
+        }
         // the forward forces of step k again, from the tape (no chi update)
         if (a.nf > 0) {
             globe_adj_kick<<<blocks(a.nf), TPB, 0, st>>>(p1, p2, nullptr, a.dt2, afb, a.nf);
@@ -667,9 +700,12 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
                 afb, grho, a.grav.mgw, uk[0], uk[1], uk[2], a.np);
         }
         // gradients of step k
-        globe_grad_inv_M<<<blocks(a.ng), TPB, 0, st>>>(l2[0], l2[1], l2[2], a.pat[0], a.pat[1],
+        globe_grad_inv_M<<<blocks(a.ng), TPB, 0, st>>>(Q[0], Q[1], Q[2], a.pat[0], a.pat[1],
                                                        a.pat[2], K[0], K[1], K[2], a.wav, k,
                                                        1.f, gM, a.ng);
+        // the Coriolis kick's adjoint: P_s += 2 Omega dt (-Q_y, Q_x, 0), the last use of
+        // Q (and of P_s in this step)
+        if (rot) globe_adj_coriolis_launch(l2[0], l2[1], Q[0], Q[1], rfac, a.ng, st);
         globe_grad_wavelet<<<blocks(a.ng), TPB, 0, st>>>(a.pat[0], a.pat[1], a.pat[2], rs[0],
                                                          rs[1], rs[2], k, gW, a.ng);
         for (int c = 0; c < 3; ++c)
@@ -706,9 +742,6 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
         }
         for (int c = 0; c < 3; ++c)
             globe_adj_drift<<<blocks(a.ng), TPB, 0, st>>>(l1[c], K[c], a.ng);
-        // the Coriolis kick's adjoint: P_s += 2 Omega dt (-P_y, P_x, 0), after every use
-        // of P_s as the adjoint of this step's acceleration
-        if (rot) globe_adj_coriolis_launch(l2[0], l2[1], rfac, a.ng, st);
     }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }

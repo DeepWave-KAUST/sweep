@@ -325,6 +325,103 @@ def test_rotation_coriolis_kick():
     assert not out[8].any() and not out[9].any() and float(out[10]) == 1.0
 
 
+def test_ocean_load_takes_the_normal_acceleration():
+    """SPECFEM's compute_coupling_ocean: at a surface node a force along the normal
+    accelerates M + water, one across it accelerates M alone."""
+    from sweep.sem.globe.ocean import ocean_load
+    mesh, region = cubed_sphere_mesh(2)
+    p = prem_on_mesh(mesh)
+    oc = ocean_load(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"], ocean=oc)
+    k = 3
+    node, n = int(eq.ocean.nodes[k]), eq.ocean.normal[k]
+    t = torch.linalg.cross(n, torch.tensor([0.0, 0.0, 1.0], dtype=n.dtype))
+    t = t / t.norm()
+    st = eq.init_state(10.0, "cpu", torch.float64)
+    for f, mass in ((n, eq.mass[node] + eq.ocean.water[k]), (t, eq.mass[node])):
+        src = [torch.zeros_like(st[0]).index_fill(0, torch.tensor([node]), float(f[c]))
+               for c in range(3)]
+        out = eq.step(st, src, 10.0)
+        v = torch.stack([out[4][node], out[5][node], out[6][node]])
+        want = 10.0 * f / mass
+        assert torch.allclose(v, want, rtol=1e-12, atol=1e-12 * float(want.abs().max()))
+    assert float(eq.ocean.water.sum()) > 0
+
+
+@pytest.mark.parametrize("attenuated", [False, True])
+def test_full_anisotropy_reduces_to_isotropy_and_ti(attenuated):
+    """An isotropic c_ij through the anisotropic path gives the isotropic solver's force
+    (with attenuation SPECFEM's two radial-frame shifts give back mu_U), and PREM's TI
+    tensor given as c_ij the TI path's."""
+    from sweep.sem.globe import prem_ti_on_mesh
+    mesh, region = cubed_sphere_mesh(2)
+    p = prem_ti_on_mesh(mesh)
+    fluid = torch.as_tensor(region == 2)
+    k, m = p["kappa"], p["mu"]
+    iso = {(0, 0): k + 4 / 3 * m, (1, 1): k + 4 / 3 * m, (2, 2): k + 4 / 3 * m,
+           (0, 1): k - 2 / 3 * m, (0, 2): k - 2 / 3 * m, (1, 2): k - 2 / 3 * m,
+           (3, 3): m, (4, 4): m, (5, 5): m}
+    cij = torch.stack([iso.get(ij, torch.zeros_like(k)) for ij in CIJ])
+    att = (q_attenuation(p["qmu"][~fluid], specfem_period_band(2)) if attenuated else None)
+    ref = GlobeSEM3D.build(mesh, fluid, p["rho"], k, m, attenuation=att)
+    an = GlobeSEM3D.build(mesh, fluid, p["rho"], k, m, attenuation=att,
+                          anisotropy={"elements": ~fluid, "cij": cij})
+    g = torch.Generator().manual_seed(0)
+    u = [torch.randn(ref.mesh.n_global, generator=g, dtype=torch.float64) for _ in range(3)]
+    R = (torch.zeros((att.n_sls, 5) + tuple(ref.mesh.ibool.shape)) if ref._mem else None)
+    for a, b in zip(ref.solid_force(*u, R=R), an.solid_force(*u, R=R)):
+        assert float((a - b).norm() / a.norm()) < 1e-14
+    assert torch.allclose(ref._mu_s, an._mu_s, rtol=1e-14, atol=0)
+    if not attenuated:
+        tel = torch.as_tensor(p["tiso"])
+        ti = GlobeSEM3D.build(mesh, fluid, p["rho"], k, m, transverse={
+            "elements": tel, "kappah": p["kappah"], "muh": p["muh"], "eta": p["eta"]})
+        full = torch.zeros((21,) + tuple(k.shape), dtype=torch.float64)
+        full[:, tel] = ti._cij
+        an2 = GlobeSEM3D.build(mesh, fluid, p["rho"], k, m,
+                               anisotropy={"elements": tel, "cij": full})
+        for a, b in zip(ti.solid_force(*u), an2.solid_force(*u)):
+            assert torch.equal(a, b)
+
+
+def test_force_solution_and_time_functions(tmp_path):
+    """SPECFEM's FORCESOLUTION (Fortran 'd' exponents), the force's load (its nodal sum
+    is factor times the unit direction, East/North/up mapped through the local frame),
+    and its time functions and t0."""
+    from sweep.sem.globe import (ForceSolution, force_source_array, read_forcesolution,
+                                 source_time_function, source_timing)
+    from sweep.sem.globe.geo import local_nez
+    f = tmp_path / "FORCESOLUTION"
+    f.write_text("FORCE  001\ntime shift:     0.0000\nhalf duration:  50.0\n"
+                 "latorUTM:       -13.8200\nlongorUTM:      -67.2500\ndepth:          100.0000\n"
+                 "source time function:            0\nfactor force source:             1.d20\n"
+                 "component dir vect source E:     1.d0\ncomponent dir vect source N:     0.5d0\n"
+                 "component dir vect source Z_UP: -1.d0\n")
+    (fs,) = read_forcesolution(f)
+    assert (fs.stf, fs.factor, fs.east, fs.north, fs.up) == (0, 1e20, 1.0, 0.5, -1.0)
+    mesh, region = cubed_sphere_mesh(4)
+    p = prem_on_mesh(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"])
+    e, F, info = force_source_array(eq.mesh, fs)
+    d = np.array([0.5, 1.0, -1.0]) / 1.5                 # (N, E, Z), normalised
+    nez = local_nez(fs.latitude, fs.longitude)
+    want = 1e20 * (nez[0] * d[0] + nez[1] * d[1] + nez[2] * d[2])
+    assert np.allclose(F.sum((1, 2, 3)).numpy(), want, rtol=1e-12, atol=1e8)
+    dt = 1.0
+    t0, hdur, _ = source_timing([fs], dt)
+    assert t0 == pytest.approx(75.0) and hdur[0] == 50.0           # 1.5 hdur
+    t = np.arange(-400, 400) * dt
+    g = source_time_function(fs, t, hdur[0])
+    assert g.sum() * dt == pytest.approx(1.0, rel=1e-6)          # a unit-area Gaussian
+    r = ForceSolution("r", 0.0, 0.01, 0.0, 0.0, 10.0, 1, 1.0, 0.0, 0.0, 1.0)
+    t0r, hr, _ = source_timing([r], dt)
+    assert t0r == pytest.approx(120.0)                            # 1.2 / f0
+    rk = source_time_function(r, t, hr[0])
+    assert rk[400] == 1.0 and rk.sum() * dt == pytest.approx(0.0, abs=1e-6)
+    with pytest.raises(ValueError):
+        source_timing([fs, CMTSolution("c", 0.0, 10.0, 0.0, 0.0, 10.0, 1, 1, 1, 0, 0, 0)], dt)
+
+
 def test_tiny_globe_end_to_end():
     """A coarse Earth, PREM, a deep CMT and two stations: the records move and the
     time axis is SPECFEM's ((k + 1) dt - t0). (nex=2 is too coarse to be a sphere:

@@ -57,6 +57,15 @@ adjoint ``b`` of ``a`` carries between steps and chunks:
 
 ``A``, ``B`` are part of the checkpoints but not of the tape: the tape keeps each
 step's fluid force instead (for ``a_f`` and ``∂/∂M_f⁻¹``).
+
+The ocean load then corrects the acceleration at the surface nodes, ``a = a₀ + (r_o −
+r) f n``, ``f = (a₀·n)/r``, ``r = M⁻¹``, ``r_o = 1/(M + water)``. With ``s = ā·n`` its
+adjoint is
+
+    ā₀ = ā + (r_o − r)/r · s n,   ∂/∂r_o += s f,   ∂/∂r −= s f r_o / r
+
+and ``ā₀`` takes ``ā``'s place in ``r̄_s``, ``∂/∂M⁻¹`` and the Coriolis adjoint, while
+``P_s`` carries ``ā``. The tape keeps ``f`` per step.
 """
 
 from __future__ import annotations
@@ -75,7 +84,7 @@ _CONSTS = (("ibool", "D", "wJ") + METRIC_NAMES + ("pat_x", "pat_y", "pat_z", "re
 _SOLID_STATE = ("ux", "uy", "uz", "vx", "vy", "vz")       # v: the half-step velocity
 _FLUID_STATE = ("chi", "chi_v")
 _ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma", "ti_elements", "grav_g", "grav_H",
-               "grav_mgw")
+               "grav_mgw", "ocean_nodes", "ocean_nx", "ocean_ny", "ocean_nz")
 
 
 def globe_consts(eq, stamps, patterns, nt, dt):
@@ -119,9 +128,9 @@ def globe_consts(eq, stamps, patterns, nt, dt):
         for nm in _ATT_CONSTS[:3]:
             c[nm] = torch.empty(0, device=dev)
         c["n_sls"] = 0
-    if eq.ti is not None:
-        c["ti_elements"] = eq.ti.elements.to(dev, torch.int32).contiguous()
-        c["n_ti"] = int(eq.ti.elements.numel())
+    if eq._aniso_el is not None:     # TI and fully anisotropic elements alike: dc = c - c_iso
+        c["ti_elements"] = eq._aniso_el.to(dev, torch.int32).contiguous()
+        c["n_ti"] = int(eq._aniso_el.numel())
     else:
         c["ti_elements"] = torch.empty(0, dtype=torch.int32, device=dev)
         c["n_ti"] = 0
@@ -135,6 +144,16 @@ def globe_consts(eq, stamps, patterns, nt, dt):
         for nm in ("grav_g", "grav_H", "grav_mgw"):
             c[nm] = torch.empty(0, device=dev)
         c["gravity"] = 0
+    if eq.ocean is not None:     # constants: the surface nodes and normals (no gradient)
+        c["ocean_nodes"] = eq.ocean.nodes.to(dev, torch.int64).contiguous()
+        for j, nm in enumerate(("ocean_nx", "ocean_ny", "ocean_nz")):
+            c[nm] = f32(eq.ocean.normal[:, j])
+        c["n_ocean"] = int(eq.ocean.nodes.numel())
+    else:
+        c["ocean_nodes"] = torch.empty(0, dtype=torch.int64, device=dev)
+        for nm in ("ocean_nx", "ocean_ny", "ocean_nz"):
+            c[nm] = torch.empty(0, device=dev)
+        c["n_ocean"] = 0
     c["rot"] = eq.rotation is not None
     c["rot_two_omega"] = 2.0 * float(eq.rotation) if c["rot"] else 0.0
     c.update(dt=float(dt), nt=int(nt), ngll=eq.mesh.ngll, n_elements=E,
@@ -153,7 +172,7 @@ def _pow2_exponent(amax):
 def _ints(c):
     return {"f_n_elements": c["f_n_elements"], "f_n_global": c["f_n_global"],
             "n_ifc": c["n_ifc"], "batch": 1, "n_sls": c["n_sls"], "n_ti": c["n_ti"],
-            "gravity": c["gravity"]}
+            "gravity": c["gravity"], "n_ocean": c["n_ocean"]}
 
 
 def _em(c):
@@ -177,7 +196,7 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
     s = _C.Sem3dGlobeForwardInput()
     fill(s, c, _CONSTS + _ATT_CONSTS)
     (s.lam, s.mu, s.lam2mu, s.inv_M, s.f_inv_M, s.glx, s.gly, s.glz, s.ifc_rho,
-     s.att_c, s.ti_dc, s.wavelet) = leaves
+     s.att_c, s.ti_dc, s.ocean_rmo, s.wavelet) = leaves
     put(s, _SOLID_STATE + ("Kx", "Ky", "Kz"), A.zeros)
     put(s, _FLUID_STATE + ("Kf", "af"), Af.zeros)
     for nm in ("seis_x", "seis_y", "seis_z"):
@@ -198,6 +217,8 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
     s.rot_A = A.zeros(_fem(c)) if rot else A.empty
     s.rot_B = A.zeros(_fem(c)) if rot else A.empty
     s.save_Kf = Af.zeros(tape_rows * c["f_n_global"]) if (tape_rows and rot) else A.empty
+    P = c["n_ocean"]
+    s.save_ocean_fnc = A.zeros(tape_rows * P) if (tape_rows and P) else A.empty
     dims(s, c, 3, **_ints(c))
     s.rot_two_omega = c["rot_two_omega"]
     return s
@@ -211,16 +232,18 @@ def default_chunk(c):
     ng, nf = c["n_global"], c["f_n_global"]
     state = (6 * ng + 2 * nf + (c["n_sls"] + 1) * 5 * _em(c) * (c["n_sls"] > 0)
              + 2 * _fem(c) * c["rot"])
-    tape = 3 * ng + nf + (3 * ng if c["n_sls"] else 0) + (nf if c["rot"] else 0)
+    tape = (3 * ng + nf + (3 * ng if c["n_sls"] else 0) + (nf if c["rot"] else 0)
+            + c["n_ocean"])
     return max(1, math.ceil(math.sqrt(c["nt"] * state / max(tape, 1))))
 
 
 class _GlobeC(torch.autograd.Function):
     @staticmethod
     def forward(ctx, lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
-                wavelet, c):
+                ocean_rmo, wavelet, c):
         import sweep._C as _C
-        leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc, wavelet)
+        leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
+                  ocean_rmo, wavelet)
         need_bwd = need_backward(c)
         nt = c["nt"]
         A = Alloc(wavelet.device, c["n_global"], nt)
@@ -270,7 +293,7 @@ class _GlobeC(torch.autograd.Function):
         b = _C.Sem3dGlobeBackwardInput()
         fill(b, c, _CONSTS + _ATT_CONSTS)
         (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,
-         b.att_c, b.ti_dc) = leaves[:-1]
+         b.att_c, b.ti_dc, b.ocean_rmo) = leaves[:-1]
         b.wavelet = wav_s
         L = c["n_sls"]
         b.save_Kx, b.save_Ky, b.save_Kz = f.save_Kx, f.save_Ky, f.save_Kz
@@ -281,6 +304,8 @@ class _GlobeC(torch.autograd.Function):
         b.save_Kf = f.save_Kf
         b.rot_bA = A.zeros(_fem(c)) if c["rot"] else A.empty
         b.rot_bB = A.zeros(_fem(c)) if c["rot"] else A.empty
+        b.save_ocean_fnc = f.save_ocean_fnc
+        b.grad_ocean_rmo = torch.zeros_like(leaves[11]) if c["n_ocean"] else A.empty
         zero = lambda g: (torch.zeros(c["n_rec"] * nt, device=dev) if g is None
                           else (g.detach().reshape(-1).float() * sb).contiguous())
         b.grad_sx, b.grad_sy, b.grad_sz = zero(gsx), zero(gsy), zero(gsz)
@@ -310,7 +335,8 @@ class _GlobeC(torch.autograd.Function):
             b.grad_glx if has_gl else None, b.grad_gly if has_gl else None,
             b.grad_glz if has_gl else None, b.grad_ifc_rho,
             b.grad_att_c if L else None,
-            b.grad_ti_dc if c["n_ti"] else None)) + (b.grad_wavelet / sb,)
+            b.grad_ti_dc if c["n_ti"] else None,
+            b.grad_ocean_rmo if c["n_ocean"] else None)) + (b.grad_wavelet / sb,)
         out = []
         for t, g in zip(leaves, grads):
             out.append(g.reshape(t.shape).to(t.dtype) if (g is not None and t.requires_grad)
@@ -333,8 +359,15 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
     # is a strided view that .to() hands back as it is when it is float32 already
     f32 = lambda t: t.to(dev, torch.float32).contiguous().reshape(-1)
     E, m = eq.mesh.n_elements, eq.mesh.ngll ** 3
+    # fully anisotropic (not TI) elements: the isotropic kernels get zero moduli there and
+    # their dc is the whole c_ij -- kappa and mu do not enter them, so no gradient may reach
+    # those entries (a difference of two fp32 terms would leave a residual)
+    lam64, mu64, l2m64 = eq._lam, eq._mu_s, eq._l2m
+    if eq.aniso is not None:
+        el = eq.aniso.elements
+        lam64, mu64, l2m64 = (t.index_fill(0, el, 0.0) for t in (lam64, mu64, l2m64))
     lam, mu, l2m = (t.to(dev, torch.float32).contiguous().reshape(E, m)
-                    for t in (eq._lam, eq._mu_s, eq._l2m))
+                    for t in (lam64, mu64, l2m64))
     if eq.fluid_mesh is not None:
         f_inv_M = f32(eq._inv_Mf)
         if eq.gravity is not None:   # the gravity term rides the gl kernel: gl = -(-g/vp^2) r^
@@ -353,9 +386,9 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
              else torch.empty(0, device=dev))
     # anisotropic elements: the isotropic kernels take their (kappa_v, mu_v) part, the
     # TI kernel the rest, dc = c - c_iso (a leaf: its gradient reaches every modulus)
-    if eq.ti is not None:
-        el = eq.ti.elements
-        l2m_t, lam_t, mu_t = eq._l2m[el], eq._lam[el], eq._mu_s[el]
+    if eq._aniso_el is not None:
+        el = eq._aniso_el
+        l2m_t, lam_t, mu_t = l2m64[el], lam64[el], mu64[el]
         zero = torch.zeros_like(l2m_t)
         iso = {(0, 0): l2m_t, (1, 1): l2m_t, (2, 2): l2m_t, (0, 1): lam_t, (0, 2): lam_t,
                (1, 2): lam_t, (3, 3): mu_t, (4, 4): mu_t, (5, 5): mu_t}
@@ -363,5 +396,7 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
         ti_dc = dc.to(dev, torch.float32).contiguous().reshape(-1)
     else:
         ti_dc = torch.empty(0, device=dev)
+    # the ocean load: 1 / (M + water) at the surface nodes, a leaf (M carries rho)
+    ocean_rmo = f32(eq._inv_Mo) if eq.ocean is not None else torch.empty(0, device=dev)
     return apply_recorded(_GlobeC, lam, mu, l2m, f32(eq._inv_M), f_inv_M, glx, gly, glz,
-                          ifc_rho, att_c, ti_dc, f32(wavelet), c)
+                          ifc_rho, att_c, ti_dc, ocean_rmo, f32(wavelet), c)

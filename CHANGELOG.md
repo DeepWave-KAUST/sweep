@@ -274,8 +274,8 @@ and this project adheres to
   (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
   `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
   conventions the 30-minute records of 129 stations agree with its
-  double-precision run to 3e-12; the CUDA step takes 1 ms there. Ellipticity
-  and 3-D models are to come. Notebook `62_sem_global_prem`, user
+  double-precision run to 3e-12; the CUDA step takes 1 ms there. 3-D models are
+  to come. Notebook `62_sem_global_prem`, user
   guide "Whole Earth".
 - **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
   SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
@@ -308,6 +308,25 @@ and this project adheres to
   rad/s). On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
   double-precision run to 1.2e-12, with gravity to 5e-13. Notebook
   `66_sem_global_rotation`.
+- **Ellipticity, topography and the ocean load of the whole Earth**
+  (`sweep.sem.globe.shape`, `sweep.sem.globe.ocean`): `EarthShape(ellipticity=,
+  topography=)` (`ε(r)` of PREM's density by Radau's approximation to Clairaut's
+  equation; SPECFEM's ETOPO grid read by `read_topography`) stretches `cubed_sphere_mesh(..., shape=)` as SPECFEM's mesher
+  and places sources and stations on it; `ocean_load(mesh, topo)` is its `OCEANS`
+  (eager and CUDA, with its adjoint). `specfem_shape` / `specfem_ocean_load` read a
+  run's. On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
+  double-precision run to 1.4e-12 with ellipticity and with the ocean load.
+- **Full anisotropy of the whole Earth**: `GlobeSEM3D.build(..., anisotropy=)` takes
+  21 `c_ij` per GLL node (SPECFEM's `ANISOTROPIC_3D_MANTLE`; on the inner core its
+  hexagonal `ANISOTROPIC_INNER_CORE`), with SPECFEM's attenuation shifts of the
+  tensor, eager and CUDA, differentiable in the `c_ij`. `read_specfem_mesh` reads a
+  run's TI arrays or `c_ij` by what its databases hold, so SPECFEM's 3-D models
+  (with 3-D Q) run on its mesh as they are.
+- **Point forces of the whole Earth**: `simulate` takes `ForceSolution` sources
+  (`read_forcesolution`, SPECFEM's FORCESOLUTION) with its five force time
+  functions and start times; on SPECFEM's NEX = 32 mesh they agree with its run to
+  2e-12. The whole-Earth gradients (`impl='c'`) agree with SPECFEM3D_GLOBE's
+  adjoint kernels (`K_μ`, `K_κ`, `K_ρ`) to 1e-4 and better on its mesh.
 - The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
   eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
   two-level form lost the long periods over many steps (a 30-minute run at a

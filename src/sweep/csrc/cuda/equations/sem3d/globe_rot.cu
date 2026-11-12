@@ -146,14 +146,14 @@ __global__ void globe_solid_update_rot(
     ux[i] += dt * nx; uy[i] += dt * ny; uz[i] += dt * nz;
 }
 
-__global__ void globe_adj_coriolis(float* __restrict__ Px, float* __restrict__ Py, float f,
-                                   int ng)
+__global__ void globe_adj_coriolis(float* Px, float* Py, const float* Qx, const float* Qy,
+                                   float f, int ng)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ng) return;
-    const float x = Px[i], y = Py[i];
-    Px[i] = x - f * y;
-    Py[i] = y + f * x;
+    const float x = Qx[i], y = Qy[i];               // read before P changes (Q may be P)
+    Px[i] = Px[i] - f * y;
+    Py[i] = Py[i] + f * x;
 }
 
 RMetric metric(const GlobeRotLaunch& a)
@@ -192,9 +192,10 @@ void globe_solid_update_rot_launch(float* const u[3], float* const v[3],
         wav, n, dt, two_omega, ng);
 }
 
-void globe_adj_coriolis_launch(float* Px, float* Py, float f, int ng, cudaStream_t st)
+void globe_adj_coriolis_launch(float* Px, float* Py, const float* Qx, const float* Qy, float f,
+                               int ng, cudaStream_t st)
 {
-    globe_adj_coriolis<<<blocks(ng), TPB, 0, st>>>(Px, Py, f, ng);
+    globe_adj_coriolis<<<blocks(ng), TPB, 0, st>>>(Px, Py, Qx, Qy, f, ng);
 }
 
 } // namespace sem3d

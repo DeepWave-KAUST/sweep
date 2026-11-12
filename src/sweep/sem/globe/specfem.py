@@ -80,20 +80,55 @@ def read_solver_data(path, region: int):
         out[k] = r.next(real).reshape(nspec, n, n, n)
     if region != IREGION_OUTER_CORE:
         out["muv"] = r.next(real).reshape(nspec, n, n, n)
-    if region == IREGION_CRUST_MANTLE and out["ispec_is_tiso"].any():
-        # TRANSVERSE_ISOTROPY (not ANISOTROPIC_3D_MANTLE): kappah, muh, eta for every
-        # element, the TI ones flagged in ispec_is_tiso (save_arrays_solver.f90)
-        for k in ("kappah", "muh", "eta"):
-            out[k] = r.next(real).reshape(nspec, n, n, n)
     rest = []
     while not r.done():
         rest.append(r.next(real))
-    # the trailing records depend on the run's flags (TISO, oceans, rotation ...);
-    # the mass is the last one of node length unless an ocean load follows it
+    # the element-length records before the masses tell the anisotropy: in the
+    # crust-mantle mu0 alone (isotropic), kappah muh eta + mu0 (TRANSVERSE_ISOTROPY), or
+    # c11 .. c66 + mu0 (ANISOTROPIC_3D_MANTLE); in the inner core c11 c12 c13 c33 c44
+    # (ANISOTROPIC_INNER_CORE) or none (save_arrays_solver.f90)
+    n_el = 0
+    while n_el < len(rest) and rest[n_el].size == nspec * n ** 3 and rest[n_el].size != nglob:
+        n_el += 1
+    el = [a.reshape(nspec, n, n, n) for a in rest[:n_el]]
+    if region == IREGION_CRUST_MANTLE:
+        if n_el == 4:
+            out["kappah"], out["muh"], out["eta"] = el[:3]
+        elif n_el == 22:
+            out["cij"] = np.stack(el[:21])
+        elif n_el > 1:              # 1: mu0 (0: a file written without it)
+            raise NotImplementedError(f"{path}: {n_el} element records in the crust-mantle")
+    elif region == IREGION_INNER_CORE:
+        if n_el == 5:
+            out["cij_ic"] = np.stack(el)              # c11 c12 c13 c33 c44
+        elif n_el != 0:
+            raise NotImplementedError(f"{path}: {n_el} element records in the inner core")
+    rest = rest[n_el:]
+    # the trailing records depend on the run's flags: mu0 (crust-mantle), the inner
+    # core's anisotropy, then the masses -- rmassz, and in the crust-mantle with OCEANS
+    # the ocean-load mass after it (rmassx / rmassy of EXACT_MASS_MATRIX_FOR_ROTATION
+    # or of absorbing boundaries would come first: not read)
     glob_len = [i for i, a in enumerate(rest) if a.size == nglob]
-    out["rmassz"] = rest[glob_len[-1]] if glob_len else None
+    if len(glob_len) > 2 or (len(glob_len) == 2 and region != IREGION_CRUST_MANTLE):
+        raise NotImplementedError(f"{path}: {len(glob_len)} node-length records after the "
+                                  "model (rmassx/rmassy are not read)")
+    out["rmassz"] = rest[glob_len[0]] if glob_len else None
+    out["rmass_ocean_load"] = rest[glob_len[1]] if len(glob_len) == 2 else None
     out["extra"] = rest
     return out
+
+
+def read_boundary(path, real=np.float64, ngll: int = 5):
+    """A ``boundary.bin``: the top surface's elements ``ibelm_top`` (0-based) and its
+    normals ``normal_top (NSPEC2D_TOP, NGLLY, NGLLX, 3)`` (``save_arrays_solver``;
+    ``real`` the build's CUSTOM_REAL)."""
+    r = _Records(path)
+    counts = [int(r.next(np.int32)[0]) for _ in range(6)]        # xmin xmax ymin ymax bottom top
+    ib = [r.next(np.int32) for _ in range(6)]
+    ntop = counts[5]
+    nrm = [r.next(real) for _ in range(6)]
+    top = nrm[5][:3 * ngll * ngll * ntop]
+    return {"ibelm_top": ib[5][:ntop] - 1, "normal_top": top.reshape(ntop, ngll, ngll, 3)}
 
 
 def _record_bytes(r: _Records):
@@ -121,13 +156,16 @@ class SpecfemMesh:
 
 
 def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
-                      dtype: torch.dtype = torch.float64, device="cpu") -> SpecfemMesh:
+                      dtype: torch.dtype = torch.float64, device="cpu",
+                      shape=None) -> SpecfemMesh:
     """Read and merge every ``proc*_reg{1,2,3}_solver_data.bin`` under ``databases``.
 
     Nodes closer than 1e-9 of the Earth radius (6 mm) are one node. The returned
     ``specfem`` dict holds SPECFEM's per-element arrays in SI (``inv_J`` from its
     ``xix..gammaz``, ``rho``, ``kappa``, ``mu``) and its slice masses assembled per
     medium (``mass_solid``, ``mass_fluid`` on the merged nodes), for checking.
+    ``shape`` -- the run's :class:`~sweep.sem.globe.shape.EarthShape`
+    (:func:`specfem_shape`), kept on the mesh for placing sources and stations.
     """
     files = sorted(glob.glob(os.path.join(databases, "proc*_reg[123]_solver_data.bin")))
     if not files:
@@ -158,9 +196,23 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
     labels = {"region": region, "idoubling": cat("idoubling"),
               "proc": np.concatenate([np.full(int(d["keep"].sum()), d["proc"]) for d in parts]),
               "ispec": np.concatenate([np.nonzero(d["keep"])[0] for d in parts])}
+    if shape is not None:
+        labels["earth_shape"] = shape
     mesh = hex_mesh_from_nodes(ibool, nodes_xyz, dtype=dtype, device=device, labels=labels)
 
     specfem = {}
+    if any(d.get("rmass_ocean_load") is not None for d in parts):
+        # OCEANS: per crust-mantle slice its top surface and masses, for specfem_ocean_load
+        slices = []
+        for d in parts:
+            if d["reg"] != IREGION_CRUST_MANTLE:
+                continue
+            b = read_boundary(os.path.join(databases, f"proc{d['proc']:06d}_reg1_boundary.bin"),
+                              d["x"].dtype, d["ibool"].shape[1])
+            slices.append({"offset": d["offset"], "nglob": d["nglob"], "ibool": d["ibool"],
+                           "rmassz": d["rmassz"], "rmass_ocean_load": d["rmass_ocean_load"],
+                           **b})
+        specfem["ocean_slices"] = slices
     att = [os.path.join(databases, f"proc{d['proc']:06d}_reg{d['reg']}_attenuation.bin")
            for d in parts]
     if keep_specfem_arrays and all(os.path.exists(f) for f in att):
@@ -184,6 +236,25 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
                              np.zeros_like(d["rho"][d["keep"]]) for d in parts])
         specfem.update({"inv_J": inv, "rho": cat("rho") * RHOAV,
                         "kappa": cat("kappav") * SCALE_MODULUS, "mu": mu * SCALE_MODULUS})
+        if any("cij" in d or "cij_ic" in d for d in parts):
+            # full anisotropy: the 21 c_ij (crust-mantle) or the inner core's hexagonal five
+            # spread onto the 21 (c22 = c11, c23 = c13, c55 = c44, c66 = (c11 - c12)/2)
+            def cij_of(d):
+                ne = int(d["keep"].sum())
+                if "cij" in d:
+                    return d["cij"][:, d["keep"]], np.ones(ne, bool)
+                if "cij_ic" in d:
+                    c11, c12, c13, c33, c44 = d["cij_ic"][:, d["keep"]]
+                    z = np.zeros_like(c11)
+                    full = {(0, 0): c11, (0, 1): c12, (0, 2): c13, (1, 1): c11, (1, 2): c13,
+                            (2, 2): c33, (3, 3): c44, (4, 4): c44, (5, 5): 0.5 * (c11 - c12)}
+                    from .anisotropy import CIJ
+                    return np.stack([full.get(ij, z) for ij in CIJ]), np.ones(ne, bool)
+                shape = (21, ne) + d["rho"].shape[1:]
+                return np.zeros(shape), np.zeros(ne, bool)
+            got = [cij_of(d) for d in parts]
+            specfem["cij"] = np.concatenate([g[0] for g in got], axis=1) * SCALE_MODULUS
+            specfem["aniso"] = np.concatenate([g[1] for g in got])
         if any("kappah" in d for d in parts):
             # transverse isotropy: kappah, muh, eta (the vertical moduli are kappa, mu);
             # elements without TI values carry the isotropic ones
@@ -198,6 +269,7 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
         node_of_unique = np.full(n_unique, -1, dtype=np.int64)
         node_of_unique[used] = np.arange(len(used))
         node_of = node_of_unique[label]
+        specfem["node_of"] = node_of
         for name, regs, scale in (("mass_solid", (1, 3), RHOAV * EARTH_R ** 3),
                                   ("mass_fluid", (2,), EARTH_R / (np.pi * GRAV * RHOAV))):
             m = np.zeros(len(used))
@@ -209,6 +281,80 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
             specfem[name] = m
     return SpecfemMesh(mesh=mesh, region=region, idoubling=labels["idoubling"],
                        proc=labels["proc"], ispec=labels["ispec"], specfem=specfem)
+
+
+def specfem_ocean_load(sm: SpecfemMesh, *, dtype: torch.dtype = torch.float64, device="cpu"):
+    """SPECFEM's ocean load on its merged mesh (:class:`~sweep.sem.globe.ocean.GlobeOcean`):
+    the water mass per node is its assembled ``rmass_ocean_load`` minus ``rmassz``; the
+    normal is ``prepare_oceans``' -- in each slice the ``normal_top`` of the first top
+    element (in ``ibelm_top`` order) holding the node, and at a node several slices share
+    the sum of theirs over its norm rounded to single precision, as there."""
+    from .ocean import GlobeOcean
+    if "ocean_slices" not in sm.specfem:
+        raise ValueError("no ocean load in this run (OCEANS was off)")
+    node_of = sm.specfem["node_of"]
+    ng = sm.mesh.n_global
+    water = np.zeros(ng)
+    nsum = np.zeros((ng, 3))
+    first = np.zeros((ng, 3))
+    valence = np.zeros(ng, np.int64)
+    on_top = np.zeros(ng, bool)
+    scale = RHOAV * EARTH_R ** 3
+    for sl in sm.specfem["ocean_slices"]:
+        nmap = node_of[sl["offset"]:sl["offset"] + sl["nglob"]]
+        if (nmap < 0).any():
+            raise ValueError("a crust-mantle node missing from the merged mesh")
+        valence[nmap] += 1                                # assemble_MPI_scalar(valence = 1)
+        np.add.at(water, nmap, (sl["rmass_ocean_load"] - sl["rmassz"]) * scale)
+        top = sl["ibool"][sl["ibelm_top"], -1]            # (ntop, j, i) at k = NGLLZ
+        g, at = np.unique(top.reshape(-1), return_index=True)   # each node's first top face
+        nrm = sl["normal_top"].reshape(-1, 3)[at]
+        np.add.at(nsum, nmap[g], nrm)
+        first[nmap[g]] = nrm
+        on_top[nmap[g]] = True
+    nodes = np.nonzero(on_top)[0]
+    # prepare_oceans declares the norm a default (single-precision) real
+    norm = np.sqrt((nsum[nodes] ** 2).sum(1)).astype(np.float32).astype(np.float64)
+    normal = np.where((valence[nodes] > 1)[:, None], nsum[nodes] / norm[:, None], first[nodes])
+    T = lambda a, dt=dtype: torch.as_tensor(a, dtype=dt, device=device)
+    return GlobeOcean(nodes=T(nodes, torch.long), normal=T(normal), water=T(water[nodes]))
+
+
+#: the outer core's densities at the CMB and the ICB SPECFEM couples with, per reference
+#: 1-D model (``get_model_parameters.F90``; default-real literals, so float32-rounded)
+_RHO_OC = {"prem": (9903.4384, 12166.5888), "1dref": (9903.48, 12166.35),
+           "iasp91": (9900.2379, 12168.6383), "ak135f": (9914.5000, 12139.1000)}
+
+
+def specfem_interface_rho(model: str):
+    """``(rho_cmb, rho_icb)`` (kg/m³) SPECFEM3D_GLOBE couples the outer core with for a
+    Par_file ``MODEL``: its reference 1-D model's (the s362ani family's is 1D_REF, the
+    IASP91 / AK135 ones theirs, PREM otherwise)."""
+    m = model.lower()
+    for suffix in ("_aic", "_acm"):
+        m = m[:-4] if m.endswith(suffix) else m
+    if m.startswith("s362") or m.startswith("s29ea") or m == "1d_ref" or m == "1d_ref_iso":
+        key = "1dref"
+    elif "iasp91" in m or m in ("1d_jp3d", "jp3d1994", "sea99", "sea99_jp3d1994"):
+        key = "iasp91"
+    elif "ak135" in m:
+        key = "ak135f"
+    else:
+        key = "prem"
+    return tuple(float(np.float32(v)) for v in _RHO_OC[key])
+
+
+def specfem_shape(run_dir: str):
+    """The :class:`~sweep.sem.globe.shape.EarthShape` of a SPECFEM run (its Par_file's
+    ``ELLIPTICITY`` and ``TOPOGRAPHY``; the topography from its ETOPO4 file)."""
+    from .shape import EarthShape, read_topography
+    par = read_par_file(os.path.join(run_dir, "DATA", "Par_file"))
+    on = lambda k: par.get(k, ".false.").lower().startswith(".t")
+    topo = None
+    if on("TOPOGRAPHY") or on("OCEANS"):
+        path = os.path.join(run_dir, "DATA", "topo_bathy", "topo_bathy_etopo4_smoothed_window_7.bin")
+        topo = read_topography(path, resolution=4.0)
+    return EarthShape(ellipticity=on("ELLIPTICITY"), topography=topo if on("TOPOGRAPHY") else None)
 
 
 def specfem_attenuation(sm: SpecfemMesh, *, memory: bool, dtype: torch.dtype = torch.float64,

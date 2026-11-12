@@ -176,6 +176,8 @@ nav:
               - Whole Earth · seismograms with transverse isotropy: notebooks/64_sem_global_transverse_isotropy.ipynb
               - Whole Earth · seismograms with gravity: notebooks/65_sem_global_gravity.ipynb
               - Whole Earth · seismograms with rotation: notebooks/66_sem_global_rotation.ipynb
+              - Whole Earth · an elliptical Earth with oceans: notebooks/67_sem_global_shape_ocean.ipynb
+              - Whole Earth · sensitivity kernels by autograd: notebooks/68_sem_global_kernels.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/08_rtm_acoustic_marmousi.ipynb
