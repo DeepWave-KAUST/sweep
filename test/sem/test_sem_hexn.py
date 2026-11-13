@@ -66,6 +66,19 @@ def test_locate_round_trip():
     assert dist.max() < 1e-9 * 1000
 
 
+def test_located_points_are_kept_on_the_mesh(monkeypatch):
+    """The same points asked again come back without the search, as copies."""
+    import sweep.sem.mesh.hexn as hexn
+    h = _from27(_hex27())
+    pts = np.array([[300.0, 200.0, 400.0], [700.0, 450.0, 800.0]])
+    first = locate_hex_points(h, pts)
+    first[1][:] = 0.0                                      # the caller may write into it
+    monkeypatch.setattr(hexn, "_locate_hex_points", lambda *a: pytest.fail("searched again"))
+    again = locate_hex_points(h, pts)
+    assert np.abs(again[1]).max() > 0
+    assert np.array_equal(again[0], locate_hex_points(h, pts)[0])
+
+
 def test_submesh_slices_the_metric():
     h = _from27(_hex27())
     sub, node_of = submesh(h, torch.arange(0, h.n_elements, 2))

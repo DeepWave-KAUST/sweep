@@ -113,6 +113,12 @@ struct MetricPtrs { const float* I[9]; };
 
 // Forward: K += K_U u - D^T sum_l R_l, then R_l <- alpha R_l + c_l (beta e_prev + gamma e)
 // and e_prev <- e (the step's deviatoric strain). One block per element, m threads.
+// With GRAV the gravity operator joins in the same pass: the stress takes sigma_g(u)
+// column by column (globe_grav.cu: the equation c takes the column c) and the result
+// -wJ H u.
+struct GravPtrs { const float *gx, *gy, *gz, *H; long ng; };
+
+template <bool GRAV, int LT>
 __global__ void globe_att_stiffness(
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
     const int* __restrict__ ibool, const float* __restrict__ D,
@@ -121,7 +127,8 @@ __global__ void globe_att_stiffness(
     const float* __restrict__ c, const float* __restrict__ alpha, const float* __restrict__ beta,
     const float* __restrict__ gamma, int L,
     float* __restrict__ R, float* __restrict__ eprev,
-    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E)
+    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E,
+    GravPtrs G)
 {
     const int e = blockIdx.x;
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
@@ -147,27 +154,90 @@ __global__ void globe_att_stiffness(
     float en[5], ep[5];
     att_dev_strain(gr, en);
     for (int j = 0; j < 5; ++j) ep[j] = eprev[j * Em + off];
-    for (int s = 0; s < L; ++s) {               // SPECFEM subtracts one SLS at a time
-        float* Rs = R + static_cast<long>(s) * 5 * Em + off;
-        const float r0 = Rs[0], r1 = Rs[Em], r2 = Rs[2 * Em], r3 = Rs[3 * Em], r4 = Rs[4 * Em];
-        sxx -= r0; syy -= r1; szz = szz + r0 + r1; sxy -= r2; sxz -= r3; syz -= r4;
-        const float cs = c[static_cast<long>(s) * Em + off];
-        const float as = alpha[s], bs = beta[s], gs = gamma[s];
-        Rs[0] = as * r0 + cs * (bs * ep[0] + gs * en[0]);
-        Rs[Em] = as * r1 + cs * (bs * ep[1] + gs * en[1]);
-        Rs[2 * Em] = as * r2 + cs * (bs * ep[2] + gs * en[2]);
-        Rs[3 * Em] = as * r3 + cs * (bs * ep[3] + gs * en[3]);
-        Rs[4 * Em] = as * r4 + cs * (bs * ep[4] + gs * en[4]);
+    if (LT > 0) {                               // all loads first (see globe_att_adjoint)
+        constexpr int NL = LT > 0 ? LT : 1;
+        float r[NL][5], cs[NL];
+#pragma unroll
+        for (int s = 0; s < NL; ++s) {
+            cs[s] = c[static_cast<long>(s) * Em + off];
+#pragma unroll
+            for (int j = 0; j < 5; ++j) r[s][j] = R[(static_cast<long>(s) * 5 + j) * Em + off];
+        }
+#pragma unroll
+        for (int s = 0; s < NL; ++s) {           // SPECFEM subtracts one SLS at a time
+            sxx -= r[s][0]; syy -= r[s][1]; szz = szz + r[s][0] + r[s][1];
+            sxy -= r[s][2]; sxz -= r[s][3]; syz -= r[s][4];
+            const float as = alpha[s], bs = beta[s], gs = gamma[s];
+#pragma unroll
+            for (int j = 0; j < 5; ++j)
+                R[(static_cast<long>(s) * 5 + j) * Em + off] =
+                    as * r[s][j] + cs[s] * (bs * ep[j] + gs * en[j]);
+        }
+    } else {
+        for (int s = 0; s < L; ++s) {           // SPECFEM subtracts one SLS at a time
+            float* Rs = R + static_cast<long>(s) * 5 * Em + off;
+            const float r0 = Rs[0], r1 = Rs[Em], r2 = Rs[2 * Em], r3 = Rs[3 * Em], r4 = Rs[4 * Em];
+            sxx -= r0; syy -= r1; szz = szz + r0 + r1; sxy -= r2; sxz -= r3; syz -= r4;
+            const float cs = c[static_cast<long>(s) * Em + off];
+            const float as = alpha[s], bs = beta[s], gs = gamma[s];
+            Rs[0] = as * r0 + cs * (bs * ep[0] + gs * en[0]);
+            Rs[Em] = as * r1 + cs * (bs * ep[1] + gs * en[1]);
+            Rs[2 * Em] = as * r2 + cs * (bs * ep[2] + gs * en[2]);
+            Rs[3 * Em] = as * r3 + cs * (bs * ep[3] + gs * en[3]);
+            Rs[4 * Em] = as * r4 + cs * (bs * ep[4] + gs * en[4]);
+        }
     }
     for (int j = 0; j < 5; ++j) eprev[j * Em + off] = en[j];
-    att_div(sxx, syy, szz, sxy, sxz, syz, wJ[off], M, F, D, ngll, kx, ky, kz, tid, m, g, 1.f,
-            Kx, Ky, Kz);
+    if (!GRAV) {
+        att_div(sxx, syy, szz, sxy, sxz, syz, wJ[off], M, F, D, ngll, kx, ky, kz, tid, m, g, 1.f,
+                Kx, Ky, Kz);
+        return;
+    }
+    const float px = s0[tid], py = s1[tid], pz = s2[tid];
+    const float Gx = G.gx[g], Gy = G.gy[g], Gz = G.gz[g];
+    const float sg = px * Gx + py * Gy + pz * Gz;           // sigma_g_dc = (u.g) delta - u_d g_c
+    const float Txx = sxx + sg - px * Gx, Tyx = sxy - py * Gx, Tzx = sxz - pz * Gx;
+    const float Txy = sxy - px * Gy, Tyy = syy + sg - py * Gy, Tzy = syz - pz * Gy;
+    const float Txz = sxz - px * Gz, Tyz = syz - py * Gz, Tzz = szz + sg - pz * Gz;
+    const float* H = G.H;
+    const long ng = G.ng;
+    const float hxx = H[0 * ng + g], hyy = H[1 * ng + g], hzz = H[2 * ng + g];
+    const float hxy = H[3 * ng + g], hxz = H[4 * ng + g], hyz = H[5 * ng + g];
+    const float w = wJ[off];
+    F[0 * m + tid] = w * (Txx * M.xx + Tyx * M.xy + Tzx * M.xz);
+    F[1 * m + tid] = w * (Txx * M.ex + Tyx * M.ey + Tzx * M.ez);
+    F[2 * m + tid] = w * (Txx * M.gx + Tyx * M.gy + Tzx * M.gz);
+    F[3 * m + tid] = w * (Txy * M.xx + Tyy * M.xy + Tzy * M.xz);
+    F[4 * m + tid] = w * (Txy * M.ex + Tyy * M.ey + Tzy * M.ez);
+    F[5 * m + tid] = w * (Txy * M.gx + Tyy * M.gy + Tzy * M.gz);
+    F[6 * m + tid] = w * (Txz * M.xx + Tyz * M.xy + Tzz * M.xz);
+    F[7 * m + tid] = w * (Txz * M.ex + Tyz * M.ey + Tzz * M.ez);
+    F[8 * m + tid] = w * (Txz * M.gx + Tyz * M.gy + Tzz * M.gz);
+    __syncthreads();
+    const int zy = (kz * ngll + ky) * ngll;
+    float rx = -w * (px * hxx + py * hxy + pz * hxz);
+    float ry = -w * (px * hxy + py * hyy + pz * hyz);
+    float rz = -w * (px * hxz + py * hyz + pz * hzz);
+    for (int q = 0; q < ngll; ++q) {
+        const float Tx = D[q * ngll + kx], Ty = D[q * ngll + ky], Tz = D[q * ngll + kz];
+        const int iy = (kz * ngll + q) * ngll + kx, iz = (q * ngll + ky) * ngll + kx;
+        rx += Tx * F[0 * m + zy + q] + Ty * F[1 * m + iy] + Tz * F[2 * m + iz];
+        ry += Tx * F[3 * m + zy + q] + Ty * F[4 * m + iy] + Tz * F[5 * m + iz];
+        rz += Tx * F[6 * m + zy + q] + Ty * F[7 * m + iy] + Tz * F[8 * m + iz];
+    }
+    atomicAdd(Kx + g, rx);
+    atomicAdd(Ky + g, ry);
+    atomicAdd(Kz + g, rz);
 }
 
 // Adjoint of step k (see the file note): u = u^k from the tape, rs the adjoint of the
 // step's right-hand side; rho (adjoint of R^k on entry, of R^{k-1} on exit), B
 // (beta x adjoint of R^{k+1} on entry, of R^k on exit), grad_c += e^k . q,
 // K -= E^T (sum_l c_l q_l).
+// LT > 0: L == LT known at compile time (SPECFEM's three SLS): every memory variable's
+// loads issued before any store, so the solids' traffic overlaps instead of queueing one
+// SLS after the other (the stores of one aliased, for the compiler, the loads of the next)
+template <int LT>
 __global__ void globe_att_adjoint(
     const float* __restrict__ rsx, const float* __restrict__ rsy, const float* __restrict__ rsz,
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
@@ -203,21 +273,60 @@ __global__ void globe_att_adjoint(
                         w * (gr[0][1] + gr[1][0]), w * (gr[0][2] + gr[2][0]),
                         w * (gr[1][2] + gr[2][1])};
     float ea[5] = {0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int s = 0; s < L; ++s) {
-        float* rh = rho + static_cast<long>(s) * 5 * Em + off;
-        float* bb = B + static_cast<long>(s) * 5 * Em + off;
-        const long co = static_cast<long>(s) * Em + off;
-        const float cs = c[co], as = alpha[s], bs = beta[s], gs = gamma[s];
-        float dot = 0.f;
-        for (int j = 0; j < 5; ++j) {
-            const float r = rh[j * Em];
-            const float q = gs * r + bb[j * Em];
-            ea[j] += cs * q;
-            dot += en[j] * q;
-            bb[j * Em] = bs * r;
-            rh[j * Em] = as * r + P[j];
+    if (LT > 0) {
+        constexpr int NL = LT > 0 ? LT : 1;
+        float r[NL][5], bv[NL][5], cs[NL], gc[NL];
+#pragma unroll
+        for (int s = 0; s < NL; ++s) {
+            const long co = static_cast<long>(s) * Em + off;
+            cs[s] = c[co];
+            gc[s] = grad_c[co];
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                r[s][j] = rho[(static_cast<long>(s) * 5 + j) * Em + off];
+                bv[s][j] = B[(static_cast<long>(s) * 5 + j) * Em + off];
+            }
         }
-        grad_c[co] += dot;
+#pragma unroll
+        for (int s = 0; s < NL; ++s) {
+            const float as = alpha[s], bs = beta[s], gs = gamma[s];
+            float dot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                const float q = gs * r[s][j] + bv[s][j];
+                ea[j] += cs[s] * q;
+                dot += en[j] * q;
+                bv[s][j] = bs * r[s][j];
+                r[s][j] = as * r[s][j] + P[j];
+            }
+            gc[s] += dot;
+        }
+#pragma unroll
+        for (int s = 0; s < NL; ++s) {
+            grad_c[static_cast<long>(s) * Em + off] = gc[s];
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                rho[(static_cast<long>(s) * 5 + j) * Em + off] = r[s][j];
+                B[(static_cast<long>(s) * 5 + j) * Em + off] = bv[s][j];
+            }
+        }
+    } else {
+        for (int s = 0; s < L; ++s) {
+            float* rh = rho + static_cast<long>(s) * 5 * Em + off;
+            float* bb = B + static_cast<long>(s) * 5 * Em + off;
+            const long co = static_cast<long>(s) * Em + off;
+            const float cs = c[co], as = alpha[s], bs = beta[s], gs = gamma[s];
+            float dot = 0.f;
+            for (int j = 0; j < 5; ++j) {
+                const float r = rh[j * Em];
+                const float q = gs * r + bb[j * Em];
+                ea[j] += cs * q;
+                dot += en[j] * q;
+                bb[j * Em] = bs * r;
+                rh[j * Em] = as * r + P[j];
+            }
+            grad_c[co] += dot;
+        }
     }
     // E^T ea: the tensor tau with tau : grad v = ea . e(v), unweighted
     const float s3r = (ea[0] + ea[1]) * (1.f / 3.f);
@@ -229,13 +338,22 @@ __global__ void globe_att_adjoint(
 
 void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const float* uy,
                                 const float* uz, float* R, float* eprev,
-                                float* Kx, float* Ky, float* Kz, cudaStream_t st)
+                                float* Kx, float* Ky, float* Kz, cudaStream_t st,
+                                const GlobeGravLaunch* grav)
 {
     MetricPtrs I;
     for (int j = 0; j < 9; ++j) I.I[j] = a.I[j];
-    globe_att_stiffness<<<a.E, a.m, static_cast<size_t>(12 * a.m) * sizeof(float), st>>>(
-        ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ, I, a.c, a.alpha, a.beta, a.gamma,
-        a.L, R, eprev, Kx, Ky, Kz, a.ngll, a.E);
+    const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
+    const bool gr = grav && grav->on;
+    const GravPtrs G = gr ? GravPtrs{grav->gx, grav->gy, grav->gz, grav->H,
+                                     static_cast<long>(grav->ng)} : GravPtrs{};
+#define SWEEP_ATT_STIFF(GV, NL)                                                              \
+    globe_att_stiffness<GV, NL><<<a.E, a.m, shm, st>>>(                                      \
+        ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, \
+        a.L, R, eprev, Kx, Ky, Kz, a.ngll, a.E, G)
+    if (gr) { if (a.L == 3) SWEEP_ATT_STIFF(true, 3); else SWEEP_ATT_STIFF(true, 0); }
+    else { if (a.L == 3) SWEEP_ATT_STIFF(false, 3); else SWEEP_ATT_STIFF(false, 0); }
+#undef SWEEP_ATT_STIFF
 }
 
 void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const float* rsy,
@@ -245,9 +363,15 @@ void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const f
 {
     MetricPtrs I;
     for (int j = 0; j < 9; ++j) I.I[j] = a.I[j];
-    globe_att_adjoint<<<a.E, a.m, static_cast<size_t>(15 * a.m) * sizeof(float), st>>>(
-        rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
-        rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E);
+    const size_t shm = static_cast<size_t>(15 * a.m) * sizeof(float);
+    if (a.L == 3)
+        globe_att_adjoint<3><<<a.E, a.m, shm, st>>>(
+            rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
+            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E);
+    else
+        globe_att_adjoint<0><<<a.E, a.m, shm, st>>>(
+            rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
+            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E);
 }
 
 } // namespace sem3d

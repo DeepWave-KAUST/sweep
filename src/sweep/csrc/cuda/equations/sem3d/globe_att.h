@@ -3,6 +3,8 @@
 // stiffness and the adjoint of the memory variables.
 #include <cuda_runtime.h>
 
+#include "globe_grav.h"
+
 namespace sem3d {
 
 struct GlobeAttLaunch {
@@ -12,10 +14,12 @@ struct GlobeAttLaunch {
     const float *c, *alpha, *beta, *gamma;           // (L, E, m), (L,) x3
 };
 
-// K += K_U u - D^T sum_l R_l (K zeroed by the caller), then the memory update
+// K += K_U u - D^T sum_l R_l (K zeroed by the caller), then the memory update; with
+// grav (on) the gravity operator G u in the same pass
 void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const float* uy,
                                 const float* uz, float* R, float* eprev,
-                                float* Kx, float* Ky, float* Kz, cudaStream_t st);
+                                float* Kx, float* Ky, float* Kz, cudaStream_t st,
+                                const GlobeGravLaunch* grav = nullptr);
 // the adjoint of the memory variables of one step (K -= E^T sum_l c_l q_l)
 void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const float* rsy,
                               const float* rsz, const float* ux, const float* uy,

@@ -209,7 +209,7 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
         s.save_chi = Af.zeros(tape_rows * c["f_n_global"])
     else:
         put(s, ("save_ux", "save_uy", "save_uz", "save_chi"), A.empty)
-    if tape_rows and L:
+    if tape_rows:                       # each step's force too: the backward reads it back
         s.save_Kx, s.save_Ky, s.save_Kz = (A.zeros(tape_rows * c["n_global"]) for _ in range(3))
     else:
         put(s, ("save_Kx", "save_Ky", "save_Kz"), A.empty)
@@ -226,14 +226,12 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
 
 def default_chunk(c):
     """The chunk length that minimises checkpoints + one chunk's tape:
-    ``sqrt(nt * state / tape-per-step)`` (``sqrt(2 nt)`` without attenuation, the
-    state two time levels; the memory variables make the state larger and the
-    tape keeps the force as well)."""
+    ``sqrt(nt * state / tape-per-step)`` (the state is two time levels, with the
+    memory variables more; the tape keeps the displacement and the force)."""
     ng, nf = c["n_global"], c["f_n_global"]
     state = (6 * ng + 2 * nf + (c["n_sls"] + 1) * 5 * _em(c) * (c["n_sls"] > 0)
              + 2 * _fem(c) * c["rot"])
-    tape = (3 * ng + nf + (3 * ng if c["n_sls"] else 0) + (nf if c["rot"] else 0)
-            + c["n_ocean"])
+    tape = 6 * ng + nf + (nf if c["rot"] else 0) + c["n_ocean"]
     return max(1, math.ceil(math.sqrt(c["nt"] * state / max(tape, 1))))
 
 
@@ -290,6 +288,7 @@ class _GlobeC(torch.autograd.Function):
         sa, sb = 2.0 ** a, 2.0 ** bexp
         wav_s = leaves[-1] * sa
         f = _forward_struct(c, A, Af, leaves[:-1] + (wav_s,), K)
+        f.n_rec = 0                     # the chunks run again only to fill the tape: no records
         b = _C.Sem3dGlobeBackwardInput()
         fill(b, c, _CONSTS + _ATT_CONSTS)
         (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,

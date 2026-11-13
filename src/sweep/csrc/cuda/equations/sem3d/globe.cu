@@ -29,6 +29,7 @@
 #include "globe_grav.h"
 #include "globe_rot.h"
 #include "globe_ocean.h"
+#include "globe_record.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
 
@@ -444,8 +445,14 @@ void solid_stiffness(const A& a, const float* ux, const float* uy, const float* 
 {
     const size_t b = static_cast<size_t>(a.ng) * sizeof(float);
     cudaMemsetAsync(Kx, 0, b, st); cudaMemsetAsync(Ky, 0, b, st); cudaMemsetAsync(Kz, 0, b, st);
+    // gravity rides in the stiffness kernel's pass (one gather, gradient and scatter)
+    SWEEP_CHECK(!(R && transpose), "sem3d globe: the memory-variable stiffness is forward only");
     if (R) {
-        globe_att_stiffness_launch(a.att, ux, uy, uz, R, eprev, Kx, Ky, Kz, st);
+        globe_att_stiffness_launch(a.att, ux, uy, uz, R, eprev, Kx, Ky, Kz, st,
+                                   a.grav.on ? &a.grav : nullptr);
+    } else if (a.grav.on) {
+        globe_elastic_grav_launch(a.grav, a.lam, a.mu, a.l2m, ux, uy, uz, transpose, Kx, Ky, Kz,
+                                  st);
     } else {
         const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
         SEM3D_LAUNCH_SLAB(false, sem3d_elastic_stiffness_deformed, dim3(a.E, 1), a.m, shm, st,
@@ -454,7 +461,6 @@ void solid_stiffness(const A& a, const float* ux, const float* uy, const float* 
             Kx, Ky, Kz, a.ngll, a.E, static_cast<long>(a.ng));
     }
     globe_ti_stiffness_launch(a.ti, ux, uy, uz, Kx, Ky, Kz, st);   // no-op without TI
-    globe_grav_solid_launch(a.grav, ux, uy, uz, transpose, Kx, Ky, Kz, st);   // ditto gravity
 }
 
 // with gravity gl holds -(-g/vp^2) r^ and the gravity term is the gl term's transpose
@@ -532,7 +538,9 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
     const bool att = a.att.L > 0;
     float* R = att ? in.att_R.data_ptr<float>() : nullptr;
     float* ep = att ? in.att_e.data_ptr<float>() : nullptr;
-    const bool saveK = save && att;
+    // the tape also takes each step's force when the driver gave it room (always with a
+    // tape): the backward then reads it instead of evaluating the stiffness once more
+    const bool saveK = save && in.save_Kx.numel() > 0;
     float* svK[3] = {saveK ? in.save_Kx.data_ptr<float>() : nullptr,
                      saveK ? in.save_Ky.data_ptr<float>() : nullptr,
                      saveK ? in.save_Kz.data_ptr<float>() : nullptr};
@@ -575,9 +583,7 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
                 globe_solid_update<<<blocks(a.ng), TPB, 0, st>>>(u[c], vel[c], K[c], a.pat[c],
                                                                 a.inv_M, a.wav, n, a.dt, a.ng);
         if (a.nrec > 0)
-            for (int c = 0; c < 3; ++c)
-                sem2d::sem2d_record<<<dim3(blocks(a.nrec), 1), TPB, 0, st>>>(
-                    u[c], a.rec_G, a.rec_W, seis[c], n, a.nt, a.nrec, a.m, a.ng);
+            globe_record3_launch(u, a.rec_G, a.rec_W, seis, n, a.nt, a.nrec, a.m, st);
     }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
@@ -622,9 +628,10 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
     float* gM = in.grad_inv_M.data_ptr<float>();
     float* gW = in.grad_wavelet.data_ptr<float>();
     const bool att = a.att.L > 0;
-    const float* svK[3] = {att ? in.save_Kx.data_ptr<float>() : nullptr,
-                           att ? in.save_Ky.data_ptr<float>() : nullptr,
-                           att ? in.save_Kz.data_ptr<float>() : nullptr};
+    const bool tapeK = in.save_Kx.numel() > 0;
+    const float* svK[3] = {tapeK ? in.save_Kx.data_ptr<float>() : nullptr,
+                           tapeK ? in.save_Ky.data_ptr<float>() : nullptr,
+                           tapeK ? in.save_Kz.data_ptr<float>() : nullptr};
     float* arho = att ? in.att_rho.data_ptr<float>() : nullptr;
     float* aB = att ? in.att_B.data_ptr<float>() : nullptr;
     float* gC = att ? in.grad_att_c.data_ptr<float>() : nullptr;
@@ -681,7 +688,8 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
             globe_fluid_update<<<blocks(a.nf), TPB, 0, st>>>(nullptr, nullptr, Kf, a.f_inv_M,
                                                             a.dt, af, a.nf);
         }
-        if (att) {      // the memory variables are not on the tape: the step's force is
+        if (tapeK) {    // the step's force is on the tape (with attenuation it has to be:
+                        // the memory variables are not)
             for (int c = 0; c < 3; ++c)
                 cudaMemcpyAsync(K[c], svK[c] + row * a.ng, ngb, cudaMemcpyDeviceToDevice, st);
         } else {

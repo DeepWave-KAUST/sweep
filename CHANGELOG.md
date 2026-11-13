@@ -280,6 +280,16 @@ and this project adheres to
   with `torch.compile` by default, as `PropSEM` (`eager_options=`;
   `EagerOptions(use_compile=False)` runs it uncompiled). Notebook
   `62_sem_global_prem`, user guide "Whole Earth".
+- **Faster whole-Earth steps on CUDA** (`impl='c'`): gravity computed within the
+  stiffness kernel's pass (a kernel of its own had cost as much as the stiffness), the
+  three standard linear solids' memory variables loaded together (the adjoint of the
+  attenuation 2.8 times faster), the stations recorded one warp each, the checkpoint tape
+  keeping each step's force (one stiffness evaluation less per backward step), and the
+  stations' locations kept on the mesh (0.5 s less on every later `simulate`). On
+  SPECFEM's NEX = 32 mesh a step went from 0.78 to 0.73 ms elastic and from 2.42 to
+  1.94 ms with the full 1-D physics, a gradient step from 3.64 to 3.17 ms elastic and from
+  12.6 to 8.4 ms with the full physics; the elastic gradient keeps the force on its tape
+  (30 minutes: 18.6 GiB, was 14.5 GiB).
 - **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
   the element layer under each given radius is a conforming 2:1 transition, 28
   hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces

@@ -2426,11 +2426,13 @@ to 1e-4 on the coarse whole Earth of the tests.
 ### On CUDA
 
 `impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`,
-`globe_grav.cu`, `globe_rot.cu`, `globe_ocean.cu`) runs the time loop on the GPU in fp32: the solid stiffness of the deformed
-elastic kernels (with attenuation a kernel that subtracts the memory variables from the stress
-and advances them in place; TI elements add the part of their `c_ij` beyond the isotropic one,
-`Δc = c − c_iso`, whose gradient autograd takes to all five moduli; gravity adds a kernel for
-the `ρ g` stress and the `ρ (∇g) u` force, and its transpose), a fluid kernel with the
+`globe_grav.cu`, `globe_rot.cu`, `globe_ocean.cu`, `globe_record.cu`) runs the time loop on
+the GPU in fp32: the solid stiffness of the deformed elastic kernels (with attenuation a
+kernel that subtracts the memory variables from the stress and advances them in place, the
+three standard linear solids' loads issued together; TI elements add the part of their
+`c_ij` beyond the isotropic one, `Δc = c − c_iso`, whose gradient autograd takes to all five
+moduli; gravity adds the `ρ g` stress and the `ρ (∇g) u` force within the stiffness
+kernel's pass, and their transpose within the adjoint's), a fluid kernel with the
 `χ ∇ln ρ` term (with gravity the `∇χ · g / vp²` term) and its transpose, and the CMB/ICB
 couplings both ways, with gravity's `g u_r`. Rotation adds the Coriolis term to the solid's
 kick (one kernel for the three components, since it mixes `v_x` and `v_y`) and a fluid kernel
@@ -2440,9 +2442,12 @@ acceleration (Coriolis included) and corrects its normal part at the surface nod
 the kick; its adjoint is the same symmetric correction, with gradients to `M⁻¹` and to
 `1/(M + water)`, the tape keeping each step's normal force. Fully anisotropic elements run
 the TI elements' `Δc` kernel with their isotropic part set to zero, so that `κ` and `μ`,
-unused there, get exactly no gradient. The backward is the discrete adjoint of the same steps, checkpointed in
+unused there, get exactly no gradient. The stations are recorded one warp each, the three
+components together. The backward is the discrete adjoint of the same steps, checkpointed in
 chunks (`checkpoint_chunk=`; the default balances the checkpoints against one chunk's
-tape, about `sqrt(2 nt)` steps elastic); the gradients reach `ρ`, `κ`, `μ` (solid and fluid,
+tape, about `sqrt(nt)` steps elastic; the tape keeps each step's displacement and force, so
+the backward does not evaluate the stiffness again for the force); the gradients reach `ρ`,
+`κ`, `μ` (solid and fluid,
 with attenuation through `μ_U` and the memory variables' rates), `∇ln ρ`, the interface
 densities and the source time function. The memory variables are part of the checkpoints,
 not of the tape. In SI units the fields of a small source and their adjoints are tiny, and
@@ -2455,18 +2460,19 @@ gradients came out zero. On a small solid-fluid-solid box the records agree with
 3e-5 and the gradients to 1e-4, elastic, with attenuation and with TI; on a coarse whole Earth
 (`nex = 4`) with gravity, alone and with attenuation, TI and rotation (at ten times the Earth's
 rate), the records agree to 3e-5 and the gradients of every modulus to 1e-4. On SPECFEM's NEX =
-32 mesh a step takes 0.94 ms elastic (rotation adds nothing measurable), 1.14 ms with TI,
-1.41 ms with gravity and rotation, 1.83 ms with the memory variables and 2.56 ms with all of
+32 mesh a step takes 0.73 ms elastic (rotation adds nothing measurable), 0.92 ms with TI,
+0.85 ms with gravity and rotation, 1.49 ms with the memory variables and 1.94 ms with all of
 them and the ocean; the gradient of a misfit of 30-minute records with respect to `ρ`, `κ` and
-`μ` at every node takes 9 s forward and 28 s backward in 14.5 GiB elastic, 18 s and 81 s in
-47 GiB with the memory variables (fifteen numbers per GLL node in every checkpoint).
+`μ` at every node takes 9 s forward and 23 s backward in 18.6 GiB elastic, 16 s and 47 s in
+46 GiB with the memory variables (fifteen numbers per GLL node in every checkpoint).
 
 ### Speed against SPECFEM
 
 PREM on SPECFEM's NEX = 32 mesh (56 224 elements), 0.19 s steps, 129 stations: time per step of
 the time loop, as SPECFEM reports it (for sweep the difference of two runs of different
-lengths over the difference of their steps; `simulate` adds about 0.5 s per call, almost all of
-it locating the stations). sweep runs on one A100 80GB PCIe. SPECFEM3D_GLOBE 8.1 runs on one
+lengths over the difference of their steps; the first `simulate` on a mesh adds about 0.5 s to
+locate the stations, which the mesh keeps for the next calls). sweep runs on one A100 80GB
+PCIe. SPECFEM3D_GLOBE 8.1 runs on one
 card (its six MPI ranks, one per chunk, sharing it as they are, or at once under CUDA MPS) and
 on AMD EPYC 9655 cores, one rank per core. "Full" is TI, memory-variable attenuation, gravity,
 rotation and a 3 km ocean; the gradient is the forward and the backward (sweep: a misfit of all
@@ -2475,7 +2481,7 @@ forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
-| sweep `impl='c'`, fp32 | 0.78 ms | 2.42 ms | 3.64 ms |
+| sweep `impl='c'`, fp32 | 0.73 ms | 1.94 ms | 3.17 ms |
 | sweep eager, fp32 (compiled, the default) | 1.49 ms | 4.67 ms | |
 | sweep eager, fp64 (compiled, the default) | 19.9 ms | 44.9 ms | 46 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
@@ -2489,27 +2495,27 @@ forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 SPECFEM gets its speed on one card from MPS: each rank's kernels cover a sixth of the mesh and
 do not fill the card (elastic, their times add up to 1.46 ms a step), and MPS runs the six at
 once; without it they take turns. `impl='c'` runs each kernel on the whole mesh, and the card
-is idle for 1 to 3% of its time loop. Elastic, `impl='c'` is then a fifth faster than SPECFEM
+is idle for 1 to 3% of its time loop. Elastic, `impl='c'` is then 30% faster than SPECFEM
 under MPS (the MPS runs used an A100 SXM, on which SPECFEM's runs without MPS were 4 to 6%
-faster than on the PCIe card). With the full physics SPECFEM is a sixth faster: it adds
-gravity and TI to its crust-mantle kernel, while `impl='c'` runs them as kernels of their own
-that read the displacement and take its derivatives again (per step, over the elastic one,
-gravity adds 435 µs here and 118 µs to SPECFEM's kernels, TI 198 µs and 137 µs, memory-variable
-attenuation 886 µs and 875 µs). The gradients take about as long: `impl='c'` evaluates the
-stiffness four times a step (the forward, the forward again from the checkpoints, the force
-again for the gradient of `M⁻¹`, the adjoint), SPECFEM three times, running the forward field
-back in time next to the adjoint, which is exact only without attenuation (with it, its
-`UNDO_ATTENUATION` recomputes from checkpoints too; not timed here). Against the CPU,
-`impl='c'` on one card is 2.8 times faster than SPECFEM on a whole 96-core node in single
-precision, twelve times faster than on 24 cores.
+faster than on the PCIe card), and with the full physics 4% faster. Over the elastic step,
+gravity adds 0.13 ms here and 0.12 ms to SPECFEM's kernels (both compute it within the
+stiffness's pass over the elements), TI 0.20 ms and 0.14 ms (here a kernel of its own that
+reads 21 coefficients per node; within the stiffness kernel it cost more than it saved),
+memory-variable attenuation 0.77 ms and 0.88 ms. The gradient is 10% faster: both evaluate
+the stiffness three times a step, `impl='c'` the forward, the forward again from the
+checkpoints (whose tape keeps the force) and the adjoint, SPECFEM the forward, the forward
+field run back in time next to the adjoint, and the adjoint; running back is exact only
+without attenuation (with it, SPECFEM's `UNDO_ATTENUATION` recomputes from checkpoints too;
+not timed here). Against the CPU, `impl='c'` on one card is three times faster than SPECFEM on
+a whole 96-core node in single precision, thirteen times faster than on 24 cores.
 
 `simulate(impl='eager')` compiles the step with `torch.compile` by default, as `PropSEM` does
 (`eager_options=`, an `EagerOptions`; about 13 s at the first call on a mesh, cached on disk;
 `EagerOptions(use_compile=False)` runs it as it is, about 18 ms a step in fp32 elastic): in
 fp32 the compiled step is twice as slow as `impl='c'`, which keeps an element's work on chip
 where the compiled step still goes through memory between its gathers, matrix products and
-scatters; fp64 is ten to thirteen times slower again. `impl='c'` held 3.3 GiB forward and 10 GiB for a
-2000-step gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full
+scatters; fp64 is ten to thirteen times slower again. `impl='c'` held 3.3 GiB forward and
+9.4 GiB for a 2000-step gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full
 physics), so the gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared
 their nodes with other jobs.
 

@@ -386,10 +386,23 @@ def locate_hex_points(mesh: HexMesh, xyz, *, k_nodes: int = 4, max_overshoot: fl
     ``max_overshoot``. ``loc`` is clamped to ``[-clamp, clamp]``: 1 moves a point
     just outside the mesh onto it, a larger bound extrapolates the element there
     (SPECFEM keeps up to 1.1); ``dist`` is the distance from the point to where
-    ``loc`` maps (0 up to rounding when nothing was clamped).
+    ``loc`` maps (0 up to rounding when nothing was clamped). The answers are kept on
+    the mesh: the same points asked again (a simulation's stations, run after run)
+    come back without the search.
     """
     geo = _locator(mesh)
     xyz = np.asarray(xyz, dtype=np.float64).reshape(-1, 3)
+    key = (xyz.tobytes(), int(k_nodes), float(max_overshoot), float(clamp))
+    found = mesh.__dict__.setdefault("_hex_located", {})
+    if key in found:
+        return tuple(a.copy() for a in found[key])
+    out = _locate_hex_points(mesh, geo, xyz, k_nodes, max_overshoot, clamp)
+    found[key] = tuple(a.copy() for a in out)
+    return out
+
+
+def _locate_hex_points(mesh, geo, xyz, k_nodes, max_overshoot, clamp):
+    """The search of :func:`locate_hex_points`."""
     P = len(xyz)
     n = mesh.ngll
     elem = np.full(P, -1, dtype=np.int64)
