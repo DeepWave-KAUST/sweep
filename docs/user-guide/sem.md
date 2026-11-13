@@ -2464,28 +2464,33 @@ them and the ocean; the gradient of a misfit of 30-minute records with respect t
 ### Speed against SPECFEM
 
 PREM on SPECFEM's NEX = 32 mesh (56 224 elements), 3600 steps of 0.19 s, 129 stations, time
-per step. sweep runs on one A100 80GB PCIe; SPECFEM3D_GLOBE 8.1 on the same card model (its
-six MPI ranks, one per chunk, sharing it) and on AMD EPYC 9655 cores, one rank per core. "Full"
-is TI, memory-variable attenuation, gravity, rotation and a 3 km ocean; the gradient is the
-forward and the backward (sweep: a misfit of all the records with respect to `ρ`, `κ`, `μ` at
-every node, checkpointed; SPECFEM: its kernel run, forward with `SAVE_FORWARD`, then
-`SIMULATION_TYPE = 3`).
+per step. sweep runs on one A100 80GB PCIe. SPECFEM3D_GLOBE 8.1 runs on one card (its six MPI
+ranks, one per chunk, sharing it as they are, or at once under CUDA MPS) and on AMD EPYC 9655
+cores, one rank per core. "Full" is TI, memory-variable attenuation, gravity, rotation and a
+3 km ocean; the gradient is the forward and the backward (sweep: a misfit of all the records
+with respect to `ρ`, `κ`, `μ` at every node, checkpointed; SPECFEM: its kernel run, forward
+with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
 | sweep `impl='c'`, fp32 | 0.94 ms | 2.56 ms | 4.86 ms |
 | sweep eager, fp32 | 19.5 ms | 29.9 ms | |
 | sweep eager, fp64 | 34.0 ms | 53.2 ms | 181 ms |
-| SPECFEM, one GPU, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
+| SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | |
+| SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
+| SPECFEM, 24 cores, fp32 | 9.64 ms | | |
 | SPECFEM, six cores, fp32 | 40.3 ms | 72.1 ms | 117 ms |
 | SPECFEM, six cores, fp64 | 45.5 ms | 95.2 ms | 181 ms |
 
-On one card SPECFEM's six ranks take turns (on two cards, three ranks each, its step takes
-2.24 ms); per card `impl='c'` is about 4.7 times faster elastic, 2.2 times with the full
-physics and 3 times for a gradient. Eager fp64 runs about as fast as SPECFEM's double
-precision on six cores. `impl='c'` held 3.3 GiB forward and 10 GiB for a 2000-step gradient;
-eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full physics), so the
-gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with
+With MPS, which lets its six ranks run on the card at once, SPECFEM's step is as fast as
+`impl='c'` elastic and about 20% faster with the full physics (the MPS runs used an A100 SXM,
+on which SPECFEM's runs without MPS were 4 to 6% faster than on the PCIe card): our
+attenuation kernel costs nearly as much as the elastic step. Without MPS the ranks take turns
+and a step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is about ten times
+faster than SPECFEM on 24 cores in single precision. Eager fp64 runs about as fast as SPECFEM's
+double precision on six cores. `impl='c'` held 3.3 GiB forward and 10 GiB for a 2000-step
+gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full physics), so
+the gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with
 other jobs.
 
 ## Backend parity
