@@ -2474,8 +2474,8 @@ with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
 | sweep `impl='c'`, fp32 | 0.94 ms | 2.56 ms | 4.86 ms |
-| sweep eager, fp32 (compiled, the default) | 3.84 ms | 6.51 ms | |
-| sweep eager, fp64 (compiled, the default) | 22.0 ms | 46.7 ms | 100 ms |
+| sweep eager, fp32 (compiled, the default) | 3.88 ms | 6.54 ms | |
+| sweep eager, fp64 (compiled, the default) | 21.8 ms | 46.7 ms | 99 ms |
 | sweep eager, fp32, uncompiled | 19.5 ms | 29.9 ms | |
 | sweep eager, fp64, uncompiled | 34.0 ms | 53.2 ms | 181 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
