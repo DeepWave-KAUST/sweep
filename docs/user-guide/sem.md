@@ -2460,8 +2460,8 @@ gradients came out zero. On a small solid-fluid-solid box the records agree with
 3e-5 and the gradients to 1e-4, elastic, with attenuation and with TI; on a coarse whole Earth
 (`nex = 4`) with gravity, alone and with attenuation, TI and rotation (at ten times the Earth's
 rate), the records agree to 3e-5 and the gradients of every modulus to 1e-4. On SPECFEM's NEX =
-32 mesh a step takes 0.72 ms elastic (rotation adds nothing measurable), 0.94 ms with TI,
-0.85 ms with gravity and rotation, 1.50 ms with the memory variables and 1.95 ms with all of
+32 mesh a step takes 0.72 ms elastic (rotation adds nothing measurable), 0.93 ms with TI,
+0.85 ms with gravity and rotation, 1.49 ms with the memory variables and 1.94 ms with all of
 them and the ocean; the gradient of a misfit of 30-minute records with respect to `ρ`, `κ` and
 `μ` at every node takes 9 s forward and 23 s backward in 18.6 GiB elastic, 16 s and 47 s in
 46 GiB with the memory variables (fifteen numbers per GLL node in every checkpoint).
@@ -2482,9 +2482,9 @@ forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
-| sweep `impl='c'`, fp32 | 0.72 ms | 1.95 ms | 3.16 ms |
-| sweep eager, fp32 (compiled, the default) | 2.01 ms | 4.60 ms | |
-| sweep eager, fp64 (compiled, the default) | 3.81 ms | 9.20 ms | 13.6 ms |
+| sweep `impl='c'`, fp32 | 0.72 ms | 1.94 ms | 3.16 ms |
+| sweep eager, fp32 (compiled, the default) | 1.87 ms | 3.54 ms | |
+| sweep eager, fp64 (compiled, the default) | 3.55 ms | 7.56 ms | 12.8 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
 | SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
 | SPECFEM, 96 cores (one node), fp32 | 2.18 ms | | |
@@ -2499,7 +2499,7 @@ once; without it they take turns. `impl='c'` runs each kernel on the whole mesh,
 is idle for 1 to 3% of its time loop. Elastic, `impl='c'` is then 30% faster than SPECFEM
 under MPS (the MPS runs used an A100 SXM, on which SPECFEM's runs without MPS were 4 to 6%
 faster than on the PCIe card), and with the full physics 4% faster. Over the elastic step,
-gravity adds 0.13 ms here and 0.12 ms to SPECFEM's kernels (both compute it within the
+gravity adds 0.14 ms here and 0.12 ms to SPECFEM's kernels (both compute it within the
 stiffness's pass over the elements), TI 0.21 ms and 0.14 ms (here a kernel of its own that
 reads 21 coefficients per node; within the stiffness kernel it cost more than it saved),
 memory-variable attenuation 0.78 ms and 0.88 ms. The gradient is 10% faster: both evaluate
@@ -2511,22 +2511,27 @@ not timed here). Against the CPU, `impl='c'` on one card is three times faster t
 a whole 96-core node in single precision, thirteen times faster than on 24 cores.
 
 `simulate(impl='eager')` compiles the step with `torch.compile` by default, as `PropSEM` does
-(`eager_options=`, an `EagerOptions`; about 13 s at the first call on a mesh, cached on disk;
+(`eager_options=`, an `EagerOptions`; 11 to 17 s at the first call on a mesh, cached on disk;
 `EagerOptions(use_compile=False)` runs it as it is, about 18 ms a step in fp32 elastic): in
-fp32 the compiled step is two to three times as slow as `impl='c'`, which keeps an element's
-work on chip where the compiled step still goes through memory between its gathers, matrix
-products and scatters; fp64 takes about twice as long again, as fast as SPECFEM's fp64 run on a
-whole 96-core node (elastic) and ten to thirteen times faster than on six cores. Compiled, the
-three reference derivatives as multiply-adds fuse with the gather and the metric into one
-kernel that in fp64, at two registers a value, needs more than the 255 registers a thread has:
-it spills, and it took 18 of the 20 ms of an elastic step. In fp64 the derivative along the
-contiguous axis is therefore a GEMM, whose input Inductor writes to memory, which leaves the
-fused kernel under the limit (in fp32 it fits as it is, and is as fast); and the gravity's
-`ρHs`, a product of node values, is assembled as `Σ_e w|J|` times `ρHs` rather than element by
-element, which keeps the divergence's kernel under it too. `impl='c'` held 3.3 GiB forward and
-9.4 GiB for a 2000-step gradient; the compiled eager fp64 gradient keeps 0.40 GiB per step on
-its tape (0.68 GiB with the full physics; uncompiled about 1 and 3.4 GiB), so the gradients of
-long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with other jobs.
+fp32 the compiled step is 2.6 times as slow as `impl='c'` elastic and 1.8 times with the full
+physics; `impl='c'` keeps an element's work on chip where the compiled step still goes through
+memory between its gathers, matrix products and scatters; fp64 takes about twice as long again,
+as fast as SPECFEM's fp64 run on a whole 96-core node (elastic) and 13 to 14 times faster than
+on six cores. Compiled, the three reference derivatives as multiply-adds fuse with the gather
+and the metric into one kernel that in fp64, at two registers a value, needs more than the 255
+registers a thread has: it spills, and it took 18 of the 20 ms of an elastic step. In fp64 the
+derivative along the contiguous axis is therefore a GEMM, whose input Inductor writes to
+memory, which leaves the fused kernel under the limit (in fp32 it fits as it is, and is as
+fast); and the gravity's `ρHs`, a product of node values, is assembled as `Σ_e w|J|` times
+`ρHs` rather than element by element, which keeps the divergence's kernel under it too. Each
+memory variable is a state field of its own, so its update joins the stress's kernel, which
+reads them anyway (with the memory variables fp32 3.6 -> 2.3 ms, fp64 7.3 -> 4.9 ms), and
+`simulate`'s sources are loads on their elements' nodes that the step adds to its force
+(`NodeLoad`), not three whole arrays scaled by the wavelet each step. `impl='c'` held 3.3 GiB
+forward and 9.4 GiB for a 2000-step gradient; the compiled eager fp64 gradient keeps 0.40 GiB
+per step on its tape (0.93 GiB with the full physics; uncompiled about 1 and 3.4 GiB), so the
+gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with
+other jobs.
 
 ## Backend parity
 

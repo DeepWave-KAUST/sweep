@@ -47,7 +47,7 @@ ICB points pair a fluid node with a solid node.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar, Optional
+from typing import ClassVar, NamedTuple, Optional
 
 import numpy as np
 import torch
@@ -60,6 +60,20 @@ from .attenuation import GlobeAttenuation
 from .gravity import GlobeGravity
 from .shape import mesh_shape
 from .ocean import GlobeOcean
+
+
+class NodeLoad(NamedTuple):
+    """A load on a few solid nodes, ``val`` ``(k,)`` at ``idx`` ``(k,)``: a step's source
+    term in place of an ``(n,)`` array (``simulate`` gives its CMT and point-force loads
+    this way, one element's nodes, which the step adds to the force instead of reading a
+    whole array per component). ``load * s`` scales it."""
+    idx: torch.Tensor
+    val: torch.Tensor
+
+    def __mul__(self, s):
+        return NodeLoad(self.idx, self.val * s)
+
+    __rmul__ = __mul__
 
 
 def _dxi(D, f):   return contract("xX,ezyX->ezyx", D, f)
@@ -400,18 +414,21 @@ class GlobeSEM3D:
     # ------------------------------------------------------------------ #
     def init_state(self, dt, device, dtype):
         """``(u_x, u_y, u_z, χ, v_x, v_y, v_z, χ̇)`` (``v`` at the half step), and with
-        memory variables also
-        ``R (L, 5, E_s, n, n, n)`` and the previous deviatoric strain ``(5, E_s, n, n, n)``
+        memory variables also the ``5 L`` fields ``R_lj`` ``(E_s, n, n, n)`` (SLS ``l``,
+        component ``j``; ``l`` outer) and the five of the previous deviatoric strain
         (components xx, yy, xy, xz, yz; zz = −xx − yy), and with rotation the fluid's
         memory arrays ``A``, ``B`` ``(E_f, n, n, n)`` and the step count (a float64
-        scalar)."""
+        scalar). Each memory variable is a field of its own, not a slice of one
+        ``(L, 5, ...)`` array: compiled, their update then joins the stress's kernel, which
+        reads them anyway, instead of reading them all again in a kernel of its own (with
+        memory variables, fp32 3.6 -> 2.4 ms a step on SPECFEM's NEX = 32 mesh)."""
         zs = lambda: torch.zeros(self.mesh.n_global, device=device, dtype=dtype)
         zf = lambda: torch.zeros(self.fluid_node.numel(), device=device, dtype=dtype)
         state = (zs(), zs(), zs(), zf(), zs(), zs(), zs(), zf())
         if self._mem:
-            e = self.mesh.ibool.shape
-            state += (torch.zeros((self.attenuation.n_sls, 5) + tuple(e), device=device, dtype=dtype),
-                      torch.zeros((5,) + tuple(e), device=device, dtype=dtype))
+            e = tuple(self.mesh.ibool.shape)
+            state += tuple(torch.zeros(e, device=device, dtype=dtype)
+                           for _ in range(5 * self.attenuation.n_sls + 5))
         if self._two_omega is not None:
             ef = ((0,) + tuple(self.mesh.ibool.shape[1:]) if self.fluid_mesh is None
                   else tuple(self.fluid_mesh.ibool.shape))
@@ -422,8 +439,9 @@ class GlobeSEM3D:
 
     def solid_force(self, ux, uy, uz, R=None, want_strain=False):
         """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``; with memory variables
-        ``R`` they are subtracted from the stress, and ``want_strain`` also returns the
-        deviatoric strain ``(5, E_s, n, n, n)``."""
+        ``R`` (``R[l][j]``, SLS ``l``, component ``j``) they are subtracted from the
+        stress, and ``want_strain`` also returns the deviatoric strain's five components
+        ``(E_s, n, n, n)``."""
         D, ib = self._D, self.mesh.ibool
         (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._I
 
@@ -512,8 +530,7 @@ class GlobeSEM3D:
         if not want_strain:
             return tuple(out)
         third = (1.0 / 3.0) * (gxx + gyy + gzz)             # compute_element_deviatoric_strain
-        e = torch.stack([gxx - third, gyy - third, 0.5 * (gxy + gyx), 0.5 * (gzx + gxz),
-                         0.5 * (gzy + gyz)])
+        e = (gxx - third, gyy - third, 0.5 * (gxy + gyx), 0.5 * (gzx + gxz), 0.5 * (gzy + gyz))
         return out[0], out[1], out[2], e
 
     def fluid_force(self, chi, urot=None):
@@ -550,7 +567,8 @@ class GlobeSEM3D:
         """``(ü_x, ü_y, ü_z, χ̈, e, ∇χ)`` at one time level (fluid first, as SPECFEM),
         without the Coriolis term; ``e`` the deviatoric strain when memory variables ``R``
         are given, ``∇χ`` the fluid's plain ``(∂_x χ, ∂_y χ)`` with the rotation's
-        ``urot``, else ``None``."""
+        ``urot``, else ``None``. ``src``: the solid's three source terms, each an ``(n,)``
+        array or a :class:`NodeLoad`."""
         ifc = self.ifc
         g0 = None
         if self.fluid_mesh is not None:
@@ -578,10 +596,14 @@ class GlobeSEM3D:
             Kx, Ky, Kz, e = self.solid_force(ux, uy, uz, R=R, want_strain=True)
         acc = []
         for c, (K, b) in enumerate(zip((Kx, Ky, Kz), src)):
-            rhs = b - K
+            # the CMB/ICB pressure and a node load go into the force's own buffer, so the
+            # right-hand side b - K is not written out before the update reads it
             if self.fluid_mesh is not None:
-                rhs = rhs.index_add(0, ifc.solid_node, self._ifc_wn[:, c] * p)
-            acc.append(self._inv_M * rhs)
+                K = K.index_add(0, ifc.solid_node, -(self._ifc_wn[:, c] * p))
+            if isinstance(b, NodeLoad):
+                acc.append(self._inv_M * -(K.index_add(0, b.idx, -b.val)))
+            else:
+                acc.append(self._inv_M * (b - K))
         return acc[0], acc[1], acc[2], chi_dd, e, g0
 
     def step(self, fields, src, dt):
@@ -592,8 +614,10 @@ class GlobeSEM3D:
         R = eprev = None
         k = 8
         if self._mem:
-            R, eprev = fields[8], fields[9]
-            k = 10
+            L = self.attenuation.n_sls
+            R = [fields[8 + 5 * l: 13 + 5 * l] for l in range(L)]
+            eprev = fields[8 + 5 * L: 13 + 5 * L]
+            k = 13 + 5 * L
         urot = None
         if self._two_omega is not None:  # SPECFEM's compute_forces_outer_core rotation
             A, B, count = fields[k], fields[k + 1], fields[k + 2]
@@ -617,11 +641,9 @@ class GlobeSEM3D:
         if self._mem:
             # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
             # R^{n-1} (compute_element_att_memory, after the element's forces)
-            al, be, ga = self.attenuation.coefficients(dt, R.device, R.dtype)
-            sh = (-1,) + (1,) * (R.dim() - 1)
-            R = (al.view(sh) * R
-                 + self._c[:, None] * (be.view(sh) * eprev[None] + ga.view(sh) * e[None]))
-            out = out + (R, e)
+            al, be, ga = self.attenuation.coefficients(dt, ux.device, ux.dtype)
+            out = out + tuple(al[l] * R[l][j] + self._c[l] * (be[l] * eprev[j] + ga[l] * e[j])
+                              for l in range(L) for j in range(5)) + tuple(e)
         if urot is not None:             # the Euler step of A, B from this step's grad chi
             if g0 is not None:
                 f = self._two_omega * dt

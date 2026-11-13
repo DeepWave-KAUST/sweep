@@ -299,6 +299,17 @@ and this project adheres to
   element, which had pushed the divergence's kernel over the same limit. On SPECFEM's
   NEX = 32 mesh an fp64 step went from 19.9 to 3.8 ms elastic and from 44.9 to 9.2 ms with
   the full 1-D physics, an elastic fp64 gradient step from 46 to 13.6 ms; fp32 keeps its speed.
+- **Faster compiled eager whole-Earth step with memory variables** (`impl='eager'`):
+  each attenuation memory variable is a state field of its own
+  (`GlobeSEM3D.init_state`: `5 L` fields `R_lj` and the five strain components, no
+  longer two `(L, 5, ...)`/`(5, ...)` arrays), so their update joins the stress's kernel,
+  which reads them anyway, instead of reading them all again; `simulate`'s sources are
+  `NodeLoad`s on their elements' nodes that the step adds to its force, instead of three
+  whole arrays scaled by the wavelet every step; and the CMB/ICB pressure goes into the
+  force's buffer. On SPECFEM's NEX = 32 mesh an fp32 step went from 3.6 to 2.3 ms with
+  the memory variables, from 4.6 to 3.5 ms with the full 1-D physics and from 2.0 to
+  1.9 ms elastic; fp64 from 7.3 to 4.9, 9.2 to 7.6 and 3.8 to 3.6 ms. Without checkpoints
+  the full physics' fp64 gradient keeps 0.93 GiB a step on its tape (was 0.68 GiB).
 - **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
   the element layer under each given radius is a conforming 2:1 transition, 28
   hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces

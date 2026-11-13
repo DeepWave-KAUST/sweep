@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from ..propagator import SEMPropagator
-from .solver import GlobeSEM3D
+from .solver import GlobeSEM3D, NodeLoad
 from .sources import (ForceSolution, cmt_source_array, force_source_array, source_time_function,
                       source_timing, station_receivers)
 
@@ -28,6 +28,18 @@ class _GlobePropagator(SEMPropagator):
             for c in range(3):
                 pats[c].index_add_(0, ib[e].reshape(-1), F[c].reshape(-1).to(device, dtype))
         return pats
+
+    def _source_term(self, per_source, device, dtype):
+        """One wavelet: the loads on their elements' nodes, as
+        :class:`~sweep.sem.globe.solver.NodeLoad` terms the step adds to its force (three
+        ``(n,)`` arrays multiplied by the wavelet each step took 0.12 of the 2 ms of an fp32
+        step on SPECFEM's NEX = 32 mesh)."""
+        if per_source:
+            return super()._source_term(per_source, device, dtype)
+        ib = self.eq.mesh.ibool
+        idx = torch.cat([ib[e].reshape(-1) for e, _ in self.source_arrays]).to(device)
+        return [NodeLoad(idx, torch.cat([F[c].reshape(-1) for _, F in self.source_arrays])
+                         .to(device, dtype)) for c in range(3)], None
 
     def _build_per_source_patterns(self, device, dtype):
         ib = self.eq.mesh.ibool
