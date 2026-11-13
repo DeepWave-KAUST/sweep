@@ -2463,21 +2463,21 @@ them and the ocean; the gradient of a misfit of 30-minute records with respect t
 
 ### Speed against SPECFEM
 
-PREM on SPECFEM's NEX = 32 mesh (56 224 elements), 3600 steps of 0.19 s, 129 stations, time
-per step. sweep runs on one A100 80GB PCIe. SPECFEM3D_GLOBE 8.1 runs on one card (its six MPI
-ranks, one per chunk, sharing it as they are, or at once under CUDA MPS) and on AMD EPYC 9655
-cores, one rank per core. "Full" is TI, memory-variable attenuation, gravity, rotation and a
-3 km ocean; the gradient is the forward and the backward (sweep: a misfit of all the records
-with respect to `ρ`, `κ`, `μ` at every node, checkpointed; SPECFEM: its kernel run, forward
-with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
+PREM on SPECFEM's NEX = 32 mesh (56 224 elements), 0.19 s steps, 129 stations: time per step of
+the time loop, as SPECFEM reports it (for sweep the difference of two runs of different
+lengths over the difference of their steps; `simulate` adds about 0.5 s per call, almost all of
+it locating the stations). sweep runs on one A100 80GB PCIe. SPECFEM3D_GLOBE 8.1 runs on one
+card (its six MPI ranks, one per chunk, sharing it as they are, or at once under CUDA MPS) and
+on AMD EPYC 9655 cores, one rank per core. "Full" is TI, memory-variable attenuation, gravity,
+rotation and a 3 km ocean; the gradient is the forward and the backward (sweep: a misfit of all
+the records with respect to `ρ`, `κ`, `μ` at every node, checkpointed; SPECFEM: its kernel run,
+forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
-| sweep `impl='c'`, fp32 | 0.94 ms | 2.56 ms | 4.86 ms |
-| sweep eager, fp32 (compiled, the default) | 3.88 ms | 6.54 ms | |
-| sweep eager, fp64 (compiled, the default) | 21.8 ms | 46.7 ms | 99 ms |
-| sweep eager, fp32, uncompiled | 19.5 ms | 29.9 ms | |
-| sweep eager, fp64, uncompiled | 34.0 ms | 53.2 ms | 181 ms |
+| sweep `impl='c'`, fp32 | 0.78 ms | 2.42 ms | 3.64 ms |
+| sweep eager, fp32 (compiled, the default) | 1.49 ms | 4.67 ms | |
+| sweep eager, fp64 (compiled, the default) | 19.9 ms | 44.9 ms | 46 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
 | SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
 | SPECFEM, 96 cores (one node), fp32 | 2.18 ms | | |
@@ -2486,24 +2486,32 @@ with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | SPECFEM, six cores, fp32 | 40.3 ms | 72.1 ms | 117 ms |
 | SPECFEM, six cores, fp64 | 45.5 ms | 95.2 ms | 181 ms |
 
-With MPS, which lets its six ranks run on the card at once, SPECFEM's step is as fast as
-`impl='c'` elastic and about 20% faster with the full physics (the MPS runs used an A100 SXM,
-on which SPECFEM's runs without MPS were 4 to 6% faster than on the PCIe card): our
-attenuation kernel costs nearly as much as the elastic step. Its gradient is about 1.4 times
-faster than ours: without attenuation it runs the forward field back in time next to the
-adjoint instead of recomputing it from checkpoints (with attenuation that is not exact, and
-its `UNDO_ATTENUATION` recomputes too; not timed here). Without MPS the ranks take turns and a
-step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is 2.3 times faster than
-SPECFEM on a whole 96-core node in single precision, ten times faster than on 24 cores. `simulate(impl='eager')` compiles the
-step with `torch.compile` by default, as `PropSEM` does (`eager_options=`, an `EagerOptions`;
-about 13 s at the first call on a mesh, cached on disk; `EagerOptions(use_compile=False)` runs
-it as it is): five times faster than uncompiled in fp32, where it is still four times slower
-than `impl='c'` (the step stays a chain of separate gathers, matrix products and scatters
-through memory, where the CUDA kernels keep an element's work on chip), and less in fp64.
-Uncompiled eager fp64 runs about as fast as SPECFEM's double precision on six cores. `impl='c'` held 3.3 GiB forward and 10 GiB for a 2000-step
-gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full physics), so
-the gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with
-other jobs.
+SPECFEM gets its speed on one card from MPS: each rank's kernels cover a sixth of the mesh and
+do not fill the card (elastic, their times add up to 1.46 ms a step), and MPS runs the six at
+once; without it they take turns. `impl='c'` runs each kernel on the whole mesh, and the card
+is idle for 1 to 3% of its time loop. Elastic, `impl='c'` is then a fifth faster than SPECFEM
+under MPS (the MPS runs used an A100 SXM, on which SPECFEM's runs without MPS were 4 to 6%
+faster than on the PCIe card). With the full physics SPECFEM is a sixth faster: it adds
+gravity and TI to its crust-mantle kernel, while `impl='c'` runs them as kernels of their own
+that read the displacement and take its derivatives again (per step, over the elastic one,
+gravity adds 435 µs here and 118 µs to SPECFEM's kernels, TI 198 µs and 137 µs, memory-variable
+attenuation 886 µs and 875 µs). The gradients take about as long: `impl='c'` evaluates the
+stiffness four times a step (the forward, the forward again from the checkpoints, the force
+again for the gradient of `M⁻¹`, the adjoint), SPECFEM three times, running the forward field
+back in time next to the adjoint, which is exact only without attenuation (with it, its
+`UNDO_ATTENUATION` recomputes from checkpoints too; not timed here). Against the CPU,
+`impl='c'` on one card is 2.8 times faster than SPECFEM on a whole 96-core node in single
+precision, twelve times faster than on 24 cores.
+
+`simulate(impl='eager')` compiles the step with `torch.compile` by default, as `PropSEM` does
+(`eager_options=`, an `EagerOptions`; about 13 s at the first call on a mesh, cached on disk;
+`EagerOptions(use_compile=False)` runs it as it is, about 18 ms a step in fp32 elastic): in
+fp32 the compiled step is twice as slow as `impl='c'`, which keeps an element's work on chip
+where the compiled step still goes through memory between its gathers, matrix products and
+scatters; fp64 is ten to thirteen times slower again. `impl='c'` held 3.3 GiB forward and 10 GiB for a
+2000-step gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full
+physics), so the gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared
+their nodes with other jobs.
 
 ## Backend parity
 
