@@ -2476,7 +2476,7 @@ with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | sweep `impl='c'`, fp32 | 0.94 ms | 2.56 ms | 4.86 ms |
 | sweep eager, fp32 | 19.5 ms | 29.9 ms | |
 | sweep eager, fp64 | 34.0 ms | 53.2 ms | 181 ms |
-| SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | |
+| SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
 | SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
 | SPECFEM, 24 cores, fp32 | 9.64 ms | | |
 | SPECFEM, six cores, fp32 | 40.3 ms | 72.1 ms | 117 ms |
@@ -2485,8 +2485,11 @@ with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 With MPS, which lets its six ranks run on the card at once, SPECFEM's step is as fast as
 `impl='c'` elastic and about 20% faster with the full physics (the MPS runs used an A100 SXM,
 on which SPECFEM's runs without MPS were 4 to 6% faster than on the PCIe card): our
-attenuation kernel costs nearly as much as the elastic step. Without MPS the ranks take turns
-and a step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is about ten times
+attenuation kernel costs nearly as much as the elastic step. Its gradient is about 1.4 times
+faster than ours: without attenuation it runs the forward field back in time next to the
+adjoint instead of recomputing it from checkpoints (with attenuation that is not exact, and
+its `UNDO_ATTENUATION` recomputes too; not timed here). Without MPS the ranks take turns and a
+step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is about ten times
 faster than SPECFEM on 24 cores in single precision. Eager fp64 runs about as fast as SPECFEM's
 double precision on six cores. `impl='c'` held 3.3 GiB forward and 10 GiB for a 2000-step
 gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full physics), so
