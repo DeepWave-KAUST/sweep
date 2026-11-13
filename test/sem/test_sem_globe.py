@@ -501,6 +501,51 @@ def test_tiny_globe_end_to_end():
     assert rec.time[0] == pytest.approx(dt - rec.t0)
 
 
+def test_eager_options_default_compiles_and_refuses_what_it_would_ignore(monkeypatch):
+    """simulate(impl='eager') compiles its step by default, as PropSEM (the suite's
+    conftest swaps in an uncompiled default; this checks the real one); options the
+    step would ignore are refused, and so is eager_options with impl='c'."""
+    import importlib
+    gs = importlib.import_module("sweep.sem.globe.simulate")   # the module (the package exports the function)
+    from sweep.propagator import EagerOptions
+    monkeypatch.setattr(gs, "_DEFAULT_EAGER_OPTIONS", None)
+    assert gs._resolve_eager_options(None, None, "cpu").use_compile
+    assert not gs._resolve_eager_options({"use_compile": False}, None, "cpu").use_compile
+    with pytest.raises(NotImplementedError, match="steps_per_call"):
+        gs._resolve_eager_options(EagerOptions(steps_per_call=4), None, "cpu")
+    with pytest.raises(ValueError, match="CUDA graphs"):
+        gs._resolve_eager_options(EagerOptions(compile_mode="reduce-overhead"), 10, "cuda")
+    mesh, region = cubed_sphere_mesh(4)
+    p = prem_on_mesh(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"])
+    cmt = CMTSolution("x", 0.0, 60.0, 0.0, 0.0, 100.0, 1e25, 1e25, 1e25, 0.0, 0.0, 0.0)
+    with pytest.raises(ValueError, match="only be used with impl='eager'"):
+        simulate(eq, [cmt], [Station("XX", "A", 10.0, 0.0, 0.0, 0.0)], dt=1.0, nt=2, impl="c",
+                 eager_options=EagerOptions(use_compile=False))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="compiling on the CPU takes minutes")
+def test_compiled_eager_step_matches_uncompiled():
+    """torch.compile fuses the step's operations but computes the same: records and
+    the gradient with respect to mu agree with the uncompiled step to fp64 rounding."""
+    from sweep.propagator import EagerOptions
+    mesh, region = cubed_sphere_mesh(4, device="cuda")
+    p = prem_on_mesh(mesh)
+    fluid = torch.as_tensor(region == 2, device="cuda")
+    cmt = CMTSolution("x", 0.0, 60.0, -13.8, -67.3, 600.0, -7.6e27, 7.8e27, -1.6e26, -2.5e28, 4.2e26, -2.5e27)
+    st = [Station("XX", "A", 30.0, -60.0, 0.0, 0.0)]
+    dt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"]))
+    out = {}
+    for compiled in (False, True):
+        mu = p["mu"].clone().requires_grad_()
+        eq = GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], mu)
+        rec = simulate(eq, [cmt], st, dt=dt, nt=40, eager_options=EagerOptions(use_compile=compiled))
+        (rec.seis ** 2).sum().backward()
+        out[compiled] = (rec.seis.detach(), mu.grad)
+    for a, b in zip(out[False], out[True]):
+        assert float((a - b).norm() / a.norm()) < 1e-12
+
+
 def test_specfem_grad_ln_rho_table():
     """SPECFEM reads d ln(rho)/dr from a 70000-entry table at the nearest entry: in
     the outer core it is the outer core's, but a CMB node whose entry lies above

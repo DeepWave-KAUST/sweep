@@ -275,9 +275,11 @@ and this project adheres to
   (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
   `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
   conventions the 30-minute records of 129 stations agree with its
-  double-precision run to 3e-12; the CUDA step takes 1 ms there. 3-D models are
-  to come. Notebook `62_sem_global_prem`, user
-  guide "Whole Earth".
+  double-precision run to 3e-12; the CUDA step takes 1 ms there. Any 3-D model
+  enters as values on the GLL nodes. `simulate(impl='eager')` compiles its step
+  with `torch.compile` by default, as `PropSEM` (`eager_options=`;
+  `EagerOptions(use_compile=False)` runs it uncompiled). Notebook
+  `62_sem_global_prem`, user guide "Whole Earth".
 - **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
   the element layer under each given radius is a conforming 2:1 transition, 28
   hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces

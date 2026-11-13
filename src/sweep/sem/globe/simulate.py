@@ -3,6 +3,7 @@ seismograms out, on the time axis SPECFEM uses."""
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -36,6 +37,41 @@ class _GlobePropagator(SEMPropagator):
         return G, W
 
 
+# The EagerOptions simulate(impl='eager') runs with when given none; None is
+# EagerOptions()'s defaults, so the step is compiled, as on PropSEM and PropTorch.
+# test/conftest.py sets an uncompiled one: compiling every test's step would cost
+# the CPU CI hours.
+_DEFAULT_EAGER_OPTIONS = None
+
+# EagerOptions fields of PropTorch's stepper that the whole-Earth step has no use for
+_FOREIGN_EAGER_OPTIONS = {
+    "store_last_wavefield": "simulate returns the solid snapshots through snapshot_times=",
+    "cpml_strips": "the whole Earth has no C-PML",
+    "steps_per_call": "simulate compiles one step a call",
+    "compile_cpp_wrapper": "simulate compiles its step without it",
+    "compile_combo_kernels": "simulate compiles its step without it",
+}
+
+
+def _resolve_eager_options(eager_options, checkpoint_chunk, device):
+    """``eager_options`` (an ``EagerOptions`` or its dict, ``None`` its defaults) as the
+    ``EagerOptions`` to run with; options the step would ignore are refused."""
+    from ...propagator.options import EAGER_DEFAULTS, EagerOptions, options_to_dict
+    if eager_options is None:
+        return dataclasses.replace(_DEFAULT_EAGER_OPTIONS or EagerOptions())
+    opts = EagerOptions(**options_to_dict(eager_options))
+    for name, why in _FOREIGN_EAGER_OPTIONS.items():
+        if getattr(opts, name) != getattr(EAGER_DEFAULTS, name):
+            raise NotImplementedError(f"EagerOptions({name}=...) is PropTorch's: {why}.")
+    if (opts.use_compile and checkpoint_chunk and torch.device(device).type == "cuda"
+            and opts.compile_mode in ("reduce-overhead", "max-autotune")):
+        raise ValueError(
+            f"EagerOptions(compile_mode={opts.compile_mode!r}) replays the compiled step as "
+            "CUDA graphs that reuse their output buffers, which checkpoint_chunk needs kept: "
+            "use compile_mode='default' or 'max-autotune-no-cudagraphs'.")
+    return opts
+
+
 @dataclass
 class GlobeRecord:
     """Seismograms of one simulation: ``data[r, k]`` = (North, East, up) displacement
@@ -50,7 +86,7 @@ class GlobeRecord:
 
 def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
-             compile_options=None, checkpoint_chunk=None, snapshot_times=None):
+             eager_options=None, checkpoint_chunk=None, snapshot_times=None):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
     point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
@@ -62,6 +98,11 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     fp32, checkpointed every ``checkpoint_chunk`` steps; one source time function).
     Both are differentiable: ``record.seis`` is the ``(nrec, nt, 3)`` North/East/up
     tensor, with the graph back to the equation's tensors.
+
+    ``eager_options`` (``impl='eager'`` only): an ``EagerOptions`` (or its dict), as
+    ``PropSEM(eager_options=...)``; ``None`` takes its defaults, so the step runs
+    compiled by :func:`torch.compile` (the first call on a mesh pays the compilation,
+    cached on disk for later runs); ``EagerOptions(use_compile=False)`` runs it as it is.
 
     Returns a :class:`GlobeRecord` (and the solid snapshots ``(nsnap, 3, n_solid)`` with
     ``snapshot_times``, eager only).
@@ -91,6 +132,8 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
         from .cdriver import run_globe_c
         if snapshot_times is not None:
             raise ValueError("snapshot_times needs impl='eager'")
+        if eager_options is not None:
+            raise ValueError("eager_options can only be used with impl='eager'")
         if len(cmts) > 1 and not np.allclose(stf, stf[0]):
             raise NotImplementedError("impl='c' takes one source time function; these sources "
                                       "have different ones")
@@ -99,7 +142,8 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
         sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk)
         seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
     elif impl == "eager":
-        out = prop.forward(wavelet, compile_options=compile_options,
+        opts = _resolve_eager_options(eager_options, checkpoint_chunk, wavelet.device)
+        out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
                            checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times)
         seis, snaps = (out if snapshot_times is not None else (out, None))
     else:
