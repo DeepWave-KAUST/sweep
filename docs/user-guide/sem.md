@@ -2480,6 +2480,8 @@ with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | sweep eager, fp64, uncompiled | 34.0 ms | 53.2 ms | 181 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
 | SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
+| SPECFEM, 96 cores (one node), fp32 | 2.18 ms | | |
+| SPECFEM, 96 cores (one node), fp64 | 3.69 ms | | |
 | SPECFEM, 24 cores, fp32 | 9.64 ms | | |
 | SPECFEM, six cores, fp32 | 40.3 ms | 72.1 ms | 117 ms |
 | SPECFEM, six cores, fp64 | 45.5 ms | 95.2 ms | 181 ms |
@@ -2491,8 +2493,8 @@ attenuation kernel costs nearly as much as the elastic step. Its gradient is abo
 faster than ours: without attenuation it runs the forward field back in time next to the
 adjoint instead of recomputing it from checkpoints (with attenuation that is not exact, and
 its `UNDO_ATTENUATION` recomputes too; not timed here). Without MPS the ranks take turns and a
-step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is about ten times
-faster than SPECFEM on 24 cores in single precision. `simulate(impl='eager')` compiles the
+step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is 2.3 times faster than
+SPECFEM on a whole 96-core node in single precision, ten times faster than on 24 cores. `simulate(impl='eager')` compiles the
 step with `torch.compile` by default, as `PropSEM` does (`eager_options=`, an `EagerOptions`;
 about 13 s at the first call on a mesh, cached on disk; `EagerOptions(use_compile=False)` runs
 it as it is): five times faster than uncompiled in fp32, where it is still four times slower
