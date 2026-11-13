@@ -70,6 +70,24 @@ def _DTeta(D, F): return contract("Yy,ezYx->ezyx", D, F)
 def _DTgam(D, F): return contract("Zz,eZyx->ezyx", D, F)
 
 
+def _ref_grad(D, f):
+    """``(∂_ξ f, ∂_η f, ∂_γ f)`` of an element-local field ``f`` ``(E, z, y, x)``.
+
+    In fp64 ``∂_ξ`` (the contiguous axis) stays the einsum when compiled, one GEMM over
+    all GLL points, and ``∂_η``, ``∂_γ`` are :func:`contract`'s multiply-adds. All three
+    as multiply-adds, Inductor fuses them with the gather of the field and the metric
+    into one kernel that, at two registers a value, needs more than the 255 a thread
+    has: it spills, one block fits on an SM, and it took 18 of the 20 ms of a step (PREM,
+    SPECFEM's NEX = 32 mesh, A100). The GEMM's input makes Inductor write the gathered
+    field once, the multiply-adds left read it back: 232 of the 255 registers, no spills,
+    3.8 ms a step. fp32 keeps the multiply-adds: that kernel fits there (176 registers)
+    and is as fast, and a GEMM in fp32 would follow torch's TF32 switch.
+    """
+    a = (contract("xX,ezyX->ezyx", D, f, unroll=False) if f.dtype == torch.float64
+         else _dxi(D, f))
+    return a, _deta(D, f), _dgam(D, f)
+
+
 def _metric(mesh: HexMesh):
     J = mesh.inv_J
     return tuple(J[..., m, d] for m in range(3) for d in range(3))
@@ -187,6 +205,12 @@ class GlobeSEM3D:
         self._D = self.mesh.deriv
         self._I = _metric(self.mesh)
         self._wJ = self.mesh.w_jac
+        # sum_e w|J| at each solid node: the gravity's rho H s is a product of node values,
+        # so its assembly is this times rho H s (solid_force)
+        ib = self.mesh.ibool
+        self._wJ_node = (None if self.gravity is None else
+                         torch.zeros(self.mesh.n_global, dtype=self._wJ.dtype, device=ib.device)
+                         .index_add(0, ib.reshape(-1), self._wJ.reshape(-1)))
         att = self.attenuation
         self._mem = att is not None and att.memory
         # the modulus that multiplies the strain: with attenuation the unrelaxed one,
@@ -404,13 +428,14 @@ class GlobeSEM3D:
         (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._I
 
         def grad(f):
-            a, b, c = _dxi(D, f), _deta(D, f), _dgam(D, f)
+            a, b, c = _ref_grad(D, f)
             return (Ixx * a + Iex * b + Igx * c, Ixy * a + Iey * b + Igy * c,
                     Ixz * a + Iez * b + Igz * c)
 
-        gxx, gxy, gxz = grad(ux[ib])
-        gyx, gyy, gyz = grad(uy[ib])
-        gzx, gzy, gzz = grad(uz[ib])
+        sx, sy, sz = ux[ib], uy[ib], uz[ib]
+        gxx, gxy, gxz = grad(sx)
+        gyx, gyy, gyz = grad(sy)
+        gzx, gzy, gzz = grad(sz)
         l2m, lam, mu = self._l2m, self._lam, self._mu_s
         sxx = l2m * gxx + lam * (gyy + gzz)
         syy = l2m * gyy + lam * (gxx + gzz)
@@ -453,7 +478,6 @@ class GlobeSEM3D:
         body = None
         if self.gravity is not None:     # SPECFEM's compute_element_gravity
             gv, Hv = self.gravity.solid_g, self.gravity.solid_H
-            sx, sy, sz = ux[ib], uy[ib], uz[ib]
             gx, gy, gz = gv[0][ib], gv[1][ib], gv[2][ib]
             sxx = sxx + sy * gy + sz * gz
             syy = syy + sx * gx + sz * gz
@@ -464,9 +488,13 @@ class GlobeSEM3D:
             szx = szx - sz * gx
             syz = syz - sy * gz
             szy = szy - sz * gy
-            Hxx, Hyy, Hzz, Hxy, Hxz, Hyz = (Hv[k][ib] for k in range(6))
-            body = (wJ * (sx * Hxx + sy * Hxy + sz * Hxz), wJ * (sx * Hxy + sy * Hyy + sz * Hyz),
-                    wJ * (sx * Hxz + sy * Hyz + sz * Hzz))
+            # rho H s, on the nodes: assembled, sum_e w|J| rho H s = (sum_e w|J|) rho H s.
+            # Element by element (as SPECFEM) its six gathers joined the divergence's kernel,
+            # which in fp64 then spilled its registers (20 of 29 ms a step).
+            Hxx, Hyy, Hzz, Hxy, Hxz, Hyz = (Hv[k] for k in range(6))
+            W = self._wJ_node
+            body = (W * (ux * Hxx + uy * Hxy + uz * Hxz), W * (ux * Hxy + uy * Hyy + uz * Hyz),
+                    W * (ux * Hxz + uy * Hyz + uz * Hzz))
 
         def div(qx, qy, qz):
             return (_DTxi(D, wJ * (Ixx * qx + Ixy * qy + Ixz * qz))
@@ -477,9 +505,10 @@ class GlobeSEM3D:
         out = []
         # the equation of u_c takes the column c of sigma (sigma_dc, d = x, y, z)
         for c, r in enumerate((div(sxx, syx, szx), div(sxy, syy, szy), div(sxz, syz, szz))):
+            K = torch.zeros_like(ux).index_add(0, idx, r.reshape(-1))
             if body is not None:          # sum_terms += rho_s_H: the force gets minus it
-                r = r - body[c]
-            out.append(torch.zeros_like(ux).index_add(0, idx, r.reshape(-1)))
+                K = K - body[c]
+            out.append(K)
         if not want_strain:
             return tuple(out)
         third = (1.0 / 3.0) * (gxx + gyy + gzz)             # compute_element_deviatoric_strain

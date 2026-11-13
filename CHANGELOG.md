@@ -290,6 +290,15 @@ and this project adheres to
   1.94 ms with the full 1-D physics, a gradient step from 3.64 to 3.17 ms elastic and from
   12.6 to 8.4 ms with the full physics; the elastic gradient keeps the force on its tape
   (30 minutes: 18.6 GiB, was 14.5 GiB).
+- **Faster compiled eager whole-Earth step in fp64** (`impl='eager'`). Compiled, the
+  step's derivatives of the gathered displacement, the metric and the stress were one fused
+  kernel that in fp64 needed more registers than a thread has and spilled (18 of the 20 ms
+  of an elastic step on an A100); the derivative along the contiguous axis is now a GEMM in
+  fp64, whose input makes Inductor write the gathered field once. The gravity's `ρHs`, a
+  product of node values, is assembled as `Σ_e w|J|` times `ρHs` instead of element by
+  element, which had pushed the divergence's kernel over the same limit. On SPECFEM's
+  NEX = 32 mesh an fp64 step went from 19.9 to 3.8 ms elastic and from 44.9 to 9.2 ms with
+  the full 1-D physics, an elastic fp64 gradient step from 46 to 13.6 ms; fp32 keeps its speed.
 - **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
   the element layer under each given radius is a conforming 2:1 transition, 28
   hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces
