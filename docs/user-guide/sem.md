@@ -2474,6 +2474,8 @@ with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
 | sweep `impl='c'`, fp32 | 0.94 ms | 2.56 ms | 4.86 ms |
+| sweep eager, fp32, compiled | 3.84 ms | 6.51 ms | |
+| sweep eager, fp64, compiled | 22.0 ms | 46.7 ms | 100 ms |
 | sweep eager, fp32 | 19.5 ms | 29.9 ms | |
 | sweep eager, fp64 | 34.0 ms | 53.2 ms | 181 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
@@ -2490,8 +2492,12 @@ faster than ours: without attenuation it runs the forward field back in time nex
 adjoint instead of recomputing it from checkpoints (with attenuation that is not exact, and
 its `UNDO_ATTENUATION` recomputes too; not timed here). Without MPS the ranks take turns and a
 step takes 4.7 times longer. Against the CPU, `impl='c'` on one card is about ten times
-faster than SPECFEM on 24 cores in single precision. Eager fp64 runs about as fast as SPECFEM's
-double precision on six cores. `impl='c'` held 3.3 GiB forward and 10 GiB for a 2000-step
+faster than SPECFEM on 24 cores in single precision. `simulate` runs the eager step as it is
+unless `compile_options=EagerOptions()` compiles it (about 13 s at the first call, cached on
+disk): five times faster in fp32, where it is still four times slower than `impl='c'` (the
+step stays a chain of separate gathers, matrix products and scatters through memory, where
+the CUDA kernels keep an element's work on chip), and little in fp64. Uncompiled eager fp64
+runs about as fast as SPECFEM's double precision on six cores. `impl='c'` held 3.3 GiB forward and 10 GiB for a 2000-step
 gradient; eager fp64 keeps about 1 GiB per step on its tape (3.4 GiB with the full physics), so
 the gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with
 other jobs.
