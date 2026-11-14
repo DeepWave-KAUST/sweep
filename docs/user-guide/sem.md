@@ -2376,7 +2376,7 @@ reverse sweep (a step's recompute and adjoint, about 1 ms of GPU work on a card)
 as long to issue from Python, its eight entries and four sums, so the CPU sets its pace.
 (SPECFEM spreads its six or more ranks over the cards and overlaps its messages with the
 work on the inner elements the same way; on one card its six ranks under CUDA MPS take
-0.95 ms elastic.)
+0.97 ms elastic.)
 The eager parts replay their steps as CUDA graphs, as the checkpointed one-card rollout does
 (`memory=Ckpt`): a forward without a gradient captures each rank's chunk of 20 steps (or
 `checkpoint_chunk`) once, a gradient its chunk forward (the sources read off the wavelet at a
@@ -2605,8 +2605,8 @@ lengths over the difference of their steps, the median of four processes, two fo
 eager rows; the first
 `simulate` on a mesh adds about 0.5 s to locate the stations, which the mesh keeps for the
 next calls). sweep runs on one A100 80GB
-PCIe. SPECFEM3D_GLOBE 8.1 runs on one
-card (its six MPI ranks, one per chunk, sharing it as they are, or at once under CUDA MPS) and
+PCIe. SPECFEM3D_GLOBE 8.1 runs on one card of the same model (its six MPI ranks, one per chunk,
+sharing it as they are, or at once under CUDA MPS) and
 on AMD EPYC 9655 cores, one rank per core. "Full" is TI, memory-variable attenuation, gravity,
 rotation and a 3 km ocean; the gradient is the forward and the backward (sweep: a misfit of all
 the records with respect to `ρ`, `κ`, `μ` at every node, checkpointed; SPECFEM: its kernel run,
@@ -2617,7 +2617,7 @@ forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | sweep `impl='c'`, fp32 | 0.72 ms | 1.94 ms | 3.16 ms | 8.20 ms |
 | sweep eager, fp32 (compiled, the default) | 1.19 ms | 3.13 ms | 4.57 ms | 12.2 ms |
 | sweep eager, fp64 (compiled, the default) | 2.22 ms | 5.86 ms | 11.0 ms | 25.8 ms |
-| SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms | |
+| SPECFEM, one GPU under MPS, fp32 | 0.97 ms | 2.10 ms | 3.59 ms | |
 | SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms | |
 | SPECFEM, 96 cores (one node), fp32 | 2.18 ms | | | |
 | SPECFEM, 96 cores (one node), fp64 | 3.69 ms | | | |
@@ -2628,13 +2628,12 @@ forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 SPECFEM gets its speed on one card from MPS: each rank's kernels cover a sixth of the mesh and
 do not fill the card (elastic, their times add up to 1.46 ms a step), and MPS runs the six at
 once; without it they take turns. `impl='c'` runs each kernel on the whole mesh, and the card
-is idle for 1 to 3% of its time loop. Elastic, `impl='c'` is then 30% faster than SPECFEM
-under MPS (the MPS runs used an A100 SXM, on which SPECFEM's runs without MPS were 4 to 6%
-faster than on the PCIe card), and with the full physics 4% faster. Over the elastic step,
+is idle for 1 to 3% of its time loop. Elastic, `impl='c'` is then 35% faster than SPECFEM
+under MPS, and with the full physics 8% faster. Over the elastic step,
 gravity adds 0.14 ms here and 0.12 ms to SPECFEM's kernels (both compute it within the
 stiffness's pass over the elements), TI 0.21 ms and 0.14 ms (here a kernel of its own that
 reads 21 coefficients per node; within the stiffness kernel it cost more than it saved),
-memory-variable attenuation 0.78 ms and 0.88 ms. The gradient is 10% faster: both evaluate
+memory-variable attenuation 0.78 ms and 0.88 ms. The gradient is 14% faster: both evaluate
 the stiffness three times a step, `impl='c'` the forward, the forward again from the
 checkpoints (whose tape keeps the force) and the adjoint, SPECFEM the forward, the forward
 field run back in time next to the adjoint, and the adjoint; running back is exact only
