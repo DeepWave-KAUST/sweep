@@ -52,9 +52,10 @@ __global__ void globe_ti_delta_stiffness(
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
     const int* __restrict__ elist, const int* __restrict__ ibool, const float* __restrict__ D,
     const float* __restrict__ wJ, TiMetric M, const float* __restrict__ dc,
-    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int Et)
+    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int Et,
+    int t0)
 {
-    const int t = blockIdx.x;
+    const int t = t0 + blockIdx.x;              // the list entries [t0, t0 + gridDim.x)
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (t >= Et || tid >= m) return;            // the launch is exactly m threads: block-uniform
     const int e = elist[t];
@@ -112,9 +113,10 @@ __global__ void globe_ti_delta_imaging(
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
     const float* __restrict__ yx, const float* __restrict__ yy, const float* __restrict__ yz,
     const int* __restrict__ elist, const int* __restrict__ ibool, const float* __restrict__ D,
-    const float* __restrict__ wJ, TiMetric M, float* __restrict__ gdc, int ngll, int Et)
+    const float* __restrict__ wJ, TiMetric M, float* __restrict__ gdc, int ngll, int Et,
+    int t0, float sign)
 {
-    const int t = blockIdx.x;
+    const int t = t0 + blockIdx.x;
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (t >= Et || tid >= m) return;
     const int e = elist[t];
@@ -136,31 +138,34 @@ __global__ void globe_ti_delta_imaging(
     for (int i = 0; i < 6; ++i)
         for (int j = i; j < 6; ++j) {
             const float v = (i == j) ? eu[i] * ey[i] : eu[i] * ey[j] + eu[j] * ey[i];
-            gdc[cij_index(i, j) * Tm + to] += v;
+            gdc[cij_index(i, j) * Tm + to] += sign * v;
         }
 }
 
 } // namespace
 
 void globe_ti_stiffness_launch(const GlobeTiLaunch& a, const float* ux, const float* uy,
-                               const float* uz, float* Kx, float* Ky, float* Kz, cudaStream_t st)
+                               const float* uz, float* Kx, float* Ky, float* Kz, cudaStream_t st,
+                               int t0, int t1)
 {
-    if (a.Et == 0) return;
+    if (t1 < 0) t1 = a.Et;
+    if (t1 <= t0) return;
     TiMetric M;
     for (int j = 0; j < 9; ++j) M.I[j] = a.I[j];
-    globe_ti_delta_stiffness<<<a.Et, a.m, static_cast<size_t>(12 * a.m) * sizeof(float), st>>>(
-        ux, uy, uz, a.elist, a.ibool, a.D, a.wJ, M, a.dc, Kx, Ky, Kz, a.ngll, a.Et);
+    globe_ti_delta_stiffness<<<t1 - t0, a.m, static_cast<size_t>(12 * a.m) * sizeof(float), st>>>(
+        ux, uy, uz, a.elist, a.ibool, a.D, a.wJ, M, a.dc, Kx, Ky, Kz, a.ngll, a.Et, t0);
 }
 
 void globe_ti_imaging_launch(const GlobeTiLaunch& a, const float* ux, const float* uy,
                              const float* uz, const float* yx, const float* yy, const float* yz,
-                             float* gdc, cudaStream_t st)
+                             float* gdc, cudaStream_t st, float sign, int t0, int t1)
 {
-    if (a.Et == 0) return;
+    if (t1 < 0) t1 = a.Et;
+    if (t1 <= t0) return;
     TiMetric M;
     for (int j = 0; j < 9; ++j) M.I[j] = a.I[j];
-    globe_ti_delta_imaging<<<a.Et, a.m, static_cast<size_t>(6 * a.m) * sizeof(float), st>>>(
-        ux, uy, uz, yx, yy, yz, a.elist, a.ibool, a.D, a.wJ, M, gdc, a.ngll, a.Et);
+    globe_ti_delta_imaging<<<t1 - t0, a.m, static_cast<size_t>(6 * a.m) * sizeof(float), st>>>(
+        ux, uy, uz, yx, yy, yz, a.elist, a.ibool, a.D, a.wJ, M, gdc, a.ngll, a.Et, t0, sign);
 }
 
 } // namespace sem3d

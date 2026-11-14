@@ -16,6 +16,12 @@ solid's -- as SPECFEM assembles across its slices; the update, the ocean and the
 Coriolis terms are then the same on every copy of a node. A source adds its load in
 the part that holds its element; a station records in the part that holds its own.
 
+With ``impl='c'`` every part's elements are reordered outer first (those touching a
+node another part holds): once the outer elements' shares of a sum are complete on the
+shared nodes they are sent, the inner elements' work runs while they travel, and what
+came back is added after -- SPECFEM's overlap of the assembly with the inner elements
+(:class:`~sweep.sem.globe.cdriver.GlobeCParts`).
+
 Two ways to run it:
 
 * one process holds every part (:func:`run_dd`): the sums are copies between the
@@ -24,8 +30,10 @@ Two ways to run it:
   after the other's launches, so this buys memory, not speed;
 * one process per part under ``torchrun`` (:func:`run_dd_ranks`): every rank builds
   the whole equation, keeps its own part and sums the shared nodes with its
-  neighbours by ``torch.distributed`` point-to-point messages (self-adjoint, so the
-  backward sends the cotangents the same way). The run is one autograd Function whose
+  neighbours by point-to-point messages (self-adjoint, so the backward sends the
+  cotangents the same way): ``torch.distributed``'s for eager, NCCL called directly for
+  ``impl='c'`` (:mod:`sweep.sem.globe.nccl`; a ``torch.distributed`` call costs as much
+  CPU as a small part's step). The run is one autograd Function whose
   backward always runs the whole reverse sweep -- every rank has to send what its
   neighbours wait for, whatever its own loss reads -- and sums the gradient over the
   ranks, so every rank gets the whole record and the whole gradient.
@@ -298,16 +306,25 @@ class _LocalSum:
             out.append(tuple(acc))
         return out
 
-    def sum_(self, which, bufs):
-        """The same in place on ``bufs`` (per part a tuple of buffers), every part's
-        shares read before any is added to."""
+    def shared(self, k, which):
+        """Part ``k``'s local nodes of that kind another part holds too (unique), on its
+        device; ``None`` if none."""
+        got = [ia for _, ia, _ in self.links[which][k]]
+        return torch.unique(torch.cat(got)) if got else None
+
+    def start(self, which, fields):
+        """Starts summing the shares of the shared nodes of ``fields`` (per part a
+        ``(C, n_local)`` tensor) in place: every part's shares are read now, before any is
+        added to; :meth:`finish` adds them (the work in between must not touch a shared
+        node)."""
         links = self.links[which]
-        got = [[(ia, torch.stack([x[ib] for x in bufs[b]]).to(v[0].device, non_blocking=True))
-                for b, ia, ib in links[a]] for a, v in enumerate(bufs)]
-        for v, g in zip(bufs, got):
-            for ia, t in g:
-                for c, x in enumerate(v):
-                    x.index_add_(0, ia, t[c])
+        return [[(ia, fields[b][:, ib].to(f.device, non_blocking=True)) for b, ia, ib in links[a]]
+                for a, f in enumerate(fields)]
+
+    def finish(self, which, fields, pending):
+        for f, got in zip(fields, pending):
+            for ia, t in got:
+                f.index_add_(1, ia, t)
 
 
 class _RankLink:
@@ -341,20 +358,6 @@ class _RankLink:
             req.wait()
         return tuple(x.index_add(0, self.idx, recv[:, c]) for c, x in enumerate(xs))
 
-    def sum_(self, xs):
-        """:meth:`sum` in place."""
-        import torch.distributed as dist
-        send = torch.stack([x.index_select(0, self.idx) for x in xs], 1)
-        recv = torch.empty_like(send)
-        sizes = [m for _, m in self.peers]
-        ops = []
-        for (q, _), s, r in zip(self.peers, send.split(sizes), recv.split(sizes)):
-            ops += [dist.P2POp(dist.isend, s, q), dist.P2POp(dist.irecv, r, q)]
-        for req in dist.batch_isend_irecv(ops):
-            req.wait()
-        for c, x in enumerate(xs):
-            x.index_add_(0, self.idx, recv[:, c])
-
 
 class _P2PSum(torch.autograd.Function):
     """:meth:`_RankLink.sum` with its adjoint: the sum over the copies of a node is
@@ -370,11 +373,52 @@ class _P2PSum(torch.autograd.Function):
         return (None, *ctx.link.sum(gs))
 
 
+#: Whether the C parts' sums go through NCCL directly (:mod:`sweep.sem.globe.nccl`) when
+#: the library can be opened, rather than through ``torch.distributed.all_to_all_single``.
+_DIRECT_NCCL = True
+
+
+class _Shares:
+    """The send and receive buffers of one kind's shares in the field ``f`` (``(C, n)``:
+    ``C`` components per node), peer after peer a ``(C, m_q)`` block, the flat indices into
+    ``f`` that fill them, and how they travel: an :class:`~sweep.sem.globe.nccl.Exchange`
+    (``direct``; it also gathers the shares and adds what came back, on its own stream --
+    the shared nodes, which the work in between does not touch) or the split sizes of an
+    all-to-all (zero for the ranks it shares none with)."""
+
+    def __init__(self, link, f, world):
+        from . import nccl
+        C, n = f.shape
+        sizes = [m for _, m in link.peers]
+        blocks = [torch.cat([c * n + i for c in range(C)]) for i in link.idx.split(sizes)]
+        self.fidx = torch.cat(blocks) if blocks else link.idx[:0]
+        self.send = torch.empty(self.fidx.numel(), dtype=f.dtype, device=f.device)
+        self.recv = torch.empty_like(self.send)
+        by = dict(link.peers)
+        self.splits = [C * by.get(q, 0) for q in range(world)]
+        self.direct = None
+        if (_DIRECT_NCCL and f.is_cuda and f.dtype == torch.float32
+                and nccl.library() is not None):
+            offs = np.concatenate([[0], np.cumsum([C * m for m in sizes])])
+            self.direct = nccl.Exchange(
+                self.send, self.recv, [(q, offs[k], C * m) for k, (q, m) in enumerate(link.peers)],
+                pack=lambda: self.gather(f), unpack=lambda: self.add(f))
+
+    def gather(self, f):
+        torch.index_select(f.view(-1), 0, self.fidx, out=self.send)
+
+    def add(self, f):
+        f.view(-1).index_add_(0, self.fidx, self.recv)
+
+
 class _RankSum:
-    """The shares summed with the other ranks' (one part per rank)."""
+    """The shares summed with the other ranks' (one part per rank): out of place and
+    differentiable (eager, :meth:`__call__`), or in place in two calls around the work
+    that overlaps them (``impl='c'``, :meth:`start` / :meth:`finish`)."""
 
     def __init__(self, links):
         self.links = links             # {"solid": _RankLink, "fluid": _RankLink}
+        self.shares = {}
 
     def __call__(self, which, vals):
         (v,) = vals
@@ -383,11 +427,43 @@ class _RankSum:
             return [v]
         return [_P2PSum.apply(link, *v)]
 
-    def sum_(self, which, bufs):
-        (v,) = bufs
-        link = self.links[which]
-        if link.peers:
-            link.sum_(v)
+    def shared(self, k, which):
+        """This rank's local nodes of that kind another rank holds too (unique)."""
+        idx = self.links[which].idx
+        return torch.unique(idx) if idx.numel() else None
+
+    def start(self, which, fields):
+        """Sends the shares of the shared nodes of ``fields`` (``[(C, n_local)]``) and
+        receives the other ranks' -- point-to-point messages on a stream of their own,
+        after what the current stream has queued (which runs on) -- added by
+        :meth:`finish`. Every rank calls it in the same order, with or without neighbours
+        (the all-to-all fallback is a collective)."""
+        import torch.distributed as dist
+        (f,) = fields
+        world = dist.get_world_size()
+        if world == 1:
+            return None
+        key = (which, f.data_ptr(), f.shape[0], f.shape[1], f.dtype)
+        x = self.shares.get(key)
+        if x is None:                   # per field: the forward's, the recompute's, the adjoint's
+            x = self.shares[key] = _Shares(self.links[which], f, world)
+        if x.direct is not None:
+            x.direct.start()
+            return x
+        x.gather(f)
+        return dist.all_to_all_single(x.recv, x.send, x.splits, x.splits, async_op=True)
+
+    def finish(self, which, fields, sent):
+        """The current stream waits for :meth:`start`'s messages, added to the field."""
+        if sent is None:
+            return
+        (f,) = fields
+        x = self.shares[(which, f.data_ptr(), f.shape[0], f.shape[1], f.dtype)]
+        if sent is x:
+            x.direct.wait()
+        else:
+            sent.wait()
+            x.add(f)
 
 
 # --------------------------------------------------------------------------- #

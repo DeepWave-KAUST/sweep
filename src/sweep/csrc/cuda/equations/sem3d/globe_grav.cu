@@ -38,9 +38,9 @@ __global__ void globe_elastic_grav(
     const float* __restrict__ wJ, GMetric M, const float* __restrict__ gx,
     const float* __restrict__ gy, const float* __restrict__ gz, const float* __restrict__ H,
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E,
-    long ng)
+    long ng, int e0)
 {
-    const int e = blockIdx.x;
+    const int e = e0 + blockIdx.x;              // the elements [e0, e0 + gridDim.x)
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;            // the launch is exactly m threads: block-uniform
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -146,19 +146,21 @@ __global__ void globe_grav_couple(
 void globe_elastic_grav_launch(const GlobeGravLaunch& a, const float* lam, const float* mu,
                                const float* lam2mu, const float* ux, const float* uy,
                                const float* uz, int transpose, float* Kx, float* Ky, float* Kz,
-                               cudaStream_t st)
+                               cudaStream_t st, int e0, int e1)
 {
+    if (e1 < 0) e1 = a.E;
+    if (e1 <= e0) return;
     GMetric M;
     for (int j = 0; j < 9; ++j) M.I[j] = a.I[j];
     const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
     if (!transpose)
-        globe_elastic_grav<false><<<a.E, a.m, shm, st>>>(
+        globe_elastic_grav<false><<<e1 - e0, a.m, shm, st>>>(
             ux, uy, uz, a.ibool, a.D, lam, mu, lam2mu, a.wJ, M, a.gx, a.gy, a.gz, a.H, Kx, Ky,
-            Kz, a.ngll, a.E, static_cast<long>(a.ng));
+            Kz, a.ngll, a.E, static_cast<long>(a.ng), e0);
     else
-        globe_elastic_grav<true><<<a.E, a.m, shm, st>>>(
+        globe_elastic_grav<true><<<e1 - e0, a.m, shm, st>>>(
             ux, uy, uz, a.ibool, a.D, lam, mu, lam2mu, a.wJ, M, a.gx, a.gy, a.gz, a.H, Kx, Ky,
-            Kz, a.ngll, a.E, static_cast<long>(a.ng));
+            Kz, a.ngll, a.E, static_cast<long>(a.ng), e0);
 }
 
 void globe_grav_couple_launch(const GlobeGravLaunch& a, const float* ux, const float* uy,

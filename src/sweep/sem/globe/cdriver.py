@@ -430,17 +430,80 @@ def globe_c_leaves(eq, device=None):
             ocean_rmo)
 
 
+#: The share of a part's inner solid elements whose work goes with the fluid's exchange
+#: (the rest goes with the solid's): the inner fluid elements alone are too few to hide it.
+_INNER_SPLIT = 0.5
+
+
+def _outer_first(c, shared_s, shared_f):
+    """Reorders the element tables of a part's consts ``c`` in place: first its outer
+    elements -- those with a node in ``shared_s`` (solid) / ``shared_f`` (fluid; local
+    node indices another part holds too, or ``None``) -- then the inner ones, each in
+    their order; the anisotropic list follows, sorted. Sets ``dd_e_outer``,
+    ``dd_f_outer``, ``dd_ti_outer`` and the split of the inner solid elements,
+    ``dd_e_split`` and ``dd_ti_split`` (:data:`_INNER_SPLIT`); returns ``(solid order,
+    fluid order, anisotropic list order)``, each new -> old (``None`` where there is
+    nothing to order)."""
+    def split(ibool, shared, n_nodes):
+        mark = torch.zeros(n_nodes, dtype=torch.bool, device=ibool.device)
+        if shared is not None:
+            mark[shared.to(ibool.device)] = True
+        outer = mark[ibool.long()].any(1)
+        return torch.cat([torch.nonzero(outer).reshape(-1), torch.nonzero(~outer).reshape(-1)]), \
+            int(outer.sum())
+    ps, eo = split(c["ibool"], shared_s, c["n_global"])
+    for nm in ("ibool", "wJ") + METRIC_NAMES:
+        c[nm] = c[nm][ps].contiguous()
+    pf, fo = None, 0
+    if c["f_n_elements"]:
+        pf, fo = split(c["f_ibool"], shared_f, c["f_n_global"])
+        for nm in ("f_ibool", "f_wJ") + _FMETRIC:
+            c[nm] = c[nm][pf].contiguous()
+    em = eo + int(round(_INNER_SPLIT * (c["n_elements"] - eo)))
+    lo, to, tm = None, 0, 0
+    if c["n_ti"]:
+        new = torch.argsort(ps)[c["ti_elements"].long()]
+        lo = torch.argsort(new)
+        c["ti_elements"] = new[lo].to(torch.int32).contiguous()
+        to = int((c["ti_elements"] < eo).sum())
+        tm = int((c["ti_elements"] < em).sum())
+    c.update(dd_e_outer=eo, dd_f_outer=fo, dd_ti_outer=to, dd_e_split=em, dd_ti_split=tm)
+    return ps, pf, lo
+
+
+def _reorder_leaves(lv, c, order, back=False):
+    """A part's twelve C leaves (or, ``back``, their gradients, ``None`` kept) in the
+    order of its reordered tables (:func:`_outer_first`), or back."""
+    ps, _, lo = order
+    E, m = c["n_elements"], c["ngll"] ** 3
+    if back:
+        ps = torch.argsort(ps)
+        lo = None if lo is None else torch.argsort(lo)
+    out = list(lv)
+    for k in (0, 1, 2):                                     # lam, mu, lam2mu (E, m)
+        if out[k] is not None:
+            out[k] = out[k].reshape(E, m)[ps]
+    if out[9] is not None and out[9].numel():               # att_c (L, E, m)
+        out[9] = out[9].reshape(-1, E, m)[:, ps].reshape(-1)
+    if out[10] is not None and out[10].numel():             # ti_dc (21, n_ti, m)
+        out[10] = out[10].reshape(21, -1, m)[:, lo].reshape(-1)
+    return tuple(out)
+
+
 class GlobeCParts:
     """``impl='c'`` on the parts of a decomposed Earth (:mod:`~sweep.sem.globe.dd`):
     one struct per part on its device, each step the C entries one phase at a time
-    (``dd_phase``: the fluid's force, then the fluid update and the solid's force, then
-    the solid update) with the shares of the shared nodes of ``Kf`` and of ``K`` summed
-    in between by ``exchange`` (in place); the adjoint the same way, ``rs`` and ``rf``
-    summed. A part's pattern is the whole Earth's on its nodes (each copy of a node adds
-    the whole source after the sum), its stations its own. Without the sums this is the
-    one-device time loop to the bit (the fused entries run the same phases). The chunks
-    are the same on every part, and so are the fp32 scales of the backward
-    (``reduce_max`` takes a maximum over the ranks)."""
+    (``dd_phase``) with the shares of the shared nodes of ``Kf`` and of ``K`` summed by
+    ``exchange``; the adjoint the same way, ``rs`` and ``rf`` summed. Every part's
+    element tables are reordered outer elements first (those touching a node another
+    part holds, :func:`_outer_first`), so that a phase stops when the outer elements have
+    made a sum's shares complete on the shared nodes: ``exchange.start`` sends them, the
+    next phase -- the inner elements, which touch no shared node -- runs while they
+    travel, and ``exchange.finish`` adds what came back (SPECFEM's overlap of the
+    assembly with the inner elements). A part's pattern is the whole Earth's on its
+    nodes (each copy of a node adds the whole source after the sum), its stations its
+    own. The chunks are the same on every part, and so are the fp32 scales of the
+    backward (``reduce_max`` takes a maximum over the ranks)."""
 
     def __init__(self, eqs, stamps, patterns, nt, dt, devices, exchange, ckpt=None,
                  reduce_max=None):
@@ -448,6 +511,8 @@ class GlobeCParts:
                   for eq, st, pat, d in zip(eqs, stamps, patterns, devices)]
         self.devices = [torch.device(d) for d in devices]
         self.nt, self.exchange, self.reduce_max = int(nt), exchange, reduce_max
+        self.order = [_outer_first(c, exchange.shared(k, "solid"), exchange.shared(k, "fluid"))
+                      for k, c in enumerate(self.c)]
         K = int(ckpt) if ckpt else max(default_chunk(c) for c in self.c)
         self.K = int(self._max(float(K)))
         self.names = [_state_names(c) for c in self.c]
@@ -455,24 +520,42 @@ class GlobeCParts:
     def _max(self, x):
         return self.reduce_max(x) if self.reduce_max is not None else x
 
-    def _run(self, S, t0, t1):
-        """Steps ``t0 .. t1`` of the parts' forward structs ``S`` (a step's update and the
-        next step's fluid force in one call: nothing is summed between them)."""
+    @staticmethod
+    def _dd(s, c, names3):
+        """The part's element ranges on struct ``s``, and one ``(3, n_global)`` block for
+        its three fields ``names3`` (so that a share is one buffer); the block."""
+        for nm in ("dd_e_outer", "dd_f_outer", "dd_ti_outer", "dd_e_split", "dd_ti_split"):
+            setattr(s, nm, c[nm])
+        blk = torch.zeros(3, c["n_global"], dtype=torch.float32, device=getattr(s, names3[0]).device)
+        for nm, row in zip(names3, blk):
+            setattr(s, nm, row)
+        return blk
+
+    def _run(self, S, KS, KF, t0, t1):
+        """Steps ``t0 .. t1`` of the parts' forward structs ``S`` (``KS``, ``KF``: their
+        ``K`` as ``(3, n)`` and ``Kf`` as ``(1, n_f)``; a step's update and the next step's
+        first phase in one call: nothing is summed between them)."""
         import sweep._C as _C
-        fwd = _C.sem3d_globe_forward
-        kf = [(s.Kf,) for s in S]
-        ks = [(s.Kx, s.Ky, s.Kz) for s in S]
+        fwd, ex = _C.sem3d_globe_forward, self.exchange
         for s in S:
             s.t0, s.t1, s.dd_step, s.dd_phase = t0, t1, t0, 1
             fwd(s)
         for n in range(t0, t1):
-            self.exchange.sum_("fluid", kf)
-            for s in S:
+            h = ex.start("fluid", KF)               # Kf of the outer fluid elements
+            for s in S:                             # inner fluid; outer solid, part of the inner
                 s.dd_step, s.dd_phase = n, 2
                 fwd(s)
-            self.exchange.sum_("solid", ks)
-            for s in S:
-                s.dd_phase = 4 if n + 1 < t1 else 3
+            ex.finish("fluid", KF, h)
+            for s in S:                             # fluid update, coupling
+                s.dd_phase = 3
+                fwd(s)
+            h = ex.start("solid", KS)
+            for s in S:                             # the rest of the inner solid
+                s.dd_phase = 4
+                fwd(s)
+            ex.finish("solid", KS, h)
+            for s in S:                             # update (and the next step's phase 1)
+                s.dd_phase = 6 if n + 1 < t1 else 5
                 fwd(s)
 
     def forward(self, leaves, wavelet, keep):
@@ -480,17 +563,21 @@ class GlobeCParts:
         twelve C leaves (detached), ``wavelet`` ``(nt,)``; ``keep``: the checkpoints for
         :meth:`backward`."""
         nt, K = self.nt, self.K
-        S = []
+        leaves = [_reorder_leaves(lv, c, o) for lv, c, o in zip(leaves, self.c, self.order)]
+        S, KS = [], []
         for c, d, lv in zip(self.c, self.devices, leaves):
             A, Af = Alloc(d, c["n_global"], nt), Alloc(d, c["f_n_global"], nt)
             wav = wavelet.to(d, torch.float32).contiguous()
-            S.append(check_filled(_forward_struct(c, A, Af, tuple(lv) + (wav,), 0, part=True)))
+            s = _forward_struct(c, A, Af, tuple(lv) + (wav,), 0, part=True)
+            KS.append(self._dd(s, c, ("Kx", "Ky", "Kz")))
+            S.append(check_filled(s))
+        KF = [s.Kf.view(1, -1) for s in S]
         ckpts = []
         for t0 in range(0, nt, K):
             if keep:
                 ckpts.append([tuple(getattr(s, nm).clone() for nm in nms)
                               for s, nms in zip(S, self.names)])
-            self._run(S, t0, min(t0 + K, nt))
+            self._run(S, KS, KF, t0, min(t0 + K, nt))
         seis = [tuple(getattr(s, nm).reshape(c["n_rec"], nt) for nm in ("seis_x", "seis_y", "seis_z"))
                 for s, c in zip(S, self.c)]
         if keep:
@@ -513,39 +600,51 @@ class GlobeCParts:
                       if g is not None and g.numel()] + [0.0])
         bexp = _pow2_exponent(self._max(g_amax))
         sa, sb = 2.0 ** a, 2.0 ** bexp
-        F, B = [], []
+        F, B, FK, RS = [], [], [], []
         for c, d, lv, gp in zip(self.c, self.devices, leaves, gseis):
             A, Af = Alloc(d, c["n_global"], nt), Alloc(d, c["f_n_global"], nt)
             wav_s = wavelet.to(d, torch.float32).contiguous() * sa
             f = _forward_struct(c, A, Af, tuple(lv) + (wav_s,), K, part=True)
             f.n_rec = 0                 # the chunks run again only to fill the tape
+            FK.append(self._dd(f, c, ("Kx", "Ky", "Kz")))
             F.append(check_filled(f))
-            B.append(check_filled(_backward_struct(c, A, Af, tuple(lv), wav_s, f, gp, sb)))
-        bwd = _C.sem3d_globe_backward
-        rs = [(b.rsx, b.rsy, b.rsz) for b in B]
-        rf = [(b.rf,) for b in B]
+            b = _backward_struct(c, A, Af, tuple(lv), wav_s, f, gp, sb)
+            RS.append(self._dd(b, c, ("rsx", "rsy", "rsz")))
+            B.append(check_filled(b))
+        FKF = [f.Kf.view(1, -1) for f in F]
+        RF = [b.rf.view(1, -1) for b in B]
+        bwd, ex = _C.sem3d_globe_backward, self.exchange
         starts = list(range(0, nt, K))
         for t, ck in zip(reversed(starts), reversed(ckpts)):
             t1 = min(t + K, nt)
             for f, nms, cp in zip(F, self.names, ck):
                 for nm, v in zip(nms, cp):
                     getattr(f, nm).copy_(v).mul_(sa)
-            self._run(F, t, t1)
+            self._run(F, FK, FKF, t, t1)
             # a step's adjoint drift and the step before's first phase in one call
             for b in B:
                 b.t0, b.t1, b.dd_step, b.dd_phase = t, t1, t1 - 1, 1
                 bwd(b)
             for k in range(t1 - 1, t - 1, -1):
-                self.exchange.sum_("solid", rs)
-                for b in B:
+                h = ex.start("solid", RS)           # rs on this copy of a node
+                for b in B:                         # part of the inner solid
                     b.dd_step, b.dd_phase = k, 2
                     bwd(b)
-                self.exchange.sum_("fluid", rf)
-                for b in B:
-                    b.dd_phase = 4 if k - 1 >= t else 3
+                ex.finish("solid", RS, h)
+                for b in B:                         # coupling, outer solid, rf
+                    b.dd_phase = 3
+                    bwd(b)
+                h = ex.start("fluid", RF)
+                for b in B:                         # inner fluid, the rest of the inner solid
+                    b.dd_phase = 4
+                    bwd(b)
+                ex.finish("fluid", RF, h)
+                for b in B:                         # outer fluid, drift (and the step before's 1)
+                    b.dd_phase = 6 if k - 1 >= t else 5
                     bwd(b)
         un = 2.0 ** (-(a + bexp))
-        grads = [_leaf_grads(b, c, lv, un) for b, c, lv in zip(B, self.c, leaves)]
+        grads = [_reorder_leaves(_leaf_grads(b, c, lv, un), c, o, back=True)
+                 for b, c, lv, o in zip(B, self.c, leaves, self.order)]
         dev0 = self.devices[0]
         g_wav = sum(b.grad_wavelet.to(dev0) for b in B) / sb
         return grads, g_wav

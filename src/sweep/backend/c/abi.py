@@ -2607,6 +2607,11 @@ class Sem3dGlobeForwardInputCore(Structure):
         ("n_ocean", c_int32),
         ("dd_phase", c_int32),
         ("dd_step", c_int32),
+        ("dd_e_outer", c_int32),
+        ("dd_f_outer", c_int32),
+        ("dd_ti_outer", c_int32),
+        ("dd_e_split", c_int32),
+        ("dd_ti_split", c_int32),
     ]
 
 
@@ -2739,6 +2744,11 @@ class Sem3dGlobeBackwardInputCore(Structure):
         ("n_ocean", c_int32),
         ("dd_phase", c_int32),
         ("dd_step", c_int32),
+        ("dd_e_outer", c_int32),
+        ("dd_f_outer", c_int32),
+        ("dd_ti_outer", c_int32),
+        ("dd_e_split", c_int32),
+        ("dd_ti_split", c_int32),
     ]
 
 
@@ -5170,6 +5180,11 @@ FIELDS = {
         ("n_ocean", "int", 0),
         ("dd_phase", "int", 0),
         ("dd_step", "int", 0),
+        ("dd_e_outer", "int", 0),
+        ("dd_f_outer", "int", 0),
+        ("dd_ti_outer", "int", 0),
+        ("dd_e_split", "int", 0),
+        ("dd_ti_split", "int", 0),
     ],
     "Sem3dGlobeBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -5299,6 +5314,11 @@ FIELDS = {
         ("n_ocean", "int", 0),
         ("dd_phase", "int", 0),
         ("dd_step", "int", 0),
+        ("dd_e_outer", "int", 0),
+        ("dd_f_outer", "int", 0),
+        ("dd_ti_outer", "int", 0),
+        ("dd_e_split", "int", 0),
+        ("dd_ti_split", "int", 0),
     ],
 }
 
@@ -7744,6 +7764,11 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeForwardInputCore", "n_ocean"),
     ("Sem3dGlobeForwardInputCore", "dd_phase"),
     ("Sem3dGlobeForwardInputCore", "dd_step"),
+    ("Sem3dGlobeForwardInputCore", "dd_e_outer"),
+    ("Sem3dGlobeForwardInputCore", "dd_f_outer"),
+    ("Sem3dGlobeForwardInputCore", "dd_ti_outer"),
+    ("Sem3dGlobeForwardInputCore", "dd_e_split"),
+    ("Sem3dGlobeForwardInputCore", "dd_ti_split"),
     ("Sem3dGlobeBackwardInputCore", None),
     ("Sem3dGlobeBackwardInputCore", "ibool"),
     ("Sem3dGlobeBackwardInputCore", "D"),
@@ -7872,6 +7897,11 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeBackwardInputCore", "n_ocean"),
     ("Sem3dGlobeBackwardInputCore", "dd_phase"),
     ("Sem3dGlobeBackwardInputCore", "dd_step"),
+    ("Sem3dGlobeBackwardInputCore", "dd_e_outer"),
+    ("Sem3dGlobeBackwardInputCore", "dd_f_outer"),
+    ("Sem3dGlobeBackwardInputCore", "dd_ti_outer"),
+    ("Sem3dGlobeBackwardInputCore", "dd_e_split"),
+    ("Sem3dGlobeBackwardInputCore", "dd_ti_split"),
     ("BoundaryDtype", "FP32"),
     ("BoundaryDtype", "FP16"),
     ("BoundaryDtype", "BF16"),

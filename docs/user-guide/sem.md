@@ -2304,13 +2304,24 @@ assembled -- gravity and ocean values, its interface points). A step is the solv
 phases with the shares of the nodes that several parts hold summed after the first two:
 the fluid's right-hand side, then the solid's, as SPECFEM assembles across its slices. A
 source adds its load in the part that holds its element, a station records in the part that
-holds its own. `impl='c'` runs the same phases as entries of its time loop (`dd_phase`;
-the fused loop is these phases in a row), and its adjoint step in three phases with the
-shares of the adjoint right-hand sides summed in between.
+holds its own. `impl='c'` runs the same phases as entries of its time loop (`dd_phase`)
+and, as SPECFEM does, overlaps each sum with the work that does not need it: a part's
+elements are reordered outer first -- those with a node another part holds -- so a phase
+can stop as soon as the outer elements have made a sum's shares complete on the shared
+nodes; the shares are sent, the inner elements' work runs while they travel, and what came
+back is added before the phase that reads it. The inner solid elements are split between
+the step's two sums (the outer core alone has too few inner elements to cover its sum's
+messages). The adjoint step overlaps the sums of its adjoint right-hand sides the same
+way.
 
 With `"dist"` every rank builds the whole equation and keeps its part; the shares go to
-the neighbours as `torch.distributed` point-to-point messages, all of a sum's components
-in one message per neighbour. The run is one autograd Function whose backward runs the
+the neighbours as point-to-point messages, all of a sum's components in one message per
+neighbour: `torch.distributed`'s for eager, and for `impl='c'` NCCL's own, called directly
+(`sweep.sem.globe.nccl`, the library torch loaded) on a stream of the highest priority. A
+`torch.distributed` call costs 60-100 µs of CPU, as much as a small part's whole step; and
+at the default priority the GPU hands out all of an inner kernel's blocks before the
+messages' kernel gets any, so they would wait for the work they should overlap. The run is
+one autograd Function whose backward runs the
 whole reverse sweep whatever a rank's own loss reads (a rank holding no station still
 sends the adjoint its neighbours wait for), and sums the gradient over the ranks; every
 rank's record holds every station (its own differentiable, the others constant), so the
@@ -2333,14 +2344,15 @@ rotation), 3.8e-14 in median over 127 traces; `impl='c'` on two cards, NEX 32 el
 over 387.
 
 On four A100 80GB PCIe cards (two NVLink pairs, joined by PCIe through the CPUs), one rank per
-card, ms per step for one / two / four cards:
+card, ms per step for one / two / four cards (`impl='c'` with each rank pinned to its card's
+NUMA node and the gradient's slope over 400-1000 steps, the eager rows unpinned):
 
 | | NEX 32: 1 | 2 | 4 | NEX 64: 1 | 2 | 4 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `impl='c'` elastic, forward | 0.73 | 0.85 | 0.97 | 2.06 | 1.17 | 0.79 |
-| `impl='c'` elastic, gradient | 3.16 | 2.45 | 2.58 | 8.68 | 5.00 | 3.17 |
-| `impl='c'` full, forward | 1.95 | 1.12 | 0.78 | 5.82 | 3.05 | 1.68 |
-| `impl='c'` full, gradient | 8.20 | 4.55 | 3.01 | 25.9 | 13.4 | 5.58 |
+| `impl='c'` elastic, forward | 0.73 | 0.43 | 0.37 | 2.06 | 1.03 | 0.60 |
+| `impl='c'` elastic, gradient | 3.11 | 1.81 | 1.27 | 8.71 | 4.68 | 2.60 |
+| `impl='c'` full, forward | 1.96 | 1.08 | 0.59 | 5.81 | 3.02 | 1.55 |
+| `impl='c'` full, gradient | 8.21 | 4.42 | 2.61 | 24.8 | 12.9 | 6.8 |
 | eager fp32 elastic, forward | 1.88 | 1.48 | 1.92 | 5.41 | 2.74 | 1.73 |
 | eager fp32 full, forward | 3.54 | 2.24 | 1.67 | 10.4 | 5.69 | 2.91 |
 | eager fp32 full, gradient | 17.6 | 12.7 | 9.43 | out of memory | 34.6 | 16.8 |
@@ -2348,11 +2360,17 @@ card, ms per step for one / two / four cards:
 | eager fp64 full, gradient | 62.0 | 23.2 | 13.6 | | | |
 
 A card's share of a step has to outweigh what a step costs whatever its size -- the phases'
-launches from Python and two exchanges, each a round of point-to-point messages -- which is
-a few tenths of a millisecond: at NEX 32 the elastic step, 0.7 ms on one card with
-`impl='c'`, does not get faster on more, while the full physics and the larger mesh do.
+launches from Python and the two sums' messages. With `impl='c'` the messages travel while
+the inner elements' work runs, so at NEX 32 the elastic step, 0.73 ms on one card, takes
+0.43 on two and 0.37 on four (before the overlap, with the ranks pinned as here, 0.50-0.65
+and 0.79, and its gradient 2.4 and 2.9 ms against 1.8 and 1.3 now). What is left on four
+cards: the solid's sum between the two NVLink pairs crosses PCIe through the CPUs, about
+0.15 ms, more than a part's 0.12 ms of work on its inner solid elements; and the gradient's
+reverse sweep (a step's recompute and adjoint, about 1 ms of GPU work on a card) takes about
+as long to issue from Python, its eight entries and four sums, so the CPU sets its pace.
 (SPECFEM spreads its six or more ranks over the cards and overlaps its messages with the
-work on the inner elements; on one card its six ranks under CUDA MPS take 0.95 ms elastic.)
+work on the inner elements the same way; on one card its six ranks under CUDA MPS take
+0.95 ms elastic.)
 On one card a part compiles its phases one by one, and Inductor's fusions then differ from a
 whole step's: in fp64 the divergence's transposes and the scatter fused into a kernel that
 spilled its registers, so a part takes `∂_ξ`'s transpose as the GEMM (two parts on one card

@@ -12,6 +12,8 @@ not). The equation is
 built in float64 and the CUDA driver casts to float32, the global solver's
 intended use (a whole-Earth mesh built in float32 loses its Jacobian)."""
 
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -280,23 +282,90 @@ def _parts_run(full, devices=None):
     return rec.data, [l.grad for l in lv], eq, np.asarray(region == 2)
 
 
+def _parts_errors(one, g_one, dd, g_dd, eq, fluid, nparts):
+    """Each station's largest difference over its own peak, each part's gradient
+    difference over its own norm (``nparts`` lateral column parts of ``eq``)."""
+    from sweep.sem.globe.dd import column_parts
+    per_station = np.abs(dd - one).max(axis=(1, 2)) / np.abs(one).max(axis=(1, 2))
+    ps, pf = column_parts(eq, nparts)
+    part = np.zeros(len(fluid), dtype=np.int64)
+    part[~fluid], part[fluid] = ps, pf
+    part = torch.as_tensor(part, device=g_dd[0].device)
+    per_part = [float((b[part == k] - a[part == k]).norm() / a[part == k].norm())
+                for a, b in zip(g_one, g_dd) for k in range(nparts)]
+    return per_station, per_part
+
+
 @pytest.mark.parametrize("full", [False, True])
 def test_c_parts_match_one_device(full):
     """impl='c' on three lateral column parts (sweep.sem.globe.dd: the C entries one
-    phase at a time, the shares of the shared nodes summed in between; here the three
-    parts share one card) against the one-device run, each station's record relative to
-    its own peak and each part's gradient relative to its own norm (in 700 steps the
-    fields of the parts away from the source are 1e-13 to 1e-17 of the source's): within
-    a few times the one-device run's own spread (atomics; about 2e-6)."""
-    from sweep.sem.globe.dd import column_parts
+    phase at a time, the outer elements' shares of a sum on the shared nodes summed
+    while the inner elements' phase runs; here the three parts share one card) against
+    the one-device run, each station's record relative to its own peak and each part's
+    gradient relative to its own norm (in 700 steps the fields of the parts away from the
+    source are 1e-13 to 1e-17 of the source's): within a few times the one-device run's
+    own spread (atomics; about 2e-6)."""
     one, g_one, eq, fluid = _parts_run(full)
     dd, g_dd, _, _ = _parts_run(full, ["cuda:0"] * 3)
-    per_station = np.abs(dd - one).max(axis=(1, 2)) / np.abs(one).max(axis=(1, 2))
+    per_station, per_part = _parts_errors(one, g_one, dd, g_dd, eq, fluid, 3)
     assert (per_station < 2e-5).all(), per_station
-    ps, pf = column_parts(eq, 3)
-    part = np.zeros(len(fluid), dtype=np.int64)
-    part[~fluid], part[fluid] = ps, pf
-    part = torch.as_tensor(part, device="cuda")
-    for a, b in zip(g_one, g_dd):
-        for k in range(3):
-            assert float((b[part == k] - a[part == k]).norm() / a[part == k].norm()) < 2e-5
+    assert max(per_part) < 2e-5, per_part
+
+
+def _c_ranks_worker(rank, world, port, ref, out, direct):
+    """One rank of :func:`test_c_ranks_match_one_device` (NCCL, a card each); writes
+    ``ok`` or the traceback to ``out/<rank>``."""
+    import traceback
+    import torch.distributed as dist
+    import sweep.sem.globe.dd as dd
+    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(port)
+    outcome = "ok"
+    try:
+        torch.cuda.set_device(rank)
+        dist.init_process_group("nccl", rank=rank, world_size=world)
+        dd._DIRECT_NCCL = direct
+        one, *g_one = torch.load(ref)
+        rec, g_dd, eq, fluid = _parts_run(True, "dist")
+        per_station, per_part = _parts_errors(one.numpy(), [g.cuda() for g in g_one], rec, g_dd,
+                                              eq, fluid, world)
+        assert (per_station < 2e-5).all(), per_station
+        assert max(per_part) < 2e-5, per_part
+    except Exception:
+        outcome = traceback.format_exc()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    with open(os.path.join(out, str(rank)), "w") as f:
+        f.write(outcome)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+@pytest.mark.parametrize("direct", [True, False])
+def test_c_ranks_match_one_device(tmp_path, direct):
+    """The full-physics Earth of :func:`test_c_parts_match_one_device` on two ranks
+    (torchrun's setup: NCCL, a card each, one part per rank): the shares travel as NCCL
+    messages called directly (``direct``) or through torch.distributed's all-to-all while
+    the inner elements' phases run; every rank gets every station's record and the whole
+    gradient as one card does."""
+    import socket
+    import torch.multiprocessing as mp
+    one, g_one, _, _ = _parts_run(True)
+    ref = tmp_path / "ref.pt"
+    torch.save([torch.as_tensor(one)] + [g.cpu() for g in g_one], ref)
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_c_ranks_worker, args=(r, 2, port, str(ref), str(tmp_path), direct))
+             for r in range(2)]
+    for pr in procs:
+        pr.start()
+    for pr in procs:
+        pr.join(timeout=300)
+    for pr in procs:
+        if pr.is_alive():
+            pr.terminate()
+    out = {r: (tmp_path / str(r)).read_text() if (tmp_path / str(r)).exists()
+           else f"no outcome (exit code {procs[r].exitcode})" for r in range(2)}
+    bad = {r: o for r, o in out.items() if o != "ok"}
+    assert not bad, "\n".join(f"rank {r}:\n{o}" for r, o in bad.items())

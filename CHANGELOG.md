@@ -375,10 +375,24 @@ and this project adheres to
   device (eager to fp64 rounding, CUDA within its own run-to-run spread), every rank getting
   the whole record and the whole gradient. The CUDA time loop runs its steps and its adjoint
   steps in phases (`dd_phase` of the globe input structs) so that the shares are summed
-  between them. On four A100s the full physics at NEX = 32 runs 2.5 (`impl='c'`) to 3 (eager
-  fp64) times faster than on one; an elastic step at NEX = 32 is too small to gain. Against
-  SPECFEM on its NEX = 64 mesh with every 1-D term, eager fp64 on four cards agrees to
-  3.8e-14 in median, as on one.
+  between them. On four A100s the full physics at NEX = 32 runs 3 times faster than on one
+  (eager fp64; `impl='c'` with the overlap below), an elastic step 2 (forward) to 2.4
+  (gradient) times with the overlap. Against SPECFEM on its NEX = 64 mesh with every 1-D
+  term, eager fp64 on four cards agrees to 3.8e-14 in median, as on one.
+- **The whole Earth on several GPUs overlaps its sums with the work on the inner
+  elements** (`impl='c'`, `devices="dist"`), as SPECFEM does: every part's elements are
+  reordered outer first (those with a node another part holds), a phase stops once the outer
+  elements have made a sum's shares complete, and the shares travel while the inner elements'
+  phase runs (the inner solid elements split between the step's two sums), in the step and in
+  its adjoint step (`dd_phase` 1-6 of the globe input structs, with the element ranges
+  `dd_e_outer`, `dd_f_outer`, `dd_ti_outer`, `dd_e_split`, `dd_ti_split`). The messages are
+  NCCL's own point-to-point calls, made directly (`sweep.sem.globe.nccl`, the library torch
+  loaded) on a stream of the highest priority, with the gathers and the adds on it too: a
+  `torch.distributed` call costs 60-100 µs of CPU, a small part's whole step, and at the
+  default priority the messages waited for the inner kernels' blocks. NEX 32 elastic on A100
+  PCIe cards, each rank pinned to its card's NUMA node, ms per step on 1 / 2 / 4 cards: forward
+  0.73 / 0.43 / 0.37 (was 0.73 / 0.50-0.65 / 0.79), gradient 3.1 / 1.8 / 1.3 (was 3.2 / 2.4 /
+  2.9). Records and gradients agree with one card as one card agrees with itself.
 - **The compiled eager fp32 whole-Earth gradient is 3.6 times faster** (elastic, SPECFEM's
   NEX = 32 mesh, A100: 25.4 -> 7.1 ms a step): the backward of the displacement's gradient
   fused into one kernel that spilled its registers, so the derivative along the contiguous

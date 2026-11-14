@@ -55,9 +55,9 @@ __global__ void globe_rot_fluid_forward(
     const float* __restrict__ chi, float* __restrict__ A, float* __restrict__ B,
     const int* __restrict__ ibool, const float* __restrict__ D, const float* __restrict__ wJ,
     RMetric M, const float* __restrict__ glx, const float* __restrict__ gly,
-    float c, float s, float f, float* __restrict__ Kf, int ngll, int E)
+    float c, float s, float f, float* __restrict__ Kf, int ngll, int E, int e0)
 {
-    const int e = blockIdx.x;
+    const int e = e0 + blockIdx.x;              // the elements [e0, e0 + gridDim.x)
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;            // the launch is exactly m threads: block-uniform
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -91,9 +91,9 @@ __global__ void globe_rot_fluid_adjoint(
     const float* __restrict__ rf, float* __restrict__ bA, float* __restrict__ bB,
     const int* __restrict__ ibool, const float* __restrict__ D, const float* __restrict__ wJ,
     RMetric M, const float* __restrict__ glx, const float* __restrict__ gly,
-    float c, float s, float f, float* __restrict__ Kf, int ngll, int E)
+    float c, float s, float f, float* __restrict__ Kf, int ngll, int E, int e0)
 {
-    const int e = blockIdx.x;
+    const int e = e0 + blockIdx.x;
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -166,20 +166,24 @@ RMetric metric(const GlobeRotLaunch& a)
 } // namespace
 
 void globe_rot_fluid_launch(const GlobeRotLaunch& a, const float* chi, float* A, float* B,
-                            float c, float s, float f, float* Kf, cudaStream_t st)
+                            float c, float s, float f, float* Kf, cudaStream_t st, int e0, int e1)
 {
-    if (!a.on || a.Ef == 0) return;
-    globe_rot_fluid_forward<<<a.Ef, a.m, static_cast<size_t>(4 * a.m) * sizeof(float), st>>>(
-        chi, A, B, a.f_ibool, a.D, a.f_wJ, metric(a), a.glx, a.gly, c, s, f, Kf, a.ngll, a.Ef);
+    if (e1 < 0) e1 = a.Ef;
+    if (!a.on || e1 <= e0) return;
+    globe_rot_fluid_forward<<<e1 - e0, a.m, static_cast<size_t>(4 * a.m) * sizeof(float), st>>>(
+        chi, A, B, a.f_ibool, a.D, a.f_wJ, metric(a), a.glx, a.gly, c, s, f, Kf, a.ngll, a.Ef,
+        e0);
 }
 
 void globe_rot_fluid_adjoint_launch(const GlobeRotLaunch& a, const float* rf, float* bA,
                                     float* bB, float c, float s, float f, float* Kf,
-                                    cudaStream_t st)
+                                    cudaStream_t st, int e0, int e1)
 {
-    if (!a.on || a.Ef == 0) return;
-    globe_rot_fluid_adjoint<<<a.Ef, a.m, static_cast<size_t>(4 * a.m) * sizeof(float), st>>>(
-        rf, bA, bB, a.f_ibool, a.D, a.f_wJ, metric(a), a.glx, a.gly, c, s, f, Kf, a.ngll, a.Ef);
+    if (e1 < 0) e1 = a.Ef;
+    if (!a.on || e1 <= e0) return;
+    globe_rot_fluid_adjoint<<<e1 - e0, a.m, static_cast<size_t>(4 * a.m) * sizeof(float), st>>>(
+        rf, bA, bB, a.f_ibool, a.D, a.f_wJ, metric(a), a.glx, a.gly, c, s, f, Kf, a.ngll, a.Ef,
+        e0);
 }
 
 void globe_solid_update_rot_launch(float* const u[3], float* const v[3],

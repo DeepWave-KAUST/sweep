@@ -15,15 +15,18 @@ struct GlobeAttLaunch {
 };
 
 // K += K_U u - D^T sum_l R_l (K zeroed by the caller), then the memory update; with
-// grav (on) the gravity operator G u in the same pass
+// grav (on) the gravity operator G u in the same pass. Over the elements [e0, e1)
+// (e1 < 0: all)
 void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const float* uy,
                                 const float* uz, float* R, float* eprev,
                                 float* Kx, float* Ky, float* Kz, cudaStream_t st,
-                                const GlobeGravLaunch* grav = nullptr);
-// the adjoint of the memory variables of one step (K -= E^T sum_l c_l q_l)
+                                const GlobeGravLaunch* grav = nullptr, int e0 = 0, int e1 = -1);
+// the adjoint of the memory variables of one step (K -= E^T sum_l c_l q_l), over the
+// elements [e0, e1)
 void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const float* rsy,
                               const float* rsz, const float* ux, const float* uy,
                               const float* uz, float* rho, float* B, float* grad_c,
-                              float* Kx, float* Ky, float* Kz, cudaStream_t st);
+                              float* Kx, float* Ky, float* Kz, cudaStream_t st, int e0 = 0,
+                              int e1 = -1);
 
 } // namespace sem3d

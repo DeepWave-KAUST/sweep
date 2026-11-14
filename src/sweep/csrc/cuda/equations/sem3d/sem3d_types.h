@@ -484,13 +484,22 @@ struct Sem3dGlobeForwardInput {
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
     int n_sls = 0, n_ti = 0, gravity = 0, n_ocean = 0;
-    // domain decomposition (sweep.sem.globe.dd): dd_phase 1, 2, 3 runs one phase of
-    // step dd_step (in [t0, t1); tape rows from t0) -- 1 the fluid's force into Kf, 2 the
-    // fluid update and the solid's force into K, 3 the solid update and the record --
-    // so that the caller can sum the shares of the shared nodes of Kf after 1 and of K
-    // after 2; 4 is 3 and then 1 of the next step; save_Kf then takes the summed Kf with
-    // or without rotation. 0: [t0, t1)
+    // domain decomposition (sweep.sem.globe.dd): dd_phase 1 .. 5 runs one phase of step
+    // dd_step (in [t0, t1); tape rows from t0) on a part whose outer elements -- those
+    // touching a node another part holds -- come first in its tables: the solid elements
+    // [0, dd_e_outer), the fluid ones [0, dd_f_outer), the anisotropic list's entries
+    // [0, dd_ti_outer); its inner solid elements are split at dd_e_split (the list at
+    // dd_ti_split) between the two exchanges. 1 the fluid's force into Kf over the outer
+    // fluid elements and the coupling (Kf complete on the shared nodes: the caller sends
+    // their shares), 2 over the inner fluid elements and the solid's force into K over
+    // the solid elements [0, dd_e_split), 3 (the shares of Kf summed) the fluid update
+    // and the coupling into K (K complete on the shared nodes: sent), 4 the solid's force
+    // over [dd_e_split, n_elements), 5 (K summed) the solid update and the record; 6 is
+    // 5 and then 1 of the next step. 2 and 4 touch no shared node of what is in flight,
+    // so they run while the shares travel. save_Kf takes the summed Kf with or without
+    // rotation. 0: [t0, t1)
     int dd_phase = 0, dd_step = 0;
+    int dd_e_outer = 0, dd_f_outer = 0, dd_ti_outer = 0, dd_e_split = 0, dd_ti_split = 0;
 };
 
 // Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
@@ -531,11 +540,15 @@ struct Sem3dGlobeBackwardInput {
     int ndim = 3, batch = 1;
     int t0 = 0, t1 = 0;
     int n_sls = 0, n_ti = 0, gravity = 0, n_ocean = 0;
-    // domain decomposition: dd_phase 1, 2, 3 runs one phase of the adjoint of step
-    // dd_step -- 1 up to the solid's adjoint right-hand side rs (before its shares are
-    // summed), 2 from the summed rs up to the fluid's rf (before its shares are summed),
-    // 3 from the summed rf the adjoint drift -- the forward's tape holding the summed
-    // forces (save_K*, save_Kf); 4 is 3 and then 1 of the step before. 0: [t0, t1) in
+    // domain decomposition: dd_phase 1 .. 5 runs one phase of the adjoint of step
+    // dd_step, the elements ordered as in the forward -- 1 up to the solid's adjoint
+    // right-hand side rs on this part's copy of a node (the caller sends the shares of
+    // the shared nodes), 2 the work of the solid elements [dd_e_outer, dd_e_split),
+    // 3 (rs summed) the outer ones' and the fluid's rf (sent), 4 the inner fluid elements'
+    // work and the solid elements' [dd_e_split, n_elements), 5 (rf summed) the outer
+    // fluid elements' and the adjoint drift -- the forward's tape holding the summed
+    // forces (save_K*, save_Kf); 6 is 5 and then 1 of the step before. 0: [t0, t1) in
     // reverse
     int dd_phase = 0, dd_step = 0;
+    int dd_e_outer = 0, dd_f_outer = 0, dd_ti_outer = 0, dd_e_split = 0, dd_ti_split = 0;
 };

@@ -128,9 +128,9 @@ __global__ void globe_att_stiffness(
     const float* __restrict__ gamma, int L,
     float* __restrict__ R, float* __restrict__ eprev,
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E,
-    GravPtrs G)
+    GravPtrs G, int e0)
 {
-    const int e = blockIdx.x;
+    const int e = e0 + blockIdx.x;              // the elements [e0, e0 + gridDim.x)
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;             // the launch is exactly m threads: block-uniform
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -246,9 +246,10 @@ __global__ void globe_att_adjoint(
     const float* __restrict__ c, const float* __restrict__ alpha, const float* __restrict__ beta,
     const float* __restrict__ gamma, int L,
     float* __restrict__ rho, float* __restrict__ B, float* __restrict__ grad_c,
-    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E)
+    float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E,
+    int e0)
 {
-    const int e = blockIdx.x;
+    const int e = e0 + blockIdx.x;
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -339,8 +340,10 @@ __global__ void globe_att_adjoint(
 void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const float* uy,
                                 const float* uz, float* R, float* eprev,
                                 float* Kx, float* Ky, float* Kz, cudaStream_t st,
-                                const GlobeGravLaunch* grav)
+                                const GlobeGravLaunch* grav, int e0, int e1)
 {
+    if (e1 < 0) e1 = a.E;
+    if (e1 <= e0) return;
     MetricPtrs I;
     for (int j = 0; j < 9; ++j) I.I[j] = a.I[j];
     const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
@@ -348,9 +351,9 @@ void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const 
     const GravPtrs G = gr ? GravPtrs{grav->gx, grav->gy, grav->gz, grav->H,
                                      static_cast<long>(grav->ng)} : GravPtrs{};
 #define SWEEP_ATT_STIFF(GV, NL)                                                              \
-    globe_att_stiffness<GV, NL><<<a.E, a.m, shm, st>>>(                                      \
+    globe_att_stiffness<GV, NL><<<e1 - e0, a.m, shm, st>>>(                                  \
         ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, \
-        a.L, R, eprev, Kx, Ky, Kz, a.ngll, a.E, G)
+        a.L, R, eprev, Kx, Ky, Kz, a.ngll, a.E, G, e0)
     if (gr) { if (a.L == 3) SWEEP_ATT_STIFF(true, 3); else SWEEP_ATT_STIFF(true, 0); }
     else { if (a.L == 3) SWEEP_ATT_STIFF(false, 3); else SWEEP_ATT_STIFF(false, 0); }
 #undef SWEEP_ATT_STIFF
@@ -359,19 +362,21 @@ void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const 
 void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const float* rsy,
                               const float* rsz, const float* ux, const float* uy,
                               const float* uz, float* rho, float* B, float* grad_c,
-                              float* Kx, float* Ky, float* Kz, cudaStream_t st)
+                              float* Kx, float* Ky, float* Kz, cudaStream_t st, int e0, int e1)
 {
+    if (e1 < 0) e1 = a.E;
+    if (e1 <= e0) return;
     MetricPtrs I;
     for (int j = 0; j < 9; ++j) I.I[j] = a.I[j];
     const size_t shm = static_cast<size_t>(15 * a.m) * sizeof(float);
     if (a.L == 3)
-        globe_att_adjoint<3><<<a.E, a.m, shm, st>>>(
+        globe_att_adjoint<3><<<e1 - e0, a.m, shm, st>>>(
             rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
-            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E);
+            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E, e0);
     else
-        globe_att_adjoint<0><<<a.E, a.m, shm, st>>>(
+        globe_att_adjoint<0><<<e1 - e0, a.m, shm, st>>>(
             rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
-            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E);
+            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E, e0);
 }
 
 } // namespace sem3d

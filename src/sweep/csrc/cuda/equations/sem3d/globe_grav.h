@@ -17,11 +17,12 @@ struct GlobeGravLaunch {
 
 // K += K_e u + G u (transpose = 0) or K_e v + G^T v (transpose = 1) in one pass over the
 // elements: the deformed elastic stiffness (lam, mu, lam2mu per element node) and the
-// gravity operator share the gather, the gradient and the scatter
+// gravity operator share the gather, the gradient and the scatter. Over the elements
+// [e0, e1) (e1 < 0: all)
 void globe_elastic_grav_launch(const GlobeGravLaunch& a, const float* lam, const float* mu,
                                const float* lam2mu, const float* ux, const float* uy,
                                const float* uz, int transpose, float* Kx, float* Ky, float* Kz,
-                               cudaStream_t st);
+                               cudaStream_t st, int e0 = 0, int e1 = -1);
 // K[s(p)] -= rho mgw (wn . u) wn   (symmetric)
 void globe_grav_couple_launch(const GlobeGravLaunch& a, const float* ux, const float* uy,
                               const float* uz, float* Kx, float* Ky, float* Kz, cudaStream_t st);
