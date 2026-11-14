@@ -52,6 +52,7 @@ from typing import ClassVar, NamedTuple, Optional
 import numpy as np
 import torch
 
+from ..._compile import is_compiling
 from .._assembly import contract
 from ..fields import FieldSpec
 from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
@@ -76,39 +77,150 @@ class NodeLoad(NamedTuple):
     __rmul__ = __mul__
 
 
-def _dxi(D, f):   return contract("xX,ezyX->ezyx", D, f)
-def _deta(D, f):  return contract("yY,ezYx->ezyx", D, f)
-def _dgam(D, f):  return contract("zZ,eZyx->ezyx", D, f)
-def _DTxi(D, F):  return contract("Xx,ezyX->ezyx", D, F)
-def _DTeta(D, F): return contract("Yy,ezYx->ezyx", D, F)
-def _DTgam(D, F): return contract("Zz,eZyx->ezyx", D, F)
+class _Deriv(NamedTuple):
+    """The GLL derivative matrix ``D[i, j] = l'_j(ξ_i)`` as a tensor (``t``, for the einsum)
+    and as Python floats (``c``, the constants of the compiled multiply-adds)."""
+    t: torch.Tensor
+    c: tuple
+
+
+def _deriv(D) -> _Deriv:
+    return _Deriv(D, tuple(map(tuple, D.tolist())))
+
+
+def _unrolled(spec, Dc, F):
+    """``contract(spec, D, F)`` as ``n`` multiply-adds whose coefficients are ``D``'s entries
+    (the floats ``Dc``) selected on the GLL index of the output point. Compiled, the kernel
+    holds them as constants: :func:`contract`'s multiply-adds load a row of ``D`` per point
+    and term, fifteen loads per point and field that the fused kernels kept in registers
+    until used. Fewer registers, more threads in flight: with the gathers' bounds checks
+    gone too (:func:`_gather`), the elastic stiffness kernel went from 207 registers and
+    0.98 ms to 128 and 0.47 ms a step in fp32 (PREM, SPECFEM's NEX = 32 mesh, A100), and the
+    fp64 one fits under the 255-register limit with all three directions as multiply-adds
+    (with a row of ``D`` loaded it spilled, 19 ms)."""
+    ins, out = spec.split("->")
+    da, b = ins.split(",")
+    c = next(ch for ch in da if ch in b)            # the contracted index
+    p, n = b.index(c), F.shape[b.index(c)]
+    shape = [1] * F.dim()
+    shape[p] = n
+    pos = torch.arange(n, device=F.device).reshape(shape)
+    acc = None
+    for k in range(n):
+        # the coefficient of F[.., k, ..] at output index i: D[i, k] when D's second index
+        # is the contracted one, else D[k, i] (contract()'s order of products and sums)
+        vals = [Dc[i][k] if da[1] == c else Dc[k][i] for i in range(n)]
+        row = torch.full(shape, vals[-1], dtype=F.dtype, device=F.device)
+        for i in range(n - 2, -1, -1):
+            row = torch.where(pos == i, vals[i], row)
+        t = F.narrow(p, k, 1) * row
+        acc = t if acc is None else acc + t
+    return acc
+
+
+def _contract(spec, Dv, F):
+    """``contract(spec, D, F)``: the multiply-adds of :func:`_unrolled` while compiling for
+    a GPU, else the einsum."""
+    if F.is_cuda and is_compiling():
+        return _unrolled(spec, Dv.c, F)
+    return contract(spec, Dv.t, F)
+
+
+class _GLLContract(torch.autograd.Function):
+    """:func:`_contract` ``(spec, D, F)`` whose derivative in ``F`` is the contraction with
+    ``D``'s transpose along the same axis. A GLL contraction along one axis is a linear map
+    and its transpose is the contraction with ``Dᵀ``: written so, the backward of the
+    compiled step contracts the cotangents with the same multiply-adds as the forward,
+    which Inductor fuses with the gathers, the scatters and the pointwise work around them,
+    where autograd's own derivative of the multiply-adds sums each broadcast product back
+    over the axis, a reduction Inductor writes out in kernels of their own (fp32 elastic
+    gradient 7.1 -> 4.7 ms a step, with ``∂_ξ`` no longer a GEMM, :func:`_ref_grad`). A
+    derivative rule of the contraction, the same for every equation, not an adjoint of the
+    physics."""
+
+    @staticmethod
+    def forward(D, F, spec, Dc):
+        return _contract(spec, _Deriv(D, Dc), F)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(inputs[0])
+        ctx.spec, ctx.Dc = inputs[2], inputs[3]
+
+    @staticmethod
+    def backward(ctx, G):
+        (D,) = ctx.saved_tensors
+        ins, out = ctx.spec.split("->")
+        da, b = ins.split(",")          # "xX,ezyX->ezyx" -> "Xx,ezyX->ezyx"
+        return None, _GLLContract.apply(D, G, f"{da[1]}{da[0]},{b}->{out}", ctx.Dc), None, None
+
+
+def _mirror(f):
+    """Whether ``f``'s contractions take :class:`_GLLContract`'s derivative: compiled for a
+    GPU, in fp32. In fp64, at two registers a value, the kernels of that backward need more
+    than the 255 registers a thread has and spill (elastic gradient 11 -> 33 ms a step), so
+    fp64 keeps autograd's derivative, with ``∂_ξ`` as a GEMM (:func:`_ref_grad`)."""
+    return f.dtype != torch.float64 and f.is_cuda and is_compiling()
+
+
+def _c(spec, Dv, f):
+    """``contract(spec, D, f)`` (``Dv`` a :class:`_Deriv` or the tensor ``D``), with the
+    transposed contraction as its derivative when :func:`_mirror`."""
+    if not isinstance(Dv, _Deriv):
+        Dv = _Deriv(Dv, tuple(map(tuple, Dv.tolist())))
+    if _mirror(f):
+        return _GLLContract.apply(Dv.t, f, spec, Dv.c)
+    return _contract(spec, Dv, f)
+
+
+def _dxi(D, f):   return _c("xX,ezyX->ezyx", D, f)
+def _deta(D, f):  return _c("yY,ezYx->ezyx", D, f)
+def _dgam(D, f):  return _c("zZ,eZyx->ezyx", D, f)
+def _DTxi(D, F):  return _c("Xx,ezyX->ezyx", D, F)
+def _DTeta(D, F): return _c("Yy,ezYx->ezyx", D, F)
+def _DTgam(D, F): return _c("Zz,eZyx->ezyx", D, F)
+
+
+def _gather(x, idx):
+    """``x[idx]``; compiled, as ``aten._unsafe_index``: Inductor then drops the bounds check
+    it puts on every indirect load (an assert and a branch each, fifteen per point and
+    field in the stiffness kernel; ``idx`` is the mesh's ``ibool``, checked when built)."""
+    if is_compiling():
+        return torch.ops.aten._unsafe_index(x, [idx])
+    return x[idx]
+
+
+def _assemble(like, idx, r):
+    """``zeros_like(like).index_add(0, idx, r)``; compiled, without the bounds checks
+    (``aten._unsafe_index_put``)."""
+    if is_compiling():
+        return torch.ops.aten._unsafe_index_put(torch.zeros_like(like), [idx], r, True)
+    return torch.zeros_like(like).index_add(0, idx, r)
 
 
 def _ref_grad(D, f):
     """``(∂_ξ f, ∂_η f, ∂_γ f)`` of an element-local field ``f`` ``(E, z, y, x)``.
 
-    ``∂_η``, ``∂_γ`` are :func:`contract`'s multiply-adds when compiled; ``∂_ξ`` (the
-    contiguous axis) is the einsum, one GEMM over all GLL points, in fp64 and wherever
-    a gradient flows back through ``f`` -- else multiply-adds too. All three as
-    multiply-adds, Inductor fuses them with the gather of the field and the metric into
-    one kernel, and in its backward one with the transposes: in fp64, at two registers a
-    value, the forward's needs more than the 255 registers a thread has (it spilled and
-    took 18 of the 20 ms of a step: PREM, SPECFEM's NEX = 32 mesh, A100), and in fp32 the
-    backward's does (20 of a 25 ms gradient step). The GEMM's input makes Inductor write
-    the gathered field once and leaves the fused kernels under the limit (fp64 forward
-    3.8 ms, fp32 gradient 7.1 ms a step); a forward without a graph in fp32 fits as it
-    is and is 6% faster so. A GEMM in fp32 follows torch's TF32 switch: with
-    ``torch.backends.cuda.matmul.allow_tf32`` on, fp32 keeps the multiply-adds.
-    (Compiled, the choice is made per traced graph: dynamo guards on what decides it.)
-    """
-    gemm = f.dtype == torch.float64 or (f.requires_grad and not torch.backends.cuda.matmul.allow_tf32)
-    a = contract("xX,ezyX->ezyx", D, f, unroll=False) if gemm else _dxi(D, f)
+    Compiled for a GPU each is ``n`` multiply-adds (:func:`_unrolled`), which Inductor fuses
+    with the gather of the field and the metric into one kernel. Where a gradient flows
+    back through ``f`` without :func:`_mirror` (fp64), ``∂_ξ`` (the contiguous axis) is the
+    einsum, one GEMM over all GLL points: autograd's derivative of the multiply-adds fuses
+    the three transposes with the scatter into one kernel that spills its registers, and
+    the GEMM's input makes Inductor write the gathered field once (fp64 elastic gradient
+    11.2 ms a step; a forward without a graph fits as it is, 2.2 ms against 3.6 with the
+    GEMM). (Compiled, the choice is made per traced graph: dynamo guards on what decides
+    it.)"""
+    gemm = f.requires_grad and not _mirror(f)
+    Dt = D.t if isinstance(D, _Deriv) else D
+    a = contract("xX,ezyX->ezyx", Dt, f, unroll=False) if gemm else _dxi(D, f)
     return a, _deta(D, f), _dgam(D, f)
 
 
 def _metric(mesh: HexMesh):
+    """The nine ``∂ξ_m/∂x_d`` ``(E, n, n, n)``, each contiguous (strided views of ``inv_J``
+    cost the elastic step 3-8%)."""
     J = mesh.inv_J
-    return tuple(J[..., m, d] for m in range(3) for d in range(3))
+    return tuple(J[..., m, d].contiguous() for m in range(3) for d in range(3))
 
 
 @dataclass
@@ -227,9 +339,12 @@ class GlobeSEM3D:
 
     def __post_init__(self):
         self._split_phases = False       # a part of sweep.sem.globe.dd sets it (see solid_force)
-        self._D = self.mesh.deriv
+        self._D = _deriv(self.mesh.deriv)
         self._I = _metric(self.mesh)
         self._wJ = self.mesh.w_jac
+        # the step's node numbering in int32: half the bytes of each gather's and scatter's
+        # index, and fewer registers in the kernels that hold fifteen of them at once
+        self._ib = self.mesh.ibool.to(torch.int32)
         # sum_e w|J| at each solid node: the gravity's rho H s is a product of node values,
         # so its assembly is this times rho H s (solid_force)
         ib = self.mesh.ibool
@@ -244,7 +359,8 @@ class GlobeSEM3D:
         self._mu_s = (self.mu if att is None else
                       self.mu * att.scale_factor * att.one_minus_sum_beta)
         if self._mem:            # c_l = factor_common_l / (1 - sum beta) * mu_U
-            self._c = att.factor_common / att.one_minus_sum_beta * self._mu_s
+            self._c_ratio = att.factor_common / att.one_minus_sum_beta
+            self._c = self._c_ratio * self._mu_s
         an = self.aniso
         c_an = None
         if an is not None:       # SPECFEM: the c_ij shifted twice; muvstore their radial c44
@@ -257,7 +373,7 @@ class GlobeSEM3D:
                                                 an.bond_inv)
                 self._mu_s = self._mu_s.index_copy(0, el, mu_an)
                 if self._mem:
-                    self._c = att.factor_common / att.one_minus_sum_beta * self._mu_s
+                    self._c = self._c_ratio * self._mu_s
         self._l2m = self.kappa + (4.0 / 3.0) * self._mu_s
         self._lam = self._l2m - 2.0 * self._mu_s
         ti = self.ti
@@ -274,10 +390,15 @@ class GlobeSEM3D:
         # the elements whose stress is c : eps (TI and fully anisotropic), and their c_ij
         self._aniso_el = torch.cat(els) if els else None
         self._cij = torch.cat(cs, 1) if cs else None
+        # the step reads them as 21 tensors of their own: rows selected from the stacked one
+        # would each take a select_backward, a zero array of all 21 rows, in a gradient
+        self._cij_rows = None if self._cij is None else self._cij.unbind(0)
         self._inv_M = 1.0 / self.mass
         if self.fluid_mesh is not None:
+            self._Df = _deriv(self.fluid_mesh.deriv)
             self._If = _metric(self.fluid_mesh)
             self._wJf = self.fluid_mesh.w_jac
+            self._ibf = self.fluid_mesh.ibool.to(torch.int32)
             self._inv_Mf = 1.0 / self.mass_f
             self._gl_e = (None if (self.grad_ln_rho is None or self.gravity is not None) else
                           tuple(self.grad_ln_rho[:, c][self.fluid_mesh.ibool] for c in range(3)))
@@ -466,7 +587,7 @@ class GlobeSEM3D:
         ``R`` (``R[l][j]``, SLS ``l``, component ``j``) they are subtracted from the
         stress, and ``want_strain`` also returns the deviatoric strain's five components
         ``(E_s, n, n, n)``."""
-        D, ib = self._D, self.mesh.ibool
+        D, ib = self._D, self._ib
         (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._I
 
         def grad(f):
@@ -474,11 +595,15 @@ class GlobeSEM3D:
             return (Ixx * a + Iex * b + Igx * c, Ixy * a + Iey * b + Igy * c,
                     Ixz * a + Iez * b + Igz * c)
 
-        sx, sy, sz = ux[ib], uy[ib], uz[ib]
+        sx, sy, sz = _gather(ux, ib), _gather(uy, ib), _gather(uz, ib)
         gxx, gxy, gxz = grad(sx)
         gyx, gyy, gyz = grad(sy)
         gzx, gzy, gzz = grad(sz)
-        l2m, lam, mu = self._l2m, self._lam, self._mu_s
+        # from kappa and mu in the step, as __post_init__ does (the same rounding): one array
+        # fewer to read, and in a gradient one fewer whose share each step adds up
+        mu = self._mu_s
+        l2m = self.kappa + (4.0 / 3.0) * mu
+        lam = l2m - 2.0 * mu
         sxx = l2m * gxx + lam * (gyy + gzz)
         syy = l2m * gyy + lam * (gxx + gzz)
         szz = l2m * gzz + lam * (gxx + gyy)
@@ -487,7 +612,7 @@ class GlobeSEM3D:
         syz = mu * (gzy + gyz)
         if self._aniso_el is not None:   # compute_element_tiso / _aniso: one order for both
             el = self._aniso_el
-            c = dict(zip(CIJ, self._cij))
+            c = dict(zip(CIJ, self._cij_rows))
             k = lambda i, j: c[(i - 1, j - 1)]
             dxx, dyy, dzz = gxx[el], gyy[el], gzz[el]
             exy, exz, eyz = gxy[el] + gyx[el], gzx[el] + gxz[el], gzy[el] + gyz[el]
@@ -520,7 +645,7 @@ class GlobeSEM3D:
         body = None
         if self.gravity is not None:     # SPECFEM's compute_element_gravity
             gv, Hv = self.gravity.solid_g, self.gravity.solid_H
-            gx, gy, gz = gv[0][ib], gv[1][ib], gv[2][ib]
+            gx, gy, gz = _gather(gv[0], ib), _gather(gv[1], ib), _gather(gv[2], ib)
             sxx = sxx + sy * gy + sz * gz
             syy = syy + sx * gx + sz * gz
             szz = szz + sx * gx + sy * gy
@@ -540,7 +665,7 @@ class GlobeSEM3D:
 
         def div(qx, qy, qz):
             fx = wJ * (Ixx * qx + Ixy * qy + Ixz * qz)
-            return ((contract("Xx,ezyX->ezyx", D, fx, unroll=False) if self._div_gemm(fx)
+            return ((contract("Xx,ezyX->ezyx", D.t, fx, unroll=False) if self._div_gemm(fx)
                      else _DTxi(D, fx))
                     + _DTeta(D, wJ * (Iex * qx + Iey * qy + Iez * qz))
                     + _DTgam(D, wJ * (Igx * qx + Igy * qy + Igz * qz)))
@@ -549,7 +674,7 @@ class GlobeSEM3D:
         out = []
         # the equation of u_c takes the column c of sigma (sigma_dc, d = x, y, z)
         for c, r in enumerate((div(sxx, syx, szx), div(sxy, syy, szy), div(sxz, syz, szz))):
-            K = torch.zeros_like(ux).index_add(0, idx, r.reshape(-1))
+            K = _assemble(ux, idx, r.reshape(-1))
             if body is not None:          # sum_terms += rho_s_H: the force gets minus it
                 K = K - body[c]
             out.append(K)
@@ -564,9 +689,9 @@ class GlobeSEM3D:
         rotation's horizontal ``(u_x, u_y)`` ``(E_f, n, n, n)`` added to ``∇χ`` (SPECFEM's
         ``dpotentialdx_with_rot``); then also returns the plain ``(∂_x χ, ∂_y χ)``."""
         fm = self.fluid_mesh
-        D, ib = fm.deriv, fm.ibool
+        D, ib = self._Df, self._ibf
         (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = self._If
-        c = chi[ib]
+        c = _gather(chi, ib)
         a, b, g = _dxi(D, c), _deta(D, c), _dgam(D, c)
         gx = Ixx * a + Iex * b + Igx * g
         gy = Ixy * a + Iey * b + Igy * g
@@ -586,7 +711,7 @@ class GlobeSEM3D:
         if self._fg_e is not None:       # gravity: sum_terms += wJ grad(chi) . (-g/vp^2) r
             fx, fy, fz = self._fg_e
             r = r - wJ * (gx * fx + gy * fy + gz * fz)
-        K = torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
+        K = _assemble(chi, ib.reshape(-1), r.reshape(-1))
         return K if urot is None else (K, plain)
 
     def fluid_residual(self, ux, uy, uz, chi, urot=None):
@@ -713,7 +838,10 @@ class GlobeSEM3D:
             # R^{n-1} (compute_element_att_memory, after the element's forces)
             L = len(R)
             al, be, ga = self.attenuation.coefficients(dt, ux.device, ux.dtype)
-            rest = rest + tuple(al[l] * R[l][j] + self._c[l] * (be[l] * eprev[j] + ga[l] * e[j])
+            # c_l = (factor_common_l / (1 - sum beta)) mu_U in the step, as __post_init__'s
+            # self._c: in a gradient the steps' shares then add up in mu_U's alone
+            cl = [self._c_ratio[l] * self._mu_s for l in range(L)]
+            rest = rest + tuple(al[l] * R[l][j] + cl[l] * (be[l] * eprev[j] + ga[l] * e[j])
                                 for l in range(L) for j in range(5)) + tuple(e)
         return rs, rest
 

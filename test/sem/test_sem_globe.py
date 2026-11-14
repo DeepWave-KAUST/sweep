@@ -655,15 +655,39 @@ def test_eager_options_default_compiles_and_refuses_what_it_would_ignore(monkeyp
                  eager_options=EagerOptions(use_compile=False))
 
 
+@pytest.mark.parametrize("spec", ["xX,ezyX->ezyx", "yY,ezYx->ezyx", "zZ,eZyx->ezyx",
+                                  "Xx,ezyX->ezyx", "Yy,ezYx->ezyx", "Zz,eZyx->ezyx"])
+def test_gll_contractions_and_their_transposes(spec):
+    """The compiled step's GLL contractions: the multiply-adds with D's entries as
+    constants are the einsum to the bit, and _GLLContract's derivative (the contraction
+    with D's transpose) is the true one (gradcheck on the einsum, fp64)."""
+    from sweep.sem.basis.gll import gll_nodes_weights, lagrange_derivative_matrix
+    from sweep.sem.globe.solver import _GLLContract, _deriv, _unrolled
+    Dv = _deriv(lagrange_derivative_matrix(gll_nodes_weights(4, dtype=torch.float64)[0]))
+    F = torch.randn(3, 5, 5, 5, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    ref = torch.einsum(spec, Dv.t, F)
+    got = _unrolled(spec, Dv.c, F)
+    # the same products summed in the same order as contract()'s multiply-adds
+    from sweep.sem._assembly import _contract_unrolled
+    assert torch.equal(got, _contract_unrolled(spec, Dv.t, F))
+    assert torch.allclose(got, ref, rtol=0, atol=1e-13 * float(ref.abs().max()))
+    F.requires_grad_()
+    assert torch.autograd.gradcheck(lambda f: _GLLContract.apply(Dv.t, f, spec, Dv.c), (F,))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="compiling on the CPU takes minutes")
+@pytest.mark.parametrize("physics", ["elastic", "full"])
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
-def test_compiled_eager_step_matches_uncompiled(dtype):
+def test_compiled_eager_step_matches_uncompiled(dtype, physics):
     """torch.compile fuses the step's operations but computes the same: records and
     the gradient with respect to mu agree with the uncompiled step to rounding -- in
-    fp32 too, where the compiled step with a graph takes d/dxi as a GEMM and the one
-    without as multiply-adds (solver._ref_grad)."""
+    fp32, where the compiled backward contracts with the transposed contractions
+    (solver._GLLContract), and in fp64, where it takes d/dxi as a GEMM; elastic, and with
+    every physics term (transverse isotropy, memory variables, gravity, rotation, ocean)."""
     import dataclasses
     from sweep.propagator import EagerOptions
+    from sweep.sem.globe import prem_ti_on_mesh
+    from sweep.sem.globe.ocean import ocean_load
 
     def cast(x):
         if torch.is_tensor(x) and x.is_floating_point():
@@ -672,8 +696,14 @@ def test_compiled_eager_step_matches_uncompiled(dtype):
             return type(x)(**{f.name: cast(getattr(x, f.name)) for f in dataclasses.fields(x)})
         return x
     mesh, region = cubed_sphere_mesh(4, device="cuda")
-    p = prem_on_mesh(mesh)
+    p = prem_on_mesh(mesh) if physics == "elastic" else prem_ti_on_mesh(mesh)
     fluid = torch.as_tensor(region == 2, device="cuda")
+    kw = {}
+    if physics == "full":
+        kw = dict(attenuation=q_attenuation(p["qmu"][~fluid], specfem_period_band(4)),
+                  transverse={"elements": p["tiso"], "kappah": p["kappah"], "muh": p["muh"],
+                              "eta": p["eta"]},
+                  gravity=True, rotation=True, ocean=ocean_load(mesh))
     # a moment 1e20 times a real one: in 40 steps the record is 1e-24 m of a real one,
     # whose gradient in SI units underflows fp32 (the problem is linear)
     cmt = CMTSolution("x", 0.0, 60.0, -13.8, -67.3, 600.0,
@@ -683,7 +713,7 @@ def test_compiled_eager_step_matches_uncompiled(dtype):
     out = {}
     for compiled in (False, True):
         mu = p["mu"].clone().requires_grad_()
-        eq = cast(GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], mu))
+        eq = cast(GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], mu, **kw))
         rec = simulate(eq, [cmt], st, dt=dt, nt=40, eager_options=EagerOptions(use_compile=compiled))
         (rec.seis ** 2).sum().backward()
         out[compiled] = (rec.seis.detach(), mu.grad)

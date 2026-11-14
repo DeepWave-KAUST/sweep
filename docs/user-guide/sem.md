@@ -2344,8 +2344,9 @@ rotation), 3.8e-14 in median over 127 traces; `impl='c'` on two cards, NEX 32 el
 over 387.
 
 On four A100 80GB PCIe cards (two NVLink pairs, joined by PCIe through the CPUs), one rank per
-card, ms per step for one / two / four cards (`impl='c'` with each rank pinned to its card's
-NUMA node and the gradient's slope over 400-1000 steps, the eager rows unpinned):
+card, ms per step for one / two / four cards (each rank pinned to its card's NUMA node and the
+gradient's slope over 400-1000 steps; the eager fp64 rows and eager NEX 64 were measured
+unpinned, before the compiled eager step got faster -- see "Speed against SPECFEM"):
 
 | | NEX 32: 1 | 2 | 4 | NEX 64: 1 | 2 | 4 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -2353,9 +2354,10 @@ NUMA node and the gradient's slope over 400-1000 steps, the eager rows unpinned)
 | `impl='c'` elastic, gradient | 3.11 | 1.81 | 1.27 | 8.71 | 4.68 | 2.60 |
 | `impl='c'` full, forward | 1.96 | 1.08 | 0.59 | 5.81 | 3.02 | 1.55 |
 | `impl='c'` full, gradient | 8.21 | 4.42 | 2.61 | 24.8 | 12.9 | 6.8 |
-| eager fp32 elastic, forward | 1.88 | 1.48 | 1.92 | 5.41 | 2.74 | 1.73 |
-| eager fp32 full, forward | 3.54 | 2.24 | 1.67 | 10.4 | 5.69 | 2.91 |
-| eager fp32 full, gradient | 17.6 | 12.7 | 9.43 | out of memory | 34.6 | 16.8 |
+| eager fp32 elastic, forward | 1.19 | 1.46 | 2.13 | 5.41 | 2.74 | 1.73 |
+| eager fp32 elastic, gradient | 4.67 | 5.95 | 6.22 | | | |
+| eager fp32 full, forward | 3.15 | 1.85 | 1.84 | 10.4 | 5.69 | 2.91 |
+| eager fp32 full, gradient | 12.2 | 10.3 | 9.30 | out of memory | 34.6 | 16.8 |
 | eager fp64 full, forward | 7.57 | 4.52 | 2.50 | | | |
 | eager fp64 full, gradient | 62.0 | 23.2 | 13.6 | | | |
 
@@ -2371,6 +2373,10 @@ as long to issue from Python, its eight entries and four sums, so the CPU sets i
 (SPECFEM spreads its six or more ranks over the cards and overlaps its messages with the
 work on the inner elements the same way; on one card its six ranks under CUDA MPS take
 0.95 ms elastic.)
+The eager parts launch their phases, sums and records from Python every step (the checkpointed
+one-card rollout replays its chunks as CUDA graphs, the parts do not): since the compiled step
+got faster, a NEX 32 part's work is shorter than that, and more cards make the elastic step
+slower (1.19, 1.46 and 2.13 ms) and the full one barely faster past two.
 On one card a part compiles its phases one by one, and Inductor's fusions then differ from a
 whole step's: in fp64 the divergence's transposes and the scatter fused into a kernel that
 spilled its registers, so a part takes `∂_ξ`'s transpose as the GEMM (two parts on one card
@@ -2574,7 +2580,8 @@ them and the ocean; the gradient of a misfit of 30-minute records with respect t
 
 PREM on SPECFEM's NEX = 32 mesh (56 224 elements), 0.19 s steps, 129 stations: time per step of
 the time loop, as SPECFEM reports it (for sweep the difference of two runs of different
-lengths over the difference of their steps, the median of four processes; the first
+lengths over the difference of their steps, the median of four processes, two for the
+eager rows; the first
 `simulate` on a mesh adds about 0.5 s to locate the stations, which the mesh keeps for the
 next calls). sweep runs on one A100 80GB
 PCIe. SPECFEM3D_GLOBE 8.1 runs on one
@@ -2584,18 +2591,18 @@ rotation and a 3 km ocean; the gradient is the forward and the backward (sweep: 
 the records with respect to `ρ`, `κ`, `μ` at every node, checkpointed; SPECFEM: its kernel run,
 forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 
-| | Elastic | Full | Gradient, elastic |
-| --- | --- | --- | --- |
-| sweep `impl='c'`, fp32 | 0.72 ms | 1.94 ms | 3.16 ms |
-| sweep eager, fp32 (compiled, the default) | 1.87 ms | 3.54 ms | 7.09 ms |
-| sweep eager, fp64 (compiled, the default) | 3.55 ms | 7.56 ms | 12.8 ms |
-| SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
-| SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
-| SPECFEM, 96 cores (one node), fp32 | 2.18 ms | | |
-| SPECFEM, 96 cores (one node), fp64 | 3.69 ms | | |
-| SPECFEM, 24 cores, fp32 | 9.64 ms | | |
-| SPECFEM, six cores, fp32 | 40.3 ms | 72.1 ms | 117 ms |
-| SPECFEM, six cores, fp64 | 45.5 ms | 95.2 ms | 181 ms |
+| | Elastic | Full | Gradient, elastic | Gradient, full |
+| --- | --- | --- | --- | --- |
+| sweep `impl='c'`, fp32 | 0.72 ms | 1.94 ms | 3.16 ms | 8.20 ms |
+| sweep eager, fp32 (compiled, the default) | 1.19 ms | 3.13 ms | 4.57 ms | 12.2 ms |
+| sweep eager, fp64 (compiled, the default) | 2.22 ms | 5.86 ms | 11.0 ms | 25.8 ms |
+| SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms | |
+| SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms | |
+| SPECFEM, 96 cores (one node), fp32 | 2.18 ms | | | |
+| SPECFEM, 96 cores (one node), fp64 | 3.69 ms | | | |
+| SPECFEM, 24 cores, fp32 | 9.64 ms | | | |
+| SPECFEM, six cores, fp32 | 40.3 ms | 72.1 ms | 117 ms | |
+| SPECFEM, six cores, fp64 | 45.5 ms | 95.2 ms | 181 ms | |
 
 SPECFEM gets its speed on one card from MPS: each rank's kernels cover a sixth of the mesh and
 do not fill the card (elastic, their times add up to 1.46 ms a step), and MPS runs the six at
@@ -2615,33 +2622,57 @@ not timed here). Against the CPU, `impl='c'` on one card is three times faster t
 a whole 96-core node in single precision, thirteen times faster than on 24 cores.
 
 `simulate(impl='eager')` compiles the step with `torch.compile` by default, as `PropSEM` does
-(`eager_options=`, an `EagerOptions`; 11 to 17 s at the first call on a mesh, cached on disk;
-`EagerOptions(use_compile=False)` runs it as it is, about 18 ms a step in fp32 elastic): in
-fp32 the compiled step is 2.6 times as slow as `impl='c'` elastic and 1.8 times with the full
-physics; `impl='c'` keeps an element's work on chip where the compiled step still goes through
-memory between its gathers, matrix products and scatters; fp64 takes about twice as long again,
-as fast as SPECFEM's fp64 run on a whole 96-core node (elastic) and 13 to 14 times faster than
-on six cores. Compiled, the three reference derivatives as multiply-adds fuse with the gather
-and the metric into one kernel that in fp64, at two registers a value, needs more than the 255
-registers a thread has: it spills, and it took 18 of the 20 ms of an elastic step. In fp64 the
-derivative along the contiguous axis is therefore a GEMM, whose input Inductor writes to
-memory, which leaves the fused kernel under the limit; in fp32 the forward's kernel fits as it
-is (and is 6% faster so), but its backward, the transposes fused with the scatter, does not:
-it took 20 of a 25 ms elastic gradient step, so fp32 takes the GEMM wherever a gradient flows
-through the displacement (25.4 -> 7.1 ms; with `torch.backends.cuda.matmul.allow_tf32` on, a
-GEMM would run in TF32, and fp32 keeps the multiply-adds). The gravity's `ρHs`, a product of
-node values, is assembled as `Σ_e w|J|` times `ρHs` rather than element by element, which
-keeps the divergence's kernel under the limit too. The gradients with the full physics are
-still 5 (fp32) and 8 (fp64) times their forward, against 4 elastic: kernels of their backward
-spill as well. Each
-memory variable is a state field of its own, so its update joins the stress's kernel, which
-reads them anyway (with the memory variables fp32 3.6 -> 2.3 ms, fp64 7.3 -> 4.9 ms), and
-`simulate`'s sources are loads on their elements' nodes that the step adds to its force
-(`NodeLoad`), not three whole arrays scaled by the wavelet each step. `impl='c'` held 3.3 GiB
-forward and 9.4 GiB for a 2000-step gradient; the compiled eager fp64 gradient keeps 0.40 GiB
-per step on its tape (0.93 GiB with the full physics; uncompiled about 1 and 3.4 GiB), so the
-gradients of long eager runs need `checkpoint_chunk`. The CPU runs shared their nodes with
-other jobs.
+(`eager_options=`, an `EagerOptions`; 20 to 25 s at the first call on a mesh, 40 to 85 s with
+a gradient, cached on disk; `EagerOptions(use_compile=False)` runs it as it is, about 18 ms a
+step in fp32 elastic). In fp32 the compiled step takes 1.6 times as long as `impl='c'`, elastic
+and with the full physics, and its gradient 1.4 and 1.5 times; fp64 about twice fp32, 1.7
+times faster than SPECFEM's fp64 run on a whole 96-core node (elastic). What is left is mostly
+what a code generator without shared memory costs: `impl='c'` keeps an element's work on chip,
+where the compiled step writes the nine fluxes of the stress to memory between the kernel that
+gathers and differentiates the displacement and the one that takes the divergence and scatters
+it, 72 bytes per GLL point more than the 76 `impl='c'` moves, and the two kernels run near the
+card's bandwidth (0.47 and 0.42 ms of the 1.19 ms elastic step). How the step is written
+decides how far from that Inductor's kernels are:
+
+- The gathers and the scatter are `aten._unsafe_index` and `_unsafe_index_put` on an int32
+  copy of `ibool`, and the GLL derivative matrix enters the multiply-adds as constants chosen
+  on the GLL index. Inductor checked the bounds of every indirect load (fifteen per point and
+  field) and loaded a row of `D` per point and term, which held the fused stiffness kernel at
+  207 registers a thread and one block per multiprocessor; it now holds 128, and runs in
+  0.47 ms instead of 0.98. In fp64 all three reference derivatives now fit as multiply-adds,
+  where the one along the contiguous axis had to be a GEMM that wrote the gathered field to
+  memory (fp64 elastic step 3.5 -> 2.2 ms).
+- In fp32 the derivative of a contraction is the contraction with `Dᵀ`
+  (`solver._GLLContract`, a derivative rule of the operator, the same for every equation,
+  not an adjoint of the physics), so the backward contracts with the multiply-adds the
+  forward uses. Autograd's own derivative of the multiply-adds sums broadcast products back
+  over the axis in kernels of their own, and needed the derivative along ξ as a GEMM to keep
+  its fused kernel from spilling (fp32 elastic gradient 7.1 -> 4.6 ms). In fp64 the
+  transposed contractions' kernels spill (two registers a value: 11 -> 33 ms), so fp64 keeps
+  autograd's derivative with the GEMM along ξ, there only where a gradient flows.
+- The TI elements' 21 `c_ij` are 21 tensors: a row selected from one stacked tensor took a
+  `select_backward` of all 21 rows each, which Inductor wrote as one kernel over 21 times the
+  TI nodes (2.4 ms of an fp32 full gradient step). `λ + 2μ`, `λ` and the memory variables'
+  `c_l` are formed from `κ` and `μ` in the step, so the checkpointed backward adds fewer
+  per-step gradients up. With the points above, the full gradient went from 18.2 to 12.2 ms
+  in fp32 and from 61.7 to 25.8 ms in fp64.
+- The metric's nine terms are arrays of their own, not strided views of `inv_J` (3 to 8% on
+  the elastic step).
+
+The gravity's `ρHs`, a product of node values, is assembled as `Σ_e w|J|` times `ρHs` rather
+than element by element, which keeps the divergence's kernel under the register limit; each
+memory variable is a state field of its own, so its update joins a kernel that reads them
+anyway; `simulate`'s sources are loads on their elements' nodes that the step adds to its
+force (`NodeLoad`), not three whole arrays scaled by the wavelet each step. Over the elastic
+step the memory variables add 1.3 ms (`impl='c'` 0.78: twenty fields read and written each
+step), TI 0.7 ms and gravity with rotation 0.2 ms; with the full physics Inductor writes the
+strain out between the stress's kernel and the memory variables' update. `impl='c'` held
+3.3 GiB forward and 9.4 GiB for a 2000-step gradient; the compiled eager gradient
+checkpointed every 20 steps held 9.7 GiB (fp32 elastic) to 62 GiB (fp64 full physics) for
+420 steps, and without checkpoints keeps its tape per step (fp64 0.40 GiB elastic, 1.08 GiB
+with the full physics, 0.93 before the changes above), so the gradients of long eager runs need
+`checkpoint_chunk`; in fp64 the full physics' 600-s gradient fits one card at no chunk length.
+The CPU runs shared their nodes with other jobs.
 
 ## Backend parity
 

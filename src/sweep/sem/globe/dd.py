@@ -625,7 +625,11 @@ class _Runner:
             for k, (mine, G, W) in enumerate(self.gathers):
                 if mine:
                     u = states[k]
-                    rec[k].append(torch.stack([(u[c][G] * W).sum(1) for c in range(3)], -1))
+                    # index_select: its derivative is an atomic index_add, advanced
+                    # indexing's sorts the indices (ckpt_rollout._Rollout._sample)
+                    rec[k].append(torch.stack(
+                        [(u[c].index_select(0, G.reshape(-1)).view(G.shape) * W).sum(1)
+                         for c in range(3)], -1))
         return states, [torch.stack(r) if r else None for r in rec]
 
     def assemble(self, recs, T, dtype=None):

@@ -399,6 +399,26 @@ and this project adheres to
   axis is a GEMM wherever a gradient flows through it (as in fp64), with TF32 off; the
   forward without a graph keeps its multiply-adds. The full-physics gradients are still
   slower than they should be (5 and 8 times their forward in fp32 and fp64).
+- **The compiled eager whole-Earth step is 1.1 to 2.4 times faster** (`impl='eager'`;
+  SPECFEM's NEX = 32 mesh on an A100, ms a step before -> after): fp32 elastic 1.88 -> 1.19,
+  full physics 3.53 -> 3.13, elastic gradient 7.14 -> 4.57, full gradient 18.2 -> 12.2
+  (`impl='c'` 0.72, 1.94, 3.16, 8.20); fp64 3.54 -> 2.22, 7.56 -> 5.86, 12.8 -> 11.0,
+  61.7 -> 25.8. The gathers and the scatter skip Inductor's bounds check on every indirect
+  load (`aten._unsafe_index` on an int32 copy of `ibool`) and the GLL derivative matrix
+  enters the kernels as constants, which takes the fused stiffness kernel from 207 to 128
+  registers a thread (0.98 -> 0.47 ms) and lets fp64 take all three reference derivatives
+  as multiply-adds without a graph; in fp32 the derivative of a GLL contraction is the
+  contraction with `Dᵀ` (`_GLLContract`, a derivative rule of the operator), so the backward
+  needs no GEMM, while fp64, whose transposed kernels would spill, keeps autograd's
+  derivative and the GEMM along ξ where a gradient flows; the TI elements' 21 `c_ij` are
+  separate tensors (a row selected from the stacked one cost a `select_backward` of all 21
+  rows) and `λ + 2μ`, `λ` and the memory variables' `c_l` are formed from `κ` and `μ` in the
+  step, so the checkpointed backward sums fewer per-step gradients; the metric's nine terms
+  are contiguous arrays. The checkpointed rollout (`memory=Ckpt`, any SEM equation) samples
+  its receivers with `index_select`, whose derivative scatters with atomics where advanced
+  indexing's sorted the indices every step. The records and gradients agree with the step
+  before to rounding (fp64 1e-15 and 1e-14); the first call compiles 15-25% longer, and the
+  full physics' fp64 tape takes 1.08 GiB a step without checkpoints (was 0.93).
 - The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
   eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
   two-level form lost the long periods over many steps (a 30-minute run at a
