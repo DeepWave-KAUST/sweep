@@ -96,9 +96,18 @@ class GlobeRecord:
     info: dict = field(default_factory=dict)
 
 
+def _world_size():
+    """The number of ``torch.distributed`` ranks (``devices='dist'``)."""
+    import torch.distributed as dist
+    if not (dist.is_available() and dist.is_initialized()):
+        raise RuntimeError("devices='dist' needs torch.distributed initialised (a script "
+                           "started by torchrun)")
+    return dist.get_world_size()
+
+
 def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
-             eager_options=None, checkpoint_chunk=None, snapshot_times=None):
+             eager_options=None, checkpoint_chunk=None, snapshot_times=None, devices=None):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
     point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
@@ -115,6 +124,15 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``PropSEM(eager_options=...)``; ``None`` takes its defaults, so the step runs
     compiled by :func:`torch.compile` (the first call on a mesh pays the compilation,
     cached on disk for later runs); ``EagerOptions(use_compile=False)`` runs it as it is.
+
+    ``devices``: the Earth cut into lateral column parts
+    (:mod:`~sweep.sem.globe.dd`), with the records and the gradients as on one device.
+    A list of devices steps one part on each from this process (one thread launches
+    every part's work: it buys memory, and speed only where the steps keep the devices
+    busy); ``"dist"``, in a script started by ``torchrun`` with ``torch.distributed``
+    initialised, steps one part per rank -- on its current CUDA device under NCCL, on the
+    CPU under gloo -- and every rank gets the whole record and, after a backward of a loss
+    of it on every rank, the whole gradient. ``None`` (or one device) runs where ``eq`` is.
 
     Returns a :class:`GlobeRecord` (and the solid snapshots ``(nsnap, 3, n_solid)`` with
     ``snapshot_times``, eager only).
@@ -140,6 +158,10 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
                             source_payloads=[None] * len(cmts),
                             receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays)
     snaps = None
+    ranks = isinstance(devices, str)
+    if ranks and devices != "dist":
+        raise ValueError(f"devices must be a list of devices or 'dist', not {devices!r}")
+    many = ranks or (devices is not None and len(devices) > 1)
     if impl == "c":
         from .cdriver import run_globe_c
         if snapshot_times is not None:
@@ -151,8 +173,37 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
                                       "have different ones")
         pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
         w1 = wavelet if wavelet.dim() == 1 else wavelet[0]
-        sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk)
-        seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
+        if many:
+            from .dd import column_parts, run_dd, run_dd_ranks
+            kw = dict(checkpoint_chunk=checkpoint_chunk, impl="c", patterns=pats)
+            if ranks:
+                ps, pf = column_parts(eq, _world_size())
+                seis = run_dd_ranks(eq, ps, pf, arrays, stamps, w1, dt, nt, **kw)
+            else:
+                ps, pf = column_parts(eq, len(devices))
+                seis = run_dd(eq, devices, ps, pf, arrays, stamps, w1, dt, nt, **kw)
+            seis = seis.to(ref.device)
+        else:
+            sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk)
+            seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
+    elif impl == "eager" and many:
+        from .dd import column_parts, rank_device, run_dd, run_dd_ranks
+        if snapshot_times is not None:
+            raise ValueError("snapshot_times needs one device")
+        if ranks:
+            world = _world_size()
+            opts = _resolve_eager_options(eager_options, checkpoint_chunk, rank_device())
+            ps, pf = column_parts(eq, world)
+            seis = run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt,
+                                compile_options=opts if opts.use_compile else None,
+                                checkpoint_chunk=checkpoint_chunk)
+        else:
+            opts = _resolve_eager_options(eager_options, checkpoint_chunk, devices[0])
+            ps, pf = column_parts(eq, len(devices))
+            seis = run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt,
+                          compile_options=opts if opts.use_compile else None,
+                          checkpoint_chunk=checkpoint_chunk)
+        seis = seis.to(ref.device)
     elif impl == "eager":
         opts = _resolve_eager_options(eager_options, checkpoint_chunk, wavelet.device)
         out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,

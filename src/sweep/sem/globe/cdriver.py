@@ -87,11 +87,12 @@ _ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma", "ti_elements", "grav_g", "g
                "grav_mgw", "ocean_nodes", "ocean_nx", "ocean_ny", "ocean_nz")
 
 
-def globe_consts(eq, stamps, patterns, nt, dt):
+def globe_consts(eq, stamps, patterns, nt, dt, device=None):
     """The constant tables of the C structs, cast to the CUDA types, from the
-    equation, the receiver stamps and the three source patterns."""
+    equation, the receiver stamps and the three source patterns, on ``device``
+    (the current CUDA device by default)."""
     from ..propagator import receiver_gather
-    dev = torch.device("cuda")
+    dev = torch.device("cuda") if device is None else torch.device(device)
     f32 = lambda t: t.detach().to(dev, torch.float32).contiguous()
     m = eq.mesh.ngll ** 3
     E, Ef = eq.mesh.n_elements, (eq.fluid_mesh.n_elements if eq.fluid_mesh is not None else 0)
@@ -191,7 +192,7 @@ def _state_names(c):
             + (("rot_A", "rot_B") if c["rot"] else ()))
 
 
-def _forward_struct(c, A, Af, leaves, tape_rows):
+def _forward_struct(c, A, Af, leaves, tape_rows, part=False):
     import sweep._C as _C
     s = _C.Sem3dGlobeForwardInput()
     fill(s, c, _CONSTS + _ATT_CONSTS)
@@ -216,12 +217,66 @@ def _forward_struct(c, A, Af, leaves, tape_rows):
     rot = c["rot"]
     s.rot_A = A.zeros(_fem(c)) if rot else A.empty
     s.rot_B = A.zeros(_fem(c)) if rot else A.empty
-    s.save_Kf = Af.zeros(tape_rows * c["f_n_global"]) if (tape_rows and rot) else A.empty
+    # the fluid force on the tape: with rotation (it holds the memory arrays' term) and on
+    # a part of a decomposed Earth (the backward cannot complete a shared node's force)
+    s.save_Kf = Af.zeros(tape_rows * c["f_n_global"]) if (tape_rows and (rot or part)) else A.empty
     P = c["n_ocean"]
     s.save_ocean_fnc = A.zeros(tape_rows * P) if (tape_rows and P) else A.empty
     dims(s, c, 3, **_ints(c))
     s.rot_two_omega = c["rot_two_omega"]
     return s
+
+
+def _backward_struct(c, A, Af, leaves, wav_s, f, gseis, sb):
+    """The backward input over the forward struct ``f`` (run again with its tape on):
+    the leaves (without the wavelet), the scaled wavelet, the adjoint state and
+    the gradient buffers zeroed, the records' cotangents ``gseis`` scaled by ``sb``."""
+    import sweep._C as _C
+    nt, dev = c["nt"], A.dev
+    b = _C.Sem3dGlobeBackwardInput()
+    fill(b, c, _CONSTS + _ATT_CONSTS)
+    (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,
+     b.att_c, b.ti_dc, b.ocean_rmo) = leaves
+    b.wavelet = wav_s
+    L = c["n_sls"]
+    b.save_Kx, b.save_Ky, b.save_Kz = f.save_Kx, f.save_Ky, f.save_Kz
+    b.att_rho = A.zeros(L * 5 * _em(c)) if L else A.empty
+    b.att_B = A.zeros(L * 5 * _em(c)) if L else A.empty
+    b.grad_att_c = torch.zeros_like(leaves[9]) if L else A.empty
+    b.grad_ti_dc = torch.zeros_like(leaves[10]) if c["n_ti"] else A.empty
+    b.save_Kf = f.save_Kf
+    b.rot_bA = A.zeros(_fem(c)) if c["rot"] else A.empty
+    b.rot_bB = A.zeros(_fem(c)) if c["rot"] else A.empty
+    b.save_ocean_fnc = f.save_ocean_fnc
+    b.grad_ocean_rmo = torch.zeros_like(leaves[11]) if c["n_ocean"] else A.empty
+    zero = lambda g: (torch.zeros(c["n_rec"] * nt, device=dev) if g is None
+                      else (g.detach().reshape(-1).float() * sb).contiguous())
+    b.grad_sx, b.grad_sy, b.grad_sz = (zero(g) for g in gseis)
+    b.save_ux, b.save_uy, b.save_uz, b.save_chi = f.save_ux, f.save_uy, f.save_uz, f.save_chi
+    put(b, ("lx1", "ly1", "lz1", "lx2", "ly2", "lz2", "rsx", "rsy", "rsz",
+            "Kx", "Ky", "Kz", "yx", "yy", "yz", "grad_inv_M"), A.zeros)
+    put(b, ("p1", "p2", "Kf", "af", "rf", "afb", "grad_f_inv_M"), Af.zeros)
+    has_gl = leaves[5].numel() > 0
+    put(b, ("grad_glx", "grad_gly", "grad_glz"), Af.zeros if has_gl else A.empty)
+    b.grad_lam, b.grad_mu, b.grad_lam2mu = (torch.zeros_like(t) for t in leaves[:3])
+    b.grad_ifc_rho = torch.zeros_like(leaves[8])
+    b.grad_wavelet = torch.zeros(nt, device=dev)
+    dims(b, c, 3, **_ints(c))
+    b.rot_two_omega = c["rot_two_omega"]
+    return b
+
+
+def _leaf_grads(b, c, leaves, un):
+    """The twelve leaves' gradients from the backward struct ``b``, scaled by ``un``
+    (``None`` for the leaves the model does not have)."""
+    L, has_gl = c["n_sls"], leaves[5].numel() > 0
+    return tuple(None if g is None else g * un for g in (
+        b.grad_lam, b.grad_mu, b.grad_lam2mu, b.grad_inv_M, b.grad_f_inv_M,
+        b.grad_glx if has_gl else None, b.grad_gly if has_gl else None,
+        b.grad_glz if has_gl else None, b.grad_ifc_rho,
+        b.grad_att_c if L else None,
+        b.grad_ti_dc if c["n_ti"] else None,
+        b.grad_ocean_rmo if c["n_ocean"] else None))
 
 
 def default_chunk(c):
@@ -289,36 +344,7 @@ class _GlobeC(torch.autograd.Function):
         wav_s = leaves[-1] * sa
         f = _forward_struct(c, A, Af, leaves[:-1] + (wav_s,), K)
         f.n_rec = 0                     # the chunks run again only to fill the tape: no records
-        b = _C.Sem3dGlobeBackwardInput()
-        fill(b, c, _CONSTS + _ATT_CONSTS)
-        (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,
-         b.att_c, b.ti_dc, b.ocean_rmo) = leaves[:-1]
-        b.wavelet = wav_s
-        L = c["n_sls"]
-        b.save_Kx, b.save_Ky, b.save_Kz = f.save_Kx, f.save_Ky, f.save_Kz
-        b.att_rho = A.zeros(L * 5 * _em(c)) if L else A.empty
-        b.att_B = A.zeros(L * 5 * _em(c)) if L else A.empty
-        b.grad_att_c = torch.zeros_like(leaves[9]) if L else A.empty
-        b.grad_ti_dc = torch.zeros_like(leaves[10]) if c["n_ti"] else A.empty
-        b.save_Kf = f.save_Kf
-        b.rot_bA = A.zeros(_fem(c)) if c["rot"] else A.empty
-        b.rot_bB = A.zeros(_fem(c)) if c["rot"] else A.empty
-        b.save_ocean_fnc = f.save_ocean_fnc
-        b.grad_ocean_rmo = torch.zeros_like(leaves[11]) if c["n_ocean"] else A.empty
-        zero = lambda g: (torch.zeros(c["n_rec"] * nt, device=dev) if g is None
-                          else (g.detach().reshape(-1).float() * sb).contiguous())
-        b.grad_sx, b.grad_sy, b.grad_sz = zero(gsx), zero(gsy), zero(gsz)
-        b.save_ux, b.save_uy, b.save_uz, b.save_chi = f.save_ux, f.save_uy, f.save_uz, f.save_chi
-        put(b, ("lx1", "ly1", "lz1", "lx2", "ly2", "lz2", "rsx", "rsy", "rsz",
-                "Kx", "Ky", "Kz", "yx", "yy", "yz", "grad_inv_M"), A.zeros)
-        put(b, ("p1", "p2", "Kf", "af", "rf", "afb", "grad_f_inv_M"), Af.zeros)
-        has_gl = leaves[5].numel() > 0
-        put(b, ("grad_glx", "grad_gly", "grad_glz"), Af.zeros if has_gl else A.empty)
-        b.grad_lam, b.grad_mu, b.grad_lam2mu = (torch.zeros_like(t) for t in leaves[:3])
-        b.grad_ifc_rho = torch.zeros_like(leaves[8])
-        b.grad_wavelet = torch.zeros(nt, device=dev)
-        dims(b, c, 3, **_ints(c))
-        b.rot_two_omega = c["rot_two_omega"]
+        b = _backward_struct(c, A, Af, leaves[:-1], wav_s, f, (gsx, gsy, gsz), sb)
         names = _state_names(c)
         starts = list(range(0, nt, K))
         for t, ck in zip(reversed(starts), reversed(ckpts)):
@@ -329,13 +355,7 @@ class _GlobeC(torch.autograd.Function):
             b.t0, b.t1 = f.t0, f.t1
             _C.sem3d_globe_backward(check_filled(b))
         un = 2.0 ** (-(a + bexp))
-        grads = tuple(None if g is None else g * un for g in (
-            b.grad_lam, b.grad_mu, b.grad_lam2mu, b.grad_inv_M, b.grad_f_inv_M,
-            b.grad_glx if has_gl else None, b.grad_gly if has_gl else None,
-            b.grad_glz if has_gl else None, b.grad_ifc_rho,
-            b.grad_att_c if L else None,
-            b.grad_ti_dc if c["n_ti"] else None,
-            b.grad_ocean_rmo if c["n_ocean"] else None)) + (b.grad_wavelet / sb,)
+        grads = _leaf_grads(b, c, leaves[:-1], un) + (b.grad_wavelet / sb,)
         out = []
         for t, g in zip(leaves, grads):
             out.append(g.reshape(t.shape).to(t.dtype) if (g is not None and t.requires_grad)
@@ -353,7 +373,16 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
     nt = int(wavelet.shape[0])
     c = globe_consts(eq, stamps, patterns, nt, dt)
     c["ckpt"] = ckpt
-    dev = torch.device("cuda")
+    f32 = lambda t: t.to(torch.device("cuda"), torch.float32).contiguous().reshape(-1)
+    return apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), c)
+
+
+def globe_c_leaves(eq, device=None):
+    """The twelve tensors of ``eq`` the C structs differentiate (fp32 on ``device``,
+    the current CUDA device by default; autograd's graph back to ``eq``'s tensors):
+    ``(lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
+    ocean_rmo)``, empty where the model has none."""
+    dev = torch.device("cuda") if device is None else torch.device(device)
     # contiguous: the kernels index the raw buffers, and a column of grad ln rho
     # is a strided view that .to() hands back as it is when it is float32 already
     f32 = lambda t: t.to(dev, torch.float32).contiguous().reshape(-1)
@@ -397,5 +426,126 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
         ti_dc = torch.empty(0, device=dev)
     # the ocean load: 1 / (M + water) at the surface nodes, a leaf (M carries rho)
     ocean_rmo = f32(eq._inv_Mo) if eq.ocean is not None else torch.empty(0, device=dev)
-    return apply_recorded(_GlobeC, lam, mu, l2m, f32(eq._inv_M), f_inv_M, glx, gly, glz,
-                          ifc_rho, att_c, ti_dc, ocean_rmo, f32(wavelet), c)
+    return (lam, mu, l2m, f32(eq._inv_M), f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
+            ocean_rmo)
+
+
+class GlobeCParts:
+    """``impl='c'`` on the parts of a decomposed Earth (:mod:`~sweep.sem.globe.dd`):
+    one struct per part on its device, each step the C entries one phase at a time
+    (``dd_phase``: the fluid's force, then the fluid update and the solid's force, then
+    the solid update) with the shares of the shared nodes of ``Kf`` and of ``K`` summed
+    in between by ``exchange`` (in place); the adjoint the same way, ``rs`` and ``rf``
+    summed. A part's pattern is the whole Earth's on its nodes (each copy of a node adds
+    the whole source after the sum), its stations its own. Without the sums this is the
+    one-device time loop to the bit (the fused entries run the same phases). The chunks
+    are the same on every part, and so are the fp32 scales of the backward
+    (``reduce_max`` takes a maximum over the ranks)."""
+
+    def __init__(self, eqs, stamps, patterns, nt, dt, devices, exchange, ckpt=None,
+                 reduce_max=None):
+        self.c = [globe_consts(eq, st, pat, nt, dt, device=d)
+                  for eq, st, pat, d in zip(eqs, stamps, patterns, devices)]
+        self.devices = [torch.device(d) for d in devices]
+        self.nt, self.exchange, self.reduce_max = int(nt), exchange, reduce_max
+        K = int(ckpt) if ckpt else max(default_chunk(c) for c in self.c)
+        self.K = int(self._max(float(K)))
+        self.names = [_state_names(c) for c in self.c]
+
+    def _max(self, x):
+        return self.reduce_max(x) if self.reduce_max is not None else x
+
+    def _run(self, S, t0, t1):
+        """Steps ``t0 .. t1`` of the parts' forward structs ``S`` (a step's update and the
+        next step's fluid force in one call: nothing is summed between them)."""
+        import sweep._C as _C
+        fwd = _C.sem3d_globe_forward
+        kf = [(s.Kf,) for s in S]
+        ks = [(s.Kx, s.Ky, s.Kz) for s in S]
+        for s in S:
+            s.t0, s.t1, s.dd_step, s.dd_phase = t0, t1, t0, 1
+            fwd(s)
+        for n in range(t0, t1):
+            self.exchange.sum_("fluid", kf)
+            for s in S:
+                s.dd_step, s.dd_phase = n, 2
+                fwd(s)
+            self.exchange.sum_("solid", ks)
+            for s in S:
+                s.dd_phase = 4 if n + 1 < t1 else 3
+                fwd(s)
+
+    def forward(self, leaves, wavelet, keep):
+        """Per part ``(sx, sy, sz)``, each ``(n_rec_part, nt)``; ``leaves`` per part its
+        twelve C leaves (detached), ``wavelet`` ``(nt,)``; ``keep``: the checkpoints for
+        :meth:`backward`."""
+        nt, K = self.nt, self.K
+        S = []
+        for c, d, lv in zip(self.c, self.devices, leaves):
+            A, Af = Alloc(d, c["n_global"], nt), Alloc(d, c["f_n_global"], nt)
+            wav = wavelet.to(d, torch.float32).contiguous()
+            S.append(check_filled(_forward_struct(c, A, Af, tuple(lv) + (wav,), 0, part=True)))
+        ckpts = []
+        for t0 in range(0, nt, K):
+            if keep:
+                ckpts.append([tuple(getattr(s, nm).clone() for nm in nms)
+                              for s, nms in zip(S, self.names)])
+            self._run(S, t0, min(t0 + K, nt))
+        seis = [tuple(getattr(s, nm).reshape(c["n_rec"], nt) for nm in ("seis_x", "seis_y", "seis_z"))
+                for s, c in zip(S, self.c)]
+        if keep:
+            nw = len(_SOLID_STATE + _FLUID_STATE)
+            amax = max([float(t.abs().max()) for sp in seis for t in sp if t.numel()]
+                       + [float(t.abs().max()) for ck in ckpts for cp in ck for t in cp[:nw]
+                          if t.numel()] + [0.0])
+            self.saved = (leaves, wavelet, ckpts, self._max(amax))
+        return seis
+
+    def backward(self, gseis):
+        """``(per part the twelve leaves' gradients, the wavelet's summed over the
+        parts)``; ``gseis`` per part ``(gx, gy, gz)`` ``(n_rec_part, nt)`` (or ``None``)."""
+        import sweep._C as _C
+        leaves, wavelet, ckpts, amax = self.saved
+        del self.saved
+        nt, K = self.nt, self.K
+        a = _pow2_exponent(amax)
+        g_amax = max([float(g.abs().max()) for gp in gseis for g in gp
+                      if g is not None and g.numel()] + [0.0])
+        bexp = _pow2_exponent(self._max(g_amax))
+        sa, sb = 2.0 ** a, 2.0 ** bexp
+        F, B = [], []
+        for c, d, lv, gp in zip(self.c, self.devices, leaves, gseis):
+            A, Af = Alloc(d, c["n_global"], nt), Alloc(d, c["f_n_global"], nt)
+            wav_s = wavelet.to(d, torch.float32).contiguous() * sa
+            f = _forward_struct(c, A, Af, tuple(lv) + (wav_s,), K, part=True)
+            f.n_rec = 0                 # the chunks run again only to fill the tape
+            F.append(check_filled(f))
+            B.append(check_filled(_backward_struct(c, A, Af, tuple(lv), wav_s, f, gp, sb)))
+        bwd = _C.sem3d_globe_backward
+        rs = [(b.rsx, b.rsy, b.rsz) for b in B]
+        rf = [(b.rf,) for b in B]
+        starts = list(range(0, nt, K))
+        for t, ck in zip(reversed(starts), reversed(ckpts)):
+            t1 = min(t + K, nt)
+            for f, nms, cp in zip(F, self.names, ck):
+                for nm, v in zip(nms, cp):
+                    getattr(f, nm).copy_(v).mul_(sa)
+            self._run(F, t, t1)
+            # a step's adjoint drift and the step before's first phase in one call
+            for b in B:
+                b.t0, b.t1, b.dd_step, b.dd_phase = t, t1, t1 - 1, 1
+                bwd(b)
+            for k in range(t1 - 1, t - 1, -1):
+                self.exchange.sum_("solid", rs)
+                for b in B:
+                    b.dd_step, b.dd_phase = k, 2
+                    bwd(b)
+                self.exchange.sum_("fluid", rf)
+                for b in B:
+                    b.dd_phase = 4 if k - 1 >= t else 3
+                    bwd(b)
+        un = 2.0 ** (-(a + bexp))
+        grads = [_leaf_grads(b, c, lv, un) for b, c, lv in zip(B, self.c, leaves)]
+        dev0 = self.devices[0]
+        g_wav = sum(b.grad_wavelet.to(dev0) for b in B) / sb
+        return grads, g_wav

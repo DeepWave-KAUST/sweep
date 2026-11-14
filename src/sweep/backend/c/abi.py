@@ -2605,6 +2605,8 @@ class Sem3dGlobeForwardInputCore(Structure):
         ("n_ti", c_int32),
         ("gravity", c_int32),
         ("n_ocean", c_int32),
+        ("dd_phase", c_int32),
+        ("dd_step", c_int32),
     ]
 
 
@@ -2735,6 +2737,8 @@ class Sem3dGlobeBackwardInputCore(Structure):
         ("n_ti", c_int32),
         ("gravity", c_int32),
         ("n_ocean", c_int32),
+        ("dd_phase", c_int32),
+        ("dd_step", c_int32),
     ]
 
 
@@ -5164,6 +5168,8 @@ FIELDS = {
         ("n_ti", "int", 0),
         ("gravity", "int", 0),
         ("n_ocean", "int", 0),
+        ("dd_phase", "int", 0),
+        ("dd_step", "int", 0),
     ],
     "Sem3dGlobeBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -5291,6 +5297,8 @@ FIELDS = {
         ("n_ti", "int", 0),
         ("gravity", "int", 0),
         ("n_ocean", "int", 0),
+        ("dd_phase", "int", 0),
+        ("dd_step", "int", 0),
     ],
 }
 
@@ -7734,6 +7742,8 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeForwardInputCore", "n_ti"),
     ("Sem3dGlobeForwardInputCore", "gravity"),
     ("Sem3dGlobeForwardInputCore", "n_ocean"),
+    ("Sem3dGlobeForwardInputCore", "dd_phase"),
+    ("Sem3dGlobeForwardInputCore", "dd_step"),
     ("Sem3dGlobeBackwardInputCore", None),
     ("Sem3dGlobeBackwardInputCore", "ibool"),
     ("Sem3dGlobeBackwardInputCore", "D"),
@@ -7860,6 +7870,8 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeBackwardInputCore", "n_ti"),
     ("Sem3dGlobeBackwardInputCore", "gravity"),
     ("Sem3dGlobeBackwardInputCore", "n_ocean"),
+    ("Sem3dGlobeBackwardInputCore", "dd_phase"),
+    ("Sem3dGlobeBackwardInputCore", "dd_step"),
     ("BoundaryDtype", "FP32"),
     ("BoundaryDtype", "FP16"),
     ("BoundaryDtype", "BF16"),

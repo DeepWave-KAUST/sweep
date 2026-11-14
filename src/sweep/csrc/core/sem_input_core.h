@@ -2329,6 +2329,8 @@ struct Sem3dGlobeForwardInputCore {
     int n_ti = 0;
     int gravity = 0;
     int n_ocean = 0;
+    int dd_phase = 0;
+    int dd_step = 0;
 };
 
 struct Sem3dGlobeBackwardInputCore {
@@ -2457,6 +2459,8 @@ struct Sem3dGlobeBackwardInputCore {
     int n_ti = 0;
     int gravity = 0;
     int n_ocean = 0;
+    int dd_phase = 0;
+    int dd_step = 0;
 };
 
 #include <type_traits>

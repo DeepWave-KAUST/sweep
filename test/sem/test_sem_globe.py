@@ -501,6 +501,137 @@ def test_tiny_globe_end_to_end():
     assert rec.time[0] == pytest.approx(dt - rec.t0)
 
 
+# stations in each of three lateral column parts (sweep.sem.globe.dd.column_parts) of the
+# NEX 4 Earth: A, B in the source's, C, D in the others' (in the other of two parts B and D)
+_DD_STATIONS = [("A", -13.82, -67.25), ("B", -13.82, -95.0), ("C", 40.0, 30.0), ("D", 10.0, 120.0)]
+
+
+def _dd_case(stations=_DD_STATIONS):
+    """The Earth of the decomposition tests: NEX 4 with attenuation (memory variables),
+    TI, gravity, rotation and an ocean, a CMT and ``stations``."""
+    from sweep.sem.globe import prem_ti_on_mesh, specfem_period_band
+    from sweep.sem.globe.ocean import ocean_load
+    mesh, region = cubed_sphere_mesh(4)
+    p = prem_ti_on_mesh(mesh)
+    fluid = torch.as_tensor(region == 2)
+    kw = dict(attenuation=q_attenuation(p["qmu"][~fluid], specfem_period_band(4)),
+              transverse={"elements": p["tiso"], "kappah": p["kappah"], "muh": p["muh"], "eta": p["eta"]},
+              gravity=True, rotation=True, ocean=ocean_load(mesh))
+    cmt = CMTSolution("bolivia", 0.0, 60.0, -13.82, -67.25, 647.1,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    st = [Station("XX", k, la, lo, 0.0, 0.0) for k, la, lo in stations]
+    dt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"]))
+    return mesh, fluid, p, kw, cmt, st, dt
+
+
+def _dd_run(case, nt=24, **kw_sim):
+    """``(records, d/d(rho, kappa, mu) of their sum of squares, the equation)``."""
+    mesh, fluid, p, kw, cmt, st, dt = case
+    leaves = [p[k].detach().clone().requires_grad_() for k in ("rho", "kappa", "mu")]
+    eq = GlobeSEM3D.build(mesh, fluid, *leaves, **kw)
+    rec = simulate(eq, [cmt], st, dt=dt, nt=nt, **kw_sim)
+    (rec.seis ** 2).sum().backward()
+    return rec.data, [l.grad for l in leaves], eq
+
+
+def _dd_errors(one, g_one, dd, g_dd, eq, fluid, nparts):
+    """The decomposed run's differences from the one-part run, each relative to its own
+    scale: per station (its records' peak) and per part and parameter (the gradient's
+    norm on the part's elements). Within the few steps of a test the records and the
+    gradients away from the source's part are many orders of magnitude smaller than in
+    it, so a difference relative to all of them would not see those parts at all."""
+    from sweep.sem.globe.dd import column_parts
+    peak = np.abs(one).max(axis=(1, 2))
+    per_station = np.abs(dd - one).max(axis=(1, 2)) / peak
+    ps, pf = column_parts(eq, nparts)
+    part = np.zeros(len(fluid), dtype=np.int64)
+    part[~fluid.numpy()], part[fluid.numpy()] = ps, pf
+    part = torch.as_tensor(part)
+    per_part = [float((b[part == k] - a[part == k]).norm() / a[part == k].norm())
+                for a, b in zip(g_one, g_dd) for k in range(nparts)]
+    return per_station, per_part
+
+
+def test_parts_reproduce_the_whole_earth():
+    """The Earth cut into three lateral column parts (sweep.sem.globe.dd, here all on the
+    CPU of one process) steps as one: every station's record and every part's gradient
+    w.r.t. rho, kappa and mu agree with the one-part run to fp64 rounding; each part
+    holds a station, the parts balance, and every CMB/ICB point's two elements share a
+    part."""
+    from sweep.sem.globe.dd import column_parts
+    from sweep.sem.globe.sources import station_receivers
+    case = _dd_case()
+    one, g_one, eq = _dd_run(case)
+    ps, pf = column_parts(eq, 3)
+    stamps, _, _ = station_receivers(eq.mesh, case[5])
+    assert sorted({int(ps[s.elem_id]) for s in stamps}) == [0, 1, 2]
+    assert np.bincount(ps).min() > 0.9 * np.bincount(ps).max()
+    assert (pf[eq.ifc.fluid_elem.numpy()] == ps[eq.ifc.solid_elem.numpy()]).all()
+    dd, g_dd, _ = _dd_run(case, devices=["cpu"] * 3)
+    per_station, per_part = _dd_errors(one, g_one, dd, g_dd, eq, case[1], 3)
+    assert (per_station < 1e-12).all(), per_station
+    assert max(per_part) < 1e-12, per_part
+
+
+def _ranks_worker(rank, world, port, ref, out):
+    """One rank of :func:`test_ranks_reproduce_the_whole_earth` (gloo, uncompiled);
+    writes ``ok`` or the traceback to ``out/<rank>``."""
+    import traceback
+    import torch.distributed as dist
+    from sweep.propagator import EagerOptions
+    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(port)
+    torch.set_num_threads(2)
+    outcome = "ok"
+    try:
+        dist.init_process_group("gloo", rank=rank, world_size=world)
+        one, *g_one = torch.load(ref)
+        case = _dd_case(_DD_STATIONS[:1] + [("E", -13.0, -68.0)])
+        for chunk in (None, 8):
+            dd, g_dd, eq = _dd_run(case, devices="dist", checkpoint_chunk=chunk,
+                                   eager_options=EagerOptions(use_compile=False))
+            per_station, per_part = _dd_errors(one.numpy(), g_one, dd, g_dd, eq, case[1], world)
+            assert (per_station < 1e-12).all(), (chunk, per_station)
+            assert max(per_part) < 1e-12, (chunk, per_part)
+    except Exception:
+        outcome = traceback.format_exc()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    with open(os.path.join(out, str(rank)), "w") as f:
+        f.write(outcome)
+
+
+def test_ranks_reproduce_the_whole_earth(tmp_path):
+    """The same Earth on two gloo ranks, one CPU process per part (devices='dist'):
+    every rank gets the whole record and, from a backward of its loss, the whole
+    gradient, as one process does -- with the whole graph and checkpointed. The source
+    and both stations are in one part, so the other rank's loss reads constants only:
+    its backward still has to send the adjoint across, and the gradient on its part,
+    which only the messages carry, is checked on its own scale."""
+    import socket
+    import torch.multiprocessing as mp
+    one, g_one, _ = _dd_run(_dd_case(_DD_STATIONS[:1] + [("E", -13.0, -68.0)]))
+    ref = tmp_path / "ref.pt"
+    torch.save([torch.as_tensor(one)] + g_one, ref)
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_ranks_worker, args=(r, 2, port, str(ref), str(tmp_path)))
+             for r in range(2)]
+    for pr in procs:
+        pr.start()
+    for pr in procs:
+        pr.join(timeout=300)
+    for pr in procs:
+        if pr.is_alive():
+            pr.terminate()
+    out = {r: (tmp_path / str(r)).read_text() if (tmp_path / str(r)).exists()
+           else f"no outcome (exit code {procs[r].exitcode})" for r in range(2)}
+    bad = {r: o for r, o in out.items() if o != "ok"}
+    assert not bad, "\n".join(f"rank {r}:\n{o}" for r, o in bad.items())
+
+
 def test_eager_options_default_compiles_and_refuses_what_it_would_ignore(monkeypatch):
     """simulate(impl='eager') compiles its step by default, as PropSEM (the suite's
     conftest swaps in an uncompiled default; this checks the real one); options the
@@ -525,25 +656,41 @@ def test_eager_options_default_compiles_and_refuses_what_it_would_ignore(monkeyp
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="compiling on the CPU takes minutes")
-def test_compiled_eager_step_matches_uncompiled():
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_compiled_eager_step_matches_uncompiled(dtype):
     """torch.compile fuses the step's operations but computes the same: records and
-    the gradient with respect to mu agree with the uncompiled step to fp64 rounding."""
+    the gradient with respect to mu agree with the uncompiled step to rounding -- in
+    fp32 too, where the compiled step with a graph takes d/dxi as a GEMM and the one
+    without as multiply-adds (solver._ref_grad)."""
+    import dataclasses
     from sweep.propagator import EagerOptions
+
+    def cast(x):
+        if torch.is_tensor(x) and x.is_floating_point():
+            return x.to(dtype)
+        if dataclasses.is_dataclass(x) and not isinstance(x, type):
+            return type(x)(**{f.name: cast(getattr(x, f.name)) for f in dataclasses.fields(x)})
+        return x
     mesh, region = cubed_sphere_mesh(4, device="cuda")
     p = prem_on_mesh(mesh)
     fluid = torch.as_tensor(region == 2, device="cuda")
-    cmt = CMTSolution("x", 0.0, 60.0, -13.8, -67.3, 600.0, -7.6e27, 7.8e27, -1.6e26, -2.5e28, 4.2e26, -2.5e27)
+    # a moment 1e20 times a real one: in 40 steps the record is 1e-24 m of a real one,
+    # whose gradient in SI units underflows fp32 (the problem is linear)
+    cmt = CMTSolution("x", 0.0, 60.0, -13.8, -67.3, 600.0,
+                      *(1e20 * m for m in (-7.6e27, 7.8e27, -1.6e26, -2.5e28, 4.2e26, -2.5e27)))
     st = [Station("XX", "A", 30.0, -60.0, 0.0, 0.0)]
     dt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"]))
     out = {}
     for compiled in (False, True):
         mu = p["mu"].clone().requires_grad_()
-        eq = GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], mu)
+        eq = cast(GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], mu))
         rec = simulate(eq, [cmt], st, dt=dt, nt=40, eager_options=EagerOptions(use_compile=compiled))
         (rec.seis ** 2).sum().backward()
         out[compiled] = (rec.seis.detach(), mu.grad)
-    for a, b in zip(out[False], out[True]):
-        assert float((a - b).norm() / a.norm()) < 1e-12
+    tol = 1e-12 if dtype == torch.float64 else 1e-4
+    for a, b in zip(out[False], out[True]):     # norms in fp64: the records' squares underflow fp32
+        a, b = a.double(), b.double()
+        assert float((a - b).norm() / a.norm()) < tol
 
 
 def test_specfem_grad_ln_rho_table():

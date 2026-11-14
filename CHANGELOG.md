@@ -368,6 +368,23 @@ and this project adheres to
   functions and start times; on SPECFEM's NEX = 32 mesh they agree with its run to
   2e-12. The whole-Earth gradients (`impl='c'`) agree with SPECFEM3D_GLOBE's
   adjoint kernels (`K_μ`, `K_κ`, `K_ρ`) to 1e-4 and better on its mesh.
+- **The whole Earth on several GPUs**: `simulate(..., devices=[...])` cuts the Earth into
+  lateral column parts (`sweep.sem.globe.dd`), one per device, from one process (for
+  memory), and `devices="dist"` runs one part per `torchrun` process with NCCL point-to-point
+  sums of the shared nodes (for speed); eager and CUDA, records and gradients as on one
+  device (eager to fp64 rounding, CUDA within its own run-to-run spread), every rank getting
+  the whole record and the whole gradient. The CUDA time loop runs its steps and its adjoint
+  steps in phases (`dd_phase` of the globe input structs) so that the shares are summed
+  between them. On four A100s the full physics at NEX = 32 runs 2.5 (`impl='c'`) to 3 (eager
+  fp64) times faster than on one; an elastic step at NEX = 32 is too small to gain. Against
+  SPECFEM on its NEX = 64 mesh with every 1-D term, eager fp64 on four cards agrees to
+  3.8e-14 in median, as on one.
+- **The compiled eager fp32 whole-Earth gradient is 3.6 times faster** (elastic, SPECFEM's
+  NEX = 32 mesh, A100: 25.4 -> 7.1 ms a step): the backward of the displacement's gradient
+  fused into one kernel that spilled its registers, so the derivative along the contiguous
+  axis is a GEMM wherever a gradient flows through it (as in fp64), with TF32 off; the
+  forward without a graph keeps its multiply-adds. The full-physics gradients are still
+  slower than they should be (5 and 8 times their forward in fp32 and fp64).
 - The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
   eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
   two-level form lost the long periods over many steps (a 30-minute run at a

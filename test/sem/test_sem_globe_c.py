@@ -249,3 +249,54 @@ def test_c_matches_eager_whole_earth(full):
     if not full:
         nog, _ = _globe_run("eager", False)
         assert rel(nog, ref) > 1e-3                  # gravity acts
+
+
+def _parts_run(full, devices=None):
+    """The whole Earth of the decomposition test (nex = 4, gravity; ``full``: also PREM's
+    Q, TI, an ocean and rotation at ten times the Earth's rate) with stations in each of
+    its three lateral column parts: records, d/d(rho, kappa, mu) of their sum of squares,
+    the equation and its fluid mask."""
+    from sweep.sem.globe import (CMTSolution, Station, cubed_sphere_mesh, prem_ti_on_mesh,
+                                 q_attenuation, simulate, specfem_period_band, time_step)
+    from sweep.sem.globe.constants import OMEGA_EARTH
+    from sweep.sem.globe.ocean import ocean_load
+    mesh, region = cubed_sphere_mesh(4, device="cuda")
+    p = prem_ti_on_mesh(mesh)
+    fluid = torch.as_tensor(region == 2, device="cuda")
+    lv = [p[k].clone().requires_grad_() for k in ("rho", "kappa", "mu")]
+    kw = {}
+    if full:
+        kw = dict(attenuation=q_attenuation(p["qmu"][~fluid], specfem_period_band(4)),
+                  transverse={"elements": p["tiso"], "kappah": p["kappah"], "muh": p["muh"],
+                              "eta": p["eta"]}, ocean=ocean_load(mesh), rotation=10 * OMEGA_EARTH)
+    eq = GlobeSEM3D.build(mesh, region == 2, *lv, gravity=True, **kw)
+    cmt = CMTSolution("bolivia", 0.0, 120.0, -13.82, -67.25, 647.1,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    st = [Station("XX", k, la, lo, 0.0, 0.0) for k, la, lo in
+          (("A", -13.82, -67.25), ("B", -13.82, -95.0), ("C", 40.0, 30.0), ("D", 10.0, 120.0))]
+    vp = torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])
+    rec = simulate(eq, [cmt], st, dt=time_step(mesh, vp), nt=700, impl="c", devices=devices)
+    (rec.seis.double() ** 2).sum().backward()
+    return rec.data, [l.grad for l in lv], eq, np.asarray(region == 2)
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_c_parts_match_one_device(full):
+    """impl='c' on three lateral column parts (sweep.sem.globe.dd: the C entries one
+    phase at a time, the shares of the shared nodes summed in between; here the three
+    parts share one card) against the one-device run, each station's record relative to
+    its own peak and each part's gradient relative to its own norm (in 700 steps the
+    fields of the parts away from the source are 1e-13 to 1e-17 of the source's): within
+    a few times the one-device run's own spread (atomics; about 2e-6)."""
+    from sweep.sem.globe.dd import column_parts
+    one, g_one, eq, fluid = _parts_run(full)
+    dd, g_dd, _, _ = _parts_run(full, ["cuda:0"] * 3)
+    per_station = np.abs(dd - one).max(axis=(1, 2)) / np.abs(one).max(axis=(1, 2))
+    assert (per_station < 2e-5).all(), per_station
+    ps, pf = column_parts(eq, 3)
+    part = np.zeros(len(fluid), dtype=np.int64)
+    part[~fluid], part[fluid] = ps, pf
+    part = torch.as_tensor(part, device="cuda")
+    for a, b in zip(g_one, g_dd):
+        for k in range(3):
+            assert float((b[part == k] - a[part == k]).norm() / a[part == k].norm()) < 2e-5

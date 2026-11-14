@@ -2276,6 +2276,92 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   Jacobians, as SPECFEM). A station just above the curved surface is extrapolated from the
   element below up to `|ξ| = 1.1`, as SPECFEM; records are rotated to North, East, up.
 
+### Several GPUs
+
+`simulate(..., devices=...)` cuts the Earth into lateral column parts, one per GPU, with
+either backend; the records and the gradients are those of one GPU:
+
+```python
+# one process, the parts on these devices: for memory (the devices take turns)
+rec = simulate(eq, cmts, stations, dt=dt, nt=nt, impl="c", devices=["cuda:0", "cuda:1"])
+
+# torchrun --standalone --nproc-per-node=4 script.py: one part per process, for speed
+import torch.distributed as dist
+dist.init_process_group("nccl")
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+rec = simulate(eq, cmts, stations, dt=dt, nt=nt, impl="c", devices="dist",
+               checkpoint_chunk=60)
+loss = ((rec.seis - observed) ** 2).sum()      # every rank: the whole record
+loss.backward()                                # every rank: the whole gradient
+```
+
+The elements are cut by the direction of their centres (recursive bisection weighted by an
+element's cost, an outer-core element 0.6 of a solid one), so a part is a set of columns
+from the surface to the centre; the outer-core element under a CMB or ICB point goes with
+the solid element above it, so every interface point lies in one part. Each part is the
+whole equation's slice (its elements' moduli, its nodes' masses -- the whole Earth's,
+assembled -- gravity and ocean values, its interface points). A step is the solver's three
+phases with the shares of the nodes that several parts hold summed after the first two:
+the fluid's right-hand side, then the solid's, as SPECFEM assembles across its slices. A
+source adds its load in the part that holds its element, a station records in the part that
+holds its own. `impl='c'` runs the same phases as entries of its time loop (`dd_phase`;
+the fused loop is these phases in a row), and its adjoint step in three phases with the
+shares of the adjoint right-hand sides summed in between.
+
+With `"dist"` every rank builds the whole equation and keeps its part; the shares go to
+the neighbours as `torch.distributed` point-to-point messages, all of a sum's components
+in one message per neighbour. The run is one autograd Function whose backward runs the
+whole reverse sweep whatever a rank's own loss reads (a rank holding no station still
+sends the adjoint its neighbours wait for), and sums the gradient over the ranks; every
+rank's record holds every station (its own differentiable, the others constant), so the
+same loss on every rank gives every rank the whole gradient. Every rank must call
+`simulate` and the backward.
+
+In one process the eager parts are one autograd graph and agree with one device to fp64
+rounding; under `torchrun` too (1e-15 per station and per part, gloo on the CPU).
+`impl='c'` agrees with one device as one device agrees with itself (fp32 atomics: 2e-6
+per station and per part on NEX 4, the same as two one-device runs). Short runs check a
+decomposition badly with one number: in the first steps the fields of the parts away from
+the source are many orders of magnitude smaller than in it, so a missing sum hides in an
+error relative to all the records; the tests compare each station on its own peak and each
+part's gradient on its own norm. On A100s, over 300 s of record on sweep's NEX 16 mesh with the
+full physics, two and four ranks differ from one card by what one card differs from itself
+(eager fp64 4e-13 per station, 1e-14 per part's gradient; `impl='c'` 2e-4 and 6e-6). Against
+SPECFEM3D_GLOBE on its own meshes the parts are what one card is: eager fp64 on four cards,
+NEX 64 with every 1-D term (TI, attenuation, ellipticity, topography, oceans, gravity,
+rotation), 3.8e-14 in median over 127 traces; `impl='c'` on two cards, NEX 32 elastic, 1.0e-5
+over 387.
+
+On four A100 80GB PCIe cards (two NVLink pairs, joined by PCIe through the CPUs), one rank per
+card, ms per step for one / two / four cards:
+
+| | NEX 32: 1 | 2 | 4 | NEX 64: 1 | 2 | 4 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `impl='c'` elastic, forward | 0.73 | 0.85 | 0.97 | 2.06 | 1.17 | 0.79 |
+| `impl='c'` elastic, gradient | 3.16 | 2.45 | 2.58 | 8.68 | 5.00 | 3.17 |
+| `impl='c'` full, forward | 1.95 | 1.12 | 0.78 | 5.82 | 3.05 | 1.68 |
+| `impl='c'` full, gradient | 8.20 | 4.55 | 3.01 | 25.9 | 13.4 | 5.58 |
+| eager fp32 elastic, forward | 1.88 | 1.48 | 1.92 | 5.41 | 2.74 | 1.73 |
+| eager fp32 full, forward | 3.54 | 2.24 | 1.67 | 10.4 | 5.69 | 2.91 |
+| eager fp32 full, gradient | 17.6 | 12.7 | 9.43 | out of memory | 34.6 | 16.8 |
+| eager fp64 full, forward | 7.57 | 4.52 | 2.50 | | | |
+| eager fp64 full, gradient | 62.0 | 23.2 | 13.6 | | | |
+
+A card's share of a step has to outweigh what a step costs whatever its size -- the phases'
+launches from Python and two exchanges, each a round of point-to-point messages -- which is
+a few tenths of a millisecond: at NEX 32 the elastic step, 0.7 ms on one card with
+`impl='c'`, does not get faster on more, while the full physics and the larger mesh do.
+(SPECFEM spreads its six or more ranks over the cards and overlaps its messages with the
+work on the inner elements; on one card its six ranks under CUDA MPS take 0.95 ms elastic.)
+On one card a part compiles its phases one by one, and Inductor's fusions then differ from a
+whole step's: in fp64 the divergence's transposes and the scatter fused into a kernel that
+spilled its registers, so a part takes `∂_ξ`'s transpose as the GEMM (two parts on one card
+8.9 ms against 7.6 whole, instead of 27); the fp64 elastic gradient on parts still spills
+in a kernel of its backward (24 ms on two cards against 12.6 on one). `devices=[...]` from
+one process runs the parts' work from one thread: on two NVLinked cards `impl='c'` is as
+fast as two ranks, on four across the CPUs slower (2.1 ms elastic); it is for a model that
+does not fit one card.
+
 ### Against SPECFEM3D_GLOBE
 
 SPECFEM3D_GLOBE v8.1.0, built in double precision: six chunks, `NEX_XI = NEX_ETA = 32`
@@ -2483,7 +2569,7 @@ forward with `SAVE_FORWARD`, then `SIMULATION_TYPE = 3`).
 | | Elastic | Full | Gradient, elastic |
 | --- | --- | --- | --- |
 | sweep `impl='c'`, fp32 | 0.72 ms | 1.94 ms | 3.16 ms |
-| sweep eager, fp32 (compiled, the default) | 1.87 ms | 3.54 ms | |
+| sweep eager, fp32 (compiled, the default) | 1.87 ms | 3.54 ms | 7.09 ms |
 | sweep eager, fp64 (compiled, the default) | 3.55 ms | 7.56 ms | 12.8 ms |
 | SPECFEM, one GPU under MPS, fp32 | 0.95 ms | 2.02 ms | 3.48 ms |
 | SPECFEM, one GPU, ranks taking turns, fp32 | 4.40 ms | 5.64 ms | 14.5 ms |
@@ -2521,9 +2607,15 @@ on six cores. Compiled, the three reference derivatives as multiply-adds fuse wi
 and the metric into one kernel that in fp64, at two registers a value, needs more than the 255
 registers a thread has: it spills, and it took 18 of the 20 ms of an elastic step. In fp64 the
 derivative along the contiguous axis is therefore a GEMM, whose input Inductor writes to
-memory, which leaves the fused kernel under the limit (in fp32 it fits as it is, and is as
-fast); and the gravity's `ρHs`, a product of node values, is assembled as `Σ_e w|J|` times
-`ρHs` rather than element by element, which keeps the divergence's kernel under it too. Each
+memory, which leaves the fused kernel under the limit; in fp32 the forward's kernel fits as it
+is (and is 6% faster so), but its backward, the transposes fused with the scatter, does not:
+it took 20 of a 25 ms elastic gradient step, so fp32 takes the GEMM wherever a gradient flows
+through the displacement (25.4 -> 7.1 ms; with `torch.backends.cuda.matmul.allow_tf32` on, a
+GEMM would run in TF32, and fp32 keeps the multiply-adds). The gravity's `ρHs`, a product of
+node values, is assembled as `Σ_e w|J|` times `ρHs` rather than element by element, which
+keeps the divergence's kernel under the limit too. The gradients with the full physics are
+still 5 (fp32) and 8 (fp64) times their forward, against 4 elastic: kernels of their backward
+spill as well. Each
 memory variable is a state field of its own, so its update joins the stress's kernel, which
 reads them anyway (with the memory variables fp32 3.6 -> 2.3 ms, fp64 7.3 -> 4.9 ms), and
 `simulate`'s sources are loads on their elements' nodes that the step adds to its force

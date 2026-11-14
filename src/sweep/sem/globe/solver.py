@@ -87,18 +87,22 @@ def _DTgam(D, F): return contract("Zz,eZyx->ezyx", D, F)
 def _ref_grad(D, f):
     """``(∂_ξ f, ∂_η f, ∂_γ f)`` of an element-local field ``f`` ``(E, z, y, x)``.
 
-    In fp64 ``∂_ξ`` (the contiguous axis) stays the einsum when compiled, one GEMM over
-    all GLL points, and ``∂_η``, ``∂_γ`` are :func:`contract`'s multiply-adds. All three
-    as multiply-adds, Inductor fuses them with the gather of the field and the metric
-    into one kernel that, at two registers a value, needs more than the 255 a thread
-    has: it spills, one block fits on an SM, and it took 18 of the 20 ms of a step (PREM,
-    SPECFEM's NEX = 32 mesh, A100). The GEMM's input makes Inductor write the gathered
-    field once, the multiply-adds left read it back: 232 of the 255 registers, no spills,
-    3.8 ms a step. fp32 keeps the multiply-adds: that kernel fits there (176 registers)
-    and is as fast, and a GEMM in fp32 would follow torch's TF32 switch.
+    ``∂_η``, ``∂_γ`` are :func:`contract`'s multiply-adds when compiled; ``∂_ξ`` (the
+    contiguous axis) is the einsum, one GEMM over all GLL points, in fp64 and wherever
+    a gradient flows back through ``f`` -- else multiply-adds too. All three as
+    multiply-adds, Inductor fuses them with the gather of the field and the metric into
+    one kernel, and in its backward one with the transposes: in fp64, at two registers a
+    value, the forward's needs more than the 255 registers a thread has (it spilled and
+    took 18 of the 20 ms of a step: PREM, SPECFEM's NEX = 32 mesh, A100), and in fp32 the
+    backward's does (20 of a 25 ms gradient step). The GEMM's input makes Inductor write
+    the gathered field once and leaves the fused kernels under the limit (fp64 forward
+    3.8 ms, fp32 gradient 7.1 ms a step); a forward without a graph in fp32 fits as it
+    is and is 6% faster so. A GEMM in fp32 follows torch's TF32 switch: with
+    ``torch.backends.cuda.matmul.allow_tf32`` on, fp32 keeps the multiply-adds.
+    (Compiled, the choice is made per traced graph: dynamo guards on what decides it.)
     """
-    a = (contract("xX,ezyX->ezyx", D, f, unroll=False) if f.dtype == torch.float64
-         else _dxi(D, f))
+    gemm = f.dtype == torch.float64 or (f.requires_grad and not torch.backends.cuda.matmul.allow_tf32)
+    a = contract("xX,ezyX->ezyx", D, f, unroll=False) if gemm else _dxi(D, f)
     return a, _deta(D, f), _dgam(D, f)
 
 
@@ -119,13 +123,15 @@ class GlobeInterface:
     parent_node: torch.Tensor         # (P,) node of the full mesh
     fluid_elem: torch.Tensor          # (P,) fluid element (in the fluid sub-mesh)
     fluid_slot: torch.Tensor          # (P,) its flat (γ, η, ξ) GLL slot
+    solid_elem: Optional[torch.Tensor] = None   # (P,) solid element across (solid sub-mesh)
 
     @property
     def n_points(self) -> int:
         return int(self.fluid_node.numel())
 
 
-def find_interface(mesh: HexMesh, fluid, solid_local, fluid_local, fluid_elem_local):
+def find_interface(mesh: HexMesh, fluid, solid_local, fluid_local, fluid_elem_local,
+                   solid_elem_local=None):
     """The fluid-solid faces of ``mesh`` (``fluid`` an ``(E,)`` bool), as a
     :class:`GlobeInterface` on the media's compact numberings."""
     pairs, _ = match_faces(mesh)
@@ -139,7 +145,7 @@ def find_interface(mesh: HexMesh, fluid, solid_local, fluid_local, fluid_elem_lo
     se = np.where(a_f[cross], p[:, 2], p[:, 0])
     sf = np.where(a_f[cross], p[:, 3], p[:, 1])
     n = mesh.ngll
-    nodes, weights, normals, felem, fslot = [], [], [], [], []
+    nodes, weights, normals, felem, fslot, selem = [], [], [], [], [], []
     slot_grid = torch.arange(n ** 3).reshape(n, n, n)
     for f, (m, s) in enumerate(FACES):
         sel = np.flatnonzero(ff == f)
@@ -165,16 +171,20 @@ def find_interface(mesh: HexMesh, fluid, solid_local, fluid_local, fluid_elem_lo
         normals.append(nrm)
         felem.append(fluid_elem_local[e][:, None].expand(-1, n * n))
         fslot.append(slots.to(node.device))
+        if solid_elem_local is not None:
+            se_t = torch.as_tensor(se[sel], device=mesh.ibool.device)
+            selem.append(solid_elem_local[se_t][:, None].expand(-1, n * n))
     if not nodes:
         empty = torch.zeros(0, dtype=torch.long, device=mesh.ibool.device)
         z = torch.zeros(0, dtype=mesh.x_e.dtype, device=mesh.x_e.device)
-        return GlobeInterface(empty, empty, z, z.reshape(0, 3), empty, empty, empty)
+        return GlobeInterface(empty, empty, z, z.reshape(0, 3), empty, empty, empty, empty)
     node = torch.cat(nodes).reshape(-1)
     return GlobeInterface(fluid_node=fluid_local[node], solid_node=solid_local[node],
                           weight=torch.cat(weights).reshape(-1),
                           normal=torch.cat(normals).reshape(-1, 3), parent_node=node,
                           fluid_elem=torch.cat(felem).reshape(-1),
-                          fluid_slot=torch.cat(fslot).reshape(-1))
+                          fluid_slot=torch.cat(fslot).reshape(-1),
+                          solid_elem=torch.cat(selem).reshape(-1) if selem else None)
 
 
 @dataclass
@@ -216,6 +226,7 @@ class GlobeSEM3D:
     aniso: Optional[GlobeAniso] = None               # fully anisotropic solid elements
 
     def __post_init__(self):
+        self._split_phases = False       # a part of sweep.sem.globe.dd sets it (see solid_force)
         self._D = self.mesh.deriv
         self._I = _metric(self.mesh)
         self._wJ = self.mesh.w_jac
@@ -325,7 +336,10 @@ class GlobeSEM3D:
         fluid_local[fluid_node] = torch.arange(fluid_node.numel(), device=dev)
         felem_local = torch.full((mesh.n_elements,), -1, dtype=torch.long, device=dev)
         felem_local[fluid] = torch.arange(int(fluid.sum()), device=dev)
-        ifc = find_interface(mesh, fluid.cpu().numpy(), solid_local, fluid_local, felem_local)
+        selem_local = torch.full((mesh.n_elements,), -1, dtype=torch.long, device=dev)
+        selem_local[~fluid] = torch.arange(int((~fluid).sum()), device=dev)
+        ifc = find_interface(mesh, fluid.cpu().numpy(), solid_local, fluid_local, felem_local,
+                             selem_local)
 
         rho_s, kappa_s, mu_s = rho[~fluid], kappa[~fluid], mu[~fluid]
         mass = torch.zeros(smesh.n_global, dtype=rho.dtype, device=dev).index_add(
@@ -437,6 +451,16 @@ class GlobeSEM3D:
                       torch.zeros((), device=device, dtype=torch.float64))
         return state
 
+    def _div_gemm(self, fx):
+        """Whether the divergence takes ``∂_ξ``'s transpose of the flux ``fx`` as the GEMM
+        (else as multiply-adds). A part of a decomposed Earth (:mod:`~sweep.sem.globe.dd`)
+        compiles its step's phases one by one: in fp64 Inductor then fuses the divergence's
+        transposes and the scatter into one kernel that spills its registers (A100, a part
+        of SPECFEM's NEX = 32 mesh, full physics: 27 ms a step on two parts against 7.5
+        whole); the GEMM keeps it under the limit (8.9 ms). The whole step, compiled in one
+        piece, keeps the multiply-adds, which are 8% faster there."""
+        return self._split_phases and fx.dtype == torch.float64
+
     def solid_force(self, ux, uy, uz, R=None, want_strain=False):
         """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``; with memory variables
         ``R`` (``R[l][j]``, SLS ``l``, component ``j``) they are subtracted from the
@@ -515,7 +539,9 @@ class GlobeSEM3D:
                     W * (ux * Hxz + uy * Hyz + uz * Hzz))
 
         def div(qx, qy, qz):
-            return (_DTxi(D, wJ * (Ixx * qx + Ixy * qy + Ixz * qz))
+            fx = wJ * (Ixx * qx + Ixy * qy + Ixz * qz)
+            return ((contract("Xx,ezyX->ezyx", D, fx, unroll=False) if self._div_gemm(fx)
+                     else _DTxi(D, fx))
                     + _DTeta(D, wJ * (Iex * qx + Iey * qy + Iez * qz))
                     + _DTgam(D, wJ * (Igx * qx + Igy * qy + Igz * qz)))
 
@@ -563,23 +589,30 @@ class GlobeSEM3D:
         K = torch.zeros_like(chi).index_add(0, ib.reshape(-1), r.reshape(-1))
         return K if urot is None else (K, plain)
 
-    def accelerations(self, ux, uy, uz, chi, src, R=None, urot=None):
-        """``(ü_x, ü_y, ü_z, χ̈, e, ∇χ)`` at one time level (fluid first, as SPECFEM),
-        without the Coriolis term; ``e`` the deviatoric strain when memory variables ``R``
-        are given, ``∇χ`` the fluid's plain ``(∂_x χ, ∂_y χ)`` with the rotation's
-        ``urot``, else ``None``. ``src``: the solid's three source terms, each an ``(n,)``
-        array or a :class:`NodeLoad`."""
+    def fluid_residual(self, ux, uy, uz, chi, urot=None):
+        """The fluid's right-hand side ``s_f − K_f`` on its nodes (the CMB/ICB's ``u·n``
+        less the force), and the rotation's plain ``(∂_x χ, ∂_y χ)`` (else ``None``).
+        On a partition (:mod:`~sweep.sem.globe.dd`) a node shared with another holds
+        this partition's share until the shares are summed."""
         ifc = self.ifc
         g0 = None
+        un = (self._ifc_wn[:, 0] * ux[ifc.solid_node] + self._ifc_wn[:, 1] * uy[ifc.solid_node]
+              + self._ifc_wn[:, 2] * uz[ifc.solid_node])
+        s_f = torch.zeros_like(chi).index_add(0, ifc.fluid_node, un)
+        if urot is None:
+            Kf = self.fluid_force(chi)
+        else:
+            Kf, g0 = self.fluid_force(chi, urot)
+        return s_f - Kf, g0
+
+    def solid_residual(self, ux, uy, uz, chi_dd, src, R=None):
+        """The solid's right-hand side ``b − K`` on its nodes, ``(r_x, r_y, r_z)``, with
+        the CMB/ICB pressure from the fluid's ``χ̈`` (assembled), and the deviatoric
+        strain when memory variables ``R`` are given (else ``None``). ``src``: the three
+        source terms, each an ``(n,)`` array or a :class:`NodeLoad`. On a partition a
+        node shared with another holds this partition's share until summed."""
+        ifc = self.ifc
         if self.fluid_mesh is not None:
-            un = (self._ifc_wn[:, 0] * ux[ifc.solid_node] + self._ifc_wn[:, 1] * uy[ifc.solid_node]
-                  + self._ifc_wn[:, 2] * uz[ifc.solid_node])
-            s_f = torch.zeros_like(chi).index_add(0, ifc.fluid_node, un)
-            if urot is None:
-                Kf = self.fluid_force(chi)
-            else:
-                Kf, g0 = self.fluid_force(chi, urot)
-            chi_dd = self._inv_Mf * (s_f - Kf)
             if self.gravity is None:
                 p = -self.ifc_rho * chi_dd[ifc.fluid_node]
             else:                        # SPECFEM: rho (-chi_dd - g u_r)
@@ -587,45 +620,110 @@ class GlobeSEM3D:
                 udn = (ux[ifc.solid_node] * n[:, 0] + uy[ifc.solid_node] * n[:, 1]
                        + uz[ifc.solid_node] * n[:, 2])
                 p = self.ifc_rho * (-chi_dd[ifc.fluid_node] + self.gravity.ifc_minus_g * udn)
-        else:
-            chi_dd = chi
         if R is None:
             Kx, Ky, Kz = self.solid_force(ux, uy, uz)
             e = None
         else:
             Kx, Ky, Kz, e = self.solid_force(ux, uy, uz, R=R, want_strain=True)
-        acc = []
+        rs = []
         for c, (K, b) in enumerate(zip((Kx, Ky, Kz), src)):
             # the CMB/ICB pressure and a node load go into the force's own buffer, so the
             # right-hand side b - K is not written out before the update reads it
             if self.fluid_mesh is not None:
                 K = K.index_add(0, ifc.solid_node, -(self._ifc_wn[:, c] * p))
             if isinstance(b, NodeLoad):
-                acc.append(self._inv_M * -(K.index_add(0, b.idx, -b.val)))
+                rs.append(-(K.index_add(0, b.idx, -b.val)))
             else:
-                acc.append(self._inv_M * (b - K))
-        return acc[0], acc[1], acc[2], chi_dd, e, g0
+                rs.append(b - K)
+        return tuple(rs), e
 
-    def step(self, fields, src, dt):
-        """One leapfrog step in kick-drift form, ``v += dt a(u)``, ``u += dt v`` (the
-        two-level ``u⁺ = 2u − u⁻ + dt² a`` in exact arithmetic; in fp32 this form keeps
-        the long periods over many steps)."""
-        ux, uy, uz, chi, vx, vy, vz, chiv = fields[:8]
-        R = eprev = None
-        k = 8
+    def accelerations(self, ux, uy, uz, chi, src, R=None, urot=None):
+        """``(ü_x, ü_y, ü_z, χ̈, e, ∇χ)`` at one time level (fluid first, as SPECFEM),
+        without the Coriolis term; ``e`` the deviatoric strain when memory variables ``R``
+        are given, ``∇χ`` the fluid's plain ``(∂_x χ, ∂_y χ)`` with the rotation's
+        ``urot``, else ``None``. ``src``: the solid's three source terms, each an ``(n,)``
+        array or a :class:`NodeLoad`."""
+        g0 = None
+        if self.fluid_mesh is not None:
+            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
+            chi_dd = self._inv_Mf * rf
+        else:
+            chi_dd = chi
+        rs, e = self.solid_residual(ux, uy, uz, chi_dd, src, R)
+        return (self._inv_M * rs[0], self._inv_M * rs[1], self._inv_M * rs[2], chi_dd, e, g0)
+
+    # ---- the step, in the three phases a partition sums its shared nodes between ---- #
+    def _memory(self, fields):
+        """``(R, e^{n-1}, k)``: the memory variables ``R[l][j]``, the previous strain and
+        the index of the first field after them (``(None, None, 8)`` without)."""
+        if not self._mem:
+            return None, None, 8
+        L = self.attenuation.n_sls
+        return ([fields[8 + 5 * l: 13 + 5 * l] for l in range(L)], fields[8 + 5 * L: 13 + 5 * L],
+                13 + 5 * L)
+
+    def _rotation(self, fields, dt):
+        """``(urot, cos, sin)`` of the outer core's rotation terms at this step, or Nones."""
+        if self._two_omega is None:
+            return None, None, None
+        k = self._memory(fields)[2]
+        A, B, count = fields[k], fields[k + 1], fields[k + 2]
+        th = (self._two_omega * dt) * count.detach()
+        co, si = torch.cos(th).to(A.dtype), torch.sin(th).to(A.dtype)
+        return (A * co + B * si, -A * si + B * co), co, si
+
+    def phase_fluid(self, fields, dt):
+        """The step's first phase: the fluid's right-hand side (:meth:`fluid_residual`) at
+        ``fields``, and with rotation the outer core's memory arrays stepped by this
+        step's ``∇χ`` -> ``(r_f, (A, B, count))`` (``r_f`` ``None`` without a fluid, the
+        arrays ``()`` without rotation)."""
+        urot, co, si = self._rotation(fields, dt)
+        rf = g0 = None
+        if self.fluid_mesh is not None:
+            ux, uy, uz, chi = fields[:4]
+            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
+        if urot is None:
+            return rf, ()
+        k = self._memory(fields)[2]
+        A, B, count = fields[k], fields[k + 1], fields[k + 2]
+        if g0 is not None:               # the Euler step of A, B from this step's grad chi
+            f = self._two_omega * dt
+            A = A + f * (co * g0[1] + si * g0[0])
+            B = B + f * (si * g0[1] - co * g0[0])
+        return rf, (A, B, count.detach() + 1.0)
+
+    def phase_solid(self, fields, rf, src, dt):
+        """The second phase, from the fluid's summed ``r_f``: the solid's right-hand side
+        (:meth:`solid_residual`), and what of the next state does not wait for its sum --
+        the fluid's kick-drift and, with memory variables, their update from this step's
+        strain -> ``(r_s, (χ, χ̇, R.., e))``. (Updated here, the memory variables join the
+        stress's kernel when the phase is compiled on its own, as in a whole step; left
+        to the third phase they made the second write the strain out, and Inductor fused
+        the rest into one kernel that spilled its registers: on a part of SPECFEM's
+        NEX = 32 mesh, fp64, 10 ms of a 14 ms step.)"""
+        ux, uy, uz, chi = fields[:4]
+        chiv = fields[7]
+        R, eprev, _ = self._memory(fields)
+        chi_dd = self._inv_Mf * rf if self.fluid_mesh is not None else chi
+        rs, e = self.solid_residual(ux, uy, uz, chi_dd, src, R)
+        chiv = chiv + dt * chi_dd
+        rest = (chi + dt * chiv, chiv)
         if self._mem:
-            L = self.attenuation.n_sls
-            R = [fields[8 + 5 * l: 13 + 5 * l] for l in range(L)]
-            eprev = fields[8 + 5 * L: 13 + 5 * L]
-            k = 13 + 5 * L
-        urot = None
-        if self._two_omega is not None:  # SPECFEM's compute_forces_outer_core rotation
-            A, B, count = fields[k], fields[k + 1], fields[k + 2]
-            th = (self._two_omega * dt) * count.detach()
-            co, si = torch.cos(th).to(A.dtype), torch.sin(th).to(A.dtype)
-            urot = (A * co + B * si, -A * si + B * co)
-        ax, ay, az, achi, e, g0 = self.accelerations(ux, uy, uz, chi, src, R=R, urot=urot)
-        if urot is not None:             # multiply_accel_elastic: + 2 Omega v (half step)
+            # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
+            # R^{n-1} (compute_element_att_memory, after the element's forces)
+            L = len(R)
+            al, be, ga = self.attenuation.coefficients(dt, ux.device, ux.dtype)
+            rest = rest + tuple(al[l] * R[l][j] + self._c[l] * (be[l] * eprev[j] + ga[l] * e[j])
+                                for l in range(L) for j in range(5)) + tuple(e)
+        return rs, rest
+
+    def phase_update(self, fields, rs, rest, rot, dt):
+        """The third phase, from the solid's summed ``r_s``: the accelerations with the
+        Coriolis and ocean terms, the solid's kick-drift -> the next ``fields``."""
+        ux, uy, uz = fields[:3]
+        vx, vy, vz = fields[4:7]
+        ax, ay, az = self._inv_M * rs[0], self._inv_M * rs[1], self._inv_M * rs[2]
+        if self._two_omega is not None:  # multiply_accel_elastic: + 2 Omega v (half step)
             ax = ax + self._two_omega * vy
             ay = ay - self._two_omega * vx
         if self.ocean is not None:       # ocean load: the normal force sees the water's mass too
@@ -636,21 +734,18 @@ class GlobeSEM3D:
             ax = ax.index_add(0, nd, add * n[:, 0])
             ay = ay.index_add(0, nd, add * n[:, 1])
             az = az.index_add(0, nd, add * n[:, 2])
-        vx, vy, vz, chiv = vx + dt * ax, vy + dt * ay, vz + dt * az, chiv + dt * achi
-        out = (ux + dt * vx, uy + dt * vy, uz + dt * vz, chi + dt * chiv, vx, vy, vz, chiv)
-        if self._mem:
-            # R^n = alpha R^{n-1} + c (beta e^{n-1} + gamma e^n): the stress above used
-            # R^{n-1} (compute_element_att_memory, after the element's forces)
-            al, be, ga = self.attenuation.coefficients(dt, ux.device, ux.dtype)
-            out = out + tuple(al[l] * R[l][j] + self._c[l] * (be[l] * eprev[j] + ga[l] * e[j])
-                              for l in range(L) for j in range(5)) + tuple(e)
-        if urot is not None:             # the Euler step of A, B from this step's grad chi
-            if g0 is not None:
-                f = self._two_omega * dt
-                A = A + f * (co * g0[1] + si * g0[0])
-                B = B + f * (si * g0[1] - co * g0[0])
-            out = out + (A, B, count.detach() + 1.0)
-        return out
+        vx, vy, vz = vx + dt * ax, vy + dt * ay, vz + dt * az
+        return ((ux + dt * vx, uy + dt * vy, uz + dt * vz, rest[0], vx, vy, vz, rest[1])
+                + tuple(rest[2:]) + tuple(rot))
+
+    def step(self, fields, src, dt):
+        """One leapfrog step in kick-drift form, ``v += dt a(u)``, ``u += dt v`` (the
+        two-level ``u⁺ = 2u − u⁻ + dt² a`` in exact arithmetic; in fp32 this form keeps
+        the long periods over many steps): :meth:`phase_fluid`, :meth:`phase_solid`,
+        :meth:`phase_update`."""
+        rf, rot = self.phase_fluid(fields, dt)
+        rs, rest = self.phase_solid(fields, rf, src, dt)
+        return self.phase_update(fields, rs, rest, rot, dt)
 
 
 def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):
