@@ -2316,11 +2316,12 @@ way.
 
 With `"dist"` every rank builds the whole equation and keeps its part; the shares go to
 the neighbours as point-to-point messages, all of a sum's components in one message per
-neighbour: `torch.distributed`'s for eager, and for `impl='c'` NCCL's own, called directly
-(`sweep.sem.globe.nccl`, the library torch loaded) on a stream of the highest priority. A
-`torch.distributed` call costs 60-100 µs of CPU, as much as a small part's whole step; and
-at the default priority the GPU hands out all of an inner kernel's blocks before the
-messages' kernel gets any, so they would wait for the work they should overlap. The run is
+neighbour, NCCL's own, called directly (`sweep.sem.globe.nccl`, the library torch loaded):
+a `torch.distributed` call costs 60-100 µs of CPU, as much as a small part's whole step.
+`impl='c'` sends them on a stream of the highest priority -- at the default priority the
+GPU hands out all of an inner kernel's blocks before the messages' kernel gets any, so they
+would wait for the work they should overlap -- and eager on its own stream, inside the CUDA
+graphs its chunks of steps are replayed as (below). The run is
 one autograd Function whose backward runs the
 whole reverse sweep whatever a rank's own loss reads (a rank holding no station still
 sends the adjoint its neighbours wait for), and sums the gradient over the ranks; every
@@ -2337,16 +2338,19 @@ the source are many orders of magnitude smaller than in it, so a missing sum hid
 error relative to all the records; the tests compare each station on its own peak and each
 part's gradient on its own norm. On A100s, over 300 s of record on sweep's NEX 16 mesh with the
 full physics, two and four ranks differ from one card by what one card differs from itself
-(eager fp64 4e-13 per station, 1e-14 per part's gradient; `impl='c'` 2e-4 and 6e-6). Against
+(eager fp64 4e-13 per station, 1e-14 per part's gradient; with the chunks replayed as CUDA
+graphs 3e-13 and 5e-13 per station on two and four ranks, the parts' gradients to 2e-14 but
+1e-12 in a part whose gradient is 1e-11 of the largest part's, where one card differs from
+itself by 2.7e-13 and 1.5e-12; `impl='c'` 2e-4 and 6e-6). Against
 SPECFEM3D_GLOBE on its own meshes the parts are what one card is: eager fp64 on four cards,
 NEX 64 with every 1-D term (TI, attenuation, ellipticity, topography, oceans, gravity,
 rotation), 3.8e-14 in median over 127 traces; `impl='c'` on two cards, NEX 32 elastic, 1.0e-5
 over 387.
 
 On four A100 80GB PCIe cards (two NVLink pairs, joined by PCIe through the CPUs), one rank per
-card, ms per step for one / two / four cards (each rank pinned to its card's NUMA node and the
-gradient's slope over 400-1000 steps; the eager fp64 rows and eager NEX 64 were measured
-unpinned, before the compiled eager step got faster -- see "Speed against SPECFEM"):
+card, ms per step for one / two / four cards (each rank pinned to its card's NUMA node; the time
+per step is the slope between two run lengths 200-1000 steps apart; eager NEX 32 fp32 is the
+mean of two to four runs, NEX 64 and fp64 one run):
 
 | | NEX 32: 1 | 2 | 4 | NEX 64: 1 | 2 | 4 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -2354,12 +2358,12 @@ unpinned, before the compiled eager step got faster -- see "Speed against SPECFE
 | `impl='c'` elastic, gradient | 3.11 | 1.81 | 1.27 | 8.71 | 4.68 | 2.60 |
 | `impl='c'` full, forward | 1.96 | 1.08 | 0.59 | 5.81 | 3.02 | 1.55 |
 | `impl='c'` full, gradient | 8.21 | 4.42 | 2.61 | 24.8 | 12.9 | 6.8 |
-| eager fp32 elastic, forward | 1.19 | 1.46 | 2.13 | 5.41 | 2.74 | 1.73 |
-| eager fp32 elastic, gradient | 4.67 | 5.95 | 6.22 | | | |
-| eager fp32 full, forward | 3.15 | 1.85 | 1.84 | 10.4 | 5.69 | 2.91 |
-| eager fp32 full, gradient | 12.2 | 10.3 | 9.30 | out of memory | 34.6 | 16.8 |
-| eager fp64 full, forward | 7.57 | 4.52 | 2.50 | | | |
-| eager fp64 full, gradient | 62.0 | 23.2 | 13.6 | | | |
+| eager fp32 elastic, forward | 1.19 | 0.72 | 0.48 | 3.30 | 1.76 | 1.04 |
+| eager fp32 elastic, gradient | 4.54 | 2.90 | 2.07 | 13.0 | 7.29 | 5.10 |
+| eager fp32 full, forward | 3.15 | 1.78 | 1.03 | 9.24 | 4.85 | 2.49 |
+| eager fp32 full, gradient | 12.2 | 6.54 | 3.96 | out of memory | 32.2 | 13.5 |
+| eager fp64 full, forward | 5.87 | 3.80 | 2.10 | | | |
+| eager fp64 full, gradient | 25.8 | 17.2 | 8.35 | | | |
 
 A card's share of a step has to outweigh what a step costs whatever its size -- the phases'
 launches from Python and the two sums' messages. With `impl='c'` the messages travel while
@@ -2373,10 +2377,27 @@ as long to issue from Python, its eight entries and four sums, so the CPU sets i
 (SPECFEM spreads its six or more ranks over the cards and overlaps its messages with the
 work on the inner elements the same way; on one card its six ranks under CUDA MPS take
 0.95 ms elastic.)
-The eager parts launch their phases, sums and records from Python every step (the checkpointed
-one-card rollout replays its chunks as CUDA graphs, the parts do not): since the compiled step
-got faster, a NEX 32 part's work is shorter than that, and more cards make the elastic step
-slower (1.19, 1.46 and 2.13 ms) and the full one barely faster past two.
+The eager parts replay their steps as CUDA graphs, as the checkpointed one-card rollout does
+(`memory=Ckpt`): a forward without a gradient captures each rank's chunk of 20 steps (or
+`checkpoint_chunk`) once, a gradient its chunk forward (the sources read off the wavelet at a
+step counter on the device, the steps, the stations, the checkpoint) and its chunk backward
+(restore, recompute, `torch.autograd.grad`, accumulate), with the sums' NCCL messages inside;
+the part is sliced from the whole equation once a call, its tensors that carry the gradient
+swapped for leaves, and one `autograd.grad` through the slicing takes their gradients to the
+whole equation's. Launched from Python every step instead -- three phases, two sums and the
+records, the sums through `torch.distributed` -- a NEX 32 part's step took longer than its
+GPU work, and more cards made the elastic step slower (1.19 ms on one card, 1.70 on two and
+2.03 on four, its gradient 4.54, 6.11 and 6.69). Replayed, a part's step takes its GPU work:
+on two NVLinked cards the elastic step keeps the GPU busy 98 % of its 0.72 ms -- half of one
+card's 1.16 ms of kernels, and 0.14 ms for the two sums (gathering the shares, NCCL's
+messages, which include waiting for the neighbour, and adding what came back) and the
+stations; the sums do not overlap the work as `impl='c'`'s do. Slicing the part once a call
+instead of once a chunk saves the full-physics gradient about 40 ms a chunk on sweep's NEX 32
+mesh (the slicing and its backward); capturing adds about 0.1 s to a forward call and 1-2 s to
+a gradient (a chunk warmed up and captured). Every rank must capture the same messages in the
+same order; one that cannot capture its chunks (a host synchronisation in a step) makes all of
+them run their steps from Python, after one warning. The full tape (`checkpoint_chunk=None`)
+steps from Python.
 On one card a part compiles its phases one by one, and Inductor's fusions then differ from a
 whole step's: in fp64 the divergence's transposes and the scatter fused into a kernel that
 spilled its registers, so a part takes `∂_ξ`'s transpose as the GEMM (two parts on one card

@@ -31,21 +31,31 @@ Two ways to run it:
 * one process per part under ``torchrun`` (:func:`run_dd_ranks`): every rank builds
   the whole equation, keeps its own part and sums the shared nodes with its
   neighbours by point-to-point messages (self-adjoint, so the backward sends the
-  cotangents the same way): ``torch.distributed``'s for eager, NCCL called directly for
-  ``impl='c'`` (:mod:`sweep.sem.globe.nccl`; a ``torch.distributed`` call costs as much
-  CPU as a small part's step). The run is one autograd Function whose
-  backward always runs the whole reverse sweep -- every rank has to send what its
-  neighbours wait for, whatever its own loss reads -- and sums the gradient over the
-  ranks, so every rank gets the whole record and the whole gradient.
+  cotangents the same way): NCCL called directly (:mod:`sweep.sem.globe.nccl`; a
+  ``torch.distributed`` call costs as much CPU as a small part's step) for ``impl='c'``
+  and in the eager chunks replayed as CUDA graphs, ``torch.distributed``'s otherwise. The
+  run is one autograd Function whose backward always runs the whole reverse sweep -- every
+  rank has to send what its neighbours wait for, whatever its own loss reads -- and sums
+  the gradient over the ranks, so every rank gets the whole record and the whole gradient.
+
+Eager on CUDA ranks, a forward without a gradient and a checkpointed gradient step a
+rank's part in chunks of steps, each captured once as a CUDA graph with its messages
+inside and replayed (:class:`_PartRollout`, :mod:`sweep.sem.ckpt_rollout`'s rollout for a
+part): a part's step is a fraction of a millisecond of GPU work, which the CPU launching
+it from Python, three phases and two sums a step, could not keep up with. A rank that
+cannot capture its chunks makes every rank run them from Python with
+``torch.distributed``'s messages, after one warning.
 """
 from __future__ import annotations
 
 import dataclasses
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
+from ..ckpt_rollout import _end_failed_capture, _warmup_stream, swap_grad_tensors
 from ..mesh.hexn import submesh
 from .solver import GlobeInterface, GlobeSEM3D, NodeLoad
 
@@ -359,9 +369,39 @@ class _RankLink:
         return tuple(x.index_add(0, self.idx, recv[:, c]) for c, x in enumerate(xs))
 
 
+class _NcclLink:
+    """:meth:`_RankLink.sum` through NCCL called directly (:mod:`~sweep.sem.globe.nccl`), on
+    the current stream so that a CUDA graph holds it: the shares gathered into a static
+    ``(M, C)`` send buffer (peer after peer), the messages, and what came back added out of
+    place. The buffers serve every sum of the link: each is queued after the one before
+    on the stream, which waits for its messages."""
+
+    def __init__(self, link, C, dtype):
+        from . import nccl
+        self.idx = link.idx
+        self.send = torch.empty(self.idx.numel(), C, dtype=dtype, device=self.idx.device)
+        self.recv = torch.empty_like(self.send)
+        offs = np.concatenate([[0], np.cumsum([C * m for _, m in link.peers])])
+        self.ex = nccl.Exchange(self.send.view(-1), self.recv.view(-1),
+                                [(q, int(offs[k]), C * m) for k, (q, m) in enumerate(link.peers)])
+
+    def sum(self, xs):
+        torch.stack([x.index_select(0, self.idx) for x in xs], 1, out=self.send)
+        self.ex.run()
+        return tuple(x.index_add(0, self.idx, self.recv[:, c]) for c, x in enumerate(xs))
+
+    def sum_(self, xs):
+        """:meth:`sum` in place, where no gradient flows: no copy of each component."""
+        torch.stack([x.index_select(0, self.idx) for x in xs], 1, out=self.send)
+        self.ex.run()
+        for c, x in enumerate(xs):
+            x.index_add_(0, self.idx, self.recv[:, c])
+        return tuple(xs)
+
+
 class _P2PSum(torch.autograd.Function):
-    """:meth:`_RankLink.sum` with its adjoint: the sum over the copies of a node is
-    symmetric, so the backward sums the cotangents the same way."""
+    """:meth:`_RankLink.sum` (or :meth:`_NcclLink.sum`) with its adjoint: the sum over the
+    copies of a node is symmetric, so the backward sums the cotangents the same way."""
 
     @staticmethod
     def forward(ctx, link, *xs):
@@ -373,9 +413,21 @@ class _P2PSum(torch.autograd.Function):
         return (None, *ctx.link.sum(gs))
 
 
-#: Whether the C parts' sums go through NCCL directly (:mod:`sweep.sem.globe.nccl`) when
-#: the library can be opened, rather than through ``torch.distributed.all_to_all_single``.
+#: Whether the parts' sums go through NCCL directly (:mod:`sweep.sem.globe.nccl`) when the
+#: library can be opened, rather than through ``torch.distributed``: ``impl='c'``'s, and
+#: eager's in the chunks replayed as CUDA graphs.
 _DIRECT_NCCL = True
+
+#: Whether eager CUDA ranks replay their chunks of steps as CUDA graphs (:class:`_PartRollout`;
+#: False: every step launched from Python, the sums through ``torch.distributed``).
+USE_CUDA_GRAPHS = True
+
+#: The chunk of steps a forward without a gradient captures as one graph.
+_FORWARD_CHUNK = 20
+
+#: Set when a rank could not capture its chunks: the process then runs them as without
+#: graphs (warned once).
+_GRAPHS_FAILED = False
 
 
 class _Shares:
@@ -419,12 +471,21 @@ class _RankSum:
     def __init__(self, links):
         self.links = links             # {"solid": _RankLink, "fluid": _RankLink}
         self.shares = {}
+        self.direct = False            # eager's sums through NCCL directly (_NcclLink)
+        self.nccl = {}
 
     def __call__(self, which, vals):
         (v,) = vals
         link = self.links[which]
         if v[0] is None or not link.peers:
             return [v]
+        if self.direct:
+            key = (which, len(v), v[0].dtype)
+            if key not in self.nccl:
+                self.nccl[key] = _NcclLink(link, len(v), v[0].dtype)
+            if not (torch.is_grad_enabled() and any(x.requires_grad for x in v)):
+                return [self.nccl[key].sum_(v)]      # the phases' fresh outputs, nothing to keep
+            return [_P2PSum.apply(self.nccl[key], *v)]
         return [_P2PSum.apply(link, *v)]
 
     def shared(self, k, which):
@@ -585,26 +646,49 @@ class _Runner:
     def init_states(self, parts):
         return [part.eq.init_state(self.dt, part.device, self.dtype) for part in parts]
 
-    def phases(self, k, part):
-        """Part ``k``'s three phase functions, compiled when asked (a later chunk's rebuilt
-        parts reuse the code compiled for the first: same shapes, same guards)."""
-        fns = (part.eq.phase_fluid, part.eq.phase_solid, part.eq.phase_update)
+    def phases(self, k, eq):
+        """The three phase functions of ``eq``, part ``k``'s equation, compiled when asked (a
+        later chunk's rebuilt parts reuse the code compiled for the first: same shapes,
+        same guards)."""
+        fns = (eq.phase_fluid, eq.phase_solid, eq.phase_update)
         opts = self.compile_options
         if opts is None or not opts.use_compile:
             return fns
         from ..._compile import compile_or_fallback
         p = self.plans[k].p
-        return tuple(compile_or_fallback(f, part.device, f"part {p} of {self.n_parts} of the "
-                                         "GlobeSEM3D step", opts,
-                                         size=f"{part.eq.mesh.n_global} solid nodes")
+        return tuple(compile_or_fallback(f, self.plans[k].device, f"part {p} of {self.n_parts} "
+                                         "of the GlobeSEM3D step", opts,
+                                         size=f"{eq.mesh.n_global} solid nodes")
                      for f in fns)
+
+    def graphs(self):
+        """Whether this rank's chunks run as CUDA graphs (:class:`_PartRollout`): one part per
+        rank on a CUDA device, NCCL to call directly, graphs not turned off and no capture
+        failed before in the process."""
+        if not (self.ranks and USE_CUDA_GRAPHS and _DIRECT_NCCL and not _GRAPHS_FAILED
+                and self.plans[0].device.type == "cuda"):
+            return False
+        from . import nccl
+        return nccl.library() is not None
+
+    def rollout(self, eq, leaves, wavelet, chunk, need_grad):
+        """This rank's :class:`_PartRollout` of its part's equation ``eq`` (``leaves`` the
+        tensors in it the gradient stops at), its chunks warmed up and captured."""
+        import torch.distributed as dist
+        from . import nccl
+        if dist.get_world_size() > 1:
+            nccl.communicator(self.plans[0].device)       # collective, made once per process
+        self.exchange.direct = True
+        R = _PartRollout(self, eq, leaves, wavelet, chunk, need_grad)
+        R.capture()
+        return R
 
     def run(self, parts, states, wav, n0, n1, settled):
         """Steps ``n0 .. n1`` of ``parts`` from ``states``: ``(states, records
         (n1 - n0, n_rec_part, 3) per part with stations)``."""
         dt, L = self.dt, len(parts)
         per_source = wav[0].dim() == 2
-        comp = [self.phases(k, part) for k, part in enumerate(parts)]
+        comp = [self.phases(k, part.eq) for k, part in enumerate(parts)]
         plain = [(part.eq.phase_fluid, part.eq.phase_solid, part.eq.phase_update) for part in parts]
         rec = [[] for _ in parts]
         for n in range(n0, n1):
@@ -697,6 +781,249 @@ def _sum_over_ranks(grads, like, device):
     return out
 
 
+def _all_ranks(flag, device):
+    """Whether ``flag`` holds on every rank."""
+    import torch.distributed as dist
+    t = torch.tensor([1.0 if flag else 0.0], device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return bool(t.item() > 0.5)
+
+
+class _PartRollout:
+    """One rank's part stepped in chunks of ``K`` steps, each replayed as a CUDA graph
+    (:class:`sweep.sem.ckpt_rollout._Rollout` for a part of the Earth). The forward chunk
+    reads the sources off the wavelet at a step counter on the device, runs ``K`` steps
+    whose shares travel through NCCL inside the graph (:class:`_NcclLink`), samples the
+    stations and, with a gradient, keeps the chunk's first state; the backward chunk
+    restores that state, reruns the steps under autograd, differentiates them with
+    ``torch.autograd.grad`` and adds the gradients up. Every rank captures the same
+    messages in the same order: the backward reaches a step's two sums one after the
+    other, the solid's first, whatever the part holds.
+
+    The part's equation ``eq`` holds a leaf (``leaves``) for each of its tensors that
+    carries the model's gradient (:func:`~sweep.sem.ckpt_rollout.swap_grad_tensors`), so a
+    chunk's backward stops there and the part is sliced from the whole equation once a
+    call, not once a chunk. ``nt`` is padded to a multiple of ``K`` with steps of zero
+    wavelet after the last recorded one; they change nothing."""
+
+    def __init__(self, runner, eq, leaves, wavelet, chunk, need_grad):
+        dev, dtype = runner.plans[0].device, runner.dtype
+        self.device, self.dtype, self.dt = dev, dtype, runner.dt
+        self.exchange, self.eq, self.leaves, self.need_grad = runner.exchange, eq, leaves, need_grad
+        self.fns = runner.phases(0, eq)
+        self.nt = nt = runner.nt
+        self.K = K = max(1, min(int(chunk), nt))
+        self.nc = -(-nt // K)
+        self.ntp = self.nc * K
+        (self.loads, self.which), (mine, self.G, self.W) = runner.loads[0], runner.gathers[0]
+        self.nrec = len(mine)
+        self.per_source = wavelet.dim() == 2
+        self.init = [s.detach() for s in eq.init_state(self.dt, dev, dtype)]
+        self.state = [s.clone() for s in self.init]
+        self.wav = torch.zeros(wavelet.shape[:-1] + (self.ntp,), dtype=wavelet.dtype, device=dev)
+        self.seis = (torch.zeros(self.ntp, self.nrec, 3, dtype=dtype, device=dev) if self.nrec
+                     else None)
+        self.t = torch.zeros((), dtype=torch.long, device=dev)
+        self.c = torch.zeros((), dtype=torch.long, device=dev)
+        self.arK = torch.arange(K, device=dev)
+        if need_grad:
+            self.ckpt = [s.new_zeros((self.nc,) + s.shape) for s in self.init]
+            # as _Run's: the rotation's step count (a scalar) carries no gradient
+            self.st_in = [s.clone().requires_grad_(s.is_floating_point() and s.dim() > 0)
+                          for s in self.init]
+            self.wk = self.wav.new_zeros(self.wav.shape[:-1] + (K,)).requires_grad_(
+                wavelet.requires_grad)
+            self.cot = [torch.zeros_like(s) for s in self.init]
+            self.gseis = None if self.seis is None else torch.zeros_like(self.seis)
+            self.g_leaves = [torch.zeros_like(lf) for lf in leaves]
+            self.g_wav = torch.zeros_like(self.wav)
+            self.used = [False] * len(leaves)
+        self.g_f = self.g_b = None
+
+    # ---- the steps of a chunk ------------------------------------------------ #
+    def _source(self, wk, j):
+        if self.per_source:
+            s = wk[:, j].index_select(0, self.which)
+            return [NodeLoad(ld.idx, ld.val * s) for ld in self.loads]
+        return [ld * wk[j] for ld in self.loads]
+
+    def _sample(self, st):
+        G, g = self.G, self.G.reshape(-1)
+        return torch.stack([(st[c].index_select(0, g).view(G.shape) * self.W).sum(1)
+                            for c in range(3)], -1)
+
+    def _k_steps(self, st, wk):
+        fluid, solid, update = self.fns
+        dt, ex, recs = self.dt, self.exchange, []
+        for j in range(self.K):
+            rf, rot = fluid(st, dt)
+            (rf,) = ex("fluid", [(rf,)])[0]
+            rs, rest = solid(st, rf, self._source(wk, j), dt)
+            (rs,) = ex("solid", [tuple(rs)])
+            st = update(st, rs, rest, rot, dt)
+            if self.nrec:
+                recs.append(self._sample(st))
+        return st, (torch.stack(recs) if recs else None)
+
+    def _fwd_chunk(self):
+        with torch.no_grad():
+            if self.need_grad:
+                for ck, s in zip(self.ckpt, self.state):
+                    ck.index_copy_(0, self.c.view(1), s.unsqueeze(0))
+            idx = self.t + self.arK
+            st, recs = self._k_steps(tuple(self.state), self.wav.index_select(-1, idx))
+            if recs is not None:
+                self.seis.index_copy_(0, idx, recs)
+            mine = {s.data_ptr() for s in self.state}
+            new = [n.clone() if n.data_ptr() in mine else n for n in st]   # passed through
+            for s, n in zip(self.state, new):
+                s.copy_(n)
+            self.t.add_(self.K)
+            self.c.add_(1)
+
+    def _bwd_chunk(self):
+        with torch.no_grad():
+            for si, ck in zip(self.st_in, self.ckpt):
+                si.copy_(ck.index_select(0, self.c.view(1)).squeeze(0))
+            idx = self.c * self.K + self.arK
+            self.wk.copy_(self.wav.index_select(-1, idx))
+            g_rec = None if self.gseis is None else self.gseis.index_select(0, idx)
+        with torch.enable_grad():
+            st, recs = self._k_steps(tuple(self.st_in), self.wk)
+        outs, gos = [], []
+        if recs is not None and recs.requires_grad:
+            outs.append(recs)
+            gos.append(g_rec)
+        for o, g in zip(st, self.cot):
+            if o.requires_grad:
+                outs.append(o)
+                gos.append(g)
+        ins = ([s for s in self.st_in if s.requires_grad] + list(self.leaves)
+               + ([self.wk] if self.wk.requires_grad else []))
+        grads = list(torch.autograd.grad(outs, ins, grad_outputs=gos, allow_unused=True))
+        with torch.no_grad():
+            mine = {c.data_ptr() for c in self.cot}
+            k = 0
+            g_st = []
+            for s in self.st_in:
+                g = None
+                if s.requires_grad:
+                    g, k = grads[k], k + 1
+                g_st.append(None if g is None else (g.clone() if g.data_ptr() in mine else g))
+            for cb, g in zip(self.cot, g_st):
+                if g is None:
+                    cb.zero_()
+                else:
+                    cb.copy_(g)
+            for i, (acc, g) in enumerate(zip(self.g_leaves, grads[k:k + len(self.leaves)])):
+                if g is not None:
+                    acc.add_(g)
+                    self.used[i] = True
+            if self.wk.requires_grad and grads[-1] is not None:
+                self.g_wav.index_copy_(self.g_wav.dim() - 1, idx, grads[-1])
+            self.c.sub_(1)
+
+    # ---- capture ---------------------------------------------------------- #
+    def reset(self):
+        with torch.no_grad():
+            for s, i in zip(self.state, self.init):
+                s.copy_(i)
+            self.t.zero_()
+            self.c.zero_()
+
+    def capture(self):
+        """Warms the chunks up (compiling the phases, opening the messages) and captures
+        them, on every rank or on none: when one could not, every rank runs them from
+        Python with the sums through ``torch.distributed``, then and for the rest of the
+        process (one warning)."""
+        global _GRAPHS_FAILED
+        side = _warmup_stream(self.device)
+        with torch.cuda.device(self.device):
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                self.reset()
+                self._fwd_chunk()
+                if self.need_grad:
+                    self.c.zero_()
+                    self._bwd_chunk()
+                    for g in self.g_leaves:
+                        g.zero_()
+            torch.cuda.current_stream().wait_stream(side)
+            self.reset()
+            before = torch.cuda.current_stream()
+            g_f = g_b = err = None
+            try:
+                g_f = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_f, stream=side):
+                    self._fwd_chunk()
+                if self.need_grad:
+                    g_b = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_b, stream=side):
+                        self._bwd_chunk()
+            except Exception as exc:          # a host sync in a phase, or another capture error
+                # left on the capture stream, every later op of the process would run
+                # unordered with the caller's (sweep.sem.ckpt_rollout._Rollout)
+                torch.cuda.set_stream(before)
+                torch.cuda.synchronize(self.device)
+                _end_failed_capture()
+                err = exc
+            if _all_ranks(err is None, self.device):
+                self.g_f, self.g_b = g_f, g_b
+                return
+            for g in (g_f, g_b):
+                if g is not None:
+                    g.reset()
+            self.exchange.direct = False
+            self.reset()
+            if not _GRAPHS_FAILED:
+                why = ("another rank's could not" if err is None else
+                       f"{type(err).__name__}: {str(err).strip().splitlines()[0][:200]}")
+                warnings.warn(
+                    f"a decomposed GlobeSEM3D's chunks of steps could not be captured as CUDA "
+                    f"graphs ({why}); every rank runs its steps from Python, with the sums "
+                    f"through torch.distributed, which is slower but gives the same result.",
+                    RuntimeWarning, stacklevel=4)
+            _GRAPHS_FAILED = True
+
+    # ---- the two passes ---------------------------------------------------- #
+    def _replay(self, graph, chunk):
+        if graph is None:
+            for _ in range(self.nc):
+                chunk()
+            return
+        with torch.cuda.device(self.device):
+            for _ in range(self.nc):
+                graph.replay()
+
+    def run_forward(self, wavelet):
+        """The part's records ``(nt, n_rec_part, 3)`` (``None`` without stations)."""
+        with torch.no_grad():
+            self.wav[..., :self.nt].copy_(wavelet)
+            self.reset()
+        self._replay(self.g_f, self._fwd_chunk)
+        return None if self.seis is None else self.seis[:self.nt].clone()
+
+    def run_backward(self, gseis):
+        """The reverse sweep from the records' cotangents ``gseis`` ``(nt, n_rec_part, 3)``
+        into :attr:`g_leaves` and :attr:`g_wav`."""
+        with torch.no_grad():
+            if self.gseis is not None:
+                self.gseis.zero_()
+                self.gseis[:self.nt].copy_(gseis)
+            for b in (*self.cot, *self.g_leaves, self.g_wav):
+                b.zero_()
+            self.c.fill_(self.nc - 1)
+        self._replay(self.g_b, self._bwd_chunk)
+
+    def release(self):
+        """Free the graphs' private pools and the checkpoints."""
+        for g in (self.g_f, self.g_b):
+            if g is not None:
+                g.reset()
+        self.g_f = self.g_b = None
+        self.ckpt = self.state = self.init = None
+
+
 class _Run(torch.autograd.Function):
     """The decomposed run as one autograd Function: ``chunk`` steps kept per state
     (forward without a graph, backward chunk by chunk from the last, each chunk
@@ -705,12 +1032,27 @@ class _Run(torch.autograd.Function):
     ``chunk=None`` the whole graph, built in the forward on such leaves. The backward
     always differentiates every step, the states included (with zero cotangents past
     the last), and with ranks sums the gradients over them: so every rank's reverse
-    sweep sends the messages its neighbours wait for, whatever its own loss reads."""
+    sweep sends the messages its neighbours wait for, whatever its own loss reads.
+
+    Checkpointed on a CUDA rank, the chunks are a :class:`_PartRollout`'s graphs: the part
+    is sliced once from leaves standing for the whole equation's tensors, its own tensors
+    that carry the gradient swapped for leaves, and the backward takes their gradients
+    back to the whole equation's with one ``torch.autograd.grad`` through the slicing."""
 
     @staticmethod
     def forward(ctx, runner, chunk, wavelet, *params):
         ctx.runner, ctx.chunk, ctx.params = runner, chunk, params
         ctx.wavelet = wavelet
+        ctx.R = None
+        if chunk is not None and runner.graphs():
+            leaves, _, eq = _Run._leaves(runner, params, wavelet)
+            with torch.enable_grad():
+                (part,) = runner.parts(eq)
+            p_leaves, p_orig = [], []
+            eq_p = swap_grad_tensors(part.eq, p_leaves, p_orig)
+            R = runner.rollout(eq_p, p_leaves, wavelet, chunk, True)    # (its requires_grad)
+            ctx.R, ctx.leaves, ctx.p_orig = R, leaves, p_orig
+            return runner.assemble([R.run_forward(wavelet.detach())], runner.nt)
         settled = ctx.settled = [_settled() for _ in runner.plans]
         if chunk is None:
             leaves, wav_leaf, eq = _Run._leaves(runner, params, wavelet)
@@ -773,7 +1115,17 @@ class _Run(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gseis):
         runner, params = ctx.runner, ctx.params
-        if ctx.chunk is None:
+        if ctx.R is not None:
+            R, mine = ctx.R, runner.gathers[0][0]
+            R.run_backward(gseis[:, mine].to(R.device, R.dtype) if mine else None)
+            pairs = [(o, g) for o, g, u in zip(ctx.p_orig, R.g_leaves, R.used) if u]
+            g_params = (list(torch.autograd.grad([o for o, _ in pairs], ctx.leaves,
+                                                 [g for _, g in pairs], allow_unused=True))
+                        if pairs else [None] * len(params))
+            g_wav = R.g_wav[..., :R.nt].clone() if ctx.wavelet.requires_grad else None
+            R.release()
+            ctx.R = ctx.p_orig = ctx.leaves = None
+        elif ctx.chunk is None:
             seis, st0, st, leaves, wav_leaf = ctx.graph
             del ctx.graph
             _, g_params, g_wav = _Run._grad(seis, gseis, st0, st, None, leaves, wav_leaf)
@@ -928,6 +1280,12 @@ def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options
     elif torch.is_grad_enabled() and (params or wavelet.requires_grad):
         own = _Run.apply(runner, int(checkpoint_chunk) if checkpoint_chunk else None, wavelet,
                          *params)
+    elif runner.graphs():
+        with torch.no_grad():
+            (part,) = runner.parts(eq)
+            R = runner.rollout(part.eq, [], wavelet, checkpoint_chunk or _FORWARD_CHUNK, False)
+            own = runner.assemble([R.run_forward(wavelet)], nt)
+            R.release()
     else:
         parts = runner.parts(eq)
         _, recs = runner.run(parts, runner.init_states(parts), [wavelet.to(dev)], 0, nt,

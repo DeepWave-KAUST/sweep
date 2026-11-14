@@ -132,7 +132,9 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     busy); ``"dist"``, in a script started by ``torchrun`` with ``torch.distributed``
     initialised, steps one part per rank -- on its current CUDA device under NCCL, on the
     CPU under gloo -- and every rank gets the whole record and, after a backward of a loss
-    of it on every rank, the whole gradient. ``None`` (or one device) runs where ``eq`` is.
+    of it on every rank, the whole gradient (eager on CUDA, a forward without a gradient
+    and a ``checkpoint_chunk`` gradient replay each rank's chunks of steps as CUDA graphs).
+    ``None`` (or one device) runs where ``eq`` is.
 
     Returns a :class:`GlobeRecord` (and the solid snapshots ``(nsnap, 3, n_solid)`` with
     ``snapshot_times``, eager only).

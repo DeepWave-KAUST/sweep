@@ -393,6 +393,30 @@ and this project adheres to
   PCIe cards, each rank pinned to its card's NUMA node, ms per step on 1 / 2 / 4 cards: forward
   0.73 / 0.43 / 0.37 (was 0.73 / 0.50-0.65 / 0.79), gradient 3.1 / 1.8 / 1.3 (was 3.2 / 2.4 /
   2.9). Records and gradients agree with one card as one card agrees with itself.
+- **The eager whole Earth on several GPUs replays its steps as CUDA graphs** (`impl='eager'`,
+  `devices="dist"` on CUDA ranks). A forward without a gradient and a checkpointed gradient
+  (`checkpoint_chunk`) capture each rank's chunk of steps once and replay it, as the one-card
+  checkpointed rollout does: the forward chunk (the sources read off the wavelet at a step
+  counter on the device, the steps with the sums' NCCL messages inside, the stations, the
+  checkpoint) and the backward chunk (restore, recompute, `torch.autograd.grad`,
+  accumulate). The part is sliced from the whole equation once a call, its tensors that
+  carry the gradient swapped for leaves, and one `autograd.grad` through the slicing gives
+  the whole equation's gradient (the parts were sliced again every chunk). The sums are
+  NCCL's own point-to-point calls made directly (`sweep.sem.globe.nccl`, now fp32 and fp64,
+  queued on the step's stream). Launched from Python every step with `torch.distributed`'s
+  messages, a NEX 32 part's step had become longer than its GPU work, so more cards made the
+  elastic step slower. A100 PCIe, SPECFEM's NEX 32 mesh, fp32, each rank pinned to its card's
+  NUMA node, ms per step on 1 / 2 / 4 cards before -> after: elastic forward 1.19 / 1.70 /
+  2.03 -> 1.19 / 0.72 / 0.48, elastic gradient 4.54 / 6.11 / 6.69 -> 4.54 / 2.90 / 2.07, full
+  physics forward 3.15 / 2.16 / 2.22 -> 3.15 / 1.78 / 1.03, full gradient 12.2 / 11.0 / 9.88
+  -> 12.2 / 6.54 / 3.96 (NEX 64 and fp64 in the user guide). Slicing the part once a call
+  saves the full-physics gradient about 40 ms a chunk on sweep's NEX 32 mesh; capturing adds
+  about 0.1 s to a forward call and 1-2 s to a gradient. Records and gradients agree with one
+  card to fp64 rounding (sweep's NEX 16 mesh, full physics, 300 s, two and four ranks: 3e-13
+  and 5e-13 per station in median, where one card differs from itself by 2.7e-13). A rank
+  that cannot capture its chunks (a host synchronisation in a step) makes every rank run
+  them from Python as before, after one warning; `sweep.sem.globe.dd.USE_CUDA_GRAPHS = False`
+  turns the graphs off. The full tape (`checkpoint_chunk=None`) still steps from Python.
 - **The compiled eager fp32 whole-Earth gradient is 3.6 times faster** (elastic, SPECFEM's
   NEX = 32 mesh, A100: 25.4 -> 7.1 ms a step): the backward of the displacement's gradient
   fused into one kernel that spilled its registers, so the derivative along the contiguous

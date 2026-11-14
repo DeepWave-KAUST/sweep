@@ -506,15 +506,15 @@ def test_tiny_globe_end_to_end():
 _DD_STATIONS = [("A", -13.82, -67.25), ("B", -13.82, -95.0), ("C", 40.0, 30.0), ("D", 10.0, 120.0)]
 
 
-def _dd_case(stations=_DD_STATIONS):
+def _dd_case(stations=_DD_STATIONS, device="cpu"):
     """The Earth of the decomposition tests: NEX 4 with attenuation (memory variables),
     TI, gravity, rotation and an ocean, a CMT and ``stations``."""
     from sweep.sem.globe import prem_ti_on_mesh, specfem_period_band
     from sweep.sem.globe.ocean import ocean_load
-    mesh, region = cubed_sphere_mesh(4)
+    mesh, region = cubed_sphere_mesh(4, device=device)
     p = prem_ti_on_mesh(mesh)
     fluid = torch.as_tensor(region == 2)
-    kw = dict(attenuation=q_attenuation(p["qmu"][~fluid], specfem_period_band(4)),
+    kw = dict(attenuation=q_attenuation(p["qmu"][~fluid.to(device)], specfem_period_band(4)),
               transverse={"elements": p["tiso"], "kappah": p["kappah"], "muh": p["muh"], "eta": p["eta"]},
               gravity=True, rotation=True, ocean=ocean_load(mesh))
     cmt = CMTSolution("bolivia", 0.0, 60.0, -13.82, -67.25, 647.1,
@@ -546,7 +546,7 @@ def _dd_errors(one, g_one, dd, g_dd, eq, fluid, nparts):
     ps, pf = column_parts(eq, nparts)
     part = np.zeros(len(fluid), dtype=np.int64)
     part[~fluid.numpy()], part[fluid.numpy()] = ps, pf
-    part = torch.as_tensor(part)
+    part = torch.as_tensor(part, device=g_dd[0].device)
     per_part = [float((b[part == k] - a[part == k]).norm() / a[part == k].norm())
                 for a, b in zip(g_one, g_dd) for k in range(nparts)]
     return per_station, per_part
@@ -623,6 +623,108 @@ def test_ranks_reproduce_the_whole_earth(tmp_path):
         pr.start()
     for pr in procs:
         pr.join(timeout=300)
+    for pr in procs:
+        if pr.is_alive():
+            pr.terminate()
+    out = {r: (tmp_path / str(r)).read_text() if (tmp_path / str(r)).exists()
+           else f"no outcome (exit code {procs[r].exitcode})" for r in range(2)}
+    bad = {r: o for r, o in out.items() if o != "ok"}
+    assert not bad, "\n".join(f"rank {r}:\n{o}" for r, o in bad.items())
+
+
+def _cuda_ranks_worker(rank, world, port, ref, out):
+    """One rank of :func:`test_cuda_ranks_replay_their_chunks_as_graphs` (NCCL, a card
+    each); writes ``ok`` or the traceback to ``out/<rank>``."""
+    import traceback
+    import warnings
+    import torch.distributed as dist
+    import sweep.sem.globe.dd as dd
+    from sweep.propagator import EagerOptions
+    from sweep.sem.globe.solver import GlobeSEM3D as G
+    os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(port)
+    outcome = "ok"
+    try:
+        torch.cuda.set_device(rank)
+        dist.init_process_group("nccl", rank=rank, world_size=world)
+        one, *g_one = torch.load(ref)
+        g_one = [g.cuda() for g in g_one]
+        case = _dd_case(_DD_STATIONS[:1] + [("E", -13.0, -68.0)], device="cuda")
+        replays, real = [], dd._PartRollout._replay
+
+        def spy(self, graph, chunk):
+            replays.append(graph is not None)
+            return real(self, graph, chunk)
+        dd._PartRollout._replay = spy
+
+        def check(what, **kw):
+            del replays[:]
+            rec, g_dd, eq = _dd_run(case, devices="dist", **kw)
+            per_station, per_part = _dd_errors(one.numpy(), g_one, rec, g_dd, eq, case[1], world)
+            assert (per_station < 1e-12).all(), (what, per_station)
+            assert max(per_part) < 1e-12, (what, per_part)
+
+        plain = EagerOptions(use_compile=False)
+        check("graphs", checkpoint_chunk=8, eager_options=plain)
+        assert replays == [True, True], replays          # the forward's and the backward's
+        mesh, fluid, p, kw, cmt, st, dt = case
+        del replays[:]
+        with torch.no_grad():                            # a forward alone: one graph, 24 steps
+            rec = simulate(GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], p["mu"], **kw),
+                           [cmt], st, dt=dt, nt=24, devices="dist", eager_options=plain)
+        assert replays == [True], replays
+        assert (np.abs(rec.data - one.numpy()).max((1, 2)) < 1e-12 * np.abs(one.numpy()).max((1, 2))).all()
+        check("compiled", checkpoint_chunk=8, eager_options=EagerOptions())
+        assert replays == [True, True], replays
+        # a rank whose step cannot be captured (a host sync): every rank runs its chunks
+        # from Python, with the same result, and the process is left as it was
+        phase = G.phase_update
+
+        def syncing(self, *a):
+            if rank == 1 and float(a[0][0].abs().sum()) < 0:     # the .item() is the point
+                raise AssertionError
+            return phase(self, *a)
+        G.phase_update = syncing
+        stream = torch.cuda.current_stream()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            check("fallback", checkpoint_chunk=8, eager_options=plain)
+        G.phase_update = phase
+        assert any("could not be captured as CUDA graphs" in str(w.message) for w in caught)
+        assert replays == [False, False] and dd._GRAPHS_FAILED, replays
+        torch.rand(4, device="cuda")                     # the CUDA generator out of capture mode
+        assert torch.cuda.current_stream() == stream
+    except Exception:
+        outcome = traceback.format_exc()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    with open(os.path.join(out, str(rank)), "w") as f:
+        f.write(outcome)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_cuda_ranks_replay_their_chunks_as_graphs(tmp_path):
+    """The Earth of :func:`test_ranks_reproduce_the_whole_earth` on two CUDA ranks (NCCL, a
+    card each): a checkpointed gradient replays each rank's chunks of steps as CUDA graphs
+    with the sums' messages inside, and so does a forward alone, uncompiled and compiled;
+    the records and every part's gradient agree with one device's to fp64 rounding. A rank
+    whose step cannot be captured makes both run their chunks from Python, with the same
+    result."""
+    import socket
+    import torch.multiprocessing as mp
+    one, g_one, _ = _dd_run(_dd_case(_DD_STATIONS[:1] + [("E", -13.0, -68.0)], device="cuda"))
+    ref = tmp_path / "ref.pt"
+    torch.save([torch.as_tensor(one)] + [g.cpu() for g in g_one], ref)
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_cuda_ranks_worker, args=(r, 2, port, str(ref), str(tmp_path)))
+             for r in range(2)]
+    for pr in procs:
+        pr.start()
+    for pr in procs:
+        pr.join(timeout=600)
     for pr in procs:
         if pr.is_alive():
             pr.terminate()
