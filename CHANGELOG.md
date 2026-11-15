@@ -22,6 +22,18 @@ and this project adheres to
   process that started it dies, so when that process alone is killed (a
   subprocess timeout, `kill -9`) its compilers stop instead of running beside
   the next build. A holder on another machine is still waited on.
+- **Whole-Earth gravity and ellipticity of 3-D crust models** (`sweep.sem.globe`): SPECFEM3D_GLOBE
+  sets `ONE_CRUST` for every model with a 3-D crust (s362ani's family, PREM plus crust2.0, ...),
+  and its PREM density then gives the lower crust the upper crust's density in `g(r)`, in its
+  gravity tables and in its ellipticity profile. sweep always used PREM's two crusts: on
+  SPECFEM's mesh of s362ani with crust2.0, with gravity, the records differed from SPECFEM's by
+  9e-4 after 30 minutes (median of 127 stations, both in double precision; 3.5e-7 now). `EarthShape(one_crust=...)`, set by
+  `specfem_shape` from the run's `MODEL` (`specfem_one_crust`), reaches the gravity tables,
+  the ellipticity and `specfem_grad_ln_rho`; sweep's own meshes keep two crusts.
+- `read_attenuation_bin` reads a single-precision SPECFEM build's `attenuation.bin`: `tau_e`
+  and `Qmu` are in its `CUSTOM_REAL`, `tau_s` and `f_c_source` in double precision in either
+  build, so the size of `tau_s` cannot tell the build (`read_specfem_mesh` passes the solver
+  data's precision).
 - The eager default, `memory=Ckpt` with `torch.compile` on, no longer fails the
   first forward of a CPU process in grad mode with "PyTorch's device state was
   initialized in the forward pass of a Checkpoint" -- on

@@ -150,20 +150,21 @@ class GlobeGravity:
 
     @classmethod
     def specfem(cls, solid_xyz, solid_is_ic, fluid_xyz, ifc_is_cmb, *, dtype=torch.float64,
-                device="cpu", ellipticity: bool = False) -> "GlobeGravity":
+                device="cpu", ellipticity: bool = False, one_crust: bool = False) -> "GlobeGravity":
         """SPECFEM's arrays for nodes at ``solid_xyz`` ``(n_s, 3)`` (m; ``solid_is_ic``
         the inner-core ones), ``fluid_xyz`` ``(n_f, 3)``, and CMB/ICB points. With
         ``ellipticity`` the tables are read at the spherical radius of each node
-        (``revert_ellipticity_rtheta``), the ``1/r`` of ``H`` keeps the node's own."""
+        (``revert_ellipticity_rtheta``), the ``1/r`` of ``H`` keeps the node's own;
+        ``one_crust`` SPECFEM's ``ONE_CRUST`` (tables and ellipticity)."""
         from .anisotropy import radial_angles
         from .geo import radial_frame
         from .shape import revert_ellipticity
-        tab = gravity_tables()
+        tab = gravity_tables(one_crust)
         out = {}
         sx = np.asarray(solid_xyz, dtype=np.float64)
         th, ph, rr = radial_angles(sx, with_radius=True)
         rr = np.where(np.asarray(solid_is_ic) & (rr < 100.0 / EARTH_R), 100.0 / EARTH_R, rr)
-        i = tab.index(revert_ellipticity(rr, th) if ellipticity else rr)
+        i = tab.index(revert_ellipticity(rr, th, one_crust) if ellipticity else rr)
         rho, mg, mdg = tab.rho[i], tab.minus_g[i], tab.minus_dg[i]
         r_hat = radial_frame(th, ph)[0].T                                    # (3, n_s)
         gs = (rho * mg) * r_hat

@@ -90,7 +90,7 @@ class _Ellipticity:
                 + h01 * self.eps[j + 1] + h11 * h * self.deps[j + 1])
 
 
-_ELL = None
+_ELL = {}
 
 
 def ellipticity(r_nd, one_crust: bool = False):
@@ -102,17 +102,17 @@ def ellipticity(r_nd, one_crust: bool = False):
     return _ELL[one_crust](r_nd)
 
 
-def ellipticity_factor(r_nd, theta):
+def ellipticity_factor(r_nd, theta, one_crust: bool = False):
     """``1 − 2/3 ε(r) P2(cos θ)``, the factor a spherical radius takes."""
     cost = np.cos(np.asarray(theta, dtype=np.float64))
     p20 = 0.5 * (3.0 * cost * cost - 1.0)
-    return 1.0 - (2.0 / 3.0) * ellipticity(r_nd) * p20
+    return 1.0 - (2.0 / 3.0) * ellipticity(r_nd, one_crust) * p20
 
 
-def revert_ellipticity(r_nd, theta):
+def revert_ellipticity(r_nd, theta, one_crust: bool = False):
     """The spherical radius of an elliptical point (``revert_ellipticity_rtheta``:
     ``ε`` read at the elliptical radius itself)."""
-    return np.asarray(r_nd, dtype=np.float64) / ellipticity_factor(r_nd, theta)
+    return np.asarray(r_nd, dtype=np.float64) / ellipticity_factor(r_nd, theta, one_crust)
 
 
 @dataclass
@@ -169,9 +169,13 @@ def read_topography(path, *, resolution: float = 4.0, nx: Optional[int] = None,
 @dataclass
 class EarthShape:
     """SPECFEM's surface: ``ellipticity`` (``ELLIPTICITY``) and ``topography``
-    (``TOPOGRAPHY``, a :class:`Topography`), both off by default (a sphere)."""
+    (``TOPOGRAPHY``, a :class:`Topography`), both off by default (a sphere).
+    ``one_crust``: the PREM density SPECFEM's ellipticity and gravity profiles integrate
+    has one crust (its ``ONE_CRUST``, set by every model with a 3-D crust;
+    :func:`~sweep.sem.globe.specfem.specfem_one_crust`)."""
     ellipticity: bool = False
     topography: Optional[Topography] = None
+    one_crust: bool = False
 
     @property
     def spherical(self) -> bool:
@@ -189,7 +193,7 @@ class EarthShape:
             r_eval = r0 if depth_m is None else r0 - np.asarray(depth_m, np.float64) / EARTH_R
             cost = np.cos(theta)
             p20 = 0.5 * (3.0 * cost * cost - 1.0)
-            r0 = r0 * (1.0 - (2.0 / 3.0) * ellipticity(r_eval) * p20)
+            r0 = r0 * (1.0 - (2.0 / 3.0) * ellipticity(r_eval, self.one_crust) * p20)
         return r0
 
     def point_xyz(self, lat, lon, depth_m, *, source: bool):
@@ -236,7 +240,7 @@ def stretch_points(xyz, shape: EarthShape):
         p = p * fac[..., None]
     if shape.ellipticity:
         th, _, r = radial_angles(p * EARTH_R, with_radius=True)
-        p = p * ellipticity_factor(r, th)[..., None]
+        p = p * ellipticity_factor(r, th, shape.one_crust)[..., None]
     return p * EARTH_R
 
 

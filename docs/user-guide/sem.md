@@ -2227,7 +2227,15 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   `ρ (u·g) I − ρ u gᵀ` and the force `ρ (∇g) u`, `g` pointing down; in the outer core the
   `χ ∇ln ρ` term gives way to `∫ w ∇χ · g / vp²` (within 3 km of the CMB and ICB the value 3 km
   inside, as SPECFEM); on both interfaces the pressure becomes `p = ρ (−χ̈ − g u_r)`, `u_r` the
-  solid's radial displacement. It combines with attenuation and transverse isotropy.
+  solid's radial displacement. It combines with attenuation and transverse isotropy. With a
+  3-D crust SPECFEM sets `ONE_CRUST`, and its PREM density then gives the lower crust (15 to
+  24.4 km deep) the upper crust's 2.6 instead of 2.9 g/cm³ in `g(r)`, in the density of the
+  tables and in the ellipticity profile: `EarthShape(one_crust=True)` does the same, and
+  `specfem_shape` sets it from the Par_file's `MODEL` (`specfem_one_crust`, SPECFEM's rule
+  for its model names). Left at PREM's two crusts, the full-physics records of s362ani with
+  crust2.0 on SPECFEM's `NEX = 64` mesh differed from SPECFEM's double-precision run by 9e-4
+  after 30 minutes (median of 127 stations, eager fp64); with it by 3.5e-7, where SPECFEM's
+  own single- and double-precision runs differ by 3e-5.
 - **Full anisotropy.** `anisotropy=` takes the anisotropic elements (bool over the mesh) and
   their 21 Cartesian `c_ij` (c11 .. c66) at the model's reference frequency: SPECFEM3D_GLOBE's
   `ANISOTROPIC_3D_MANTLE` (models ending in `_ACM`, e.g. `3D_anisotropic`) and, on inner-core

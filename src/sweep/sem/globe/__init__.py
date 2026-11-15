@@ -33,7 +33,7 @@ from .sources import (CMTSolution, ForceSolution, Station, cmt_source_array,
                       force_source_array, heaviside_stf, read_cmtsolution, read_forcesolution,
                       read_stations, source_time_function, source_timing)
 from .specfem import (read_seismograms, read_specfem_mesh, specfem_attenuation, specfem_locate,
-                      specfem_ocean_load, specfem_shape, specfem_transverse)
+                      specfem_ocean_load, specfem_one_crust, specfem_shape, specfem_transverse)
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
@@ -44,6 +44,6 @@ __all__ = [
     "GlobeAttenuation", "q_attenuation", "fit_tau_e", "relaxation_times", "memory_coefficients",
     "specfem_period_band", "GlobeTI", "love_cij", "prem_ti", "prem_ti_on_mesh",
     "specfem_transverse", "GlobeGravity", "gravity_tables", "GlobeOcean", "ocean_load",
-    "EarthShape", "Topography", "read_topography", "specfem_ocean_load", "specfem_shape",
+    "EarthShape", "Topography", "read_topography", "specfem_ocean_load", "specfem_one_crust", "specfem_shape",
     "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
 ]

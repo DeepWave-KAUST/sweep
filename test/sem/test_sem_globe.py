@@ -901,6 +901,54 @@ def _record(f, arr):
     f.write(struct.pack("<i", len(b)) + b + struct.pack("<i", len(b)))
 
 
+def test_one_crust_follows_specfem_models(tmp_path):
+    """SPECFEM's ONE_CRUST: every model with a 3-D crust (s362ani's family, PREM plus a 3-D
+    crust, crust suffixes) has it, 1-D models and a _1Dcrust suffix do not; it reaches the
+    EarthShape of a run."""
+    from sweep.sem.globe.specfem import specfem_one_crust, specfem_shape
+    on = ["s362ani", "S362ANI_PREM", "s362ani_3DQ", "transversely_isotropic_prem_plus_3D_crust_2.0",
+          "s20rts", "1D_transversely_isotropic_prem_crust2.0", "1D_isotropic_prem_onecrust",
+          "s362ani_acm"]
+    off = ["1D_transversely_isotropic_prem", "1D_isotropic_prem", "1D_ref", "s362ani_1Dcrust"]
+    assert all(specfem_one_crust(m) for m in on) and not any(specfem_one_crust(m) for m in off)
+    assert not specfem_one_crust("s362ani", suppress_crustal_mesh=True)
+    for model, want in (("s362ani", True), ("1D_transversely_isotropic_prem", False)):
+        run = tmp_path / model
+        (run / "DATA").mkdir(parents=True)
+        (run / "DATA" / "Par_file").write_text(
+            f"MODEL = {model}\nELLIPTICITY = .true.\nTOPOGRAPHY = .false.\nOCEANS = .false.\n")
+        assert specfem_shape(str(run)).one_crust is want
+
+
+def test_one_crust_gravity_and_ellipticity():
+    """With ONE_CRUST the table density of the lower crust is the upper crust's, g is the
+    same under the crust and lighter at the surface (the crust's mass), and the ellipticity
+    moves; PREM's surface flattening is 1/301.5 (Radau)."""
+    from sweep.sem.globe.constants import RHOAV, R_MIDDLE_CRUST, R_MOHO
+    from sweep.sem.globe.gravity import gravity_tables
+    from sweep.sem.globe.shape import EarthShape, ellipticity
+    two, one = gravity_tables(False), gravity_tables(True)
+    r = two.r * EARTH_R
+    lower = (r > R_MOHO + 200.0) & (r < R_MIDDLE_CRUST - 200.0)
+    elsewhere = (r < R_MOHO - 200.0) | (r > R_MIDDLE_CRUST + 200.0)
+    assert np.allclose(two.rho[lower] * RHOAV, 2900.0) and np.allclose(one.rho[lower] * RHOAV, 2600.0)
+    assert np.array_equal(two.rho[elsewhere], one.rho[elsewhere])
+    deep = r < R_MOHO - 200.0
+    assert np.array_equal(two.minus_g[deep], one.minus_g[deep])
+    surf = np.argmin(np.abs(r - EARTH_R))
+    d = (one.minus_g[surf] - two.minus_g[surf]) / two.minus_g[surf]
+    assert -5e-4 < d < -5e-5                                      # g at the surface smaller
+    e2, e1 = ellipticity(1.0, False), ellipticity(1.0, True)
+    assert e1 != e2 and abs(e1 / e2 - 1) < 1e-3
+    assert 1 / e2 == pytest.approx(301.53, abs=0.01)
+    r = np.linspace(0.0, 1.0, 2001)
+    e = ellipticity(r)
+    assert np.all(np.diff(e) > 0) and 1.3 < e[-1] / e[0] < 1.45            # centre ~1/417
+    a = EarthShape(ellipticity=True).point_xyz(40.0, 30.0, 600e3, source=True)
+    b = EarthShape(ellipticity=True, one_crust=True).point_xyz(40.0, 30.0, 600e3, source=True)
+    assert 0 < np.linalg.norm(a - b) < 50.0                       # metres
+
+
 @pytest.mark.parametrize("real", [np.float32, np.float64])
 def test_attenuation_bin_of_either_build(tmp_path, real):
     """SPECFEM writes tau_e and Qmu in its CUSTOM_REAL but tau_s and f_c_source in double

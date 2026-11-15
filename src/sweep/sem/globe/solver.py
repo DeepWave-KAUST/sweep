@@ -523,9 +523,10 @@ class GlobeSEM3D:
                   else np.zeros((0, 3)))
             xyz_p = mesh.xyz_global[ifc.parent_node]
             is_cmb = ((ifc.normal * xyz_p).sum(-1) > 0).cpu().numpy()
+            shp = mesh_shape(mesh)
             grav = GlobeGravity.specfem(sx, np.linalg.norm(sx, axis=1) < 0.5 * (RICB + RCMB), fx,
                                         is_cmb, dtype=rho.dtype, device=dev,
-                                        ellipticity=mesh_shape(mesh).ellipticity)
+                                        ellipticity=shp.ellipticity, one_crust=shp.one_crust)
         if rotation is True:
             from .constants import OMEGA_EARTH
             omega = OMEGA_EARTH
@@ -929,13 +930,14 @@ def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):
                         for c in comps], -1).to(rho_f.dtype)
 
 
-def specfem_grad_ln_rho(xyz, *, ellipticity: bool = False):
+def specfem_grad_ln_rho(xyz, *, ellipticity: bool = False, one_crust: bool = False):
     """``∇ln ρ`` (1/m) at outer-core nodes ``xyz (P, 3)`` (m) exactly as SPECFEM3D_GLOBE
     builds it without gravity (``prepare_gravity.f90``): ``d ln ρ / dr`` of PREM read
     from its 70000-entry radial table at the nearest entry -- whose radius, for a
     node on the CMB or the ICB, can fall just outside the outer core and take the
     mantle's or the inner core's value -- times ``r̂``; with ``ellipticity`` the table
-    is read at the node's spherical radius."""
+    is read at the node's spherical radius (``one_crust``: SPECFEM's ``ONE_CRUST`` in the
+    ellipticity profile)."""
     from .anisotropy import radial_angles
     from .constants import EARTH_R, NRAD_GRAVITY, TOPO_MAXIMUM
     from .prem import prem_iso
@@ -945,7 +947,7 @@ def specfem_grad_ln_rho(xyz, *, ellipticity: bool = False):
     r_look = r
     if ellipticity:
         th, _, rg = radial_angles(xyz, with_radius=True)
-        r_look = revert_ellipticity(rg, th)
+        r_look = revert_ellipticity(rg, th, one_crust)
     range_max = (EARTH_R + TOPO_MAXIMUM) / EARTH_R
     idx = np.clip(np.floor(r_look / range_max * NRAD_GRAVITY + 0.5).astype(np.int64), 1,
                   NRAD_GRAVITY)                       # Fortran nint

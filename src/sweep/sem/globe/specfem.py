@@ -344,9 +344,49 @@ def specfem_interface_rho(model: str):
     return tuple(float(np.float32(v)) for v in _RHO_OC[key])
 
 
+# models whose case in get_model_parameters.F90 (v8.1) sets ONE_CRUST = .true.
+_ONE_CRUST_MODELS = frozenset({
+    "1d_case65tay_3d_crust", "1d_mars_3d_crust", "1d_sohl_3d_crust", "1d_sohl_b_3d_crust",
+    "3d_anisotropic", "3d_attenuation", "full_sh", "gapp2", "glad_bkmns", "gll", "gll_azi",
+    "gll_iso", "gll_mars", "gll_mars_case65tay_3d_crust", "gll_qmu", "gll_tiso", "heterogen",
+    "jp3d1994", "mars_1d_3d_crust", "mars_full_sh", "mars_sh_model", "moon_full_sh", "ppm",
+    "s20rts", "s20rts_paper", "s29ea", "s362ani", "s362ani_3dq", "s362ani_azi", "s362ani_prem",
+    "s362iso", "s362iso_3dq", "s362wmani", "s40rts", "s40rts_paper", "sea99", "sea99_jp3d1994",
+    "sgloberani_aniso", "sgloberani_iso", "spiral", "transversely_isotropic_prem2_plus_3d",
+    "transversely_isotropic_prem2_plus_3d_crust_1.0", "transversely_isotropic_prem2_plus_3d_crust_2.0",
+    "transversely_isotropic_prem_plus_3d", "transversely_isotropic_prem_plus_3d_crust_1.0",
+    "transversely_isotropic_prem_plus_3d_crust_2.0"})
+_CRUST_SUFFIXES = (("_onecrust", -1), ("_1dcrust", -2), ("_crustmaps", 1), ("_crust1.0", 1),
+                   ("_crust2.0", 1), ("_epcrust", 1), ("_eucrust", 1), ("_crustsh", 1),
+                   ("_sglobecrust", 1), ("_crustspiral", 1), ("_crustshmars", 1))
+
+
+def specfem_one_crust(model: str, *, suppress_crustal_mesh: bool = False) -> bool:
+    """SPECFEM3D_GLOBE's ``ONE_CRUST`` for a Par_file ``MODEL`` (``get_model_parameters``):
+    on for every model with a 3-D crust and for a ``_onecrust`` suffix, off for 1-D models,
+    a ``_1dcrust`` suffix and ``SUPPRESS_CRUSTAL_MESH``. With it SPECFEM's PREM density
+    gives the lower crust the upper crust's value in its gravity and ellipticity profiles
+    (:class:`~sweep.sem.globe.shape.EarthShape` ``one_crust``)."""
+    root = model.strip().lower()
+    for end in ("_aic", "_acm"):
+        if len(root) > len(end) and root.endswith(end):
+            root = root[:-len(end)]
+    impose = 0
+    for end, flag in _CRUST_SUFFIXES:
+        if len(root) > len(end) and root.endswith(end):
+            impose, root = flag, root[:-len(end)]
+    one = root in _ONE_CRUST_MODELS
+    if impose < 0:
+        one = impose == -1
+    elif impose > 0:
+        one = True
+    return one and not suppress_crustal_mesh
+
+
 def specfem_shape(run_dir: str):
     """The :class:`~sweep.sem.globe.shape.EarthShape` of a SPECFEM run (its Par_file's
-    ``ELLIPTICITY`` and ``TOPOGRAPHY``; the topography from its ETOPO4 file)."""
+    ``ELLIPTICITY`` and ``TOPOGRAPHY``; the topography from its ETOPO4 file; ``one_crust``
+    from its ``MODEL``, :func:`specfem_one_crust`)."""
     from .shape import EarthShape, read_topography
     par = read_par_file(os.path.join(run_dir, "DATA", "Par_file"))
     on = lambda k: par.get(k, ".false.").lower().startswith(".t")
@@ -354,7 +394,9 @@ def specfem_shape(run_dir: str):
     if on("TOPOGRAPHY") or on("OCEANS"):
         path = os.path.join(run_dir, "DATA", "topo_bathy", "topo_bathy_etopo4_smoothed_window_7.bin")
         topo = read_topography(path, resolution=4.0)
-    return EarthShape(ellipticity=on("ELLIPTICITY"), topography=topo if on("TOPOGRAPHY") else None)
+    one = specfem_one_crust(par.get("MODEL", ""), suppress_crustal_mesh=on("SUPPRESS_CRUSTAL_MESH"))
+    return EarthShape(ellipticity=on("ELLIPTICITY"), topography=topo if on("TOPOGRAPHY") else None,
+                      one_crust=one)
 
 
 def specfem_attenuation(sm: SpecfemMesh, *, memory: bool, dtype: torch.dtype = torch.float64,
