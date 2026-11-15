@@ -501,6 +501,61 @@ def test_tiny_globe_end_to_end():
     assert rec.time[0] == pytest.approx(dt - rec.t0)
 
 
+def _tiny_globe():
+    mesh, region = cubed_sphere_mesh(4)
+    p = prem_on_mesh(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"])
+    dt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"]))
+    return mesh, eq, dt
+
+
+def test_whole_earth_fields_of_a_state():
+    """GlobeSEM3D.whole_earth: a linear potential's outer-core field is grad chi +
+    chi grad ln rho to rounding (the GLL derivative of a linear field is exact on the Q2
+    elements), the solid's is its nodes' values, a CMB/ICB node takes the solid's."""
+    mesh, eq, _ = _tiny_globe()
+    state = list(eq.init_state(0.1, "cpu", torch.float64))
+    xyz_f = mesh.xyz_global[eq.fluid_node]
+    gl = eq.grad_ln_rho if eq.grad_ln_rho is not None else torch.zeros_like(xyz_f)
+    inner = ~torch.isin(eq.fluid_node, eq.solid_node)
+    f64 = lambda *v: torch.tensor(v, dtype=torch.float64)
+    cases = (("displacement", 0, 3, f64(1.0, -2.0, 0.5), (1.0, 2.0, 3.0)),
+             ("velocity", 4, 7, f64(0.3, 0.2, -1.0), (-1.0, 0.5, 4.0)))
+    for what, ks, kf, grad, solid in cases:
+        state[kf] = xyz_f @ grad
+        for d in range(3):
+            state[ks + d] = torch.full_like(state[ks + d], solid[d])
+        w = eq.whole_earth(state, what)
+        assert w.shape == (3, mesh.n_global)
+        want = grad[:, None] + state[kf][None] * gl.T
+        got = w[:, eq.fluid_node]
+        assert torch.allclose(got[:, inner], want[:, inner], rtol=0,
+                              atol=1e-10 * want.abs().max())
+        assert torch.equal(w[:, eq.solid_node],
+                           torch.tensor(solid, dtype=w.dtype)[:, None].expand(3, len(eq.solid_node)))
+    with pytest.raises(ValueError, match="displacement"):
+        eq.whole_earth(state, "pressure")
+
+
+def test_snapshots_of_the_whole_earth():
+    """simulate(snapshot_times=...): the whole Earth at the mesh's nodes, the two fields
+    tied by the kick-drift: (u after step k+1 - u after step k) / dt is the velocity
+    after step k+1, in the solid and in the outer core (a source 40 km above the CMB,
+    k 15 s after the origin)."""
+    mesh, eq, dt = _tiny_globe()
+    k = int((15.0 + 7.5) / dt)                       # t0 = 1.5 half durations = 7.5 s
+    cmt = CMTSolution("deep", 0.0, 5.0, -13.82, -67.25, 2850.0,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    st = [Station("XX", "A", -30.0, -60.0, 0.0, 0.0)]
+    run = lambda **kw: simulate(eq, [cmt], st, dt=dt, nt=k + 2, snapshot_times=[k, k + 1], **kw)[1]
+    u, v = run(), run(snapshot_field="velocity")
+    assert u.shape == v.shape == (2, 3, mesh.n_global)
+    assert torch.allclose((u[1] - u[0]) / dt, v[1], rtol=0, atol=1e-9 * v[1].abs().max())
+    assert v[1][:, eq.fluid_node].abs().max() > 1e-3 * v[1].abs().max()   # the outer core moves
+    with pytest.raises(ValueError, match="snapshot_field needs"):
+        simulate(eq, [cmt], st, dt=dt, nt=2, snapshot_field="velocity")
+
+
 # stations in each of three lateral column parts (sweep.sem.globe.dd.column_parts) of the
 # NEX 4 Earth: A, B in the source's, C, D in the others' (in the other of two parts B and D)
 _DD_STATIONS = [("A", -13.82, -67.25), ("B", -13.82, -95.0), ("C", 40.0, 30.0), ("D", 10.0, 120.0)]

@@ -730,6 +730,37 @@ class GlobeSEM3D:
             Kf, g0 = self.fluid_force(chi, urot)
         return s_f - Kf, g0
 
+    def whole_earth(self, fields, what="displacement"):
+        """The whole Earth's displacement (``what="displacement"``) or velocity
+        (``"velocity"``, the kick-drift's half-step one) at the nodes of the mesh the
+        equation was built on, ``(3, n)``, from a state ``fields``: the solid's on its
+        nodes; the outer core's ``∇χ + χ∇ln ρ`` (SPECFEM's ``u = ρ⁻¹∇(ρχ)``, ``∇χ`` with
+        gravity) from ``χ`` or ``χ̇``, the ``w|J|``-weighted mean of its elements' values at
+        each node. A node on the CMB or the ICB takes the solid's value (the tangential
+        motion slips there). With rotation the outer core's Coriolis terms are left out."""
+        if what not in ("displacement", "velocity"):
+            raise ValueError(f"what must be 'displacement' or 'velocity', not {what!r}")
+        u = fields[0:3] if what == "displacement" else fields[4:7]
+        n = int(self.solid_node.max()) + 1
+        if self.fluid_mesh is not None:
+            n = max(n, int(self.fluid_node.max()) + 1)
+        out = u[0].new_zeros((3, n))
+        if self.fluid_mesh is not None:
+            c = _gather(fields[3] if what == "displacement" else fields[7], self._ibf)
+            a, b, g = _dxi(self._Df, c), _deta(self._Df, c), _dgam(self._Df, c)
+            I, wJ = self._If, self._wJf
+            ib = self.fluid_mesh.ibool.reshape(-1)
+            w = torch.zeros_like(self.mass_f).index_add(0, ib, wJ.reshape(-1))
+            for d in range(3):
+                gd = I[d] * a + I[3 + d] * b + I[6 + d] * g
+                if self._gl_e is not None:
+                    gd = gd + c * self._gl_e[d]
+                out[d, self.fluid_node] = (torch.zeros_like(self.mass_f)
+                                           .index_add(0, ib, (wJ * gd).reshape(-1)) / w)
+        for d in range(3):
+            out[d, self.solid_node] = u[d]
+        return out
+
     def solid_residual(self, ux, uy, uz, chi_dd, src, R=None):
         """The solid's right-hand side ``b − K`` on its nodes, ``(r_x, r_y, r_z)``, with
         the CMB/ICB pressure from the fluid's ``χ̈`` (assembled), and the deviatoric

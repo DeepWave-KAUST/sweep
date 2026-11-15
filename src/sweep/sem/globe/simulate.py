@@ -20,6 +20,11 @@ class _GlobePropagator(SEMPropagator):
     """:class:`SEMPropagator` with precomputed element loads ``[(elem, F (3, n,n,n))]``
     instead of point stamps."""
     source_arrays: list = field(default_factory=list)
+    snapshot_field: str = "displacement"
+
+    def _snapshot(self, state, recv, layouts):
+        """The whole Earth's displacement or velocity (:meth:`GlobeSEM3D.whole_earth`)."""
+        return self.eq.whole_earth(state, self.snapshot_field)
 
     def _build_source_patterns(self, n_global, device, dtype):
         ib = self.eq.mesh.ibool
@@ -57,7 +62,7 @@ _DEFAULT_EAGER_OPTIONS = None
 
 # EagerOptions fields of PropTorch's stepper that the whole-Earth step has no use for
 _FOREIGN_EAGER_OPTIONS = {
-    "store_last_wavefield": "simulate returns the solid snapshots through snapshot_times=",
+    "store_last_wavefield": "simulate returns the whole Earth's snapshots through snapshot_times=",
     "cpml_strips": "the whole Earth has no C-PML",
     "steps_per_call": "simulate compiles one step a call",
     "compile_cpp_wrapper": "simulate compiles its step without it",
@@ -107,7 +112,8 @@ def _world_size():
 
 def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
-             eager_options=None, checkpoint_chunk=None, snapshot_times=None, devices=None):
+             eager_options=None, checkpoint_chunk=None, snapshot_times=None, snapshot_field=None,
+             devices=None):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
     point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
@@ -136,9 +142,18 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     and a ``checkpoint_chunk`` gradient replay each rank's chunks of steps as CUDA graphs).
     ``None`` (or one device) runs where ``eq`` is.
 
-    Returns a :class:`GlobeRecord` (and the solid snapshots ``(nsnap, 3, n_solid)`` with
-    ``snapshot_times``, eager only).
+    ``snapshot_times`` (``impl='eager'``, one device): the steps ``n`` after which to
+    snapshot the whole Earth, at time ``(n + 1) dt - t0``; ``snapshot_field``
+    ``"displacement"`` (the default) or ``"velocity"``, at the nodes of the mesh ``eq`` was
+    built on (:meth:`GlobeSEM3D.whole_earth`: the outer core's from its potential).
+
+    Returns a :class:`GlobeRecord`, and with ``snapshot_times`` also the snapshots
+    ``(nsnap, 3, n)``.
     """
+    if snapshot_field is not None and snapshot_times is None:
+        raise ValueError("snapshot_field needs snapshot_times")
+    if snapshot_field not in (None, "displacement", "velocity"):
+        raise ValueError(f"snapshot_field must be 'displacement' or 'velocity', not {snapshot_field!r}")
     t0, hdur, tshift = source_timing(cmts, dt)
     arrays, src_info = [], []
     for c in cmts:
@@ -158,7 +173,8 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=list(range(len(cmts))),
                             receivers=stamps, source_kinds=["array"] * len(cmts),
                             source_payloads=[None] * len(cmts),
-                            receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays)
+                            receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays,
+                            snapshot_field=snapshot_field or "displacement")
     snaps = None
     ranks = isinstance(devices, str)
     if ranks and devices != "dist":

@@ -263,6 +263,14 @@ and this project adheres to
   backward on the same model. It assembles the full Hessian and the Gauss-Newton
   matrix of a small model with `hessian_vector_products`. The user guide
   (*Propagators*, "Second derivatives") and the Agent Skill describe the routes.
+- **Whole-Earth snapshots** (`simulate(snapshot_times=..., snapshot_field=...)`): the
+  displacement or velocity of the whole Earth after the given steps at the nodes of the mesh,
+  the outer core's from its potential (`GlobeSEM3D.whole_earth`: `∇χ + χ∇ln ρ`, the
+  `w|J|`-weighted mean at shared nodes); eager, one device. They used to be the solid's
+  displacement alone. `SEMPropagator` takes its snapshots through `_snapshot`, which a
+  subclass may override (the other equations' snapshots are unchanged). Notebook
+  `70_sem_global_cutaway_movie`: the 1994 Bolivia earthquake through PREM as a cut-away
+  movie.
 - **Whole-Earth SEM, `sweep.sem.globe`**: the solid crust, mantle and inner core
   in displacement and the fluid outer core in SPECFEM3D_GLOBE's potential
   (`u = ∇χ + χ∇ln ρ`, `p = −ρχ̈`), coupled across the CMB and the ICB, on an

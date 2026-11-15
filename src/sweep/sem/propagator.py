@@ -1382,7 +1382,7 @@ class SEMPropagator:
                 if illumination is not None else None)
         seis = {i: torch.zeros(n_rec, self.nt, dtype=dtype, device=device)
                 for i in recv}
-        snaps = {i: [] for i in recv}
+        snaps = []
         # The first steps run uncompiled while the fields pick up requires_grad
         # (SettledSteps): compiled, each would compile a graph of its own.
         settled = SettledSteps()
@@ -1403,19 +1403,26 @@ class SEMPropagator:
                                      * rec_W).sum(dim=1)
 
             if snap_at is not None and n in snap_at:
-                for i, lay in zip(recv, layouts):
-                    snaps[i].append(state[i].clone() if lay == "global" else
-                                    element_mean(self.eq.mesh, state[i]))
+                snaps.append(self._snapshot(state, recv, layouts))
 
         # (nrec, nt) per component -> (nt, nrec, ncomp), the FD layout.
         out = torch.stack([seis[i] for i in recv], -1).transpose(0, 1)
         if snap_at is None:
             return out
         if not snap_at:                       # snapshot_times=[]: none asked for
-            return out, state[recv[0]].new_zeros((0, len(recv), self.eq.mesh.n_global))
-        # (nsnap, ncomp, n_global), at the steps of snap_at in ascending order;
-        # an element-local field as the |J|-weighted mean at each shared node
-        return out, torch.stack([torch.stack(snaps[i], 0) for i in recv], 1)
+            one = self._snapshot(state, recv, layouts)
+            return out, one.new_zeros((0,) + tuple(one.shape))
+        # (nsnap, ncomp, n_global), at the steps of snap_at in ascending order
+        return out, torch.stack(snaps, 0)
+
+    def _snapshot(self, state, recv, layouts):
+        """One snapshot of ``state`` for :meth:`forward`, ``(ncomp, n_global)``: the
+        received fields, an element-local one as the |J|-weighted mean at each shared
+        node (``stack`` copies them). A subclass may snapshot other fields (the whole
+        Earth's, in :mod:`sweep.sem.globe`)."""
+        return torch.stack([state[i] if lay == "global" else
+                            element_mean(self.eq.mesh, state[i])
+                            for i, lay in zip(recv, layouts)], 0)
 
     def _snapshot_steps(self, every, times):
         """The steps to snapshot at, as a set, or ``None`` for no snapshots."""

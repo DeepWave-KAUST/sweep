@@ -2117,7 +2117,8 @@ own 3-D models through its databases). The notebooks [A whole Earth](../notebook
 [with gravity](../notebooks/65_sem_global_gravity.ipynb),
 [with rotation](../notebooks/66_sem_global_rotation.ipynb),
 [on an elliptical Earth with oceans](../notebooks/67_sem_global_shape_ocean.ipynb) and
-[sensitivity kernels by autograd](../notebooks/68_sem_global_kernels.ipynb) run one.
+[sensitivity kernels by autograd](../notebooks/68_sem_global_kernels.ipynb) run one;
+[a cut-away movie](../notebooks/70_sem_global_cutaway_movie.ipynb) shows the waves inside it.
 
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
 its discretisation -- the cubed sphere, the coupling across the core boundaries, the
@@ -2142,6 +2143,11 @@ rec = simulate(eq, read_cmtsolution("CMTSOLUTION"), read_stations("STATIONS"),
                dt=time_step(mesh, vp), nt=20000, impl="c")
 rec.data          # (nrec, nt, 3) North, East, up displacement in m, numpy
 rec.seis          # the same as a tensor with the graph back to rho, kappa, mu
+
+# the whole Earth's velocity after steps 4000 and 8000 (eager, one device), at the nodes
+# mesh.xyz_global: (2, 3, mesh.n_global), the outer core's from its potential
+rec, snaps = simulate(eq, read_cmtsolution("CMTSOLUTION"), [], dt=time_step(mesh, vp), nt=8001,
+                      snapshot_times=[4000, 8000], snapshot_field="velocity")
 
 # PREM's Q as standard linear solids, over SPECFEM's absorption band for this mesh
 fluid = torch.as_tensor(region == 2, device="cuda")
@@ -2186,6 +2192,13 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
 - **Coupling.** `∮ w (u·n)` into the fluid and `∮ w p n` into the solid, `n` out of the fluid,
   on the fluid element's face metric: exact transposes. `interface_rho="fluid"` (default)
   takes `ρ` in `p = −ρ χ̈` from the fluid at the point, `(rho_cmb, rho_icb)` as constants.
+- **Snapshots.** `simulate(snapshot_times=steps)` keeps the whole Earth after those steps
+  (eager, one device): `snapshot_field="displacement"` (default) or `"velocity"` (the
+  kick-drift's half-step one), `(nsnap, 3, n)` at the nodes of the mesh the equation was
+  built on. `GlobeSEM3D.whole_earth` forms them: the solid's at its nodes, the outer core's
+  `∇χ + χ ∇ln ρ` (`∇χ` with gravity) from `χ` or `χ̇`, the `w|J|`-weighted mean of its
+  elements' values at each node; a node on the CMB or the ICB takes the solid's value. With
+  rotation the outer core's Coriolis terms are left out.
 - **Attenuation.** `attenuation=` takes a `GlobeAttenuation` on the solid elements:
   SPECFEM3D_GLOBE's shear attenuation by three standard linear solids per GLL node (no bulk
   attenuation, as its 1-D models). `q_attenuation(qmu, band)` fits each distinct `Q_mu` over
