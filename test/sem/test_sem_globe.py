@@ -901,6 +901,24 @@ def _record(f, arr):
     f.write(struct.pack("<i", len(b)) + b + struct.pack("<i", len(b)))
 
 
+@pytest.mark.parametrize("real", [np.float32, np.float64])
+def test_attenuation_bin_of_either_build(tmp_path, real):
+    """SPECFEM writes tau_e and Qmu in its CUSTOM_REAL but tau_s and f_c_source in double
+    precision, in both builds: a single-precision file reads with real=float32."""
+    from sweep.sem.globe.specfem import read_attenuation_bin
+    tau_s, f_c = np.array([1.5, 15.0, 150.0]), 0.02
+    tau_e = np.arange(3 * 250, dtype=real) / 7
+    qmu = np.arange(250, dtype=real) + 80
+    path = tmp_path / "proc000000_reg1_attenuation.bin"
+    with open(path, "wb") as f:
+        for arr in (tau_s, tau_e, qmu, np.array([f_c])):
+            _record(f, arr)
+    a = read_attenuation_bin(path, real)
+    assert np.array_equal(a["tau_s"], tau_s) and a["f_c_source"] == f_c
+    assert a["tau_e"].dtype == real and np.array_equal(a["tau_e"], tau_e)
+    assert np.array_equal(a["Qmu"], qmu)
+
+
 def test_specfem_reader_merges_slices(tmp_path):
     """Two fake crust-mantle slices sharing a face (each numbers its own nodes) and
     an outer-core slice below: one mesh, shared nodes merged, SI units."""

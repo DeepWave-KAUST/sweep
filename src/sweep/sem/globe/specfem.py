@@ -220,7 +220,7 @@ def read_specfem_mesh(databases: str, *, keep_specfem_arrays: bool = True,
         # element as (N_SLS, ngll^3) blocks; tau_s and f_c_source are run constants
         tau_e, qmu = [], []
         for d, f in zip(parts, att):
-            a = read_attenuation_bin(f)
+            a = read_attenuation_bin(f, d["x"].dtype)
             n_sls = a["tau_s"].size
             te = a["tau_e"].reshape(d["nspec"], n_sls, *d["ibool"].shape[1:])
             tau_e.append(te[d["keep"]])
@@ -534,20 +534,15 @@ def specfem_locate(sm: SpecfemMesh, xyz, *, region: int = IREGION_CRUST_MANTLE):
     return elem, loc
 
 
-def read_attenuation_bin(path):
+def read_attenuation_bin(path, real=np.float64):
     """One ``proc*_reg*_attenuation.bin`` (``save_arrays_solver`` with ATTENUATION):
     ``dict(tau_s (N_SLS,), tau_e (flat), Qmu (flat), f_c_source)`` in SPECFEM's units,
-    the per-node arrays as written (reshape with the slice's ``nspec``)."""
-    raw = open(path, "rb").read()
-    sizes, pos = [], 0
-    while pos < len(raw):
-        n = int(np.frombuffer(raw, np.int32, 1, pos)[0])
-        sizes.append(n)
-        pos += n + 8
-    n_sls = sizes[1] // sizes[2]                       # tau_e has N_SLS values per Qmu value
-    real = np.float64 if sizes[0] == 8 * n_sls else np.float32
+    the per-node arrays as written (reshape with the slice's ``nspec``). ``real``: the
+    build's CUSTOM_REAL, in which ``tau_e`` and ``Qmu`` are written; ``tau_s`` and
+    ``f_c_source`` are double precision in either build (their size cannot tell the
+    build)."""
     r = _Records(path)
-    out = {"tau_s": r.next(real).copy(), "tau_e": r.next(real).copy(),
+    out = {"tau_s": r.next(np.float64).copy(), "tau_e": r.next(real).copy(),
            "Qmu": r.next(real).copy()}
     out["f_c_source"] = float(r.next(np.float64)[0])
     return out
