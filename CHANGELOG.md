@@ -334,7 +334,14 @@ and this project adheres to
   SPECFEM's NEX = 32 mesh a step went from 0.78 to 0.73 ms elastic and from 2.42 to
   1.94 ms with the full 1-D physics, a gradient step from 3.64 to 3.17 ms elastic and from
   12.6 to 8.4 ms with the full physics; the elastic gradient keeps the force on its tape
-  (30 minutes: 18.6 GiB, was 14.5 GiB).
+  (30 minutes: 18.6 GiB, was 14.5 GiB). The TI (and fully anisotropic) elements' `Δc : ε`
+  and its gradient are now part of the stiffness and imaging kernels' pass, in an
+  instantiation of each kernel that runs the TI elements alone (the driver passes the other
+  elements after the TI list), instead of kernels of their own that gathered, differentiated
+  and scattered again: on SPECFEM's NEX = 64 one-crust mesh with every term (43% of the
+  solid elements TI) a step went from 7.19 to 6.72 ms (SPECFEM under MPS on the same card:
+  6.85 ms), on the NEX = 32 PREM mesh from 1.95 to 1.89 ms and a full-physics gradient step
+  from 8.16 to 7.89 ms.
 - **Faster compiled eager whole-Earth step in fp64** (`impl='eager'`). Compiled, the
   step's derivatives of the gathered displacement, the metric and the stress were one fused
   kernel that in fp64 needed more registers than a thread has and spilled (18 of the 20 ms

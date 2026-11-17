@@ -2,7 +2,9 @@
 // (sweep.sem.globe.anisotropy: transverse isotropy with a radial axis, or any 21 c_ij).
 // The isotropic kernels run over every solid element with that element's isotropic
 // moduli (kappa_v, mu_v); for the listed elements these kernels add the rest,
-//     K += D^T (dc : eps(u)),     dc = c - c_iso  (21 Voigt entries per GLL node),
+//     K += D^T (dc : eps(u)),     dc = c - c_iso  (21 Voigt entries per GLL node)
+// (the stiffness kernels fold it into their own pass when the driver passes the other
+// elements after the list, globe_ti_stress.cuh; the delta kernel here is the fallback),
 // and its gradient, dL/d dc_ij += wJ (e_i(u) e_j(y) + e_j(u) e_i(y)) (i < j; once for
 // i = j), with e the Voigt strain (xx, yy, zz, yz+zy, xz+zx, xy+yx) and y the adjoint.
 // R (attenuation) is subtracted by the isotropic kernel for every element.

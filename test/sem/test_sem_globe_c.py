@@ -152,6 +152,23 @@ def test_c_matches_eager_transverse_isotropy(att):
     assert rel(iso, ref) > 1e-3
 
 
+@pytest.mark.parametrize("att, kind", [(None, "ti"), ("memory", "ti"), ("memory", "aniso")])
+def test_c_anisotropy_fold_matches_delta_kernel(att, kind, monkeypatch):
+    """The anisotropic elements' dc : eps and grad dc folded into the stiffness and imaging
+    kernels' pass (the driver appends the other elements to ti_elements) against the
+    separate delta kernels the core runs without that list: the same records and
+    gradients to fp32's rounding."""
+    from sweep.sem.globe import cdriver
+    kw = {kind: True}
+    fold, gfold, _ = _run("c", att, **kw)
+    monkeypatch.setattr(cdriver, "_ti_order", lambda c: c["ti_elements"])
+    delta, gdelta, _ = _run("c", att, **kw)
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(fold, delta) < 1e-5
+    for a, b in zip(gfold, gdelta):
+        assert rel(a, b) < 1e-5
+
+
 @pytest.mark.parametrize("att", [None, "memory"])
 def test_c_matches_eager_rotation(att):
     """Omega = 0.5 rad/s: a quarter turn of the Coriolis phase over the run, the

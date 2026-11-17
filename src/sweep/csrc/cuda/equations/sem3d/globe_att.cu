@@ -20,6 +20,7 @@
 #include <cstdint>
 
 #include "globe_att.h"
+#include "globe_ti_stress.cuh"
 
 namespace sem3d {
 
@@ -115,10 +116,13 @@ struct MetricPtrs { const float* I[9]; };
 // and e_prev <- e (the step's deviatoric strain). One block per element, m threads.
 // With GRAV the gravity operator joins in the same pass: the stress takes sigma_g(u)
 // column by column (globe_grav.cu: the equation c takes the column c) and the result
-// -wJ H u.
+// -wJ H u. The block's element: e0 + blockIdx.x (list null), else list[l0 + blockIdx.x];
+// TI: the list is the anisotropic one, the block's slot l0 + blockIdx.x, and C_U eps
+// gains dc : eps of that slot before R is subtracted (globe_ti_stress.cuh).
 struct GravPtrs { const float *gx, *gy, *gz, *H; long ng; };
+struct TiPtrs { const int* list; int l0; const float* dc; int Et; };
 
-template <bool GRAV, int LT>
+template <bool GRAV, int LT, bool TI>
 __global__ void globe_att_stiffness(
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
     const int* __restrict__ ibool, const float* __restrict__ D,
@@ -128,9 +132,9 @@ __global__ void globe_att_stiffness(
     const float* __restrict__ gamma, int L,
     float* __restrict__ R, float* __restrict__ eprev,
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E,
-    GravPtrs G, int e0)
+    GravPtrs G, TiPtrs T, int e0)
 {
-    const int e = e0 + blockIdx.x;              // the elements [e0, e0 + gridDim.x)
+    const int e = T.list ? T.list[T.l0 + blockIdx.x] : e0 + blockIdx.x;
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;             // the launch is exactly m threads: block-uniform
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -145,12 +149,14 @@ __global__ void globe_att_stiffness(
     float gr[3][3];
     att_grad3(s0, s1, s2, D, ngll, kx, ky, kz, M, gr);
     const float l = lam[off], u_ = mu[off], l2m = lam2mu[off];
-    float sxx = l2m * gr[0][0] + l * (gr[1][1] + gr[2][2]);
-    float syy = l2m * gr[1][1] + l * (gr[0][0] + gr[2][2]);
-    float szz = l2m * gr[2][2] + l * (gr[0][0] + gr[1][1]);
-    float sxy = u_ * (gr[0][1] + gr[1][0]);
-    float sxz = u_ * (gr[0][2] + gr[2][0]);
-    float syz = u_ * (gr[1][2] + gr[2][1]);
+    float sv[6] = {l2m * gr[0][0] + l * (gr[1][1] + gr[2][2]),
+                   l2m * gr[1][1] + l * (gr[0][0] + gr[2][2]),
+                   l2m * gr[2][2] + l * (gr[0][0] + gr[1][1]), u_ * (gr[1][2] + gr[2][1]),
+                   u_ * (gr[0][2] + gr[2][0]), u_ * (gr[0][1] + gr[1][0])};   // xx yy zz yz xz xy
+    if (TI)
+        globe_ti_add_stress(T.dc + static_cast<long>(T.l0 + blockIdx.x) * m + tid,
+                            static_cast<long>(T.Et) * m, gr, sv);
+    float sxx = sv[0], syy = sv[1], szz = sv[2], syz = sv[3], sxz = sv[4], sxy = sv[5];
     float en[5], ep[5];
     att_dev_strain(gr, en);
     for (int j = 0; j < 5; ++j) ep[j] = eprev[j * Em + off];
@@ -340,9 +346,13 @@ __global__ void globe_att_adjoint(
 void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const float* uy,
                                 const float* uz, float* R, float* eprev,
                                 float* Kx, float* Ky, float* Kz, cudaStream_t st,
-                                const GlobeGravLaunch* grav, int e0, int e1)
+                                const GlobeGravLaunch* grav, int e0, int e1,
+                                const GlobeTiLaunch* ti, int t0, int t1)
 {
-    if (e1 < 0) e1 = a.E;
+    if (e1 < 0) {                                   // all the elements, all the list
+        e1 = a.E;
+        if (ti) t1 = ti->Et;
+    }
     if (e1 <= e0) return;
     MetricPtrs I;
     for (int j = 0; j < 9; ++j) I.I[j] = a.I[j];
@@ -350,12 +360,26 @@ void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const 
     const bool gr = grav && grav->on;
     const GravPtrs G = gr ? GravPtrs{grav->gx, grav->gy, grav->gz, grav->H,
                                      static_cast<long>(grav->ng)} : GravPtrs{};
-#define SWEEP_ATT_STIFF(GV, NL)                                                              \
-    globe_att_stiffness<GV, NL><<<e1 - e0, a.m, shm, st>>>(                                  \
+    // one launch over n blocks: the elements [e0, e0 + n) (T.list null) or T.list[T.l0, + n)
+#define SWEEP_ATT_STIFF(GV, NL, TI_, T_, N)                                                  \
+    globe_att_stiffness<GV, NL, TI_><<<(N), a.m, shm, st>>>(                                 \
         ux, uy, uz, a.ibool, a.D, a.lam, a.mu, a.l2m, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, \
-        a.L, R, eprev, Kx, Ky, Kz, a.ngll, a.E, G, e0)
-    if (gr) { if (a.L == 3) SWEEP_ATT_STIFF(true, 3); else SWEEP_ATT_STIFF(true, 0); }
-    else { if (a.L == 3) SWEEP_ATT_STIFF(false, 3); else SWEEP_ATT_STIFF(false, 0); }
+        a.L, R, eprev, Kx, Ky, Kz, a.ngll, a.E, G, (T_), e0)
+#define SWEEP_ATT_ALL(TI_, T_, N)                                                            \
+    do {                                                                                     \
+        if (gr) { if (a.L == 3) SWEEP_ATT_STIFF(true, 3, TI_, T_, N);                        \
+                  else SWEEP_ATT_STIFF(true, 0, TI_, T_, N); }                               \
+        else { if (a.L == 3) SWEEP_ATT_STIFF(false, 3, TI_, T_, N);                          \
+               else SWEEP_ATT_STIFF(false, 0, TI_, T_, N); }                                 \
+    } while (0)
+    if (!ti) {
+        SWEEP_ATT_ALL(false, (TiPtrs{nullptr, 0, nullptr, 0}), e1 - e0);
+    } else {        // the isotropic list's entries for [e0, e1), then the anisotropic ones
+        const int i0 = e0 - t0, i1 = e1 - t1;
+        if (i1 > i0) SWEEP_ATT_ALL(false, (TiPtrs{ti->iso, i0, nullptr, 0}), i1 - i0);
+        if (t1 > t0) SWEEP_ATT_ALL(true, (TiPtrs{ti->elist, t0, ti->dc, ti->Et}), t1 - t0);
+    }
+#undef SWEEP_ATT_ALL
 #undef SWEEP_ATT_STIFF
 }
 

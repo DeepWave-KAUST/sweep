@@ -160,7 +160,22 @@ def globe_consts(eq, stamps, patterns, nt, dt, device=None):
     c.update(dt=float(dt), nt=int(nt), ngll=eq.mesh.ngll, n_elements=E,
              n_global=eq.mesh.n_global, n_rec=len(stamps) if stamps else 0,
              f_n_elements=Ef, f_n_global=int(eq.fluid_node.numel()), n_ifc=ifc.n_points)
+    c["ti_order"] = _ti_order(c)
     return c
+
+
+def _ti_order(c):
+    """The anisotropic list as the C structs take it (``ti_elements``): the list, then the
+    other solid elements, ``n_elements`` long, both in element order. With the other
+    elements given the stiffness kernels fold ``dc : eps`` into their own pass, an
+    instantiation for the list and one for the rest (the isotropic elements keep the lean
+    kernel), instead of a delta kernel that gathers, differentiates and scatters again."""
+    el = c["ti_elements"]
+    if not c["n_ti"]:
+        return el
+    rest = torch.ones(c["n_elements"], dtype=torch.bool, device=el.device)
+    rest[el.long()] = False
+    return torch.cat([el, torch.nonzero(rest).reshape(-1).to(torch.int32)]).contiguous()
 
 
 def _pow2_exponent(amax):
@@ -196,6 +211,7 @@ def _forward_struct(c, A, Af, leaves, tape_rows, part=False):
     import sweep._C as _C
     s = _C.Sem3dGlobeForwardInput()
     fill(s, c, _CONSTS + _ATT_CONSTS)
+    s.ti_elements = c["ti_order"]
     (s.lam, s.mu, s.lam2mu, s.inv_M, s.f_inv_M, s.glx, s.gly, s.glz, s.ifc_rho,
      s.att_c, s.ti_dc, s.ocean_rmo, s.wavelet) = leaves
     put(s, _SOLID_STATE + ("Kx", "Ky", "Kz"), A.zeros)
@@ -235,6 +251,7 @@ def _backward_struct(c, A, Af, leaves, wav_s, f, gseis, sb):
     nt, dev = c["nt"], A.dev
     b = _C.Sem3dGlobeBackwardInput()
     fill(b, c, _CONSTS + _ATT_CONSTS)
+    b.ti_elements = c["ti_order"]
     (b.lam, b.mu, b.lam2mu, b.inv_M, b.f_inv_M, b.glx, b.gly, b.glz, b.ifc_rho,
      b.att_c, b.ti_dc, b.ocean_rmo) = leaves
     b.wavelet = wav_s
@@ -465,6 +482,7 @@ def _outer_first(c, shared_s, shared_f):
         new = torch.argsort(ps)[c["ti_elements"].long()]
         lo = torch.argsort(new)
         c["ti_elements"] = new[lo].to(torch.int32).contiguous()
+        c["ti_order"] = _ti_order(c)
         to = int((c["ti_elements"] < eo).sum())
         tm = int((c["ti_elements"] < em).sum())
     c.update(dd_e_outer=eo, dd_f_outer=fo, dd_ti_outer=to, dd_e_split=em, dd_ti_split=tm)

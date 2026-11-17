@@ -11,7 +11,8 @@
 // (C u)_i = sum over the interface points p at fluid node i of wn_p . u_{s(p)};
 // C_w^T q puts wn_p q_p at the solid node s(p). With attenuation (n_sls > 0) K_s u
 // is the memory-variable stiffness of globe_att.cu; anisotropic elements (n_ti > 0)
-// add their dc = c - c_iso part (globe_ti.cu); with gravity (globe_grav.cu) K_s gains
+// add their dc = c - c_iso part, inside the stiffness kernels' pass when the driver gives
+// the other elements after the list (else globe_ti.cu); with gravity (globe_grav.cu) K_s gains
 // the non-symmetric Cowling operator G, the coupling the -rho g u_r term, and K_f the
 // gravity term, the transpose form of the gl kernel with gl = -(-g/vp^2) r^; with
 // rotation (globe_rot.cu) the solid kick gains the Coriolis term and K_f the memory
@@ -26,6 +27,7 @@
 #include "sem3d.h"
 #include "globe_att.h"
 #include "globe_ti.h"
+#include "globe_ti_stress.cuh"
 #include "globe_grav.h"
 #include "globe_rot.h"
 #include "globe_ocean.h"
@@ -280,8 +282,12 @@ __global__ void globe_grad_f_inv_M(const float* __restrict__ afb, const float* _
 // as sem3d_elastic_imaging_deformed but with the weight multiplied into grad u first: on
 // a whole-Earth mesh w|J| is ~1e16 and the product grad u * grad y alone is below fp32's
 // normal range (the kernels flush it to zero), while (w grad u) * grad y is not. Over
-// the elements [e0, e0 + gridDim.x). (sign = -1 with y = rs is y = -rs to the bit: every
-// product and sum only changes sign.)
+// the elements [e0, e0 + gridDim.x) (list null), else list[l0 + blockIdx.x]; TI: the list
+// is the anisotropic one and the block's slot l0 + blockIdx.x takes grad dc += sign w
+// e(u) (x) e(y) too, symmetrised (globe_ti_delta_imaging's, without its second gather
+// and gradients). (sign = -1 with y = rs is y = -rs to the bit: every product and sum
+// only changes sign.)
+template <bool TI>
 __global__ void globe_elastic_imaging(
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
     const float* __restrict__ yx, const float* __restrict__ yy, const float* __restrict__ yz,
@@ -290,9 +296,9 @@ __global__ void globe_elastic_imaging(
     const float* __restrict__ iex, const float* __restrict__ iey, const float* __restrict__ iez,
     const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
     float* __restrict__ gL2m, float* __restrict__ gLam, float* __restrict__ gMu, int ngll, int E,
-    int e0, float sign)
+    int e0, float sign, const int* __restrict__ list, int l0, float* __restrict__ gdc, int Et)
 {
-    const int e = e0 + blockIdx.x;
+    const int e = list ? list[l0 + blockIdx.x] : e0 + blockIdx.x;
     const int m = ngll * ngll * ngll, tid = threadIdx.x;
     if (e >= E || tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
@@ -332,6 +338,21 @@ __global__ void globe_elastic_imaging(
     gMu[off] += sign * ((GU(0, 1) + GU(1, 0)) * (GY(0, 1) + GY(1, 0))
                         + (GU(0, 2) + GU(2, 0)) * (GY(0, 2) + GY(2, 0))
                         + (GU(1, 2) + GU(2, 1)) * (GY(1, 2) + GY(2, 1)));
+    if (TI) {       // the Voigt strains (w e(u): GU carries w) and the 21 products
+        const float eu[6] = {GU(0, 0), GU(1, 1), GU(2, 2), GU(1, 2) + GU(2, 1),
+                             GU(0, 2) + GU(2, 0), GU(0, 1) + GU(1, 0)};
+        const float ey[6] = {GY(0, 0), GY(1, 1), GY(2, 2), GY(1, 2) + GY(2, 1),
+                             GY(0, 2) + GY(2, 0), GY(0, 1) + GY(1, 0)};
+        const long Tm = static_cast<long>(Et) * m;
+        float* gc = gdc + static_cast<long>(l0 + blockIdx.x) * m + tid;
+#pragma unroll
+        for (int i = 0; i < 6; ++i)
+#pragma unroll
+            for (int j = i; j < 6; ++j) {
+                const float v = (i == j) ? eu[i] * ey[i] : eu[i] * ey[j] + eu[j] * ey[i];
+                gc[globe_ti_cij(i, j) * Tm] += sign * v;
+            }
+    }
     #undef GU
     #undef GY
 }
@@ -402,6 +423,10 @@ struct GlobeArgs {
         att.gamma = has_att ? in.att_gamma.template data_ptr<float>() : nullptr;
         ti.Et = in.n_ti; ti.m = m; ti.ngll = ngll;
         ti.elist = in.n_ti > 0 ? in.ti_elements.template data_ptr<int32_t>() : nullptr;
+        // the other solid elements after the list (ti_elements n_elements long): the
+        // stiffness kernels fold dc : eps into their pass (else the delta kernel runs)
+        ti.iso = (in.n_ti > 0 && in.ti_elements.numel() == static_cast<int64_t>(E))
+                     ? ti.elist + in.n_ti : nullptr;
         ti.ibool = ibool; ti.D = D; ti.wJ = wJ;
         for (int j = 0; j < 9; ++j) ti.I[j] = I[j];
         ti.dc = in.n_ti > 0 ? in.ti_dc.template data_ptr<float>() : nullptr;
@@ -438,22 +463,25 @@ struct GlobeArgs {
 };
 
 // K += K_s u over the solid elements [e0, e1) and the anisotropic list entries [t0, t1)
-// (K not zeroed); with the memory variables R / e_prev given (attenuation) the stress
-// subtracts R and the step's memory update runs (K_U u - D^T sum R, globe_att.cu)
+// (the anisotropic elements of [e0, e1); K not zeroed); with the memory variables R /
+// e_prev given (attenuation) the stress subtracts R and the step's memory update runs
+// (K_U u - D^T sum R, globe_att.cu)
 template <class A>
 void solid_stiffness_range(const A& a, const float* ux, const float* uy, const float* uz,
                            float* Kx, float* Ky, float* Kz, cudaStream_t st, float* R,
                            float* eprev, int transpose, int e0, int e1, int t0, int t1)
 {
-    // gravity rides in the stiffness kernel's pass (one gather, gradient and scatter)
+    // gravity rides in the stiffness kernel's pass (one gather, gradient and scatter), and
+    // so does the anisotropic elements' dc : eps when the driver gave the isotropic list
     SWEEP_CHECK(!(R && transpose), "sem3d globe: the memory-variable stiffness is forward only");
+    const GlobeTiLaunch* ti = (a.ti.Et > 0 && a.ti.iso) ? &a.ti : nullptr;
     if (e1 > e0) {
         if (R) {
             globe_att_stiffness_launch(a.att, ux, uy, uz, R, eprev, Kx, Ky, Kz, st,
-                                       a.grav.on ? &a.grav : nullptr, e0, e1);
-        } else if (a.grav.on) {
-            globe_elastic_grav_launch(a.grav, a.lam, a.mu, a.l2m, ux, uy, uz, transpose, Kx, Ky,
-                                      Kz, st, e0, e1);
+                                       a.grav.on ? &a.grav : nullptr, e0, e1, ti, t0, t1);
+        } else if (a.grav.on || ti) {
+            globe_elastic_launch(a.grav, ti, a.lam, a.mu, a.l2m, ux, uy, uz, transpose, Kx, Ky,
+                                 Kz, st, e0, e1, t0, t1);
         } else {    // the shared kernel, on its element tables from element e0 on
             const size_t shm = static_cast<size_t>(12 * a.m) * sizeof(float);
             const long o = static_cast<long>(e0) * a.m;
@@ -465,7 +493,7 @@ void solid_stiffness_range(const A& a, const float* ux, const float* uy, const f
                 static_cast<long>(a.ng));
         }
     }
-    globe_ti_stiffness_launch(a.ti, ux, uy, uz, Kx, Ky, Kz, st, t0, t1);   // no-op without TI
+    if (!ti) globe_ti_stiffness_launch(a.ti, ux, uy, uz, Kx, Ky, Kz, st, t0, t1);  // no-op w/o TI
 }
 
 // K = K_s u over every element (see solid_stiffness_range)
@@ -830,17 +858,28 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
     };
     // grad (lam2mu, lam, mu) and grad dc += the imaging of u^k with the adjoint y = -rs
     // over the solid elements [e0, e1) and the anisotropic list's [l0, l1)
+    // (with the isotropic list the anisotropic elements' grad dc rides in the moduli's pass:
+    // an instantiation over each list, as the stiffness)
     auto imaging = [&](int k, int e0, int e1, int l0, int l1) {
         const float* uk[3];
         tape_u(k, uk);
-        if (e1 > e0)
-            globe_elastic_imaging<<<e1 - e0, a.m, sh_im, st>>>(
-                uk[0], uk[1], uk[2], rs[0], rs[1], rs[2], a.ibool, a.D, a.wJ,
-                a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8],
-                gL2m, gLam, gMu, a.ngll, a.E, e0, -1.f);
-        if (gDc)
-            globe_ti_imaging_launch(a.ti, uk[0], uk[1], uk[2], rs[0], rs[1], rs[2], gDc, st, -1.f,
-                                    l0, l1);
+        const bool fold = gDc && a.ti.iso;
+#define SWEEP_GLOBE_IMAGING(TI_, LIST, L0, N)                                                 \
+        globe_elastic_imaging<TI_><<<(N), a.m, sh_im, st>>>(                                 \
+            uk[0], uk[1], uk[2], rs[0], rs[1], rs[2], a.ibool, a.D, a.wJ,                    \
+            a.I[0], a.I[1], a.I[2], a.I[3], a.I[4], a.I[5], a.I[6], a.I[7], a.I[8],          \
+            gL2m, gLam, gMu, a.ngll, a.E, e0, -1.f, (LIST), (L0), gDc, a.ti.Et)
+        if (!fold) {
+            if (e1 > e0) SWEEP_GLOBE_IMAGING(false, nullptr, 0, e1 - e0);
+            if (gDc)
+                globe_ti_imaging_launch(a.ti, uk[0], uk[1], uk[2], rs[0], rs[1], rs[2], gDc, st,
+                                        -1.f, l0, l1);
+        } else {    // the isotropic list's entries for [e0, e1), then the anisotropic ones
+            const int i0 = e0 - l0, i1 = e1 - l1;
+            if (i1 > i0) SWEEP_GLOBE_IMAGING(false, a.ti.iso, i0, i1 - i0);
+            if (l1 > l0) SWEEP_GLOBE_IMAGING(true, a.ti.elist, l0, l1 - l0);
+        }
+#undef SWEEP_GLOBE_IMAGING
     };
     // K += K_s^T rs - E^T sum c q (and the memory variables' adjoint steps) over the solid
     // elements [e0, e1) and the anisotropic list's [l0, l1)

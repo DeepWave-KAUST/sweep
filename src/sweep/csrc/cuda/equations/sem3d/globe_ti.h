@@ -8,6 +8,11 @@ namespace sem3d {
 struct GlobeTiLaunch {
     int Et, m, ngll;                                 // Et == 0: none
     const int* elist;                                // (Et,) solid element indices
+    // (E - Et,) the other solid elements, sorted like elist: the driver passes them after
+    // the list in the same buffer (ti_elements, n_elements long). Given, the stiffness
+    // kernels fold dc : eps into their pass (their anisotropic instantiation over the
+    // list, the isotropic one over these); nullptr: the separate delta kernel runs
+    const int* iso;
     const int* ibool; const float* D; const float* wJ; const float* I[9];
     const float* dc;                                 // (21, Et, m) c11 c12 .. c66
 };
