@@ -29,19 +29,20 @@ and this project adheres to
   layers before the stretching by the rule of two crusts. `layer_of_elements(mesh, one_crust=True)` lets a crust element span both crust
   layers; `prem_on_mesh` / `prem_ti_on_mesh` read PREM on such a mesh with `one_crust=True` and
   refuse its two crusts, on a stretched mesh too (from the layers and radii kept before the
-  stretching). On a one-crust mesh of nex 32 (the doublings 1650 and 3860 km deep) with
-  S362ANI_PREM and CRUST1.0, against SPECFEM3D_GLOBE's NEX = 64 runs of the same Earth with
-  and without ellipticity, topography and the ocean load (two events, 548 windows of 150-300 s),
-  the cross-correlation time shift those three make agrees with SPECFEM's to 0.62 s rms per
-  window (2.5 s rms in itself, correlation 0.97; SPECFEM also fits its mesh to the Moho once it
-  has topography, 0.66 s on its own), and the records with them differ from SPECFEM's by 2.1
-  s rms, as much as without them on either side (the two meshes' own difference). The
-  ellipsoid and ETOPO4 lower the stable step by 2.1 % (the thinnest crust element 24.4 -> 23.6
-  km under the deep oceans); a flat shape (zero topography, no ellipticity) leaves the mesh,
-  the sources and the stations as they are without one, to the bit. Three fixes on the way:
-  the topography was read at the geographic position of non-dimensional points, which
+  stretching). The stretch puts the anchors of SPECFEM's own NEX = 64 mesh where SPECFEM puts
+  them to 0.25 mm, and `ocean_load` gives its water to 6e-8. On one-crust meshes of nex 32 to 64
+  (the doublings 1650 and 3860 km deep) with TI PREM and one crust, against SPECFEM3D_GLOBE's
+  NEX = 64 runs with and without ellipticity, topography and the ocean load (285 stations, 60
+  minutes, 150-500 s, the same time step): on ETOPO4 smoothed over 1.5 degrees the records with
+  the three differ from SPECFEM's as little as without them (2.5e-3 at nex 48) and the change
+  they make (6 % of the record, 2.4 s rms of time shift) agrees to 1.7 % (0.05 s); on ETOPO4
+  itself the two meshes sample its 50-100 km relief differently and the change agrees to 4-8 %.
+  The ellipsoid and ETOPO4 lower the stable step by 2.1 % (the thinnest crust element 24.4 ->
+  23.6 km under the deep oceans); a flat shape (zero topography, no ellipticity) leaves the
+  mesh, the sources and the stations as they are without one, to the bit. Three fixes on the
+  way: the topography was read at the geographic position of non-dimensional points, which
   `radial_angles` divided by the radius once more, so a node within 4 km of the plane x = 0
-  or z = 0 read it up to 0.036 degrees away; a spherical `EarthShape` (`one_crust=True`
+  or z = 0 read it up to 0.036 degrees away (190 m off SPECFEM's mesh); a spherical `EarthShape` (`one_crust=True`
   alone) was dropped instead of kept for the gravity tables; and `station_receivers` refused a
   station more than 0.05 outside its element although it extrapolates to
   `|xi| <= extrapolate` (1.1, SPECFEM's bound) -- an island station above a coarse mesh's own
