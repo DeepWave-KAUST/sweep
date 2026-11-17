@@ -202,11 +202,22 @@ def _globe_run(impl, gravity, full=False, rot=None):
     """A coarse whole Earth (nex = 4), records and the gradients of a fixed functional
     w.r.t. rho, kappa, mu: whole-Earth scales (w|J| ~ 1e16) are where fp32 products
     of the gradients can leave the normal range. ``full``: also PREM's Q (memory
-    variables) and its transversely isotropic upper mantle (kappah, muh, eta leaves)."""
+    variables) and its transversely isotropic upper mantle (kappah, muh, eta leaves), on a
+    mesh with one crust element layer moved onto an ellipsoid with topography, its
+    ocean load from the bathymetry."""
     from sweep.sem.globe import (CMTSolution, Station, cubed_sphere_mesh, prem_ti_on_mesh,
                                  q_attenuation, simulate, specfem_period_band, time_step)
-    mesh, region = cubed_sphere_mesh(4, device="cuda")
-    p = prem_ti_on_mesh(mesh)
+    if full:
+        from sweep.sem.globe.shape import EarthShape
+        from test_sem_globe import one_crust_layers, synthetic_topography
+        topo = synthetic_topography()
+        mesh, region = cubed_sphere_mesh(4, layers=one_crust_layers(4), device="cuda",
+                                         shape=EarthShape(ellipticity=True, topography=topo,
+                                                          one_crust=True))
+        p = prem_ti_on_mesh(mesh, one_crust=True)
+    else:
+        mesh, region = cubed_sphere_mesh(4, device="cuda")
+        p = prem_ti_on_mesh(mesh)
     names = ("rho", "kappa", "mu") + (("kappah", "muh", "eta") if full else ())
     lv = {k: p[k].clone().requires_grad_() for k in names}
     leaves = [lv[k] for k in names]
@@ -217,7 +228,7 @@ def _globe_run(impl, gravity, full=False, rot=None):
         kw["transverse"] = {"elements": p["tiso"], "kappah": lv["kappah"], "muh": lv["muh"],
                             "eta": lv["eta"]}
         from sweep.sem.globe.ocean import ocean_load
-        kw["ocean"] = ocean_load(mesh)
+        kw["ocean"] = ocean_load(mesh, topo)
     eq = GlobeSEM3D.build(mesh, region == 2, lv["rho"], lv["kappa"], lv["mu"], gravity=gravity,
                           rotation=rot, **kw)
     cmt = CMTSolution("bolivia", 0.0, 120.0, -13.82, -67.25, 647.1,
@@ -236,7 +247,8 @@ def _globe_run(impl, gravity, full=False, rot=None):
 @pytest.mark.parametrize("full", [False, True])
 def test_c_matches_eager_whole_earth(full):
     """Gravity (and with ``full`` attenuation, TI, rotation at ten times the Earth's
-    rate and PREM's 3 km ocean load) on a whole Earth: records and every modulus
+    rate, ellipticity, topography and the ocean load over the bathymetry, on a mesh with
+    one crust element layer) on a whole Earth: records and every modulus
     gradient (before the imaging
     kernels multiplied the weight in first, the moduli gradients underflowed to zero
     almost everywhere at these scales)."""

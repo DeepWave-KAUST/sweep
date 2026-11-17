@@ -203,9 +203,9 @@ class EarthShape:
         th, ph = angles(lat, lon)
         d = np.asarray(depth_m, dtype=np.float64)
         r0 = self.surface_radius(lat, lon, th, d if source else None)
-        r = r0 - d / EARTH_R
+        r = r0 * EARTH_R - d          # m: a flat sphere's point is latlon_to_xyz's to the bit
         return np.stack([r * np.sin(th) * np.cos(ph), r * np.sin(th) * np.sin(ph),
-                         r * np.cos(th)], -1) * EARTH_R
+                         r * np.cos(th)], -1)
 
 
 def geographic_latlon(xyz):
@@ -228,9 +228,9 @@ def stretch_points(xyz, shape: EarthShape):
     (``get_ellipticity``)."""
     from .anisotropy import radial_angles
     from .constants import R220
-    p = np.asarray(xyz, dtype=np.float64) / EARTH_R
+    p = np.asarray(xyz, dtype=np.float64)   # m; a point that does not move keeps its bits
     if shape.topography is not None:
-        r = np.sqrt((p * p).sum(-1))
+        r = np.sqrt((p * p).sum(-1)) / EARTH_R
         lat, lon = geographic_latlon(p)
         elev = shape.topography.elevation(lat, lon) / EARTH_R
         rb = R220 / EARTH_R
@@ -239,9 +239,9 @@ def stretch_points(xyz, shape: EarthShape):
         fac[above] = 1.0 + (r[above] - rb) / (1.0 - rb) * elev[above] / r[above]
         p = p * fac[..., None]
     if shape.ellipticity:
-        th, _, r = radial_angles(p * EARTH_R, with_radius=True)
+        th, _, r = radial_angles(p, with_radius=True)
         p = p * ellipticity_factor(r, th, shape.one_crust)[..., None]
-    return p * EARTH_R
+    return p
 
 
 def mesh_shape(mesh) -> EarthShape:

@@ -181,11 +181,14 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
     the doubling radii; given, it must contain the doubling radii).
     ``cube_half_side`` defaults to half the innermost radius, ``n_transition`` (cube
     to sphere layers) to keep those elements about as thick as wide. ``shape`` -- an
-    :class:`~sweep.sem.globe.shape.EarthShape`: the GLL nodes are moved onto it
+    :class:`~sweep.sem.globe.shape.EarthShape` the mesh carries (``labels['earth_shape']``:
+    sources, stations and gravity read it): the GLL nodes are moved onto it
     (topography, then ellipticity, as SPECFEM's mesher) and the metric recomputed;
     the mesh keeps the spherical radii and PREM layers (``labels['r_ref']``,
-    ``labels['prem_layer']``) for evaluating 1-D models where SPECFEM does, before
-    the stretching.
+    ``labels['prem_layer']``, each element's anchors' mean radius) for evaluating 1-D
+    models where SPECFEM does, before the stretching. The layers may leave out PREM's
+    15 km discontinuity (one crust element layer from the Moho up, as SPECFEM meshes
+    models with ``ONE_CRUST``): PREM on such a mesh needs ``one_crust=True``.
     """
     if nex < 1:
         raise ValueError("nex >= 1")
@@ -269,11 +272,15 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
                                        dtype=dtype, device=device)
     region = np.asarray(region)
     mesh.labels["region"] = region
-    if shape is not None and not shape.spherical:
+    if shape is not None and shape.spherical:
+        mesh.labels["earth_shape"] = shape        # its one_crust, for gravity
+    elif shape is not None:
         from ..mesh.hexn import hex_mesh_from_nodes
         from .prem import layer_of_elements
         from .shape import stretch_points
-        layer = layer_of_elements(mesh)
+        # one_crust: a crust element may span 15 km depth (whether PREM's two crust layers
+        # may be evaluated on the mesh is checked where they are, prem_on_mesh)
+        layer = layer_of_elements(mesh, one_crust=True)
         r_ref = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
         xyz = torch.stack([mesh.x_global, mesh.y_global, mesh.z_global], -1).detach().cpu().double().numpy()
         labels = dict(mesh.labels, earth_shape=shape, prem_layer=layer, r_ref=r_ref)

@@ -2256,12 +2256,18 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   `topography=read_topography(path)` its `TOPOGRAPHY` (an ETOPO grid; above 220 km depth a
   node moves out by the fraction `(r − R220)/(R − R220)` of the elevation, as its
   `add_topography`). The GLL nodes move and the metric is recomputed; 1-D models are read at
-  the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates them. Sources and
+  the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates them. The layers
+  may leave out PREM's 15 km discontinuity, one crust element layer from the Moho up as SPECFEM
+  meshes models with `ONE_CRUST`: its elements keep the PREM layer of their anchors' mean
+  radius (`labels['prem_layer']`), and PREM is read on such a mesh with `one_crust=True` (its two
+  crusts are refused). A spherical `EarthShape(one_crust=True)` stays on the mesh for the
+  gravity tables. Sources and
   stations sit on the shape as SPECFEM places them (the source's depth below the topography,
   the ellipticity read at `r0 − depth` for a source and at `r0` for a station), and with
   gravity the radial tables are read at each node's spherical radius. A station above the
-  mesh's own surface (whose topography is the nodes' interpolant, not the grid's) by more
-  than a tenth of an element is refused rather than clamped.
+  mesh's own surface (whose topography is the nodes' interpolant, not the grid's; an island
+  on a coarse mesh) is extrapolated from the element under it up to `|γ| = 1.1`
+  (`simulate(extrapolate=)`, SPECFEM's bound) and refused farther out, where SPECFEM clamps it.
 - **Ocean load.** `ocean=ocean_load(mesh, topo)` adds SPECFEM's `OCEANS`: the water is not
   meshed; at each surface node it adds its mass `Σ w_a w_b |J_2D| ρ_w h` (`ρ_w = 1020 kg/m³`,
   `h` the ocean depth from the topography grid, none where shallower than 50 m; PREM's 3 km

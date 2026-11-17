@@ -22,6 +22,30 @@ and this project adheres to
   process that started it dies, so when that process alone is killed (a
   subprocess timeout, `kill -9`) its compilers stop instead of running beside
   the next build. A holder on another machine is still waited on.
+- **sweep's own whole-Earth mesh with one crust element layer, on an elliptical Earth with
+  topography and the ocean load** (`sweep.sem.globe`): `cubed_sphere_mesh(..., shape=)` refused a
+  mesh whose layers leave out PREM's 15 km discontinuity -- one crust element layer from the
+  Moho up, as SPECFEM meshes models with `ONE_CRUST` -- because it took the elements' PREM
+  layers before the stretching by the rule of two crusts. `layer_of_elements(mesh, one_crust=True)` lets a crust element span both crust
+  layers; `prem_on_mesh` / `prem_ti_on_mesh` read PREM on such a mesh with `one_crust=True` and
+  refuse its two crusts, on a stretched mesh too (from the layers and radii kept before the
+  stretching). On a one-crust mesh of nex 32 (the doublings 1650 and 3860 km deep) with
+  S362ANI_PREM and CRUST1.0, against SPECFEM3D_GLOBE's NEX = 64 runs of the same Earth with
+  and without ellipticity, topography and the ocean load (two events, 548 windows of 150-300 s),
+  the cross-correlation time shift those three make agrees with SPECFEM's to 0.62 s rms per
+  window (2.5 s rms in itself, correlation 0.97; SPECFEM also fits its mesh to the Moho once it
+  has topography, 0.66 s on its own), and the records with them differ from SPECFEM's by 2.1
+  s rms, as much as without them on either side (the two meshes' own difference). The
+  ellipsoid and ETOPO4 lower the stable step by 2.1 % (the thinnest crust element 24.4 -> 23.6
+  km under the deep oceans); a flat shape (zero topography, no ellipticity) leaves the mesh,
+  the sources and the stations as they are without one, to the bit. Three fixes on the way:
+  the topography was read at the geographic position of non-dimensional points, which
+  `radial_angles` divided by the radius once more, so a node within 4 km of the plane x = 0
+  or z = 0 read it up to 0.036 degrees away; a spherical `EarthShape` (`one_crust=True`
+  alone) was dropped instead of kept for the gravity tables; and `station_receivers` refused a
+  station more than 0.05 outside its element although it extrapolates to
+  `|xi| <= extrapolate` (1.1, SPECFEM's bound) -- an island station above a coarse mesh's own
+  surface.
 - **Whole-Earth gravity and ellipticity of 3-D crust models** (`sweep.sem.globe`): SPECFEM3D_GLOBE
   sets `ONE_CRUST` for every model with a 3-D crust (s362ani's family, PREM plus crust2.0, ...),
   and its PREM density then gives the lower crust the upper crust's density in `g(r)`, in its

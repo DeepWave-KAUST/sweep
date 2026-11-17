@@ -949,6 +949,94 @@ def test_one_crust_gravity_and_ellipticity():
     assert 0 < np.linalg.norm(a - b) < 50.0                       # metres
 
 
+def one_crust_layers(nex):
+    """Layer radii of a mesh with one crust element layer (no boundary at 15 km depth)."""
+    from sweep.sem.globe.constants import R_MIDDLE_CRUST
+    from sweep.sem.globe.mesher import PREM_DISCONTINUITIES, radial_layers
+    return radial_layers(nex, radii=[r for r in PREM_DISCONTINUITIES if r != R_MIDDLE_CRUST])
+
+
+def synthetic_topography():
+    """A 1-degree SPECFEM grid: continents to 4 km and oceans to -6 km, with a ridge
+    pattern that is steep in latitude across the equator (300 m a degree)."""
+    from sweep.sem.globe.shape import Topography
+    lat = 89.5 - np.arange(180.0)
+    lon = 0.5 + np.arange(360.0)
+    LA, LO = np.meshgrid(lat, lon, indexing="ij")
+    g = (4500.0 * np.sin(np.radians(2 * LO)) * np.cos(np.radians(LA)) - 1000.0
+         + 2000.0 * np.sin(np.radians(9 * LA)))
+    return Topography(grid=g.astype(np.int16), resolution=60.0)
+
+
+def test_one_crust_mesh_on_earth_shape():
+    """A mesh with one crust element layer, its elements across PREM's 15 km depth, on an
+    EarthShape: a flat one (zero topography, no ellipticity) leaves the mesh as built, to
+    the bit; with ellipticity and topography it keeps the sphere's layers and radii, its
+    surface nodes are where stations are placed (point_xyz: the elevation read at the
+    node's own latitude, also within 4 km of the equator's plane), and the ocean load
+    takes the water where the bathymetry is deeper than 50 m. PREM with two crust layers
+    is refused on it; a spherical shape is kept for its one_crust (gravity)."""
+    from sweep.sem.globe.ocean import ocean_load, water_height
+    from sweep.sem.globe.prem import LAYER_INDEX, layer_of_elements, prem_ti_on_mesh
+    from sweep.sem.globe.shape import EarthShape, Topography, geographic_latlon, mesh_shape
+    from sweep.sem.mesh.hexn import face_corners, match_faces
+    layers = one_crust_layers(4)
+    sph, region = cubed_sphere_mesh(4, layers=layers, shape=EarthShape(one_crust=True))
+    assert mesh_shape(sph).one_crust
+    lay = layer_of_elements(sph, one_crust=True)
+    assert (lay == LAYER_INDEX["upper_crust"]).sum() == 6 * 4 * 4
+    flat = EarthShape(topography=Topography(np.zeros((180, 360), np.int16), 60.0))
+    m0, _ = cubed_sphere_mesh(4, layers=layers, shape=flat)
+    for m in (sph, m0):                       # PREM's two crusts: refused, stretched or not
+        with pytest.raises(ValueError, match="one_crust=True"):
+            prem_on_mesh(m)
+    for k in ("ibool", "x_global", "y_global", "z_global", "x_e", "y_e", "z_e", "inv_J",
+              "det_J", "w_jac"):
+        assert torch.equal(getattr(m0, k), getattr(sph, k)), k
+    assert np.array_equal(m0.labels["prem_layer"], lay)
+    p0, ps = prem_ti_on_mesh(m0, one_crust=True), prem_ti_on_mesh(sph, one_crust=True)
+    assert all(torch.equal(p0[k], ps[k]) for k in ("rho", "kappa", "mu", "kappah", "muh", "eta"))
+    topo = synthetic_topography()
+    shape = EarthShape(ellipticity=True, topography=topo, one_crust=True)
+    mesh, _ = cubed_sphere_mesh(4, layers=layers, shape=shape)
+    assert bool((mesh.det_J > 0).all()) and mesh_shape(mesh) is shape
+    assert np.array_equal(mesh.labels["prem_layer"], lay)
+    r_sph = torch.sqrt(sph.x_e ** 2 + sph.y_e ** 2 + sph.z_e ** 2).numpy()
+    assert np.array_equal(mesh.labels["r_ref"], r_sph)
+    _, boundary = match_faces(mesh)
+    top = np.unique(face_corners(mesh)[boundary[:, 0], boundary[:, 1]])   # surface corners
+    xyz, xs = (m.xyz_global[torch.as_tensor(top)].numpy() for m in (mesh, sph))
+    unit = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)
+    assert np.abs(unit(xyz) - unit(xs)).max() < 1e-15                     # moved radially
+    lat, lon = geographic_latlon(xyz)
+    want = shape.point_xyz(lat, lon, np.zeros(len(top)), source=False)
+    err = np.abs(np.linalg.norm(xyz, axis=1) - np.linalg.norm(want, axis=1))
+    near = np.abs(xs[:, 2]) < 4e3
+    assert err.max() < 1e-6 and near.sum() >= 16                          # metres
+    oc = ocean_load(mesh, topo)
+    h = water_height(mesh.xyz_global[oc.nodes].numpy(), topo)
+    assert bool(((oc.water > 0) == torch.as_tensor(h > 0)).all())
+    assert 0.2 < float((h > 0).mean()) < 0.8
+
+
+def test_station_above_the_surface_extrapolates_to_its_bound():
+    """A station above the mesh's surface (an island over a mesh whose topography is coarser
+    than the grid's) is extrapolated from the element under it up to |gamma| = extrapolate
+    (SPECFEM's 1.1) and refused farther out; extrapolate=1 moves a point within 0.05 onto the
+    mesh. Over a chunk's centre the surface is the sphere and the one crust element 24.4 km
+    thick, so 854 m up is gamma = 1.07."""
+    from sweep.sem.globe.sources import station_receivers
+    mesh, _ = cubed_sphere_mesh(4, layers=one_crust_layers(4))
+    up = lambda h: [Station("XX", "UP", 0.0, 0.0, 0.0, -h)]       # burial < 0: above
+    _, _, info = station_receivers(mesh, up(854.0))
+    assert abs(np.abs(info["loc"][0]).max() - 1.07) < 2e-3 and info["located_misfit_m"][0] < 1e-6
+    for h, ex in ((1500.0, 1.1), (854.0, 1.0)):
+        with pytest.raises(RuntimeError, match="not inside the mesh"):
+            station_receivers(mesh, up(h), extrapolate=ex)
+    _, _, info = station_receivers(mesh, up(300.0), extrapolate=1.0)
+    assert np.abs(info["loc"][0]).max() == 1.0 and abs(info["located_misfit_m"][0] - 300.0) < 1.0
+
+
 @pytest.mark.parametrize("real", [np.float32, np.float64])
 def test_attenuation_bin_of_either_build(tmp_path, real):
     """SPECFEM writes tau_e and Qmu in its CUSTOM_REAL but tau_s and f_c_source in double

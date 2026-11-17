@@ -271,8 +271,9 @@ def station_receivers(mesh: HexMesh, stations, *, extrapolate: float = 1.1, loca
     :class:`~sweep.sem.globe.shape.EarthShape`), the ``(nrec, 3, 3)``
     North/East/up rows, and where each was found. A station just outside the
     curved mesh surface is extrapolated from the element below up to
-    ``|ξ| <= extrapolate`` (SPECFEM's ``locate_point`` allows 1.1); 1.0 moves it onto
-    the mesh instead. ``located`` -- ``(elem, loc)`` found elsewhere (e.g.
+    ``|ξ| <= extrapolate`` (SPECFEM's ``locate_point`` allows 1.1, and clamps a point
+    farther out, which is refused here); 1.0 moves a point within 0.05 onto the mesh
+    instead. ``located`` -- ``(elem, loc)`` found elsewhere (e.g.
     :func:`~sweep.sem.globe.specfem.specfem_locate`) -- skips the search."""
     lat = np.array([s.latitude for s in stations])
     lon = np.array([s.longitude for s in stations])
@@ -282,7 +283,8 @@ def station_receivers(mesh: HexMesh, stations, *, extrapolate: float = 1.1, loca
     else:                          # the surface of the mesh's shape (locate_receivers)
         xyz = shape.point_xyz(lat, lon, np.array([s.burial for s in stations]), source=False)
     if located is None:
-        elem, loc, dist = locate_hex_points(mesh, xyz, clamp=extrapolate)
+        elem, loc, dist = locate_hex_points(mesh, xyz, clamp=extrapolate,
+                                            max_overshoot=max(extrapolate - 1.0, 0.05))
     else:
         elem, loc = (np.asarray(v) for v in located)
         dist = np.full(len(elem), np.nan)

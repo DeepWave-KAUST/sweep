@@ -92,46 +92,77 @@ def prem_iso(r, layer=None, *, one_crust: bool = False):
     return out
 
 
-def _layers_and_radii(mesh):
+def _layers_and_radii(mesh, one_crust: bool = False):
     """``(layer (E,), r (E, n, n, n))``: each element's PREM layer and its nodes' radii
     where 1-D models are read -- a stretched mesh's spherical ones (``r_ref``), as
-    SPECFEM evaluates its models before adding topography and ellipticity."""
+    SPECFEM evaluates its models before adding topography and ellipticity. Refuses a
+    mesh whose elements cross a discontinuity of the PREM evaluated (``one_crust``: the
+    crust is one layer)."""
     if "r_ref" in mesh.labels and "prem_layer" in mesh.labels:
-        return np.asarray(mesh.labels["prem_layer"]), np.asarray(mesh.labels["r_ref"])
+        layer, r = np.asarray(mesh.labels["prem_layer"]), np.asarray(mesh.labels["r_ref"])
+        if mesh.n_order % 2 == 0:     # the anchors' radii before the stretching
+            a = [0, mesh.n_order // 2, mesh.n_order]
+            ra = r[:, a][:, :, a][:, :, :, a].reshape(len(r), -1)
+            _refuse_crossings(layer, ra, one_crust=one_crust, tol=1.0)
+        return layer, r
     r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
-    return layer_of_elements(mesh), r
+    return layer_of_elements(mesh, one_crust=one_crust), r
 
 
-def layer_of_elements(mesh, *, tol: float = 1.0):
+#: the layers whose bottom is a discontinuity in rho, vp or vs; 600, 771 km, the D''
+#: top and 80 km are continuous in isotropic PREM
+_FIRST_ORDER = ("inner_core", "outer_core", "d_double_prime", "transition_670_600",
+                "upper_mantle_400_220", "lvz_220_80", "lower_crust", "upper_crust")
+
+
+def _crossings(layer, r, one_crust: bool, tol: float):
+    """``(E,)`` bool: the elements (``layer (E,)``, their anchors' radii ``r (E, k)``)
+    reaching more than ``tol`` metres past a discontinuity of their layer; with
+    ``one_crust`` the crust is one layer, the Moho to the surface (the lower crust takes
+    the upper crust's values, so 15 km deep is no discontinuity)."""
+    tops = np.array([L[2] for L in LAYERS])
+    bots = np.array([L[1] for L in LAYERS])
+    if one_crust:
+        lc, uc = LAYER_INDEX["lower_crust"], LAYER_INDEX["upper_crust"]
+        tops[lc], bots[uc] = tops[uc], bots[lc]
+    over = (r.max(1) - tops[layer] > tol) | (bots[layer] - r.min(1) > tol)
+    return over & np.isin(layer, [LAYER_INDEX[n] for n in _FIRST_ORDER])
+
+
+def _refuse_crossings(layer, r, *, one_crust: bool, tol: float):
+    """Refuse a mesh with :func:`_crossings`."""
+    bad = _crossings(layer, r, one_crust, tol)
+    if bad.any():
+        e = int(np.flatnonzero(bad)[0])
+        hint = ("; its crust is one layer -- evaluate PREM with one_crust=True"
+                if not one_crust and not _crossings(layer, r, True, tol).any() else "")
+        raise ValueError(f"element {e} (anchor radii {r[e].min():.0f}-{r[e].max():.0f} m) "
+                         f"crosses a PREM discontinuity: the mesh does not honour it{hint}")
+
+
+def layer_of_elements(mesh, *, tol: float = 1.0, one_crust: bool = False):
     """``(E,)`` PREM layer of each element of a spherical mesh, from its 27 anchor
     nodes (the Q2 control points, which lie on the spheres even where the GLL
     nodes between them stray by the geometry error): the layer of their mean
     radius. Refuses an element whose anchors reach more than ``tol`` metres past a
-    discontinuity of its layer -- a mesh that does not honour it."""
+    discontinuity of its layer -- a mesh that does not honour it. ``one_crust``: PREM
+    with one crust (SPECFEM's ``ONE_CRUST``), whose 15 km depth is no discontinuity, so
+    a crust element may span both crust layers (a one-layer crust from the Moho up, as
+    SPECFEM meshes such models, takes the layer of its anchors' mean radius)."""
     A = mesh.control_xyz if mesh.n_order % 2 == 0 else torch.stack(
         [mesh.x_e, mesh.y_e, mesh.z_e], -1)
     r = torch.linalg.vector_norm(A, dim=-1).flatten(1).detach().cpu().double().numpy()
     layer = layer_of_radius(r.mean(1))
-    tops = np.array([L[2] for L in LAYERS])
-    bots = np.array([L[1] for L in LAYERS])
-    over = (r.max(1) - tops[layer] > tol) | (bots[layer] - r.min(1) > tol)
-    first_order = ("inner_core", "outer_core", "d_double_prime", "transition_670_600",
-                   "upper_mantle_400_220", "lvz_220_80", "lower_crust", "upper_crust")
-    # only the discontinuities in rho/vp/vs matter; 600, 771 km, the D'' top and
-    # 80 km are continuous in isotropic PREM
-    bad = over & np.isin(layer, [LAYER_INDEX[n] for n in first_order])
-    if bad.any():
-        e = int(np.flatnonzero(bad)[0])
-        raise ValueError(f"element {e} (anchor radii {r[e].min():.0f}-{r[e].max():.0f} m) "
-                         f"crosses a PREM discontinuity: the mesh does not honour it")
+    _refuse_crossings(layer, r, one_crust=one_crust, tol=tol)
     return layer
 
 
 def prem_on_mesh(mesh, *, one_crust: bool = False):
     """``dict(rho, kappa, mu, qmu, layer)`` of isotropic PREM at every GLL node
     ``(E, n, n, n)`` (``mu``, ``kappa`` at 1 Hz, ``qmu`` 0 in the fluid), each element
-    in its own layer, its radius kept inside the layer as SPECFEM keeps it."""
-    layer, r = _layers_and_radii(mesh)
+    in its own layer, its radius kept inside the layer as SPECFEM keeps it. A mesh with a
+    one-layer crust needs ``one_crust``."""
+    layer, r = _layers_and_radii(mesh, one_crust)
     lay = np.broadcast_to(layer[:, None, None, None], r.shape)
     # SPECFEM evaluates a node of a layer inside that layer (get_model.F90 pushes the
     # radius to [rmin * 1.000001, rmax * 0.999999]): a face node a curved element
@@ -177,8 +208,9 @@ def prem_ti_on_mesh(mesh, *, one_crust: bool = False):
     ``dict(rho, kappa, mu, kappah, muh, eta, qmu, layer, tiso)`` with ``kappa``, ``mu``
     the vertical moduli (``ρ(vpv² − 4/3 vsv²)``, ``ρ vsv²``), ``kappah``, ``muh`` the
     horizontal ones, ``eta``, and ``tiso`` ``(E,)`` the elements of the two TI layers
-    (220 km to the Moho) -- pass ``transverse=`` those to :meth:`GlobeSEM3D.build`."""
-    layer, r = _layers_and_radii(mesh)
+    (220 km to the Moho) -- pass ``transverse=`` those to :meth:`GlobeSEM3D.build`.
+    A mesh with a one-layer crust needs ``one_crust``."""
+    layer, r = _layers_and_radii(mesh, one_crust)
     lay = np.broadcast_to(layer[:, None, None, None], r.shape)
     bot = np.array([L[1] for L in LAYERS])[lay]
     top = np.minimum(np.array([L[2] for L in LAYERS]), EARTH_R)[lay]
