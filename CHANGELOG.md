@@ -9,6 +9,21 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+- **The 410/650 km topography of the s362ani family on sweep's own whole-Earth mesh**
+  (`sweep.sem.globe`): `EarthShape(internal_topography=InternalTopography.transition_zone(subtopo))`
+  moves the 400 and 670 km element faces of `cubed_sphere_mesh` by a model's `topo410` /
+  `topo650` as SPECFEM3D_GLOBE's `add_topography_410_650` does (linearly in the radius between
+  220 and 771 km, read at the geographic colatitude; `subtopo` is the model's own
+  `model_s362ani_subtopo`, km and positive down -- the evaluator stays outside sweep),
+  `InternalTopography.from_interfaces` any interfaces. The models are still read at the
+  spherical radii (`labels['r_ref']`), so their discontinuities move with the faces; the
+  surface topography and the ellipticity come after, in SPECFEM's order. On a mesh with no
+  internal topography nothing changes, to the bit. Against SPECFEM's NEX = 64 synthetics of
+  `s362ani_prem_crust1.0` (S362ANI's own topography: 410 km 10 km deeper and 650 km 18 km
+  shallower than PREM's 400 and 670 on average), whose S waves sem.globe's flat 400/670
+  mesh had lagging by 1-2 s, see the user guide's whole-Earth section.
+
 ### Fixed
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook
   kernel, a cancelled job) no longer hangs every later build in the same

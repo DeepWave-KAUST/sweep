@@ -13,7 +13,11 @@
   longitude 0) read by :func:`read_topography`, and :meth:`Topography.elevation`, its
   ``get_topo_bathy`` (bilinear between the four grid corners).
 
-:class:`EarthShape` bundles the two; the mesher stretches its nodes by it, and
+* Internal topography: SPECFEM's ``add_topography_410_650`` moves the 400 and 670 km
+  element faces of the s362ani family of models by the models' own 410/650 topography
+  (:class:`InternalTopography`); the models are still read at the spherical radii.
+
+:class:`EarthShape` bundles the three; the mesher stretches its nodes by it, and
 sources and stations are placed on it as ``locate_sources`` / ``locate_receivers`` do.
 """
 
@@ -21,7 +25,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
@@ -167,19 +171,105 @@ def read_topography(path, *, resolution: float = 4.0, nx: Optional[int] = None,
 
 
 @dataclass
+class InternalTopography:
+    """A radial stretch of the mesh that moves internal discontinuities, SPECFEM's
+    ``add_topography_410_650``: between the radii ``bottom`` and ``top`` (m; no
+    displacement at either) a node of spherical radius ``r`` moves radially by the
+    piecewise-linear interpolation, in ``r``, through ``(radii[i], elevation_i)`` -- the
+    element faces of the spherical mesh at ``radii[i]`` land at ``radii[i] + elevation_i``.
+    ``elevation(lat, lon)`` returns ``(len(radii), N)`` metres, positive outward, at
+    geographic latitude and longitude (degrees; SPECFEM reads its 410/650 topography at
+    the geographic colatitude). The mesher keeps the spherical radii (``labels['r_ref']``)
+    and 1-D / 3-D models are read there, so a discontinuity of the model moves with its
+    face. ``radii`` increase; ``bottom < radii[0]``, ``radii[-1] < top``."""
+    radii: Sequence[float]
+    elevation: Callable
+    bottom: float
+    top: float
+
+    def __post_init__(self):
+        r = [float(x) for x in self.radii]
+        if not r or any(b <= a for a, b in zip(r[:-1], r[1:])):
+            raise ValueError("radii must increase")
+        if not float(self.bottom) < r[0] or not r[-1] < float(self.top):
+            raise ValueError("bottom < radii[0] and radii[-1] < top")
+        self.radii = tuple(r)
+
+    @classmethod
+    def from_interfaces(cls, interfaces, *, bottom: float, top: float):
+        """``[(r, f), ...]`` (any order): ``f(lat, lon)`` the elevation (m, positive
+        outward) of the interface at spherical radius ``r`` (m)."""
+        pairs = sorted(((float(r), f) for r, f in interfaces), key=lambda x: x[0])
+
+        def elevation(lat, lon):
+            return np.stack([np.asarray(f(lat, lon), dtype=np.float64) for _, f in pairs])
+        return cls([r for r, _ in pairs], elevation, bottom, top)
+
+    @classmethod
+    def transition_zone(cls, subtopo):
+        """SPECFEM's stretch of the 220-771 km elements for the s362ani family
+        (``add_topography_410_650``; the s362ani, s362wmani, s362ani_prem, s29ea and
+        bkmns_glad models): the 400 km face moves to ``400 km + topo410``, the 670 km face
+        to ``670 km + topo650``, linearly in between, to zero at 220 and 771 km.
+        ``subtopo(colat, lon)`` is the model's ``model_s362ani_subtopo``: ``(topo410, topo650)``
+        in km, positive for a depression, at geographic colatitude and longitude in
+        degrees (SPECFEM passes them in single precision; the evaluator casts)."""
+        from .constants import R220, R400, R670, R771
+
+        def elevation(lat, lon):
+            colat = 90.0 - np.asarray(lat, dtype=np.float64)
+            t410, t650 = subtopo(colat, np.asarray(lon, dtype=np.float64))
+            return -1000.0 * np.stack([np.asarray(t650, dtype=np.float64),
+                                       np.asarray(t410, dtype=np.float64)])
+        return cls((R670, R400), elevation, R771, R220)
+
+    def displacement(self, r, lat, lon):
+        """``(N,)`` radial displacement (m) of nodes at spherical radii ``r`` (m) and
+        geographic ``lat``, ``lon``; zero outside ``[bottom, top]``. The elevation is
+        evaluated for the nodes inside only."""
+        r = np.asarray(r, dtype=np.float64)
+        d = np.zeros(r.shape)
+        inside = (r >= self.bottom) & (r <= self.top)
+        if not inside.any():
+            return d
+        lat, lon = (np.broadcast_to(np.asarray(v, dtype=np.float64), r.shape)[inside]
+                    for v in (lat, lon))
+        e = np.asarray(self.elevation(lat, lon), dtype=np.float64)
+        if e.shape != (len(self.radii), int(inside.sum())):
+            raise ValueError(f"elevation returned {e.shape}, expected "
+                             f"{(len(self.radii), int(inside.sum()))}")
+        knots_r = (float(self.bottom),) + self.radii + (float(self.top),)
+        knots_e = [np.zeros(e.shape[1])] + list(e) + [np.zeros(e.shape[1])]
+        ri = r[inside]
+        di = np.zeros(ri.shape)
+        for ra, ea, rb, eb in zip(knots_r[:-1], knots_e[:-1], knots_r[1:], knots_e[1:]):
+            seg = (ri >= ra) & (ri <= rb)       # SPECFEM's gamma within each segment
+            g = (ri[seg] - ra) / (rb - ra)
+            di[seg] = ea[seg] + g * (eb[seg] - ea[seg])
+        d[inside] = di
+        return d
+
+
+@dataclass
 class EarthShape:
     """SPECFEM's surface: ``ellipticity`` (``ELLIPTICITY``) and ``topography``
-    (``TOPOGRAPHY``, a :class:`Topography`), both off by default (a sphere).
-    ``one_crust``: the PREM density SPECFEM's ellipticity and gravity profiles integrate
-    has one crust (its ``ONE_CRUST``, set by every model with a 3-D crust;
-    :func:`~sweep.sem.globe.specfem.specfem_one_crust`)."""
+    (``TOPOGRAPHY``, a :class:`Topography`), both off by default (a sphere), and its
+    moving internal discontinuities, ``internal_topography`` (an
+    :class:`InternalTopography`, the 410/650 km topography of the s362ani family;
+    none by default). ``one_crust``: the PREM density SPECFEM's ellipticity and gravity
+    profiles integrate has one crust (its ``ONE_CRUST``, set by every model with a 3-D
+    crust; :func:`~sweep.sem.globe.specfem.specfem_one_crust`)."""
     ellipticity: bool = False
     topography: Optional[Topography] = None
     one_crust: bool = False
+    internal_topography: Optional[InternalTopography] = None
 
     @property
     def spherical(self) -> bool:
-        return not self.ellipticity and self.topography is None
+        """No node of a mesh moves: the surface is a sphere and no internal discontinuity
+        moves (``one_crust`` is kept for the gravity)."""
+        return (not self.ellipticity and self.topography is None
+                and self.internal_topography is None)
 
     def surface_radius(self, lat, lon, theta, depth_m=None):
         """The non-dimensional radius of the surface above geographic ``lat``, ``lon``
@@ -223,12 +313,23 @@ def geographic_latlon(xyz):
 
 def stretch_points(xyz, shape: EarthShape):
     """Points ``(..., 3)`` (m) of a spherical Earth moved onto ``shape``, as SPECFEM's
-    mesher: the topography first (``add_topography``: above 220 km by the fraction
-    ``(r − R220)/(R − R220)`` of the elevation), then the ellipticity
-    (``get_ellipticity``)."""
+    mesher (``compute_element_properties``, after the model is read at the spherical
+    positions): the internal topography (``add_topography_410_650``, between 220 and
+    771 km) and the surface topography (``add_topography``: above 220 km by the fraction
+    ``(r − R220)/(R − R220)`` of the elevation) -- disjoint, both from the spherical
+    radius -- then the ellipticity (``get_ellipticity``) of the points so moved. The GLL
+    nodes themselves are moved (SPECFEM moves the 27 anchors and interpolates)."""
     from .anisotropy import radial_angles
     from .constants import R220
     p = np.asarray(xyz, dtype=np.float64)   # m; a point that does not move keeps its bits
+    if shape.internal_topography is not None:
+        r = np.sqrt((p * p).sum(-1))
+        lat, lon = geographic_latlon(p)
+        d = shape.internal_topography.displacement(r, lat, lon)
+        moved = d != 0.0
+        fac = np.ones_like(r)
+        fac[moved] = 1.0 + d[moved] / r[moved]
+        p = p * fac[..., None]
     if shape.topography is not None:
         r = np.sqrt((p * p).sum(-1)) / EARTH_R
         lat, lon = geographic_latlon(p)

@@ -1019,6 +1019,89 @@ def test_one_crust_mesh_on_earth_shape():
     assert 0.2 < float((h > 0).mean()) < 0.8
 
 
+def test_internal_topography_moves_the_400_and_670_faces():
+    """SPECFEM's ``add_topography_410_650`` on the one-crust mesh: the element faces at
+    400 and 670 km land at ``R + elevation`` (their own latitude and longitude) to 1e-6 m,
+    the nodes between move linearly in the spherical radius, the 220 and 771 km faces and
+    everything outside keep their bits, the spherical radii and PREM layers are kept
+    (``r_ref``, ``prem_layer``: PREM's 400/670 jumps move with the faces), and with the
+    ellipticity and the topography the order is SPECFEM's -- internal topography, then
+    surface topography, then the ellipticity of the moved points. ``transition_zone``
+    takes SPECFEM's ``model_s362ani_subtopo`` convention (km, positive down, at the
+    colatitude). Bad interfaces and a wrongly shaped evaluator are refused."""
+    from sweep.sem.globe.constants import R220, R400, R670, R771
+    from sweep.sem.globe.prem import prem_ti_on_mesh
+    from sweep.sem.globe.shape import (EarthShape, InternalTopography, ellipticity_factor,
+                                       geographic_latlon, stretch_points)
+    layers = one_crust_layers(4)
+    sph, _ = cubed_sphere_mesh(4, layers=layers)
+    f410 = lambda lat, lon: 1e3 * (-10.0 + 8.0 * np.sin(np.radians(2 * lon)) * np.cos(np.radians(lat)))
+    f650 = lambda lat, lon: 1e3 * (17.9 - 6.0 * np.cos(np.radians(3 * lat)))
+    it = InternalTopography.from_interfaces([(R400, f410), (R670, f650)], bottom=R771, top=R220)
+    assert it.radii == (R670, R400)
+    shape = EarthShape(internal_topography=it)
+    assert not shape.spherical
+    mesh, _ = cubed_sphere_mesh(4, layers=layers, shape=shape)
+    assert bool((mesh.det_J > 0).all())
+    X0 = torch.stack([sph.x_e, sph.y_e, sph.z_e], -1).numpy()
+    X = torch.stack([mesh.x_e, mesh.y_e, mesh.z_e], -1).numpy()
+    r0 = torch.sqrt(sph.x_e ** 2 + sph.y_e ** 2 + sph.z_e ** 2).numpy()
+    assert np.array_equal(mesh.labels["r_ref"], r0)
+    r = np.linalg.norm(X, axis=-1)
+    lat, lon = geographic_latlon(X)
+    unit = lambda v: v / np.linalg.norm(v, axis=-1, keepdims=True)
+    nz = r0 > 0                                                            # not the centre
+    assert np.abs(unit(X[nz]) - unit(X0[nz])).max() < 1e-15               # moved radially
+    for R, f in ((R400, f410), (R670, f650)):
+        on = np.abs(r0 - R) < 1e-6
+        assert on.sum() == 2 * 6 * 4 * 4 * 9      # the face's anchors (the GLL nodes between stray)
+        assert np.abs(r[on] - (R + f(lat[on], lon[on]))).max() < 1e-6     # metres
+    band = (r0 > R771 + 1e-6) & (r0 < R220 - 1e-6)
+    assert np.array_equal(X[~band], X0[~band])                             # 220, 771 and outside
+    a = (r0 > R400) & (r0 < R220)
+    g = (R220 - r0[a]) / (R220 - R400)
+    assert np.abs(r[a] - r0[a] - g * f410(lat[a], lon[a])).max() < 1e-6
+    b = (r0 > R670) & (r0 < R400)
+    g = (R400 - r0[b]) / (R400 - R670)
+    assert np.abs(r[b] - r0[b] - (f410(lat[b], lon[b]) + g * (f650(lat[b], lon[b])
+                                                             - f410(lat[b], lon[b])))).max() < 1e-6
+    c = (r0 > R771) & (r0 < R670)
+    g = (r0[c] - R771) / (R670 - R771)
+    assert np.abs(r[c] - r0[c] - g * f650(lat[c], lon[c])).max() < 1e-6
+    # the model is read at r_ref: PREM's 400 and 670 km jumps sit on the moved faces
+    p, p0 = prem_ti_on_mesh(mesh, one_crust=True), prem_ti_on_mesh(sph, one_crust=True)
+    assert all(torch.equal(p[k], p0[k]) for k in ("rho", "kappa", "mu"))
+    # SPECFEM's order with the surface: internal topography, surface topography, then the
+    # ellipticity of the moved points
+    topo = synthetic_topography()
+    full = EarthShape(ellipticity=True, topography=topo, one_crust=True, internal_topography=it)
+    xyz = X0.reshape(-1, 3)
+    inner = stretch_points(xyz, EarthShape(internal_topography=it))
+    surf = stretch_points(inner, EarthShape(topography=topo))
+    th, _, rr = radial_angles(surf, with_radius=True)
+    want = surf * ellipticity_factor(np.asarray(rr), np.asarray(th), True)[..., None]   # rr non-dim
+    assert np.array_equal(stretch_points(xyz, full), want)
+    assert np.array_equal(stretch_points(inner, EarthShape(topography=topo)),
+                          stretch_points(stretch_points(xyz, EarthShape(topography=topo)),
+                                         EarthShape(internal_topography=it)))   # disjoint
+    # SPECFEM's subtopo convention: topo in km, positive for a depression, at the colatitude
+    def subtopo(colat, lon):
+        return -f410(90.0 - colat, lon) / 1e3, -f650(90.0 - colat, lon) / 1e3
+    tz = InternalTopography.transition_zone(subtopo)
+    assert tz.radii == (R670, R400) and (tz.bottom, tz.top) == (R771, R220)
+    la, lo = np.array([10.0, -40.0, 60.0]), np.array([30.0, 200.0, -90.0])
+    rs = np.array([R400, R670, 0.5 * (R400 + R670)])
+    assert np.allclose(tz.displacement(rs, la, lo), it.displacement(rs, la, lo), rtol=0, atol=1e-9)
+    assert tz.displacement(np.array([R220, R771, EARTH_R, 0.5 * R771]), 0.0, 0.0).tolist() == [0.0] * 4
+    with pytest.raises(ValueError, match="increase"):
+        InternalTopography((R400, R670), it.elevation, R771, R220)
+    with pytest.raises(ValueError, match="bottom"):
+        InternalTopography((R670, R400), it.elevation, R670, R220)
+    with pytest.raises(ValueError, match="expected"):
+        InternalTopography((R670, R400), lambda lat, lon: np.zeros(len(lat)), R771, R220) \
+            .displacement(rs, la, lo)
+
+
 def test_station_above_the_surface_extrapolates_to_its_bound():
     """A station above the mesh's surface (an island over a mesh whose topography is coarser
     than the grid's) is extrapolated from the element under it up to |gamma| = extrapolate

@@ -182,11 +182,13 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
     ``cube_half_side`` defaults to half the innermost radius, ``n_transition`` (cube
     to sphere layers) to keep those elements about as thick as wide. ``shape`` -- an
     :class:`~sweep.sem.globe.shape.EarthShape` the mesh carries (``labels['earth_shape']``:
-    sources, stations and gravity read it): the GLL nodes are moved onto it
-    (topography, then ellipticity, as SPECFEM's mesher) and the metric recomputed;
-    the mesh keeps the spherical radii and PREM layers (``labels['r_ref']``,
+    sources, stations and gravity read it): the GLL nodes are moved onto it (internal
+    and surface topography, then ellipticity, as SPECFEM's mesher) and the metric
+    recomputed; the mesh keeps the spherical radii and PREM layers (``labels['r_ref']``,
     ``labels['prem_layer']``, each element's anchors' mean radius) for evaluating 1-D
-    models where SPECFEM does, before the stretching. The layers may leave out PREM's
+    and 3-D models where SPECFEM does, before the stretching -- so an internal
+    topography (the 410/650 km one of the s362ani family) moves the model's
+    discontinuities with the element faces. The layers may leave out PREM's
     15 km discontinuity (one crust element layer from the Moho up, as SPECFEM meshes
     models with ``ONE_CRUST``): PREM on such a mesh needs ``one_crust=True``.
     """

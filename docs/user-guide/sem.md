@@ -2255,8 +2255,15 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   `r (1 − 2/3 ε(r) P2(cos θ))`),
   `topography=read_topography(path)` its `TOPOGRAPHY` (an ETOPO grid; above 220 km depth a
   node moves out by the fraction `(r − R220)/(R − R220)` of the elevation, as its
-  `add_topography`). The GLL nodes move and the metric is recomputed; 1-D models are read at
-  the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates them. The layers
+  `add_topography`), `internal_topography=InternalTopography.transition_zone(subtopo)` its
+  `add_topography_410_650` for the s362ani family of models (`subtopo(colat, lon)` the model's
+  `model_s362ani_subtopo`, the 410 and 650 km topography in km, positive down: the 400 km
+  element faces move to `400 km + topo410`, the 670 km faces to `670 km + topo650`, the nodes
+  between linearly in the radius, to zero at 220 and 771 km; `InternalTopography.from_interfaces`
+  takes any interfaces and elevations). The GLL nodes move (internal topography, surface
+  topography, then the ellipticity, SPECFEM's order) and the metric is recomputed; 1-D and 3-D
+  models are read at the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates
+  them -- so the model's 400 and 670 km discontinuities move with the faces. The layers
   may leave out PREM's 15 km discontinuity, one crust element layer from the Moho up as SPECFEM
   meshes models with `ONE_CRUST`: its elements keep the PREM layer of their anchors' mean
   radius (`labels['prem_layer']`), and PREM is read on such a mesh with `one_crust=True` (its two
