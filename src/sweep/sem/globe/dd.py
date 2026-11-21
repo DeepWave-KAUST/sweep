@@ -56,7 +56,9 @@ import numpy as np
 import torch
 
 from ..ckpt_rollout import _end_failed_capture, _warmup_stream, swap_grad_tensors
+from ..illumination import IlluminationSink
 from ..mesh.hexn import submesh
+from .illumination import assemble_parts
 from .solver import GlobeInterface, GlobeSEM3D, NodeLoad
 
 
@@ -634,10 +636,30 @@ class _Runner:
         self.loads = _source_loads(self.plans, ps, arrays, self.dtype)
         self.gathers = _station_gathers(self.plans, ps, stamps, self.dtype)
         self.stamps = stamps
+        # the source illumination (sweep.sem.globe.illumination): on, the forward's steps
+        # accumulate it per part (eager: one IlluminationSink a part, made at the first
+        # steps; C: the structs' accumulators) into illum_parts, each on its part's nodes
+        self.illum_on = False
+        self.sinks = None
+        self.illum_parts = None
 
     @property
     def devices(self):
         return [plan.device for plan in self.plans]
+
+    def finish_illum(self, eq, illumination):
+        """The parts' accumulators (:attr:`illum_parts`, this process's parts) on the
+        whole solid sub-mesh's nodes -- with ranks every rank's put together (a maximum:
+        a shared node's copies agree, the other ranks hold zeros) -- into
+        ``illumination`` (a :class:`~sweep.sem.globe.illumination.GlobeIllumination`)."""
+        dev = self.devices[0]
+        whole = assemble_parts(eq.mesh.n_global, self.illum_parts,
+                               [plan.snode for plan in self.plans], dev)
+        if self.ranks:
+            import torch.distributed as dist
+            dist.all_reduce(whole, op=dist.ReduceOp.MAX)
+        self.illum_parts = self.sinks = None
+        return illumination.add_solid(eq, whole)
 
     def parts(self, eq):
         """The parts this process steps of ``eq`` (an equation shaped as the whole one)."""
@@ -683,14 +705,23 @@ class _Runner:
         R.capture()
         return R
 
-    def run(self, parts, states, wav, n0, n1, settled):
+    def run(self, parts, states, wav, n0, n1, settled, illum=False):
         """Steps ``n0 .. n1`` of ``parts`` from ``states``: ``(states, records
-        (n1 - n0, n_rec_part, 3) per part with stations)``."""
+        (n1 - n0, n_rec_part, 3) per part with stations)``. ``illum``: a forward's steps
+        with the illumination on (never a backward's recompute) -- each part's sink adds
+        the step's ``|a^n|^2``."""
         dt, L = self.dt, len(parts)
         per_source = wav[0].dim() == 2
         comp = [self.phases(k, part.eq) for k, part in enumerate(parts)]
         plain = [(part.eq.phase_fluid, part.eq.phase_solid, part.eq.phase_update) for part in parts]
         rec = [[] for _ in parts]
+        sinks = None
+        if illum and self.illum_on:
+            if self.sinks is None:
+                self.sinks = [IlluminationSink(part.eq, dt, states[k][0], receiver=False)
+                              for k, part in enumerate(parts)]
+                self.illum_parts = [sk.src for sk in self.sinks]
+            sinks = self.sinks
         for n in range(n0, n1):
             use = [comp[k] if settled[k].compiled(n, states[k]) else plain[k] for k in range(L)]
             src = []
@@ -705,7 +736,11 @@ class _Runner:
             rf = self.exchange("fluid", [(f[0],) for f in fl])
             sl = [use[k][1](states[k], rf[k][0], src[k], dt) for k in range(L)]
             rs = self.exchange("solid", [tuple(x[0]) for x in sl])
+            old = states
             states = [use[k][2](states[k], rs[k], sl[k][1], fl[k][1], dt) for k in range(L)]
+            if sinks is not None:
+                for k in range(L):
+                    sinks[k].after_step(old[k], states[k])
             for k, (mine, G, W) in enumerate(self.gathers):
                 if mine:
                     u = states[k]
@@ -827,6 +862,10 @@ class _PartRollout:
         self.t = torch.zeros((), dtype=torch.long, device=dev)
         self.c = torch.zeros((), dtype=torch.long, device=dev)
         self.arK = torch.arange(K, device=dev)
+        # the source illumination on the part's nodes: the forward chunk adds each step's
+        # |a^n|^2 = |(v^{n+1/2} - v^{n-1/2}) / dt|^2, the padding steps past nt masked out
+        self.illum = (torch.zeros(eq.mesh.n_global, dtype=torch.float64, device=dev)
+                      if runner.illum_on else None)
         if need_grad:
             self.ckpt = [s.new_zeros((self.nc,) + s.shape) for s in self.init]
             # as _Run's: the rotation's step count (a scalar) carries no gradient
@@ -853,7 +892,7 @@ class _PartRollout:
         return torch.stack([(st[c].index_select(0, g).view(G.shape) * self.W).sum(1)
                             for c in range(3)], -1)
 
-    def _k_steps(self, st, wk):
+    def _k_steps(self, st, wk, illum_w=None):
         fluid, solid, update = self.fns
         dt, ex, recs = self.dt, self.exchange, []
         for j in range(self.K):
@@ -861,7 +900,11 @@ class _PartRollout:
             (rf,) = ex("fluid", [(rf,)])[0]
             rs, rest = solid(st, rf, self._source(wk, j), dt)
             (rs,) = ex("solid", [tuple(rs)])
+            old = st
             st = update(st, rs, rest, rot, dt)
+            if illum_w is not None:         # (forward chunk) the step's weight: 1, or 0 past nt
+                a2 = sum(((st[c] - old[c]) / dt).double() ** 2 for c in (4, 5, 6))
+                self.illum.add_(illum_w[j] * a2)
             if self.nrec:
                 recs.append(self._sample(st))
         return st, (torch.stack(recs) if recs else None)
@@ -872,7 +915,8 @@ class _PartRollout:
                 for ck, s in zip(self.ckpt, self.state):
                     ck.index_copy_(0, self.c.view(1), s.unsqueeze(0))
             idx = self.t + self.arK
-            st, recs = self._k_steps(tuple(self.state), self.wav.index_select(-1, idx))
+            w = (idx < self.nt).to(torch.float64) if self.illum is not None else None
+            st, recs = self._k_steps(tuple(self.state), self.wav.index_select(-1, idx), w)
             if recs is not None:
                 self.seis.index_copy_(0, idx, recs)
             mine = {s.data_ptr() for s in self.state}
@@ -931,6 +975,8 @@ class _PartRollout:
                 s.copy_(i)
             self.t.zero_()
             self.c.zero_()
+            if self.illum is not None:
+                self.illum.zero_()
 
     def capture(self):
         """Warms the chunks up (compiling the phases, opening the messages) and captures
@@ -1053,7 +1099,10 @@ class _Run(torch.autograd.Function):
             eq_p = swap_grad_tensors(part.eq, p_leaves, p_orig)
             R = runner.rollout(eq_p, p_leaves, wavelet, chunk, True)    # (its requires_grad)
             ctx.R, ctx.leaves, ctx.p_orig = R, leaves, p_orig
-            return runner.assemble([R.run_forward(wavelet.detach())], runner.nt)
+            seis = runner.assemble([R.run_forward(wavelet.detach())], runner.nt)
+            if R.illum is not None:
+                runner.illum_parts = [R.illum.clone()]
+            return seis
         settled = ctx.settled = [_settled() for _ in runner.plans]
         if chunk is None:
             leaves, wav_leaf, eq = _Run._leaves(runner, params, wavelet)
@@ -1062,7 +1111,7 @@ class _Run(torch.autograd.Function):
                 st0 = [tuple(t.requires_grad_(t.is_floating_point() and t.dim() > 0) for t in st)
                        for st in runner.init_states(parts)]
                 wav = [wav_leaf.to(d) for d in runner.devices]
-                st, recs = runner.run(parts, st0, wav, 0, runner.nt, settled)
+                st, recs = runner.run(parts, st0, wav, 0, runner.nt, settled, illum=True)
                 seis = runner.assemble(recs, runner.nt)
             ctx.graph = (seis, st0, st, leaves, wav_leaf)
             return seis.detach()
@@ -1074,7 +1123,7 @@ class _Run(torch.autograd.Function):
             for n0 in range(0, runner.nt, chunk):
                 n1 = min(runner.nt, n0 + chunk)
                 ckpts.append((n0, n1, [tuple(st) for st in states]))
-                states, recs = runner.run(parts, states, wav, n0, n1, settled)
+                states, recs = runner.run(parts, states, wav, n0, n1, settled, illum=True)
                 pieces.append(runner.assemble(recs, n1 - n0))
         ctx.ckpts = ckpts
         return torch.cat(pieces, 0)
@@ -1172,7 +1221,10 @@ class _RunC(torch.autograd.Function):
             parts = runner.parts(eq)
             cl = [globe_c_leaves(part.eq, part.device) for part in parts]
         sim = runner.c_sim(parts, patterns, ckpt)
-        seis = sim.forward([[t.detach() for t in c] for c in cl], wavelet.detach(), keep=True)
+        seis = sim.forward([[t.detach() for t in c] for c in cl], wavelet.detach(), keep=True,
+                           illum=runner.illum_on)
+        if runner.illum_on:
+            runner.illum_parts = sim.illum
         ctx.state = (runner, cl, leaves, sim)
         ctx.wavelet = wavelet
         return runner.assemble_c(seis)
@@ -1215,8 +1267,24 @@ def _run_c(runner, eq, wavelet, patterns, ckpt):
     from .cdriver import globe_c_leaves
     parts = runner.parts(eq)
     sim = runner.c_sim(parts, patterns, ckpt)
-    return runner.assemble_c(sim.forward([globe_c_leaves(p.eq, p.device) for p in parts],
-                                         wavelet, keep=False))
+    seis = runner.assemble_c(sim.forward([globe_c_leaves(p.eq, p.device) for p in parts],
+                                         wavelet, keep=False, illum=runner.illum_on))
+    if runner.illum_on:
+        runner.illum_parts = sim.illum
+    return seis
+
+
+def _run_eager(runner, eq, wavelet, checkpoint_chunk):
+    """The decomposed eager run from one process: ``(nt, nrec, 3)`` on the first device."""
+    params = _tensors(eq)
+    nt = runner.nt
+    if checkpoint_chunk and torch.is_grad_enabled() and (params or wavelet.requires_grad):
+        return _Run.apply(runner, int(checkpoint_chunk), wavelet, *params)
+    parts = runner.parts(eq)
+    wav = [wavelet.to(d) for d in runner.devices]
+    _, recs = runner.run(parts, runner.init_states(parts), wav, 0, nt,
+                         [_settled() for _ in parts], illum=True)
+    return runner.assemble(recs, nt)
 
 
 def _grad_every(runner, impl, gradient_every):
@@ -1229,7 +1297,8 @@ def _grad_every(runner, impl, gradient_every):
 
 
 def run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options=None,
-           checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1):
+           checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1,
+           illumination=None):
     """The decomposed run of ``eq`` over ``devices`` from this one process (element
     parts ``ps``, ``pf``): ``(nt, nrec, 3)`` displacement records (x, y, z) on the first
     device, differentiable in ``eq``'s tensors and the ``wavelet`` (``(nt,)``, or one row
@@ -1238,19 +1307,20 @@ def run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_opti
     whole Earth's three source patterns; one source time function): the CUDA phases,
     checkpointed every ``checkpoint_chunk`` steps (by default the one-device rule's), the
     gradients' time integrals sampled every ``gradient_every`` steps
-    (:func:`~sweep.sem.globe.simulate.simulate`)."""
+    (:func:`~sweep.sem.globe.simulate.simulate`). ``illumination``: a
+    :class:`~sweep.sem.globe.illumination.GlobeIllumination` that takes the run's source
+    illumination, each part's accumulated on its own nodes and put together on the whole,
+    or ``None``."""
     runner = _Runner(eq, devices, ps, pf, arrays, stamps, dt, nt, compile_options)
     _grad_every(runner, impl, gradient_every)
+    runner.illum_on = illumination is not None
     if impl == "c":
-        return _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)
-    params = _tensors(eq)
-    if checkpoint_chunk and torch.is_grad_enabled() and (params or wavelet.requires_grad):
-        return _Run.apply(runner, int(checkpoint_chunk), wavelet, *params)
-    parts = runner.parts(eq)
-    wav = [wavelet.to(d) for d in runner.devices]
-    _, recs = runner.run(parts, runner.init_states(parts), wav, 0, nt,
-                         [_settled() for _ in parts])
-    return runner.assemble(recs, nt)
+        seis = _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)
+    else:
+        seis = _run_eager(runner, eq, wavelet, checkpoint_chunk)
+    if illumination is not None:
+        runner.finish_illum(eq, illumination)
+    return seis
 
 
 def rank_device():
@@ -1262,13 +1332,15 @@ def rank_device():
 
 
 def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options=None,
-                 checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1):
+                 checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1,
+                 illumination=None):
     """The decomposed run with one part per ``torch.distributed`` rank (every rank
     calls it with the same equation, element parts, sources and stations): the whole
     ``(nt, nrec, 3)`` record on every rank, differentiable through the stations of this
     rank's part (the others' are its sum over the ranks, constant), so that a loss of
     the record, backpropagated on every rank, gives every rank the whole gradient --
-    see :class:`_Run`. ``gradient_every`` as :func:`run_dd`'s."""
+    see :class:`_Run`. ``gradient_every`` as :func:`run_dd`'s; ``illumination`` as
+    :func:`run_dd`'s: every rank gets the whole Earth's."""
     import torch.distributed as dist
     rank, world = dist.get_rank(), dist.get_world_size()
     if len(np.unique(ps)) != world:
@@ -1288,6 +1360,7 @@ def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options
     runner = _Runner(eq, [dev] * world, ps, pf, arrays, stamps, dt, nt, compile_options,
                      ids=[rank], ranks=True)
     _grad_every(runner, impl, gradient_every)
+    runner.illum_on = illumination is not None
     params = _tensors(eq)
     if impl == "c":
         own = _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)
@@ -1299,12 +1372,16 @@ def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options
             (part,) = runner.parts(eq)
             R = runner.rollout(part.eq, [], wavelet, checkpoint_chunk or _FORWARD_CHUNK, False)
             own = runner.assemble([R.run_forward(wavelet)], nt)
+            if R.illum is not None:
+                runner.illum_parts = [R.illum.clone()]
             R.release()
     else:
         parts = runner.parts(eq)
         _, recs = runner.run(parts, runner.init_states(parts), [wavelet.to(dev)], 0, nt,
-                             [_settled()])
+                             [_settled()], illum=True)
         own = runner.assemble(recs, nt)
+    if illumination is not None:
+        runner.finish_illum(eq, illumination)
     total = own.detach().clone()
     dist.all_reduce(total)
     return own + (total - own.detach())

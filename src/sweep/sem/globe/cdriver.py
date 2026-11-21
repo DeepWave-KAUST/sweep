@@ -225,7 +225,11 @@ def _state_names(c):
             + (("rot_A", "rot_B") if c["rot"] else ()))
 
 
-def _forward_struct(c, A, Af, leaves, tape_rows, part=False):
+def _forward_struct(c, A, Af, leaves, tape_rows, part=False, illum=False):
+    """The forward struct: the constants of ``c``, its leaves, a zero state, the tape
+    (``tape_rows`` rows; 0: none, a forward without a backward), and with ``illum`` the
+    source illumination accumulator (``(n_global,)`` float64, zeroed; else empty = off --
+    the backward's recompute never accumulates)."""
     import sweep._C as _C
     s = _C.Sem3dGlobeForwardInput()
     fill(s, c, _CONSTS + _ATT_CONSTS)
@@ -256,6 +260,8 @@ def _forward_struct(c, A, Af, leaves, tape_rows, part=False):
     s.save_Kf = Af.zeros(tape_rows * c["f_n_global"]) if (tape_rows and (rot or part)) else A.empty
     P = c["n_ocean"]
     s.save_ocean_fnc = A.zeros(tape_rows * P) if (tape_rows and P) else A.empty
+    s.illum = (torch.zeros(c["n_global"], dtype=torch.float64, device=A.dev) if illum
+               else A.empty)
     dims(s, c, 3, **_ints(c))
     s.rot_two_omega = c["rot_two_omega"]
     return s
@@ -337,7 +343,8 @@ class _GlobeC(torch.autograd.Function):
         nt = c["nt"]
         A = Alloc(wavelet.device, c["n_global"], nt)
         Af = Alloc(wavelet.device, c["f_n_global"], nt)
-        s = _forward_struct(c, A, Af, leaves, 0)
+        illum = bool(c.get("illum"))
+        s = _forward_struct(c, A, Af, leaves, 0, illum=illum)
         K = c.get("ckpt") or default_chunk(c)
         names = _state_names(c)
         ckpts = []
@@ -346,6 +353,8 @@ class _GlobeC(torch.autograd.Function):
                 ckpts.append(tuple(getattr(s, nm).clone() for nm in names))
             s.t0, s.t1 = t, min(t + K, nt)
             _C.sem3d_globe_forward(check_filled(s))
+        if illum:                       # the call's accumulator, for run_globe_c to hand on
+            c["illum_acc"] = s.illum
         nr = c["n_rec"]
         seis = tuple(getattr(s, nm).reshape(nr, nt) for nm in ("seis_x", "seis_y", "seis_z"))
         if need_bwd:
@@ -399,7 +408,8 @@ class _GlobeC(torch.autograd.Function):
         return tuple(out) + (None,)
 
 
-def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1):
+def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1,
+                illumination=None):
     """Seismograms ``(sx, sy, sz)``, each ``(nrec, nt)`` fp32, of ``eq`` driven by
     ``patterns · wavelet`` with step ``dt`` -- on the GPU, differentiable (through
     autograd from ``eq``'s own tensors) in the moduli, the masses, ``∇ln ρ``, the
@@ -407,13 +417,20 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1):
     memory-variable rates as well; with gravity and rotation as SPECFEM). ``ckpt``: the chunk length (default
     :func:`default_chunk`, which balances the checkpoints against one chunk's tape);
     ``grad_every``: the gradients' time integrals sampled every so many steps (the module
-    note; 1: every step)."""
+    note; 1: every step). ``illumination``: a
+    :class:`~sweep.sem.globe.illumination.GlobeIllumination` that takes the run's source
+    illumination (the forward's kick accumulates ``|a^n|^2``, ``globe_illum.cu``; the
+    backward's recompute does not), or ``None``."""
     nt = int(wavelet.shape[0])
     c = globe_consts(eq, stamps, patterns, nt, dt)
     c["ckpt"] = ckpt
     c["grad_every"] = check_gradient_every(grad_every)
+    c["illum"] = illumination is not None
     f32 = lambda t: t.to(torch.device("cuda"), torch.float32).contiguous().reshape(-1)
-    return apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), c)
+    out = apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), c)
+    if illumination is not None:
+        illumination.add_solid(eq, c.pop("illum_acc"))
+    return out
 
 
 def globe_c_leaves(eq, device=None):
@@ -601,17 +618,19 @@ class GlobeCParts:
                 s.dd_phase = 6 if n + 1 < t1 else 5
                 fwd(s)
 
-    def forward(self, leaves, wavelet, keep):
+    def forward(self, leaves, wavelet, keep, illum=False):
         """Per part ``(sx, sy, sz)``, each ``(n_rec_part, nt)``; ``leaves`` per part its
         twelve C leaves (detached), ``wavelet`` ``(nt,)``; ``keep``: the checkpoints for
-        :meth:`backward`."""
+        :meth:`backward`; ``illum``: accumulate each part's source illumination on its
+        own nodes, left in :attr:`illum` (a list, one ``(n_global_part,)`` float64 per
+        part; ``None`` when off)."""
         nt, K = self.nt, self.K
         leaves = [_reorder_leaves(lv, c, o) for lv, c, o in zip(leaves, self.c, self.order)]
         S, KS = [], []
         for c, d, lv in zip(self.c, self.devices, leaves):
             A, Af = Alloc(d, c["n_global"], nt), Alloc(d, c["f_n_global"], nt)
             wav = wavelet.to(d, torch.float32).contiguous()
-            s = _forward_struct(c, A, Af, tuple(lv) + (wav,), 0, part=True)
+            s = _forward_struct(c, A, Af, tuple(lv) + (wav,), 0, part=True, illum=illum)
             KS.append(self._dd(s, c, ("Kx", "Ky", "Kz")))
             S.append(check_filled(s))
         KF = [s.Kf.view(1, -1) for s in S]
@@ -621,6 +640,7 @@ class GlobeCParts:
                 ckpts.append([tuple(getattr(s, nm).clone() for nm in nms)
                               for s, nms in zip(S, self.names)])
             self._run(S, KS, KF, t0, min(t0 + K, nt))
+        self.illum = [s.illum for s in S] if illum else None
         seis = [tuple(getattr(s, nm).reshape(c["n_rec"], nt) for nm in ("seis_x", "seis_y", "seis_z"))
                 for s, c in zip(S, self.c)]
         if keep:

@@ -493,6 +493,10 @@ struct Sem3dGlobeForwardInput {
     // their unit normals and 1 / (M + water) (n_ocean,); with the tape on also the
     // normal force over the mass of each step (K, n_ocean)
     torch::Tensor ocean_nodes, ocean_nx, ocean_ny, ocean_nz, ocean_rmo, save_ocean_fnc;
+    // the source illumination accumulator (sweep.sem.globe.illumination; EMPTY = off):
+    // (n_global,) float64, additive; every step adds |a^n|^2 at each solid node, a^n the
+    // acceleration the kick takes (Coriolis and ocean terms included), globe_illum.cu
+    torch::Tensor illum;
     double dt = 0.0; double rot_two_omega = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;

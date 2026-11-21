@@ -22,6 +22,7 @@ from .attenuation import (GlobeAttenuation, fit_tau_e, memory_coefficients, q_at
 from .constants import EARTH_R, RCMB, RICB
 from .geo import latlon_to_xyz, local_nez, moment_tensor_to_cartesian
 from .gravity import GlobeGravity, gravity_tables
+from .illumination import GlobeIllumination
 from .ocean import GlobeOcean, ocean_load
 from .shape import EarthShape, InternalTopography, MohoStretching, Topography, read_topography
 from .mesher import (SPECFEM_DOUBLINGS, cubed_sphere_mesh, doubling_template, radial_layers,
@@ -41,7 +42,7 @@ from .specfem_run import SpecfemGlobeCase, SpecfemGlobeRun, read_specfem_globe
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
     "cubed_sphere_mesh", "SPECFEM_DOUBLINGS", "doubling_template", "radial_layers", "time_step", "prem_iso", "prem_on_mesh",
-    "GlobeRecord", "simulate", "GlobeSEM3D", "specfem_grad_ln_rho", "CMTSolution", "Station",
+    "GlobeRecord", "simulate", "GlobeIllumination", "GlobeSEM3D", "specfem_grad_ln_rho", "CMTSolution", "Station",
     "cmt_source_array", "heaviside_stf", "read_cmtsolution", "read_stations", "source_timing",
     "read_seismograms", "read_specfem_mesh", "specfem_locate", "specfem_attenuation",
     "GlobeAttenuation", "q_attenuation", "fit_tau_e", "relaxation_times", "memory_coefficients",

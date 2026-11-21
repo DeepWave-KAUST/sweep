@@ -2323,6 +2323,7 @@ struct Sem3dGlobeForwardInputCore {
     Buf ocean_nz;
     Buf ocean_rmo;
     Buf save_ocean_fnc;
+    Buf illum;
     double dt = 0.0;
     double rot_two_omega = 0.0;
     int nt = 0;

@@ -2448,6 +2448,7 @@ const int64_t kLayout[] = {
     static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, ocean_nz)),
     static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, ocean_rmo)),
     static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, save_ocean_fnc)),
+    static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, illum)),
     static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, dt)),
     static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, rot_two_omega)),
     static_cast<int64_t>(offsetof(Sem3dGlobeForwardInputCore, nt)),

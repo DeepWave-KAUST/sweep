@@ -102,6 +102,29 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   `∇χ + χ ∇ln ρ` (`∇χ` with gravity) from `χ` or `χ̇`, the `w|J|`-weighted mean of its
   elements' values at each node; a node on the CMB or the ICB takes the solid's value. With
   rotation the outer core's Coriolis terms are left out.
+- **Source illumination.** `simulate(illumination=True)` accumulates Shin et al. (2001)'s
+  pseudo-Hessian diagonal `S(x) = Σ_t |ü(x, t)|²` (the three components' squares summed;
+  SPECFEM's `Hessian1`) as the forward steps, on every path -- eager, `impl='c'`, decomposed
+  over devices or ranks -- and `record.illumination` holds it: `(n,)` float64 on the nodes of
+  the mesh the equation was built on (the solid's sums; the outer core's nodes zero), not
+  weighted by the quadrature, so `S[mesh.ibool]` is its value on every element's GLL points
+  and `grad / (S + ε)` the preconditioned gradient. The solver steps in kick-drift form, so
+  `ü^n` is the acceleration the kick takes: on CUDA the kick kernel of each variant (plain,
+  Coriolis, ocean load) runs as its copy in `globe_illum.cu` with `|a^n|²` added in double
+  to one `(n_global,)` buffer, nothing else of the step changes, and off not one instruction
+  more runs; eager, the half-step velocity's difference over the step, in a hook after it (so
+  no `checkpoint_chunk` on one device). The records and the gradients are the ones of a run
+  without it, to the bit. A `GlobeIllumination` passed to several calls sums them
+  (`.source`; `.last` the latest call's), a batch of events' preconditioner:
+
+  ```python
+  from sweep.sem.globe import GlobeIllumination
+  S = GlobeIllumination()
+  for c in batch:
+      rec = simulate(eq, [c], stations, dt=dt, nt=nt, impl="c", illumination=S)
+      ...                                  # rec.illumination: this event's
+  precond = S.source[eq.mesh.ibool]        # (E, n, n, n) over the elements the leaves live on
+  ```
 - **Attenuation.** `attenuation=` takes a `GlobeAttenuation` on the solid elements:
   SPECFEM3D_GLOBE's shear attenuation by three standard linear solids per GLL node (no bulk
   attenuation, as its 1-D models). `q_attenuation(qmu, band)` fits each distinct `Q_mu` over

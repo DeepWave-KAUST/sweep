@@ -81,6 +81,17 @@ and this project adheres to
   element's layer bounds (`labels['layer_bounds']`, before any stretching) for evaluating a
   model inside the mesh layers as SPECFEM does, and `labels['honors_moho']`. Without the flag a
   layer list missing those faces is refused; meshes with them are unchanged, to the bit.
+- **Source illumination of the whole Earth** (`sweep.sem.globe`): `simulate(...,
+  illumination=True)` (or a `GlobeIllumination` summed over several calls; a `GlobeProp` call
+  takes it too) accumulates Shin et
+  al. (2001)'s pseudo-Hessian diagonal `S = Σ_t |ü|²` as the forward steps -- eager, `impl='c'`
+  and decomposed over devices or ranks alike -- and `record.illumination` holds it on the nodes
+  of the mesh the equation was built on, `(n,)` float64 (the outer core's nodes zero). On CUDA
+  the kick of each update variant (plain, Coriolis, ocean load) runs as its copy in
+  `globe_illum.cu` with `|a^n|²` added in double, so the records and the gradients are the ones
+  without it to the bit and nothing extra runs when it is off (`Sem3dGlobeForwardInput.illum`,
+  empty = off). The 2-D `IlluminationSink` takes kick-drift forms (`u_x` with a `v_x`): the
+  half-step velocity's difference over the step is the acceleration.
 - **Whole-Earth snapshots** (`simulate(snapshot_times=..., snapshot_field=...)`): the
   displacement or velocity of the whole Earth after the given steps at the nodes of the mesh,
   the outer core's from its potential (`GlobeSEM3D.whole_earth`: `∇χ + χ∇ln ρ`, the

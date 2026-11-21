@@ -31,6 +31,7 @@
 #include "globe_grav.h"
 #include "globe_rot.h"
 #include "globe_ocean.h"
+#include "globe_illum.h"
 #include "globe_record.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
@@ -593,6 +594,12 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
     // surface nodes, then the kick; the tape keeps each step's normal force / mass
     const bool ocean = a.ocean.np > 0;
     float* svOc = (save && ocean) ? in.save_ocean_fnc.data_ptr<float>() : nullptr;
+    // the source illumination (sweep.sem.globe.illumination): empty = off, and then the
+    // update kernels below are the ones they always were; on, the kick runs as
+    // globe_illum.cu's copy of its variant, which adds |a^n|^2 to the accumulator
+    double* illum = in.illum.numel() > 0 ? in.illum.data_ptr<double>() : nullptr;
+    SWEEP_CHECK(!illum || in.illum.numel() == static_cast<int64_t>(a.ng),
+                "sem3d globe: illum must be (n_global,) float64 or empty");
 
     // the tape takes u^n, chi^n
     auto tape_state = [&](int n) {
@@ -691,9 +698,20 @@ void globe_forward(const Sem3dGlobeForwardInputCore& in)
                                        a.ng, st);
             globe_ocean_forward_launch(a.ocean, K, a.inv_M,
                                        svOc ? svOc + row * a.ocean.np : nullptr, st);
-            globe_kick_drift_launch(u, vel, K, a.dt, a.ng, st);
-        } else if (rot)
-            globe_solid_update_rot_launch(u, vel, K, a.pat, a.inv_M, a.wav, n, a.dt, tw, a.ng, st);
+            if (illum)
+                globe_illum_kick_drift_launch(u, vel, K, a.dt, a.ng, illum, st);
+            else
+                globe_kick_drift_launch(u, vel, K, a.dt, a.ng, st);
+        } else if (rot) {
+            if (illum)
+                globe_illum_solid_update_rot_launch(u, vel, K, a.pat, a.inv_M, a.wav, n, a.dt,
+                                                    tw, a.ng, illum, st);
+            else
+                globe_solid_update_rot_launch(u, vel, K, a.pat, a.inv_M, a.wav, n, a.dt, tw,
+                                              a.ng, st);
+        } else if (illum)
+            globe_illum_solid_update_launch(u, vel, K, a.pat, a.inv_M, a.wav, n, a.dt, a.ng,
+                                            illum, st);
         else
             for (int c = 0; c < 3; ++c)
                 globe_solid_update<<<blocks(a.ng), TPB, 0, st>>>(u[c], vel[c], K[c], a.pat[c],

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from ..propagator import SEMPropagator
+from .illumination import EagerSinks, GlobeIllumination
 from .solver import GlobeSEM3D, NodeLoad
 from .sources import (ForceSolution, cmt_source_array, force_source_array, source_time_function,
                       source_timing, station_receivers)
@@ -99,6 +100,9 @@ class GlobeRecord:
     t0: float
     seis: torch.Tensor = None         # data as a tensor, differentiable
     info: dict = field(default_factory=dict)
+    # simulate(illumination=...): this call's source illumination S = sum_t |u_tt|^2 on the
+    # build mesh's nodes, (n,) float64 (sweep.sem.globe.illumination); None when off
+    illumination: torch.Tensor = None
 
 
 def _world_size():
@@ -120,7 +124,7 @@ class GlobeProp:
     ``dt``, ``impl``, ``source_jacobian``, ``extrapolate``, ``eager_options``,
     ``checkpoint_chunk``, ``devices``, ``gradient_every``) and what belongs to a run (the call: the sources, the
     stations, ``nt``, ``sources_located``, ``receivers_located``, ``snapshot_times``,
-    ``snapshot_field``). ``impl=None`` takes the CUDA kernels for an fp32 equation on a CUDA
+    ``snapshot_field``, ``illumination``). ``impl=None`` takes the CUDA kernels for an fp32 equation on a CUDA
     device and a run without snapshots, eager otherwise.
 
     The stations' elements and interpolation weights and the sources' loads depend on the
@@ -174,11 +178,20 @@ class GlobeProp:
         return self._receivers[2]
 
     def __call__(self, cmts, stations, *, nt: int, sources_located=None, receivers_located=None,
-                 snapshot_times=None, snapshot_field=None, eq: GlobeSEM3D | None = None):
+                 snapshot_times=None, snapshot_field=None, illumination=None,
+                 eq: GlobeSEM3D | None = None):
         """Run ``nt`` steps from rest and return the :class:`GlobeRecord` (with
         ``snapshot_times`` also the snapshots), as :func:`simulate`."""
         if snapshot_field is not None and snapshot_times is None:
             raise ValueError("snapshot_field needs snapshot_times")
+        illum = None
+        if illumination is True:
+            illum = GlobeIllumination()
+        elif illumination:
+            if not isinstance(illumination, GlobeIllumination):
+                raise TypeError("illumination must be True or a GlobeIllumination, not "
+                                f"{type(illumination).__name__}")
+            illum = illumination
         if snapshot_field not in (None, "displacement", "velocity"):
             raise ValueError(f"snapshot_field must be 'displacement' or 'velocity', not {snapshot_field!r}")
         if eq is None:
@@ -224,7 +237,7 @@ class GlobeProp:
             if many:
                 from .dd import column_parts, run_dd, run_dd_ranks
                 kw = dict(checkpoint_chunk=checkpoint_chunk, impl="c", patterns=pats,
-                          gradient_every=gradient_every)
+                          gradient_every=gradient_every, illumination=illum)
                 if ranks:
                     ps, pf = column_parts(eq, _world_size())
                     seis = run_dd_ranks(eq, ps, pf, arrays, stamps, w1, dt, nt, **kw)
@@ -234,7 +247,7 @@ class GlobeProp:
                 seis = seis.to(ref.device)
             else:
                 sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk,
-                                         grad_every=gradient_every)
+                                         grad_every=gradient_every, illumination=illum)
                 seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
         elif impl == "eager" and many:
             from .dd import column_parts, rank_device, run_dd, run_dd_ranks
@@ -246,19 +259,27 @@ class GlobeProp:
                 ps, pf = column_parts(eq, world)
                 seis = run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt,
                                     compile_options=opts if opts.use_compile else None,
-                                    checkpoint_chunk=checkpoint_chunk)
+                                    checkpoint_chunk=checkpoint_chunk, illumination=illum)
             else:
                 opts = _resolve_eager_options(eager_options, checkpoint_chunk, devices[0])
                 ps, pf = column_parts(eq, len(devices))
                 seis = run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt,
                               compile_options=opts if opts.use_compile else None,
-                              checkpoint_chunk=checkpoint_chunk)
+                              checkpoint_chunk=checkpoint_chunk, illumination=illum)
             seis = seis.to(ref.device)
         elif impl == "eager":
             opts = _resolve_eager_options(eager_options, checkpoint_chunk, wavelet.device)
+            if illum is not None and checkpoint_chunk:
+                raise ValueError("illumination with impl='eager' on one device accumulates in the "
+                                 "step's hook, which checkpoint_chunk does not run: use "
+                                 "checkpoint_chunk=None, impl='c' or devices=")
+            sinks = EagerSinks() if illum is not None else None
             out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
-                               checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times)
+                               checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times,
+                               illumination=sinks)
             seis, snaps = (out if snapshot_times is not None else (out, None))
+            if illum is not None:
+                illum.add_solid(eq, sinks.source())
         else:
             raise ValueError(f"impl must be 'eager' or 'c', not {impl!r}")
         nez_t = torch.as_tensor(nez, dtype=seis.dtype, device=seis.device)
@@ -266,7 +287,8 @@ class GlobeProp:
         data = seis_nez.detach().cpu().double().numpy()
         record = GlobeRecord(time=(np.arange(nt) + 1) * dt - t0, data=data, stations=list(stations),
                              t0=t0, seis=seis_nez,
-                             info={"sources": src_info, "receivers": rec_info, "hdur": hdur})
+                             info={"sources": src_info, "receivers": rec_info, "hdur": hdur},
+                             illumination=None if illum is None else illum.last)
         return (record, snaps) if snapshot_times is not None else record
 
 
@@ -274,7 +296,7 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
              sources_located=None,
              eager_options=None, checkpoint_chunk=None, snapshot_times=None, snapshot_field=None,
-             devices=None, gradient_every=1):
+             devices=None, gradient_every=1, illumination=None):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
     point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
@@ -321,6 +343,14 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``"displacement"`` (the default) or ``"velocity"``, at the nodes of the mesh ``eq`` was
     built on (:meth:`GlobeSEM3D.whole_earth`: the outer core's from its potential).
 
+    ``illumination``: ``True``, or a :class:`~sweep.sem.globe.illumination.GlobeIllumination`
+    to sum several calls into, accumulates the source illumination ``S = sum_t |u_tt|^2``
+    (Shin et al.'s pseudo-Hessian diagonal, SPECFEM's ``Hessian1``) as the forward steps,
+    on every path -- eager, ``impl='c'``, decomposed -- without touching the records or the
+    gradients; ``record.illumination`` is this call's ``S`` on the build mesh's nodes,
+    ``(n,)`` float64 (zero in the outer core). Eager on one device it needs the step's hook,
+    so no ``checkpoint_chunk``. See :mod:`sweep.sem.globe.illumination`.
+
     One call of a :class:`GlobeProp`, which keeps the stations' and the sources' set-up for
     further runs. Returns a :class:`GlobeRecord`, and with ``snapshot_times`` also the snapshots
     ``(nsnap, 3, n)``.
@@ -330,4 +360,4 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
                      gradient_every=gradient_every)
     return prop(cmts, stations, nt=nt, sources_located=sources_located,
                 receivers_located=receivers_located, snapshot_times=snapshot_times,
-                snapshot_field=snapshot_field)
+                snapshot_field=snapshot_field, illumination=illumination)
