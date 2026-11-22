@@ -316,7 +316,7 @@ def test_c_matches_eager_whole_earth(full):
         assert rel(nog, ref) > 1e-3                  # gravity acts
 
 
-def _parts_run(full, devices=None):
+def _parts_run(full, devices=None, **sim_kw):
     """The whole Earth of the decomposition test (nex = 4, gravity; ``full``: also PREM's
     Q, TI, an ocean and rotation at ten times the Earth's rate) with stations in each of
     its three lateral column parts: records, d/d(rho, kappa, mu) of their sum of squares,
@@ -340,7 +340,8 @@ def _parts_run(full, devices=None):
     st = [Station("XX", k, la, lo, 0.0, 0.0) for k, la, lo in
           (("A", -13.82, -67.25), ("B", -13.82, -95.0), ("C", 40.0, 30.0), ("D", 10.0, 120.0))]
     vp = torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])
-    rec = simulate(eq, [cmt], st, dt=time_step(mesh, vp), nt=700, impl="c", devices=devices)
+    rec = simulate(eq, [cmt], st, dt=time_step(mesh, vp), nt=700, impl="c", devices=devices,
+                   **sim_kw)
     (rec.seis.double() ** 2).sum().backward()
     return rec.data, [l.grad for l in lv], eq, np.asarray(region == 2)
 
@@ -432,3 +433,52 @@ def test_c_ranks_match_one_device(tmp_path, direct):
            else f"no outcome (exit code {procs[r].exitcode})" for r in range(2)}
     bad = {r: o for r, o in out.items() if o != "ok"}
     assert not bad, "\n".join(f"rank {r}:\n{o}" for r, o in bad.items())
+
+
+def test_host_checkpoints_are_exact_and_ordered():
+    """Pinned host checkpoints taken from a live state that the next kernels overwrite at
+    once (no synchronisation in between: the transfer runs on a side stream from a staging
+    copy), handed back newest first by the prefetching replay, bit for bit."""
+    from sweep.sem.globe.cdriver import _HostCheckpoints
+    x = torch.randn(1 << 22, device="cuda")
+    y = torch.randn(1 << 20, device="cuda")
+    store, refs, cks = _HostCheckpoints(), [], []
+    for k in range(5):
+        refs.append((x.clone(), y.clone()))
+        cks.append([store.put(0, (x, y))])
+        x.mul_(1.5).add_(1.0)                     # the next chunk stepping the state
+        y.sin_()
+    store.end_forward()
+    assert cks[0][0][0].is_pinned() and cks[0][0][0].device.type == "cpu"
+    for (got,), ref in zip(store.replay(cks[::-1]), refs[::-1]):
+        torch.cuda._sleep(1_000_000)              # a busy consumer: the prefetch runs meanwhile
+        assert all(torch.equal(g, r) for g, r in zip(got, ref))
+
+
+@pytest.mark.parametrize("devices", [None, ["cuda:0"] * 3])
+def test_c_host_checkpoints_match_device(devices):
+    """checkpoint_storage='host' on the whole Earth with Q, TI, an ocean and rotation (one
+    card, and three column parts): the records and the gradients as with the checkpoints
+    on the device, within the device runs' own spread (atomics), over 19 chunks."""
+    dev, g_dev, eq, fluid = _parts_run(True, devices, checkpoint_chunk=37)
+    dev2, g_dev2, _, _ = _parts_run(True, devices, checkpoint_chunk=37)
+    host, g_host, _, _ = _parts_run(True, devices, checkpoint_chunk=37, checkpoint_storage="host")
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    spread = max(rel(a, b) for a, b in zip(g_dev2, g_dev))
+    assert np.abs(host - dev).max() <= 2e-6 * np.abs(dev).max()
+    for a, b in zip(g_host, g_dev):
+        assert rel(a, b) <= max(3 * spread, 1e-6), (rel(a, b), spread)
+
+
+def test_host_checkpoints_need_impl_c():
+    from sweep.sem.globe import CMTSolution, Station, cubed_sphere_mesh, prem_ti_on_mesh, simulate
+    mesh, region = cubed_sphere_mesh(4, device="cuda")
+    p = prem_ti_on_mesh(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"])
+    cmt = CMTSolution("x", 0.0, 120.0, 0.0, 0.0, 100.0, 1e25, 1e25, -2e25, 0.0, 0.0, 0.0)
+    with pytest.raises(ValueError, match="checkpoint_storage"):
+        simulate(eq, [cmt], [Station("XX", "A", 40.0, 30.0, 0.0, 0.0)], dt=1.0, nt=5,
+                 impl="eager", checkpoint_storage="host")
+    with pytest.raises(ValueError, match="checkpoint_storage"):
+        simulate(eq, [cmt], [Station("XX", "A", 40.0, 30.0, 0.0, 0.0)], dt=1.0, nt=5,
+                 impl="c", checkpoint_storage="cpu")

@@ -122,7 +122,7 @@ class GlobeProp:
 
     The arguments are :func:`simulate`'s, split between what belongs to the solver (here:
     ``dt``, ``impl``, ``source_jacobian``, ``extrapolate``, ``eager_options``,
-    ``checkpoint_chunk``, ``devices``, ``gradient_every``) and what belongs to a run (the call: the sources, the
+    ``checkpoint_chunk``, ``checkpoint_storage``, ``devices``, ``gradient_every``) and what belongs to a run (the call: the sources, the
     stations, ``nt``, ``sources_located``, ``receivers_located``, ``snapshot_times``,
     ``snapshot_field``, ``illumination``). ``impl=None`` takes the CUDA kernels for an fp32 equation on a CUDA
     device and a run without snapshots, eager otherwise.
@@ -134,7 +134,8 @@ class GlobeProp:
 
     def __init__(self, eq: GlobeSEM3D, *, dt: float, impl: str | None = None,
                  source_jacobian: str = "exact", extrapolate: float = 1.1, eager_options=None,
-                 checkpoint_chunk=None, devices=None, gradient_every=1):
+                 checkpoint_chunk=None, devices=None, gradient_every=1,
+                 checkpoint_storage: str = "device"):
         from .cdriver import check_gradient_every
         if impl not in (None, "eager", "c"):
             raise ValueError(f"impl must be 'eager', 'c' or None, not {impl!r}")
@@ -146,6 +147,11 @@ class GlobeProp:
         self.gradient_every = check_gradient_every(gradient_every)
         if self.gradient_every != 1 and impl == "eager":
             raise ValueError("gradient_every needs impl='c' (impl='eager' differentiates every step)")
+        if checkpoint_storage not in ("device", "host"):
+            raise ValueError(f"checkpoint_storage must be 'device' or 'host', not {checkpoint_storage!r}")
+        if checkpoint_storage != "device" and impl == "eager":
+            raise ValueError("checkpoint_storage='host' needs impl='c'")
+        self.checkpoint_storage = checkpoint_storage
         self._sources = self._receivers = None         # (key, located, value) of the last call
 
     def _same_mesh(self, mesh):
@@ -200,6 +206,7 @@ class GlobeProp:
             raise ValueError("eq= must be an equation on the mesh this GlobeProp was built on "
                              "(the same elements, node numbers and node positions)")
         dt, devices, gradient_every = self.dt, self.devices, self.gradient_every
+        checkpoint_storage = self.checkpoint_storage
         eager_options, checkpoint_chunk = self.eager_options, self.checkpoint_chunk
         ref = eq.mass
         impl = self.impl
@@ -208,6 +215,8 @@ class GlobeProp:
                     and snapshot_times is None and eager_options is None else "eager")
         if gradient_every != 1 and impl != "c":
             raise ValueError("gradient_every needs impl='c' (impl='eager' differentiates every step)")
+        if checkpoint_storage != "device" and impl != "c":
+            raise ValueError("checkpoint_storage='host' needs impl='c'")
         arrays, src_info = self._source_arrays(cmts, sources_located)
         stamps, nez, rec_info = self._station_receivers(stations, receivers_located)
         t0, hdur, tshift = source_timing(cmts, dt)
@@ -237,7 +246,8 @@ class GlobeProp:
             if many:
                 from .dd import column_parts, run_dd, run_dd_ranks
                 kw = dict(checkpoint_chunk=checkpoint_chunk, impl="c", patterns=pats,
-                          gradient_every=gradient_every, illumination=illum)
+                          gradient_every=gradient_every, illumination=illum,
+                          checkpoint_storage=checkpoint_storage)
                 if ranks:
                     ps, pf = column_parts(eq, _world_size())
                     seis = run_dd_ranks(eq, ps, pf, arrays, stamps, w1, dt, nt, **kw)
@@ -247,7 +257,8 @@ class GlobeProp:
                 seis = seis.to(ref.device)
             else:
                 sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk,
-                                         grad_every=gradient_every, illumination=illum)
+                                         grad_every=gradient_every, illumination=illum,
+                                         checkpoint_storage=checkpoint_storage)
                 seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
         elif impl == "eager" and many:
             from .dd import column_parts, rank_device, run_dd, run_dd_ranks
@@ -296,7 +307,7 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
              sources_located=None,
              eager_options=None, checkpoint_chunk=None, snapshot_times=None, snapshot_field=None,
-             devices=None, gradient_every=1, illumination=None):
+             devices=None, gradient_every=1, illumination=None, checkpoint_storage="device"):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
     point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
@@ -351,13 +362,20 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``(n,)`` float64 (zero in the outer core). Eager on one device it needs the step's hook,
     so no ``checkpoint_chunk``. See :mod:`sweep.sem.globe.illumination`.
 
+    ``checkpoint_storage`` (``impl='c'``): ``"device"`` (the default) keeps the
+    checkpoints of the gradient's chunks on the GPU, ``"host"`` in pinned host memory --
+    the same checkpoints bit for bit, the GPU then holding only one chunk's tape (about half
+    the backward's memory at the default ``checkpoint_chunk``; a shorter chunk moves more
+    of it to the host). Each checkpoint is copied out once in the forward and back once
+    in the backward, ordered with the steps on their stream.
+
     One call of a :class:`GlobeProp`, which keeps the stations' and the sources' set-up for
     further runs. Returns a :class:`GlobeRecord`, and with ``snapshot_times`` also the snapshots
     ``(nsnap, 3, n)``.
     """
     prop = GlobeProp(eq, dt=dt, impl=impl, source_jacobian=source_jacobian, extrapolate=extrapolate,
                      eager_options=eager_options, checkpoint_chunk=checkpoint_chunk, devices=devices,
-                     gradient_every=gradient_every)
+                     gradient_every=gradient_every, checkpoint_storage=checkpoint_storage)
     return prop(cmts, stations, nt=nt, sources_located=sources_located,
                 receivers_located=receivers_located, snapshot_times=snapshot_times,
                 snapshot_field=snapshot_field, illumination=illumination)

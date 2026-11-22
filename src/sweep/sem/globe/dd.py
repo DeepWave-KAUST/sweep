@@ -780,7 +780,8 @@ class _Runner:
         return GlobeCParts([part.eq for part in parts], stamps, pats, self.nt, self.dt,
                            self.devices, self.exchange, ckpt,
                            _max_over_ranks(self.devices[0]) if self.ranks else None,
-                           grad_every=getattr(self, "grad_every", 1))
+                           grad_every=getattr(self, "grad_every", 1),
+                           checkpoint_storage=getattr(self, "checkpoint_storage", "device"))
 
 
 def _settled():
@@ -1298,7 +1299,7 @@ def _grad_every(runner, impl, gradient_every):
 
 def run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options=None,
            checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1,
-           illumination=None):
+           illumination=None, checkpoint_storage="device"):
     """The decomposed run of ``eq`` over ``devices`` from this one process (element
     parts ``ps``, ``pf``): ``(nt, nrec, 3)`` displacement records (x, y, z) on the first
     device, differentiable in ``eq``'s tensors and the ``wavelet`` (``(nt,)``, or one row
@@ -1310,10 +1311,14 @@ def run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_opti
     (:func:`~sweep.sem.globe.simulate.simulate`). ``illumination``: a
     :class:`~sweep.sem.globe.illumination.GlobeIllumination` that takes the run's source
     illumination, each part's accumulated on its own nodes and put together on the whole,
-    or ``None``."""
+    or ``None``. ``checkpoint_storage`` (``impl='c'``): ``"device"`` or ``"host"``, where
+    the chunks' checkpoints are kept (:func:`~sweep.sem.globe.cdriver.run_globe_c`)."""
     runner = _Runner(eq, devices, ps, pf, arrays, stamps, dt, nt, compile_options)
     _grad_every(runner, impl, gradient_every)
     runner.illum_on = illumination is not None
+    if checkpoint_storage != "device" and impl != "c":
+        raise ValueError("checkpoint_storage='host' needs impl='c'")
+    runner.checkpoint_storage = checkpoint_storage
     if impl == "c":
         seis = _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)
     else:
@@ -1333,14 +1338,15 @@ def rank_device():
 
 def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options=None,
                  checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1,
-                 illumination=None):
+                 illumination=None, checkpoint_storage="device"):
     """The decomposed run with one part per ``torch.distributed`` rank (every rank
     calls it with the same equation, element parts, sources and stations): the whole
     ``(nt, nrec, 3)`` record on every rank, differentiable through the stations of this
     rank's part (the others' are its sum over the ranks, constant), so that a loss of
     the record, backpropagated on every rank, gives every rank the whole gradient --
     see :class:`_Run`. ``gradient_every`` as :func:`run_dd`'s; ``illumination`` as
-    :func:`run_dd`'s: every rank gets the whole Earth's."""
+    :func:`run_dd`'s: every rank gets the whole Earth's; ``checkpoint_storage`` as
+    :func:`run_dd`'s."""
     import torch.distributed as dist
     rank, world = dist.get_rank(), dist.get_world_size()
     if len(np.unique(ps)) != world:
@@ -1361,6 +1367,9 @@ def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options
                      ids=[rank], ranks=True)
     _grad_every(runner, impl, gradient_every)
     runner.illum_on = illumination is not None
+    if checkpoint_storage != "device" and impl != "c":
+        raise ValueError("checkpoint_storage='host' needs impl='c'")
+    runner.checkpoint_storage = checkpoint_storage
     params = _tensors(eq)
     if impl == "c":
         own = _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)

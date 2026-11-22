@@ -321,6 +321,126 @@ def _leaf_grads(b, c, leaves, un):
         b.grad_ocean_rmo if c["n_ocean"] else None))
 
 
+_CHECKPOINT_STORAGES = ("device", "host")
+
+
+def _check_storage(storage):
+    if storage not in _CHECKPOINT_STORAGES:
+        raise ValueError(f"checkpoint_storage must be one of {_CHECKPOINT_STORAGES}, "
+                         f"not {storage!r}")
+    return storage
+
+
+class _Pinned(tuple):
+    """A checkpoint's tensors in pinned host memory, with the device they came from."""
+    device = None
+
+
+class _HostCheckpoints:
+    """Checkpoints in pinned host memory, the copies off the stepping stream.
+
+    :meth:`put` copies a part's state into a device staging buffer on the current
+    stream (the one the C entries step on: the bindings run them on PyTorch's current
+    stream) and sends the staging buffer to the host on a side stream, so the next chunk
+    steps while the transfer runs; the next :meth:`put` of the part waits for it before
+    reusing the buffer. :meth:`replay` hands the backward its checkpoints from the last
+    one, each loaded on the side stream into one of two device buffers while the chunk
+    before it replays. The checkpoints are the same bits as device copies; the device
+    holds one state per part (two in the backward) instead of one per chunk."""
+
+    def __init__(self):
+        self._side, self._stage, self._sent = {}, {}, {}
+
+    def _stream(self, dev):
+        if dev not in self._side:
+            self._side[dev] = torch.cuda.Stream(device=dev)
+        return self._side[dev]
+
+    def put(self, key, ts):
+        dev = ts[0].device
+        cur, side = torch.cuda.current_stream(dev), self._stream(dev)
+        stage = self._stage.get(key)
+        if stage is None:
+            stage = self._stage[key] = [torch.empty_like(t) for t in ts]
+        if key in self._sent:                   # the last transfer out of this buffer
+            cur.wait_event(self._sent[key])
+        for b, t in zip(stage, ts):
+            b.copy_(t)
+        ready = torch.cuda.Event()
+        ready.record(cur)
+        out = _Pinned(torch.empty(t.shape, dtype=t.dtype, pin_memory=True) for t in ts)
+        out.device = dev
+        with torch.cuda.stream(side):
+            side.wait_event(ready)
+            for h, b in zip(out, stage):
+                h.copy_(b, non_blocking=True)
+        sent = torch.cuda.Event()
+        sent.record(side)
+        self._sent[key] = sent
+        return out
+
+    def end_forward(self):
+        """The transfers ordered before anything the current streams do next (the
+        staging buffers are freed on them)."""
+        for e, b in zip(self._sent.values(), self._stage.values()):
+            torch.cuda.current_stream(b[0].device).wait_event(e)
+        self._stage.clear()
+        self._sent.clear()
+
+    def replay(self, seq):
+        """Per element of ``seq`` (a list, one :class:`_Pinned` per part), the device
+        copies, ready on the current streams; valid until the next element is asked."""
+        bufs, free, ready = {}, {}, {}
+
+        def load(i):
+            for j, hp in enumerate(seq[i]):
+                key, dev = (j, i % 2), hp.device
+                side = self._stream(dev)
+                if key not in bufs:
+                    bufs[key] = [torch.empty(h.shape, dtype=h.dtype, device=dev) for h in hp]
+                with torch.cuda.stream(side):
+                    if key in free:                # its last use done
+                        side.wait_event(free.pop(key))
+                    for b, h in zip(bufs[key], hp):
+                        b.copy_(h, non_blocking=True)
+                    e = torch.cuda.Event()
+                    e.record(side)
+                ready[(j, i)] = e
+
+        if seq:
+            load(0)
+        for i in range(len(seq)):
+            if i + 1 < len(seq):
+                load(i + 1)
+            out = []
+            for j, hp in enumerate(seq[i]):
+                torch.cuda.current_stream(hp.device).wait_event(ready.pop((j, i)))
+                out.append(tuple(bufs[(j, i % 2)]))
+            yield out
+            for j, hp in enumerate(seq[i]):
+                e = torch.cuda.Event()
+                e.record(torch.cuda.current_stream(hp.device))
+                free[(j, i % 2)] = e
+        for dev, side in self._side.items():
+            torch.cuda.current_stream(dev).wait_stream(side)
+
+
+def _absmax(ts):
+    """``max |t|`` over the non-empty tensors ``ts``, as 0-d device tensors (read once,
+    at the end of the forward: no synchronisation per chunk)."""
+    out = []
+    for t in ts:
+        if t.numel():
+            lo, hi = torch.aminmax(t)
+            out.append(torch.maximum(-lo, hi))
+    return out
+
+
+def _restore(dst, v, scale):
+    """``dst = scale * v`` from a checkpoint tensor ``v`` on the device."""
+    dst.copy_(v).mul_(scale)
+
+
 def default_chunk(c):
     """The chunk length that minimises checkpoints + one chunk's tape:
     ``sqrt(nt * state / tape-per-step)`` (the state is two time levels, with the
@@ -347,12 +467,18 @@ class _GlobeC(torch.autograd.Function):
         s = _forward_struct(c, A, Af, leaves, 0, illum=illum)
         K = c.get("ckpt") or default_chunk(c)
         names = _state_names(c)
-        ckpts = []
+        host = _HostCheckpoints() if c.get("ckpt_storage", "device") == "host" else None
+        nw = len(_SOLID_STATE + _FLUID_STATE)
+        ckpts, amaxes = [], []
         for t in range(0, nt, K):
             if need_bwd:
-                ckpts.append(tuple(getattr(s, nm).clone() for nm in names))
+                st = tuple(getattr(s, nm) for nm in names)
+                amaxes += _absmax(st[:nw])
+                ckpts.append(host.put(0, st) if host else tuple(x.clone() for x in st))
             s.t0, s.t1 = t, min(t + K, nt)
             _C.sem3d_globe_forward(check_filled(s))
+        if host:
+            host.end_forward()
         if illum:                       # the call's accumulator, for run_globe_c to hand on
             c["illum_acc"] = s.illum
         nr = c["n_rec"]
@@ -361,11 +487,9 @@ class _GlobeC(torch.autograd.Function):
             ctx.save_for_backward(*leaves)
             # the scale of the recompute: the wavefields (R, a stress, is ~mu/lambda
             # larger and follows them)
-            nw = len(_SOLID_STATE + _FLUID_STATE)
             amax = max([float(t.abs().max()) for t in seis if t.numel()]
-                       + [float(t.abs().max()) for ck in ckpts for t in ck[:nw] if t.numel()]
-                       + [0.0])
-            ctx.c, ctx.K, ctx.ckpts, ctx.amax = c, K, ckpts, amax
+                       + ([float(torch.stack(amaxes).max())] if amaxes else []) + [0.0])
+            ctx.c, ctx.K, ctx.ckpts, ctx.amax, ctx.host = c, K, ckpts, amax, host
         return seis
 
     @staticmethod
@@ -392,9 +516,11 @@ class _GlobeC(torch.autograd.Function):
         b = _backward_struct(c, A, Af, leaves[:-1], wav_s, f, (gsx, gsy, gsz), sb)
         names = _state_names(c)
         starts = list(range(0, nt, K))
-        for t, ck in zip(reversed(starts), reversed(ckpts)):
+        seq = [[ck] for ck in reversed(ckpts)]
+        # the replay first in zip: its last step (after the last element) must run
+        for (ck,), t in zip(ctx.host.replay(seq) if ctx.host else seq, reversed(starts)):
             for nm, v in zip(names, ck):
-                getattr(f, nm).copy_(v).mul_(sa)
+                _restore(getattr(f, nm), v, sa)
             f.t0, f.t1 = t, min(t + K, nt)
             _C.sem3d_globe_forward(check_filled(f))
             b.t0, b.t1 = f.t0, f.t1
@@ -409,7 +535,7 @@ class _GlobeC(torch.autograd.Function):
 
 
 def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1,
-                illumination=None):
+                illumination=None, checkpoint_storage="device"):
     """Seismograms ``(sx, sy, sz)``, each ``(nrec, nt)`` fp32, of ``eq`` driven by
     ``patterns · wavelet`` with step ``dt`` -- on the GPU, differentiable (through
     autograd from ``eq``'s own tensors) in the moduli, the masses, ``∇ln ρ``, the
@@ -420,11 +546,15 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1,
     note; 1: every step). ``illumination``: a
     :class:`~sweep.sem.globe.illumination.GlobeIllumination` that takes the run's source
     illumination (the forward's kick accumulates ``|a^n|^2``, ``globe_illum.cu``; the
-    backward's recompute does not), or ``None``."""
+    backward's recompute does not), or ``None``.
+    ``checkpoint_storage``: ``"device"`` keeps the chunks' checkpoints on the GPU,
+    ``"host"`` in pinned host memory (see :class:`_HostCheckpoints`; the same checkpoints,
+    bit for bit)."""
     nt = int(wavelet.shape[0])
     c = globe_consts(eq, stamps, patterns, nt, dt)
     c["ckpt"] = ckpt
     c["grad_every"] = check_gradient_every(grad_every)
+    c["ckpt_storage"] = _check_storage(checkpoint_storage)
     c["illum"] = illumination is not None
     f32 = lambda t: t.to(torch.device("cuda"), torch.float32).contiguous().reshape(-1)
     out = apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), c)
@@ -564,7 +694,7 @@ class GlobeCParts:
     gradients' time integrals sampled every so many steps (the module note)."""
 
     def __init__(self, eqs, stamps, patterns, nt, dt, devices, exchange, ckpt=None,
-                 reduce_max=None, grad_every=1):
+                 reduce_max=None, grad_every=1, checkpoint_storage="device"):
         self.c = [globe_consts(eq, st, pat, nt, dt, device=d)
                   for eq, st, pat, d in zip(eqs, stamps, patterns, devices)]
         for c in self.c:
@@ -576,6 +706,7 @@ class GlobeCParts:
         K = int(ckpt) if ckpt else max(default_chunk(c) for c in self.c)
         self.K = int(self._max(float(K)))
         self.names = [_state_names(c) for c in self.c]
+        self.storage = _check_storage(checkpoint_storage)
 
     def _max(self, x):
         return self.reduce_max(x) if self.reduce_max is not None else x
@@ -634,21 +765,28 @@ class GlobeCParts:
             KS.append(self._dd(s, c, ("Kx", "Ky", "Kz")))
             S.append(check_filled(s))
         KF = [s.Kf.view(1, -1) for s in S]
-        ckpts = []
+        nw = len(_SOLID_STATE + _FLUID_STATE)
+        host = _HostCheckpoints() if self.storage == "host" else None
+        ckpts, amaxes = [], []
         for t0 in range(0, nt, K):
             if keep:
-                ckpts.append([tuple(getattr(s, nm).clone() for nm in nms)
-                              for s, nms in zip(S, self.names)])
+                ck = []
+                for j, (s, nms) in enumerate(zip(S, self.names)):
+                    st = tuple(getattr(s, nm) for nm in nms)
+                    amaxes += [m.to(self.devices[0]) for m in _absmax(st[:nw])]
+                    ck.append(host.put(j, st) if host else tuple(x.clone() for x in st))
+                ckpts.append(ck)
             self._run(S, KS, KF, t0, min(t0 + K, nt))
+        if host:
+            host.end_forward()
         self.illum = [s.illum for s in S] if illum else None
         seis = [tuple(getattr(s, nm).reshape(c["n_rec"], nt) for nm in ("seis_x", "seis_y", "seis_z"))
                 for s, c in zip(S, self.c)]
         if keep:
-            nw = len(_SOLID_STATE + _FLUID_STATE)
             amax = max([float(t.abs().max()) for sp in seis for t in sp if t.numel()]
-                       + [float(t.abs().max()) for ck in ckpts for cp in ck for t in cp[:nw]
-                          if t.numel()] + [0.0])
+                       + ([float(torch.stack(amaxes).max())] if amaxes else []) + [0.0])
             self.saved = (leaves, wavelet, ckpts, self._max(amax))
+            self.host = host
         return seis
 
     def backward(self, gseis):
@@ -678,11 +816,13 @@ class GlobeCParts:
         RF = [b.rf.view(1, -1) for b in B]
         bwd, ex = _C.sem3d_globe_backward, self.exchange
         starts = list(range(0, nt, K))
-        for t, ck in zip(reversed(starts), reversed(ckpts)):
+        seq = list(reversed(ckpts))
+        host, self.host = getattr(self, "host", None), None
+        for ck, t in zip(host.replay(seq) if host else seq, reversed(starts)):   # replay first
             t1 = min(t + K, nt)
             for f, nms, cp in zip(F, self.names, ck):
                 for nm, v in zip(nms, cp):
-                    getattr(f, nm).copy_(v).mul_(sa)
+                    _restore(getattr(f, nm), v, sa)
             self._run(F, FK, FKF, t, t1)
             # a step's adjoint drift and the step before's first phase in one call
             for b in B:
