@@ -97,13 +97,17 @@ def _layers_and_radii(mesh, one_crust: bool = False):
     where 1-D models are read -- a stretched mesh's spherical ones (``r_ref``), as
     SPECFEM evaluates its models before adding topography and ellipticity. Refuses a
     mesh whose elements cross a discontinuity of the PREM evaluated (``one_crust``: the
-    crust is one layer)."""
+    crust is one layer) -- but for the faces a Moho stretching moved (``r_ref`` is the
+    radius after it; the crust's and the 80 km faces), where SPECFEM keeps each node's
+    radius inside its element's layer, as here."""
     if "r_ref" in mesh.labels and "prem_layer" in mesh.labels:
         layer, r = np.asarray(mesh.labels["prem_layer"]), np.asarray(mesh.labels["r_ref"])
         if mesh.n_order % 2 == 0:     # the anchors' radii before the stretching
             a = [0, mesh.n_order // 2, mesh.n_order]
             ra = r[:, a][:, :, a][:, :, :, a].reshape(len(r), -1)
-            _refuse_crossings(layer, ra, one_crust=one_crust, tol=1.0)
+            shape = mesh.labels.get("earth_shape")
+            _refuse_crossings(layer, ra, one_crust=one_crust, tol=1.0,
+                              moho_stretched=getattr(shape, "moho", None) is not None)
         return layer, r
     r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
     return layer_of_elements(mesh, one_crust=one_crust), r
@@ -115,23 +119,29 @@ _FIRST_ORDER = ("inner_core", "outer_core", "d_double_prime", "transition_670_60
                 "upper_mantle_400_220", "lvz_220_80", "lower_crust", "upper_crust")
 
 
-def _crossings(layer, r, one_crust: bool, tol: float):
+def _crossings(layer, r, one_crust: bool, tol: float, moho_stretched: bool = False):
     """``(E,)`` bool: the elements (``layer (E,)``, their anchors' radii ``r (E, k)``)
     reaching more than ``tol`` metres past a discontinuity of their layer; with
     ``one_crust`` the crust is one layer, the Moho to the surface (the lower crust takes
-    the upper crust's values, so 15 km deep is no discontinuity)."""
+    the upper crust's values, so 15 km deep is no discontinuity). ``moho_stretched``: the
+    crust layers' faces and the 80 km face are where a Moho stretching put them, unchecked."""
     tops = np.array([L[2] for L in LAYERS])
     bots = np.array([L[1] for L in LAYERS])
+    lc, uc = LAYER_INDEX["lower_crust"], LAYER_INDEX["upper_crust"]
     if one_crust:
-        lc, uc = LAYER_INDEX["lower_crust"], LAYER_INDEX["upper_crust"]
         tops[lc], bots[uc] = tops[uc], bots[lc]
-    over = (r.max(1) - tops[layer] > tol) | (bots[layer] - r.min(1) > tol)
-    return over & np.isin(layer, [LAYER_INDEX[n] for n in _FIRST_ORDER])
+    over_top = r.max(1) - tops[layer] > tol
+    over_bot = bots[layer] - r.min(1) > tol
+    if moho_stretched:
+        crust = np.isin(layer, [lc, uc])
+        over_top &= ~crust & (layer != LAYER_INDEX["lvz_220_80"])
+        over_bot &= ~crust
+    return (over_top | over_bot) & np.isin(layer, [LAYER_INDEX[n] for n in _FIRST_ORDER])
 
 
-def _refuse_crossings(layer, r, *, one_crust: bool, tol: float):
+def _refuse_crossings(layer, r, *, one_crust: bool, tol: float, moho_stretched: bool = False):
     """Refuse a mesh with :func:`_crossings`."""
-    bad = _crossings(layer, r, one_crust, tol)
+    bad = _crossings(layer, r, one_crust, tol, moho_stretched)
     if bad.any():
         e = int(np.flatnonzero(bad)[0])
         hint = ("; its crust is one layer -- evaluate PREM with one_crust=True"

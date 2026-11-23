@@ -2260,7 +2260,15 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   `model_s362ani_subtopo`, the 410 and 650 km topography in km, positive down: the 400 km
   element faces move to `400 km + topo410`, the 670 km faces to `670 km + topo650`, the nodes
   between linearly in the radius, to zero at 220 and 771 km; `InternalTopography.from_interfaces`
-  takes any interfaces and elevations). The GLL nodes move (internal topography, surface
+  takes any interfaces and elevations), and `moho=MohoStretching(depth)` its
+  `moho_stretching_honor_crust` for the models with a 3-D crust (`depth(lat, lon)` the smoothed
+  Moho in metres, clamped to 5-90 km: a Moho deeper than the mesh's Moho face, `mesh_moho`, takes
+  the face, one shallower than 15 km the 15 km radius, linearly to the surface and to 220 km;
+  `middle_crust=None` leaves shallow Mohos alone, which on a one-crust mesh avoids squeezing the
+  top of the crust elements and the time step with them). The Moho stretching moves the 27
+  anchors and interpolates the other nodes, and comes before the models are read: on such a
+  mesh `labels['r_ref']` is the radius after it, and `labels['elem_in_crust']`,
+  `labels['elem_in_mantle']` are SPECFEM's element flags. The GLL nodes move (internal topography, surface
   topography, then the ellipticity, SPECFEM's order) and the metric is recomputed; 1-D and 3-D
   models are read at the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates
   them -- so the model's 400 and 670 km discontinuities move with the faces. The layers

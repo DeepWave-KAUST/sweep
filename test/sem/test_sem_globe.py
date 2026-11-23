@@ -1102,6 +1102,125 @@ def test_internal_topography_moves_the_400_and_670_faces():
             .displacement(rs, la, lo)
 
 
+def test_moho_stretching_puts_the_moho_face_on_the_moho():
+    """SPECFEM's ``moho_stretching_honor_crust`` on the one-crust mesh, with a Moho from 8 to
+    68 km deep: where the Moho is deeper than the mesh's Moho face the face's anchors land
+    on ``R - depth`` to 1e-6 m (clamped to 5-90 km), where it is shallower than 15 km the
+    15 km radius is brought to it (the face moves by gamma = (R_MOHO - R220)/(R15 - R220) of
+    that), in between nothing moves; the nodes move linearly in the spherical radius between
+    the surface, the face (or 15 km) and 220 km, whose anchors keep their radii and under
+    which every node keeps its bits; SPECFEM moves the anchors and interpolates the other
+    nodes. ``r_ref`` is the radius after the Moho stretching and
+    the spherical one under 220 km, also with the other stretches, which follow it in
+    SPECFEM's order (the ellipticity's place is tested with the internal topography); the element flags are SPECFEM's (crust elements over a deep Moho in
+    the crust, every element under them in the mantle). ``depth`` gets each direction once,
+    the longitude in (-180, 180]. A mesh without that face and bad input are refused."""
+    from sweep.sem.globe.constants import R220, R_MIDDLE_CRUST, R_MOHO
+    from sweep.sem.globe.prem import LAYER_INDEX, layer_of_elements
+    from sweep.sem.globe.shape import (EarthShape, InternalTopography, MohoStretching,
+                                       geographic_latlon, stretch_moho, stretch_points)
+    layers = one_crust_layers(4)
+    sph, region = cubed_sphere_mesh(4, layers=layers)
+    calls = []
+
+    def depth(lat, lon):
+        calls.append((np.asarray(lat).size, float(np.min(lon)), float(np.max(lon))))
+        return 1e3 * (38.0 + 30.0 * np.sin(np.radians(2 * lon)) * np.cos(np.radians(lat)))
+    ms = MohoStretching(depth)
+    shape = EarthShape(moho=ms)
+    assert not shape.spherical
+    mesh, _ = cubed_sphere_mesh(4, layers=layers, shape=shape)
+    assert bool((mesh.det_J > 0).all())
+    assert all(-180.0 <= lo and hi <= 180.0 for _, lo, hi in calls)
+    assert max(c[0] for c in calls) < sph.n_global / 4             # one call per column
+    X0 = torch.stack([sph.x_e, sph.y_e, sph.z_e], -1).numpy()
+    X = torch.stack([mesh.x_e, mesh.y_e, mesh.z_e], -1).numpy()
+    r0 = torch.sqrt(sph.x_e ** 2 + sph.y_e ** 2 + sph.z_e ** 2).numpy()
+    r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).numpy()
+    lat, lon = geographic_latlon(X0)
+    d = np.clip(depth(lat, lon), 5e3, 90e3)
+    rm = EARTH_R - d
+    deep, shallow = rm < R_MOHO, rm > R_MIDDLE_CRUST
+    a = [0, 2, 4]
+    anchor = np.zeros(X0.shape[:-1], bool)
+    anchor[np.ix_(range(len(anchor)), a, a, a)] = True
+    face = anchor & (np.abs(r0 - R_MOHO) < 1e-6)
+    assert (face & deep).sum() > 50 and (face & shallow).sum() > 50 and (face & ~deep & ~shallow).sum() > 20
+    assert np.abs(r[face & deep] - rm[face & deep]).max() < 1e-6           # metres
+    g15 = (R_MOHO - R220) / (R_MIDDLE_CRUST - R220)
+    s_ = face & shallow
+    assert np.abs(r[s_] - R_MOHO - g15 * (rm[s_] - R_MIDDLE_CRUST)).max() < 1e-6
+    assert np.array_equal(X[face & ~deep & ~shallow], X0[face & ~deep & ~shallow])
+    for R in (EARTH_R, R220):
+        on = anchor & (np.abs(r0 - R) < 1e-6)
+        assert on.any() and np.abs(r[on] - r0[on]).max() < 1e-6
+    assert np.array_equal(X[r0 < R220 - 1.0], X0[r0 < R220 - 1.0])
+    # every anchor between 220 km and the surface: the piecewise-linear rule (the GLL nodes
+    # between: the Q2 interpolation of the anchors' displacements)
+    band = anchor & (r0 > R220 + 1.0)
+    want = np.zeros(r0.shape)
+    for sel, ra in ((deep, R_MOHO), (shallow, R_MIDDLE_CRUST)):
+        up = r0 >= ra if ra == R_MOHO else r0 > ra
+        gm = np.where(up, np.maximum((EARTH_R - r0) / (EARTH_R - ra), 0.0), (r0 - R220) / (ra - R220))
+        want = np.where(band & sel, gm * (rm - ra), want)
+    assert np.abs((r - r0 - want)[band]).max() < 1e-6
+    from sweep.sem.basis.hex27 import evaluate_hex27_map
+    ctrl = torch.as_tensor(X[:, a][:, :, a][:, :, :, a])
+    assert np.abs(evaluate_hex27_map(ctrl, sph.xi, sph.xi, sph.xi).numpy() - X).max() < 1e-6
+    # the models are read after the Moho stretching (and before the rest)
+    assert np.array_equal(mesh.labels["r_ref"], r)
+    below = (r0 < R220 - 1.0).all((1, 2, 3))
+    assert np.array_equal(mesh.labels["r_ref"][below], r0[below])
+    assert np.array_equal(mesh.labels["prem_layer"], layer_of_elements(sph, one_crust=True))
+    f410 = lambda la, lo: 1e3 * (-10.0 + 8.0 * np.sin(np.radians(2 * lo)) * np.cos(np.radians(la)))
+    it = InternalTopography.from_interfaces([(5971000.0, f410)], bottom=5701000.0, top=R220)
+    full = EarthShape(topography=synthetic_topography(), internal_topography=it, moho=ms)
+    meshf, _ = cubed_sphere_mesh(4, layers=layers, shape=full)
+    assert np.array_equal(meshf.labels["r_ref"], mesh.labels["r_ref"])
+    xyz = torch.stack([sph.x_global, sph.y_global, sph.z_global], -1).numpy()
+    rest = EarthShape(topography=full.topography, internal_topography=it)
+    assert np.array_equal(meshf.xyz_global.numpy(), stretch_points(mesh.xyz_global.numpy(), rest))
+    xm, _ = stretch_moho(xyz, ms)
+    assert np.array_equal(stretch_points(xyz, full), stretch_points(xm, rest))
+    # 1-D PREM on it: each node kept inside its element's layer (the crust's faces moved)
+    from sweep.sem.globe.prem import prem_on_mesh
+    pm, p0 = prem_on_mesh(mesh, one_crust=True), prem_on_mesh(sph, one_crust=True)
+    cr = torch.as_tensor(np.isin(pm["layer"], [LAYER_INDEX["lower_crust"], LAYER_INDEX["upper_crust"]]))
+    assert all(torch.equal(pm[k][cr], p0[k][cr]) for k in ("rho", "kappa", "mu"))
+    # SPECFEM's flags
+    lay = mesh.labels["prem_layer"]
+    eic, eim = mesh.labels["elem_in_crust"], mesh.labels["elem_in_mantle"]
+    for k in (mesh.labels, meshf.labels):
+        assert np.array_equal(k["elem_in_crust"], eic) and np.array_equal(k["elem_in_mantle"], eim)
+    crust = np.isin(lay, [LAYER_INDEX["lower_crust"], LAYER_INDEX["upper_crust"]])
+    anc = lambda v: v[:, a][:, :, a][:, :, :, a].reshape(len(v), 27)
+    ra, rma = anc(r), anc(rm)
+    assert np.array_equal(eic[crust], (ra >= 0.9999 * rma).all(1)[crust])
+    assert eic[crust & anc(deep).all(1)].all() and not eic[crust & (anc(d) < 23e3).any(1)].any()
+    assert not eic[~crust].any() and not eim[crust].any()
+    cm = np.asarray(region) == 1
+    assert np.array_equal(eim, cm & ~crust)          # every element under the crust ones
+    # refused: no face at mesh_moho, bad radii, a bad evaluator
+    # the clamps (SPECFEM's 5 and 90 km); the shallow branch off (middle_crust=None)
+    la, lo = np.array([0.0, 10.0, 20.0]), np.array([0.0, 50.0, 190.0])
+    cl = MohoStretching(lambda la_, lo_: np.array([2e3, 40e3, 120e3])[np.argsort(np.argsort(la_))])
+    assert np.array_equal(cl.moho_radius(la, lo), EARTH_R - np.array([5e3, 40e3, 90e3]))
+    rr = np.array([EARTH_R - 10e3, R_MOHO, EARTH_R - 100e3])
+    rm3 = EARTH_R - np.array([5e3, 5e3, 90e3])
+    g = np.array([10.0 / 15.0, (R_MOHO - R220) / (R_MIDDLE_CRUST - R220), (EARTH_R - 100e3 - R220) / (R_MOHO - R220)])
+    want3 = g * (rm3 - np.array([R_MIDDLE_CRUST, R_MIDDLE_CRUST, R_MOHO]))
+    assert np.allclose(cl.displacement(rr, rm3), want3, rtol=0, atol=1e-6)
+    nos = MohoStretching(depth, middle_crust=None)
+    assert np.array_equal(nos.displacement(rr, rm3), np.array([0.0, 0.0, want3[2]]))
+    with pytest.raises(ValueError, match="not a layer radius"):
+        cubed_sphere_mesh(4, layers=layers, shape=EarthShape(moho=MohoStretching(depth, mesh_moho=EARTH_R - 35e3)))
+    with pytest.raises(ValueError, match="mesh_moho"):
+        MohoStretching(depth, mesh_moho=R_MIDDLE_CRUST + 1.0)
+    with pytest.raises(ValueError, match="positive"):
+        stretch_moho(xyz, MohoStretching(lambda la, lo: -np.ones(len(la))))
+    with pytest.raises(ValueError, match="expected"):
+        stretch_moho(xyz, MohoStretching(lambda la, lo: np.ones(3)))
+
 def test_station_above_the_surface_extrapolates_to_its_bound():
     """A station above the mesh's surface (an island over a mesh whose topography is coarser
     than the grid's) is extrapolated from the element under it up to |gamma| = extrapolate

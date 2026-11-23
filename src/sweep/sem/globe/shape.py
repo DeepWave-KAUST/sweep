@@ -16,8 +16,11 @@
 * Internal topography: SPECFEM's ``add_topography_410_650`` moves the 400 and 670 km
   element faces of the s362ani family of models by the models' own 410/650 topography
   (:class:`InternalTopography`); the models are still read at the spherical radii.
+* Moho: SPECFEM's ``moho_stretching_honor_crust`` stretches the crust and upper-mantle
+  elements so that the mesh's Moho face follows a 3-D crust model's Moho
+  (:class:`MohoStretching`); unlike the others it comes before the models are read.
 
-:class:`EarthShape` bundles the three; the mesher stretches its nodes by it, and
+:class:`EarthShape` bundles them; the mesher stretches its nodes by it, and
 sources and stations are placed on it as ``locate_sources`` / ``locate_receivers`` do.
 """
 
@@ -250,26 +253,158 @@ class InternalTopography:
         return d
 
 
+#: SPECFEM's ``SMALLVAL``: a stretch coefficient below it is zero (nodes on the 220-km face)
+_SMALLVAL = 1e-5
+
+
+@dataclass
+class MohoStretching:
+    """SPECFEM's ``moho_stretching_honor_crust`` (its global mesher, for the models with a 3-D
+    crust): a radial stretch of the crust and upper-mantle elements, between the surface and
+    ``bottom`` (220 km), that puts the mesh's Moho element face on the model's Moho where that
+    is deeper than the face, and the radius ``middle_crust`` (15 km depth) on it where it is
+    shallower than that radius; a Moho between the two stays inside the crust elements.
+
+    ``depth(lat, lon)`` returns the Moho depth (m, positive) at geographic latitude and
+    longitude (degrees, the longitude in (-180, 180]: SPECFEM's ``xyz_2_rlatlon_dble`` and its
+    crust models' convention) -- for SPECFEM's ``*_crust1.0`` models CRUST1.0's cap-smoothed
+    Moho; it is clamped to ``[min_depth, max_depth]`` (SPECFEM's 5 and 90 km). With
+    ``r_moho = EARTH_R - depth``, a node of spherical radius ``r`` moves radially by
+    ``gamma (r_moho - r_a)``, where
+
+    * ``r_a = mesh_moho`` if ``r_moho < mesh_moho`` (a deep Moho), ``r_a = middle_crust`` if
+      ``r_moho > middle_crust`` (a shallow one), and no node moves otherwise
+      (``middle_crust=None``: a shallow Moho moves no node either);
+    * ``gamma = (EARTH_R - r) / (EARTH_R - r_a)`` above ``r_a`` (0 at the surface, 1 at
+      ``r_a``) and ``(r - bottom) / (r_a - bottom)`` below (0 at ``bottom``; zero where it is
+      under 1e-5, SPECFEM's ``SMALLVAL``; 0 above the surface).
+
+    The mesher moves the 27 anchors of each element (on the spheres) by this rule and the
+    other GLL nodes by the Q2 interpolation of the anchors' displacements, as SPECFEM does,
+    so the surface and the 220-km face stay where they are and the models are read where
+    SPECFEM reads them (moving every GLL node by the rule at its own radius would magnify
+    the nodes' distance from the spheres, the geometry error, by the stretch);
+    :func:`stretch_moho` and :func:`stretch_points` move the points they are given.
+
+    ``mesh_moho`` is the radius of the mesh's Moho face, SPECFEM's
+    ``RMOHO_FICTITIOUS_IN_MESHER`` (on SPECFEM's own meshes of 3-D crust models 35 km deep,
+    ``(R80 + R) / 2`` plus its ``RMOHO_STRETCH_ADJUSTMENT`` of 5 km; the default, PREM's
+    24.4 km, is the face of sweep's meshes); the mesher refuses a mesh without a face there.
+
+    The mesher reads the models after this stretch and before the others (SPECFEM's
+    ``get_model`` comes between the two: ``labels['r_ref']`` is the radius after it), and flags
+    the elements as SPECFEM does (``labels['elem_in_crust']``, ``labels['elem_in_mantle']``):
+    a crust-mantle element above ``bottom`` is in the crust if all its 27 anchors are at
+    ``r >= 0.9999 r_moho`` after the stretch, in the mantle if all are at
+    ``r <= 1.0001 r_moho``; the crust-mantle elements under ``bottom`` are in the mantle.
+    SPECFEM stretches only with ``TOPOGRAPHY`` (its flags come regardless); here the stretch
+    is applied whenever it is given, so a SPECFEM run without topography is matched by
+    leaving it out (and computing the flags at the spherical anchors)."""
+    depth: Callable
+    mesh_moho: float = R_MOHO
+    middle_crust: Optional[float] = R_MIDDLE_CRUST
+    bottom: float = R220
+    min_depth: float = 5e3
+    max_depth: float = 90e3
+
+    def __post_init__(self):
+        for k in ("mesh_moho", "middle_crust", "bottom", "min_depth", "max_depth"):
+            if getattr(self, k) is not None:
+                setattr(self, k, float(getattr(self, k)))
+        top = EARTH_R if self.middle_crust is None else self.middle_crust
+        if not self.bottom < self.mesh_moho < top <= EARTH_R or top == self.mesh_moho:
+            raise ValueError("bottom < mesh_moho < middle_crust < EARTH_R")
+        if self.middle_crust is not None and not self.middle_crust < EARTH_R:
+            raise ValueError("bottom < mesh_moho < middle_crust < EARTH_R")
+        if not 0.0 < self.min_depth <= self.max_depth < EARTH_R - self.bottom:
+            raise ValueError("0 < min_depth <= max_depth < EARTH_R - bottom")
+
+    def moho_radius(self, lat, lon):
+        """``(N,)`` radius (m) of the clamped Moho at geographic ``lat``, ``lon`` (degrees, the
+        longitude in any range). ``depth`` is called once per distinct direction (to 1e-9
+        degrees), with the longitude in (-180, 180]: the nodes of a column share it."""
+        lat = np.asarray(lat, dtype=np.float64).ravel()
+        lon = np.asarray(lon, dtype=np.float64).ravel()
+        lon = np.where(lon > 180.0, lon - 360.0, lon)
+        if lat.size == 0:
+            return np.zeros(0)
+        _, first, inv = np.unique(np.stack([np.round(lat, 9), np.round(lon, 9)], 1), axis=0,
+                                  return_index=True, return_inverse=True)
+        d = np.asarray(self.depth(lat[first], lon[first]), dtype=np.float64)
+        if d.shape != first.shape:
+            raise ValueError(f"depth returned {d.shape}, expected {first.shape}")
+        if not np.isfinite(d).all() or (d <= 0.0).any():
+            raise ValueError("the Moho depth must be positive and finite")
+        d = np.clip(d, self.min_depth, self.max_depth)
+        return (EARTH_R - d)[inv.ravel()]
+
+    def displacement(self, r, r_moho):
+        """``(N,)`` radial displacement (m) of nodes at spherical radii ``r`` (m, between
+        ``bottom`` and the surface) under a Moho at radii ``r_moho`` (m, clamped:
+        :meth:`moho_radius`)."""
+        r = np.asarray(r, dtype=np.float64)
+        rm = np.broadcast_to(np.asarray(r_moho, dtype=np.float64), r.shape)
+        d = np.zeros(r.shape)
+        deep = rm < self.mesh_moho
+        cases = [(deep, self.mesh_moho, r >= self.mesh_moho)]
+        if self.middle_crust is not None:
+            cases.append((~deep & (rm > self.middle_crust), self.middle_crust, r > self.middle_crust))
+        for sel, ra, above in cases:
+            if not sel.any():
+                continue
+            up = above[sel]
+            ri = r[sel]
+            g = np.where(up, np.maximum((EARTH_R - ri) / (EARTH_R - ra), 0.0),
+                         (ri - self.bottom) / (ra - self.bottom))
+            g = np.where(~up & (np.abs(g) < _SMALLVAL), 0.0, g)
+            d[sel] = g * (rm[sel] - ra)
+        return d
+
+
+def stretch_moho(xyz, moho: MohoStretching):
+    """``(points, r_moho)``: points ``(..., 3)`` (m) of a spherical Earth moved by ``moho``
+    (:class:`MohoStretching`), and the clamped Moho radius (m) above each (NaN under
+    ``moho.bottom``, where nothing moves; a point within 1 m under it is evaluated, for the
+    anchors on the 220-km face)."""
+    p = np.asarray(xyz, dtype=np.float64)
+    r = np.sqrt((p * p).sum(-1))
+    r_moho = np.full(r.shape, np.nan)
+    sel = r >= moho.bottom - 1.0
+    if sel.any():
+        lat, lon = geographic_latlon(p[sel])
+        r_moho[sel] = moho.moho_radius(lat, lon)
+        d = np.zeros(r.shape)
+        d[sel] = moho.displacement(r[sel], r_moho[sel])
+        moved = d != 0.0
+        if moved.any():
+            fac = np.ones_like(r)
+            fac[moved] = 1.0 + d[moved] / r[moved]
+            p = p * fac[..., None]
+    return p, r_moho
+
+
 @dataclass
 class EarthShape:
     """SPECFEM's surface: ``ellipticity`` (``ELLIPTICITY``) and ``topography``
     (``TOPOGRAPHY``, a :class:`Topography`), both off by default (a sphere), and its
     moving internal discontinuities, ``internal_topography`` (an
     :class:`InternalTopography`, the 410/650 km topography of the s362ani family;
-    none by default). ``one_crust``: the PREM density SPECFEM's ellipticity and gravity
+    none by default) and Moho (``moho``, a :class:`MohoStretching`, SPECFEM's
+    ``moho_stretching_honor_crust``; none by default). ``one_crust``: the PREM density SPECFEM's ellipticity and gravity
     profiles integrate has one crust (its ``ONE_CRUST``, set by every model with a 3-D
     crust; :func:`~sweep.sem.globe.specfem.specfem_one_crust`)."""
     ellipticity: bool = False
     topography: Optional[Topography] = None
     one_crust: bool = False
     internal_topography: Optional[InternalTopography] = None
+    moho: Optional[MohoStretching] = None
 
     @property
     def spherical(self) -> bool:
         """No node of a mesh moves: the surface is a sphere and no internal discontinuity
         moves (``one_crust`` is kept for the gravity)."""
         return (not self.ellipticity and self.topography is None
-                and self.internal_topography is None)
+                and self.internal_topography is None and self.moho is None)
 
     def surface_radius(self, lat, lon, theta, depth_m=None):
         """The non-dimensional radius of the surface above geographic ``lat``, ``lon``
@@ -313,15 +448,17 @@ def geographic_latlon(xyz):
 
 def stretch_points(xyz, shape: EarthShape):
     """Points ``(..., 3)`` (m) of a spherical Earth moved onto ``shape``, as SPECFEM's
-    mesher (``compute_element_properties``, after the model is read at the spherical
-    positions): the internal topography (``add_topography_410_650``, between 220 and
-    771 km) and the surface topography (``add_topography``: above 220 km by the fraction
-    ``(r − R220)/(R − R220)`` of the elevation) -- disjoint, both from the spherical
-    radius -- then the ellipticity (``get_ellipticity``) of the points so moved. The GLL
-    nodes themselves are moved (SPECFEM moves the 27 anchors and interpolates)."""
+    mesher (``compute_element_properties``): the Moho stretching (``moho_stretching_honor_crust``,
+    between 220 km and the surface; the models are read after it), then the internal
+    topography (``add_topography_410_650``, between 220 and 771 km) and the surface
+    topography (``add_topography``: above 220 km by the fraction ``(r − R220)/(R − R220)`` of
+    the elevation, ``r`` after the Moho stretching), then the ellipticity
+    (``get_ellipticity``) of the points so moved. The points themselves are moved (SPECFEM
+    moves the 27 anchors and interpolates; the mesher does so for the Moho stretching)."""
     from .anisotropy import radial_angles
-    from .constants import R220
     p = np.asarray(xyz, dtype=np.float64)   # m; a point that does not move keeps its bits
+    if shape.moho is not None:
+        p, _ = stretch_moho(p, shape.moho)
     if shape.internal_topography is not None:
         r = np.sqrt((p * p).sum(-1))
         lat, lon = geographic_latlon(p)

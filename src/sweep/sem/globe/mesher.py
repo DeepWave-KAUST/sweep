@@ -22,6 +22,7 @@ GLL nodes come from the 27-node map, as in SPECFEM. Chunk ``c`` maps
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
@@ -188,7 +189,11 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
     ``labels['prem_layer']``, each element's anchors' mean radius) for evaluating 1-D
     and 3-D models where SPECFEM does, before the stretching -- so an internal
     topography (the 410/650 km one of the s362ani family) moves the model's
-    discontinuities with the element faces. The layers may leave out PREM's
+    discontinuities with the element faces. A Moho stretching (``shape.moho``) is the
+    exception, as in SPECFEM: ``labels['r_ref']`` is the radius after it (the crust and
+    upper-mantle nodes it moves; the spherical radius elsewhere), and
+    ``labels['elem_in_crust']``, ``labels['elem_in_mantle']`` are SPECFEM's element flags
+    (:class:`~sweep.sem.globe.shape.MohoStretching`). The layers may leave out PREM's
     15 km discontinuity (one crust element layer from the Moho up, as SPECFEM meshes
     models with ``ONE_CRUST``): PREM on such a mesh needs ``one_crust=True``.
     """
@@ -283,12 +288,67 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
         # one_crust: a crust element may span 15 km depth (whether PREM's two crust layers
         # may be evaluated on the mesh is checked where they are, prem_on_mesh)
         layer = layer_of_elements(mesh, one_crust=True)
-        r_ref = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
         xyz = torch.stack([mesh.x_global, mesh.y_global, mesh.z_global], -1).detach().cpu().double().numpy()
-        labels = dict(mesh.labels, earth_shape=shape, prem_layer=layer, r_ref=r_ref)
-        mesh = hex_mesh_from_nodes(mesh.ibool.cpu().numpy(), stretch_points(xyz, shape),
+        ibool = mesh.ibool.cpu().numpy()
+        labels = dict(mesh.labels, earth_shape=shape, prem_layer=layer)
+        if shape.moho is None:
+            r_ref = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
+        else:                                     # the models are read after the Moho stretching
+            if not np.isclose(layers, shape.moho.mesh_moho, rtol=0, atol=1.0).any():
+                raise ValueError(f"the Moho stretching moves the face at {shape.moho.mesh_moho} m, "
+                                 "which is not a layer radius of the mesh")
+            if n_order % 2:
+                raise ValueError("the Moho stretching flags elements by their 27 anchors: n_order must be even")
+            xyz, flags = _moho_stretch(xyz, ibool, n_order, region, layer, shape.moho)
+            labels.update(flags)
+            shape_rest = dataclasses.replace(shape, moho=None)
+            xe = torch.as_tensor(xyz)[torch.as_tensor(ibool)]
+            r_ref = torch.sqrt(xe[..., 0] ** 2 + xe[..., 1] ** 2 + xe[..., 2] ** 2).numpy()
+        labels["r_ref"] = r_ref
+        mesh = hex_mesh_from_nodes(ibool, stretch_points(xyz, shape if shape.moho is None else shape_rest),
                                    n_order=n_order, dtype=dtype, device=device, labels=labels)
     return mesh, region
+
+
+def _moho_stretch(xyz, ibool, n_order, region, layer, moho):
+    """``(xyz, flags)``: the global nodes ``(N, 3)`` moved by the Moho stretching as SPECFEM
+    moves them -- its 27 anchors (GLL nodes 0, n/2, n: the Q2 control nodes) moved, the
+    other nodes by the Q2 interpolation of the anchors' displacements (a node whose anchors
+    do not move keeps its bits) -- and SPECFEM's element flags
+    ``dict(elem_in_crust, elem_in_mantle)`` ``(E,)`` from the moved anchors and the clamped
+    Moho above them."""
+    from ..basis.hex27 import evaluate_hex27_map
+    from ..basis.gll import gll_nodes_weights
+    from .prem import LAYER_INDEX
+    from .shape import stretch_moho
+    a = [0, n_order // 2, n_order]
+    E = ibool.shape[0]
+    n = n_order + 1
+    ib = ibool.reshape(E, n, n, n)
+    anc = ib[:, a][:, :, a][:, :, :, a]                     # (E, 3, 3, 3): [k, j, i] as the control nodes
+    u, inv = np.unique(anc, return_inverse=True)
+    inv = inv.reshape(anc.shape)
+    moved, r_moho = stretch_moho(xyz[u], moho)
+    delta = moved - xyz[u]
+    sel = np.flatnonzero((delta[inv] != 0.0).any(-1).reshape(E, -1).any(1))
+    out = xyz.copy()
+    if sel.size:
+        xi, _ = gll_nodes_weights(n_order, dtype=torch.float64)
+        for c in range(0, sel.size, 65536):
+            s_ = sel[c:c + 65536]
+            d_e = evaluate_hex27_map(torch.as_tensor(delta[inv[s_]]), xi, xi, xi).numpy()
+            out[ib[s_]] = xyz[ib[s_]] + d_e
+    ra = np.sqrt((moved[inv] ** 2).sum(-1)).reshape(E, 27)
+    rm = r_moho[inv].reshape(E, 27)
+    cm = np.asarray(region) == 1
+    above = cm & np.isin(layer, [LAYER_INDEX[k] for k in ("lvz_220_80", "lid_80_moho",
+                                                         "lower_crust", "upper_crust")])
+    if np.isnan(rm[above]).any():
+        raise ValueError("an element above the Moho stretching's bottom reaches under it")
+    with np.errstate(invalid="ignore"):
+        in_crust = above & (ra >= 0.9999 * rm).all(1)
+        in_mantle = cm & (~above | (ra <= 1.0001 * rm).all(1))
+    return out, {"elem_in_crust": in_crust, "elem_in_mantle": in_mantle}
 
 
 def time_step(mesh: HexMesh, vp, *, courant: float = 0.4) -> float:

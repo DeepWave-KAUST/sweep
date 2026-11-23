@@ -23,7 +23,7 @@ from .constants import EARTH_R, RCMB, RICB
 from .geo import latlon_to_xyz, local_nez, moment_tensor_to_cartesian
 from .gravity import GlobeGravity, gravity_tables
 from .ocean import GlobeOcean, ocean_load
-from .shape import EarthShape, InternalTopography, Topography, read_topography
+from .shape import EarthShape, InternalTopography, MohoStretching, Topography, read_topography
 from .mesher import (SPECFEM_DOUBLINGS, cubed_sphere_mesh, doubling_template, radial_layers,
                      time_step)
 from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
@@ -44,6 +44,6 @@ __all__ = [
     "GlobeAttenuation", "q_attenuation", "fit_tau_e", "relaxation_times", "memory_coefficients",
     "specfem_period_band", "GlobeTI", "love_cij", "prem_ti", "prem_ti_on_mesh",
     "specfem_transverse", "GlobeGravity", "gravity_tables", "GlobeOcean", "ocean_load",
-    "EarthShape", "InternalTopography", "Topography", "read_topography", "specfem_ocean_load", "specfem_one_crust", "specfem_shape",
+    "EarthShape", "InternalTopography", "MohoStretching", "Topography", "read_topography", "specfem_ocean_load", "specfem_one_crust", "specfem_shape",
     "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
 ]

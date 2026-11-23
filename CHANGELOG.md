@@ -23,6 +23,16 @@ and this project adheres to
   `s362ani_prem_crust1.0` (S362ANI's own topography: 410 km 10 km deeper and 650 km 18 km
   shallower than PREM's 400 and 670 on average), whose S waves sem.globe's flat 400/670
   mesh had lagging by 1-2 s, see the user guide's whole-Earth section.
+- **The Moho of a 3-D crust model on sweep's own whole-Earth mesh** (`sweep.sem.globe`):
+  `EarthShape(moho=MohoStretching(depth))` stretches the crust and upper-mantle elements as
+  SPECFEM3D_GLOBE's `moho_stretching_honor_crust` does (`depth(lat, lon)` the model's smoothed
+  Moho in metres, clamped to 5-90 km; a Moho deeper than the mesh's Moho face takes the face,
+  one shallower than 15 km the 15 km radius, linearly in the radius to the surface and 220 km;
+  `middle_crust=None` leaves shallow Mohos alone). As in SPECFEM the 27 anchors move and the
+  other GLL nodes follow by the Q2 map, the models are read after this stretch and before the
+  others (`labels['r_ref']`), and the elements carry SPECFEM's `elem_in_crust` /
+  `elem_in_mantle` flags (`labels`). Unlike SPECFEM it applies without the topography as well.
+  A mesh without it is unchanged, to the bit.
 
 ### Fixed
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook
