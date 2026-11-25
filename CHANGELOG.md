@@ -10,6 +10,14 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **Monochromatic CMT sources and given source elements** (`sweep.sem.globe`):
+  `read_cmtsolution(path, monochromatic=True)` reads SPECFEM's `USE_MONOCHROMATIC_CMT_SOURCE`
+  (the half duration a period, a sine tapered in over the first 200 s, the run from `t = 0`);
+  `simulate(sources_located=)` puts each source in a given element -- a source on a layer
+  boundary (PREM's 15 km one) belongs to either side, and the side's moduli set its radiation
+  (10 % in surface-wave amplitude for a 15 km source on SPECFEM's NEX32 mesh, where SPECFEM keeps
+  the lower element of the nearest GLL node and extrapolates; sweep's own locator takes the
+  element that holds the point).
 - **The 410/650 km topography of the s362ani family on sweep's own whole-Earth mesh**
   (`sweep.sem.globe`): `EarthShape(internal_topography=InternalTopography.transition_zone(subtopo))`
   moves the 400 and 670 km element faces of `cubed_sphere_mesh` by a model's `topo410` /

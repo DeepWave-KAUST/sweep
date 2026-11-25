@@ -66,6 +66,28 @@ def test_source_time_function_and_t0():
     assert source_timing([cmt], dt=10.0)[1][0] == 50.0               # hdur >= 5 dt
 
 
+def test_monochromatic_cmt_source(tmp_path):
+    """SPECFEM's USE_MONOCHROMATIC_CMT_SOURCE: the half duration is the period of a sine tapered
+    in over ceil(200/T) periods, and the run starts at t = 0."""
+    from sweep.sem.globe.sources import read_cmtsolution, source_time_function
+    cmt = CMTSolution("ev", 0.0, 100.0, 0.0, 0.0, 10.0, 1, 0, 0, 0, 0, 0, monochromatic=True)
+    t0, hdur, _ = source_timing([cmt], dt=0.2)
+    assert t0 == 0.0 and hdur[0] == 100.0
+    t = np.array([50.0, 125.0, 1025.0])
+    s = source_time_function(cmt, t, 100.0)
+    taper = 2.0                                                     # ceil(200 / 100) periods
+    want = np.sin(2 * np.pi * t / 100.0) * np.where(t < taper * 100.0,
+                                                    0.5 - 0.5 * np.cos(2 * np.pi * t / 100.0 / taper / 2.0), 1.0)
+    assert np.allclose(s, want, atol=1e-15)
+    with pytest.raises(ValueError):
+        source_timing([cmt, CMTSolution("b", 0.0, 50.0, 0.0, 0.0, 10.0, 1, 0, 0, 0, 0, 0)], dt=0.2)
+    f = tmp_path / "CMTSOLUTION"
+    f.write_text("PDE 2000 1 1 0 0 0.0 0 0 10 6 6 x\nevent name: x\ntime shift: 0\nhalf duration: 80\n"
+                 "latitude: 0\nlongitude: 0\ndepth: 10\nMrr: 1\nMtt: 0\nMpp: 0\nMrt: 0\nMrp: 0\nMtp: 0\n")
+    assert read_cmtsolution(f, monochromatic=True)[0].monochromatic
+    assert not read_cmtsolution(f)[0].monochromatic
+
+
 def test_cubed_sphere_mesh():
     mesh, region = cubed_sphere_mesh(3)
     from sweep.sem.mesh.hexn import match_faces

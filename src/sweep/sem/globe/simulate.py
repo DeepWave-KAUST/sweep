@@ -112,6 +112,7 @@ def _world_size():
 
 def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
+             sources_located=None,
              eager_options=None, checkpoint_chunk=None, snapshot_times=None, snapshot_field=None,
              devices=None):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
@@ -130,6 +131,11 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``PropSEM(eager_options=...)``; ``None`` takes its defaults, so the step runs
     compiled by :func:`torch.compile` (the first call on a mesh pays the compilation,
     cached on disk for later runs); ``EagerOptions(use_compile=False)`` runs it as it is.
+
+    ``sources_located``: per source ``(elem, (ξ, η, γ))`` on ``eq.mesh`` (the solid mesh) to use
+    instead of locating it -- a source on a layer boundary belongs to either side (SPECFEM's
+    choice: :func:`~sweep.sem.globe.specfem.specfem_locate`); ``receivers_located`` the same for
+    the stations, as ``(elems, locs)``.
 
     ``devices``: the Earth cut into lateral column parts
     (:mod:`~sweep.sem.globe.dd`), with the records and the gradients as on one device.
@@ -156,11 +162,12 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
         raise ValueError(f"snapshot_field must be 'displacement' or 'velocity', not {snapshot_field!r}")
     t0, hdur, tshift = source_timing(cmts, dt)
     arrays, src_info = [], []
-    for c in cmts:
+    for k, c in enumerate(cmts):
+        at = None if sources_located is None else sources_located[k]
         if isinstance(c, ForceSolution):
-            e, F, inf = force_source_array(eq.mesh, c)
+            e, F, inf = force_source_array(eq.mesh, c, located=at)
         else:
-            e, F, inf = cmt_source_array(eq.mesh, c, jacobian=source_jacobian)
+            e, F, inf = cmt_source_array(eq.mesh, c, jacobian=source_jacobian, located=at)
         arrays.append((e, F))
         src_info.append(inf)
     t = np.arange(nt) * dt - t0

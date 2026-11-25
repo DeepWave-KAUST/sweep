@@ -43,6 +43,7 @@ class CMTSolution:
     Mrp: float
     Mtp: float
     header: str = ""
+    monochromatic: bool = False   # SPECFEM's USE_MONOCHROMATIC_CMT_SOURCE: half_duration is a period
 
     def moment_tensor_nm(self):
         """``(Mrr, Mtt, Mpp, Mrt, Mrp, Mtp)`` in N·m."""
@@ -50,8 +51,10 @@ class CMTSolution:
                                         self.Mrt, self.Mrp, self.Mtp))
 
 
-def read_cmtsolution(path) -> list[CMTSolution]:
-    """Every source of a CMTSOLUTION file (13 lines each)."""
+def read_cmtsolution(path, *, monochromatic: bool = False) -> list[CMTSolution]:
+    """Every source of a CMTSOLUTION file (13 lines each). ``monochromatic``: SPECFEM's
+    ``USE_MONOCHROMATIC_CMT_SOURCE`` -- each source's time function is a sine of period
+    ``half duration`` (tapered in over the first ``200 s``), the run starting at ``t = 0``."""
     lines = [ln.rstrip("\n") for ln in open(path) if ln.strip()]
     if len(lines) % 13:
         raise ValueError(f"{path}: {len(lines)} lines, not a multiple of 13")
@@ -63,7 +66,7 @@ def read_cmtsolution(path) -> list[CMTSolution]:
         out.append(CMTSolution(event_name=val(1), time_shift=f(2), half_duration=f(3),
                                latitude=f(4), longitude=f(5), depth_km=f(6),
                                Mrr=f(7), Mtt=f(8), Mpp=f(9), Mrt=f(10), Mrp=f(11),
-                               Mtp=f(12), header=block[0]))
+                               Mtp=f(12), header=block[0], monochromatic=monochromatic))
     return out
 
 
@@ -114,7 +117,10 @@ def source_timing(cmts, dt):
     tshift = tshift - tshift.min()
     if not any(forces):
         hdur = np.array([max(c.half_duration, 5.0 * dt) for c in cmts])
-        t0 = -1.5 * float(np.min(tshift - hdur))
+        mono = {bool(c.monochromatic) for c in cmts}
+        if len(mono) > 1:
+            raise ValueError("SPECFEM's CMT sources are all monochromatic or none")
+        t0 = 0.0 if mono.pop() else -1.5 * float(np.min(tshift - hdur))
         return t0, hdur, tshift
     if not all(forces):
         raise ValueError("SPECFEM runs either CMTSOLUTION sources or FORCESOLUTION forces, "
@@ -141,6 +147,8 @@ def source_time_function(src, t, hdur):
     """The time function of a source at times ``t`` (relative to its own origin):
     the CMT's erf step, or a force's SPECFEM time function."""
     t = np.asarray(t, dtype=np.float64)
+    if not isinstance(src, ForceSolution) and src.monochromatic:
+        return _mono_stf(t, 1.0 / hdur)            # SPECFEM: the half duration read as a period
     if not isinstance(src, ForceSolution) or src.stf == 2:
         return heaviside_stf(t, hdur)
     if src.stf == 0:                             # comp_source_time_function_gauss
@@ -149,12 +157,8 @@ def source_time_function(src, t, hdur):
     if src.stf == 1:                             # comp_source_time_function_rickr, f0 = hdur
         a = np.pi * np.pi * hdur * hdur
         return (1.0 - 2.0 * a * t * t) * np.exp(-a * t * t)
-    if src.stf == 3:                             # comp_source_time_function_mono, f0 = 1/hdur
-        f0 = 1.0 / hdur
-        tt = 2 * np.pi * f0 * t
-        taper = np.ceil(_TAPER_MONOCHROMATIC_SOURCE * f0)
-        return np.where(t < taper / f0, np.sin(tt) * (0.5 - 0.5 * np.cos(tt / taper / 2.0)),
-                        np.sin(tt))
+    if src.stf == 3:                             # a tapered sine, f0 = 1/hdur
+        return _mono_stf(t, 1.0 / hdur)
     if src.stf == 4:                             # comp_source_time_function_gauss_2
         return np.sqrt(np.pi / hdur ** 2) * np.exp(-np.pi ** 2 * t ** 2 / hdur ** 2)
     raise ValueError(f"unsupported force time function {src.stf}")
@@ -172,14 +176,17 @@ def _mono_stf(t, f0):
 def force_source_array(mesh: HexMesh, force: ForceSolution, *, located=None):
     """``(elem, F, info)``: the element holding the force and its load ``F (3, n, n, n)``
     (newtons per unit of the time function): ``factor`` times the Lagrange weights at the
-    point times the unit direction, its East/North/up rotated as SPECFEM's ``nu_source``."""
+    point times the unit direction, its East/North/up rotated as SPECFEM's ``nu_source``.
+    ``located`` -- ``(elem, (ξ, η, γ))`` on ``mesh`` to use instead of locating the point (a
+    point on an element face belongs to either side; SPECFEM's choice:
+    :func:`~sweep.sem.globe.specfem.specfem_locate`)."""
     shape = mesh_shape(mesh)
     if shape.spherical:
         xyz = latlon_to_xyz(force.latitude, force.longitude, force.depth_km * 1000.0)
     else:
         xyz = shape.point_xyz(force.latitude, force.longitude, force.depth_km * 1000.0,
                               source=True)
-    elem, loc, dist = locate_hex_points(mesh, xyz[None])
+    elem, loc, dist = _locate(mesh, xyz, located)
     e, (xi, eta, gam) = int(elem[0]), loc[0]
     nodes = mesh.xi.detach().cpu().double().numpy()
     hx, he, hg = (lagrange_np(nodes, [v])[0][0] for v in (xi, eta, gam))
@@ -201,7 +208,14 @@ def heaviside_stf(t, hdur):
     return 0.5 * (1.0 + erf(np.asarray(t, dtype=np.float64) / (hdur / SOURCE_DECAY_MIMIC_TRIANGLE)))
 
 
-def cmt_source_array(mesh: HexMesh, cmt: CMTSolution, *, jacobian: str = "exact"):
+def _locate(mesh, xyz, located):
+    if located is None:
+        return locate_hex_points(mesh, xyz[None])
+    e, loc = located
+    return np.array([int(e)]), np.asarray(loc, dtype=np.float64).reshape(1, 3), np.array([np.nan])
+
+
+def cmt_source_array(mesh: HexMesh, cmt: CMTSolution, *, jacobian: str = "exact", located=None):
     """``(elem, F, info)``: the element holding the source and its load
     ``F (3, n, n, n)`` (``+M : ∇φ``, newtons per unit moment rate of the time function,
     axes ``(γ, η, ξ)``) on the solid mesh.
@@ -209,14 +223,18 @@ def cmt_source_array(mesh: HexMesh, cmt: CMTSolution, *, jacobian: str = "exact"
     ``jacobian`` -- the inverse Jacobian at the source point in ``∇φ``: ``"exact"``
     inverts the element map's Jacobian there; ``"interpolated"`` interpolates the
     GLL nodes' inverse Jacobians, as SPECFEM's ``compute_arrays_source`` does. They
-    differ by the element's distortion, a discretisation-level amount.
+    differ by the element's distortion, a discretisation-level amount. ``located`` --
+    ``(elem, (ξ, η, γ))`` on ``mesh`` to use instead of locating the point: a source on an
+    element face (a layer boundary) belongs to either side, and the side's moduli set the
+    radiation; SPECFEM keeps the element of the nearest GLL node and extrapolates
+    (:func:`~sweep.sem.globe.specfem.specfem_locate`).
     """
     shape = mesh_shape(mesh)
     if shape.spherical:
         xyz = latlon_to_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0)
     else:                          # below the topography, on the ellipsoid (locate_sources)
         xyz = shape.point_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0, source=True)
-    elem, loc, dist = locate_hex_points(mesh, xyz[None])
+    elem, loc, dist = _locate(mesh, xyz, located)
     e, (xi, eta, gam) = int(elem[0]), loc[0]
     th, ph = angles(cmt.latitude, cmt.longitude)
     Mxx, Myy, Mzz, Mxy, Mxz, Myz = moment_tensor_to_cartesian(*cmt.moment_tensor_nm(), th, ph)
