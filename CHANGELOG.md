@@ -33,6 +33,15 @@ and this project adheres to
   others (`labels['r_ref']`), and the elements carry SPECFEM's `elem_in_crust` /
   `elem_in_mantle` flags (`labels`). Unlike SPECFEM it applies without the topography as well.
   A mesh without it is unchanged, to the bit.
+- **SPECFEM's crust element faces on sweep's own whole-Earth mesh** (`sweep.sem.globe`):
+  `cubed_sphere_mesh(..., honor_moho=False)` takes layers without PREM's Moho and 80 km faces,
+  as SPECFEM3D_GLOBE meshes its models with a 3-D crust: `SPECFEM_RMOHO_FICTITIOUS` (35 km),
+  `SPECFEM_R80_FICTITIOUS` (120 km) and `specfem_crust_faces(ner)` (the split of the crust
+  into layers thickening downwards that its mesher makes; `SPECFEM_RMIDDLE_CRUST_FICTITIOUS`, 14.9975 km, for its two crust layers,
+  which is also the `middle_crust` of its Moho stretching). Every mesh now carries each
+  element's layer bounds (`labels['layer_bounds']`, before any stretching) for evaluating a
+  model inside the mesh layers as SPECFEM does, and `labels['honors_moho']`. Without the flag a
+  layer list missing those faces is refused; meshes with them are unchanged, to the bit.
 
 ### Fixed
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook

@@ -2268,7 +2268,15 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   top of the crust elements and the time step with them). The Moho stretching moves the 27
   anchors and interpolates the other nodes, and comes before the models are read: on such a
   mesh `labels['r_ref']` is the radius after it, and `labels['elem_in_crust']`,
-  `labels['elem_in_mantle']` are SPECFEM's element flags. The GLL nodes move (internal topography, surface
+  `labels['elem_in_mantle']` are SPECFEM's element flags. SPECFEM meshes these models with fictitious crust faces, not PREM's:
+  its crust element layers end at 35 km (`SPECFEM_RMOHO_FICTITIOUS`, the `mesh_moho` its
+  stretching moves), with a face at 14.9975 km between its two crust layers
+  (`SPECFEM_RMIDDLE_CRUST_FICTITIOUS`, its `middle_crust`), and the next layer at 120 km
+  (`SPECFEM_R80_FICTITIOUS`); `cubed_sphere_mesh(..., honor_moho=False)` builds such layers, and
+  `labels['layer_bounds']` gives each element's layer for clamping the radius at which a model
+  is read. Keep the faces of the reference model's Q and velocity jumps (PREM's 80 km Q step,
+  for one) on element faces or under well-resolved layers: a jump read pointwise inside an
+  element shifts the waves that cross it. The GLL nodes move (internal topography, surface
   topography, then the ellipticity, SPECFEM's order) and the metric is recomputed; 1-D and 3-D
   models are read at the radii before the stretching (`labels['r_ref']`), as SPECFEM evaluates
   them -- so the model's 400 and 670 km discontinuities move with the faces. The layers

@@ -1221,6 +1221,63 @@ def test_moho_stretching_puts_the_moho_face_on_the_moho():
     with pytest.raises(ValueError, match="expected"):
         stretch_moho(xyz, MohoStretching(lambda la, lo: np.ones(3)))
 
+def test_specfem_crust_faces_mesh():
+    """A mesh with SPECFEM's crust faces of a 3-D crust model (35 and 120 km deep instead of
+    PREM's Moho and 80 km, ``honor_moho=False``): refused without the flag; the crust and
+    upper-mantle elements span PREM's Moho and 80 km and are accepted, each element carries
+    its layer's bounds (``labels['layer_bounds']``, the cube and transition from 0), which
+    survive a stretching; the Moho stretching moves the 35-km face (SPECFEM's
+    ``RMOHO_FICTITIOUS_IN_MESHER``) onto a deeper Moho and leaves it where the Moho is
+    between 15 and 35 km."""
+    from sweep.sem.globe.constants import R80, R220, R_MIDDLE_CRUST, R_MOHO
+    from sweep.sem.globe.mesher import (PREM_DISCONTINUITIES, SPECFEM_R80_FICTITIOUS,
+                                        SPECFEM_RMIDDLE_CRUST_FICTITIOUS, SPECFEM_RMOHO_FICTITIOUS,
+                                        radial_layers, specfem_crust_faces)
+    from sweep.sem.globe.prem import prem_on_mesh
+    from sweep.sem.globe.shape import EarthShape, MohoStretching
+    assert SPECFEM_RMOHO_FICTITIOUS == EARTH_R - 35e3 and SPECFEM_R80_FICTITIOUS == EARTH_R - 120e3
+    # SPECFEM's stretching_function (ratio 0.75): NER_CRUST 2 -> 14.9975 km, its RMIDDLE_CRUST
+    assert SPECFEM_RMIDDLE_CRUST_FICTITIOUS == pytest.approx(EARTH_R - 14997.5, abs=1e-6)
+    f3 = specfem_crust_faces(3)
+    assert f3[0] == EARTH_R and f3[-1] == SPECFEM_RMOHO_FICTITIOUS and np.all(np.diff(f3) < 0)
+    th = -np.diff(f3)
+    assert th[0] / th[-1] <= 0.75 and th[0] / th[-1] > 0.74
+    deep = radial_layers(4, radii=[r for r in PREM_DISCONTINUITIES
+                                   if r not in (R_MIDDLE_CRUST, R_MOHO, R80, EARTH_R)])
+    layers = np.concatenate([deep[deep < R220 - 1.0],
+                             [R220, SPECFEM_R80_FICTITIOUS, SPECFEM_RMOHO_FICTITIOUS,
+                              SPECFEM_RMIDDLE_CRUST_FICTITIOUS, EARTH_R]])
+    with pytest.raises(ValueError, match="honor_moho=False"):
+        cubed_sphere_mesh(4, layers=layers)
+    mesh, region = cubed_sphere_mesh(4, layers=layers, honor_moho=False)
+    assert mesh.labels["honors_moho"] is False
+    b = mesh.labels["layer_bounds"]
+    assert b.shape == (mesh.n_elements, 2)
+    ra = torch.linalg.vector_norm(mesh.control_xyz, dim=-1).flatten(1).numpy()
+    shell = b[:, 0] > 0
+    assert np.all(ra[shell].min(1) >= b[shell, 0] - 1.0) and np.all(ra[shell].max(1) <= b[shell, 1] + 1.0)
+    assert np.all(ra[~shell].max(1) <= b[~shell, 1] + 1.0) and (region[~shell] == 3).all()
+    crust = np.isclose(b[:, 1], EARTH_R)
+    assert np.allclose(b[crust, 0], SPECFEM_RMIDDLE_CRUST_FICTITIOUS)
+    p = prem_on_mesh(mesh, one_crust=True)                      # no refusal: the faces are SPECFEM's
+    assert torch.isfinite(p["mu"]).all()
+    assert mesh.labels.get("honors_moho", True) is not cubed_sphere_mesh(4)[0].labels["honors_moho"]
+
+    def depth(lat, lon):                    # 50 km in the north, 25 km in the south
+        return np.where(np.asarray(lat) > 0, 50e3, 25e3)
+    shape = EarthShape(moho=MohoStretching(depth, mesh_moho=SPECFEM_RMOHO_FICTITIOUS,
+                                           middle_crust=SPECFEM_RMIDDLE_CRUST_FICTITIOUS))
+    st, _ = cubed_sphere_mesh(4, layers=layers, honor_moho=False, shape=shape)
+    assert np.array_equal(st.labels["layer_bounds"], b)
+    assert bool((st.det_J > 0).all())
+    face = np.isclose(ra, SPECFEM_RMOHO_FICTITIOUS, rtol=0, atol=1e-3)
+    rs = torch.linalg.vector_norm(st.control_xyz, dim=-1).flatten(1).numpy()
+    z = st.control_xyz[..., 2].flatten(1).numpy()
+    north, south = face & (z > 1e5), face & (z < -1e5)
+    assert np.allclose(rs[north], EARTH_R - 50e3, rtol=0, atol=1e-3)
+    assert np.allclose(rs[south], SPECFEM_RMOHO_FICTITIOUS, rtol=0, atol=1e-6)
+
+
 def test_station_above_the_surface_extrapolates_to_its_bound():
     """A station above the mesh's surface (an island over a mesh whose topography is coarser
     than the grid's) is extrapolated from the element under it up to |gamma| = extrapolate

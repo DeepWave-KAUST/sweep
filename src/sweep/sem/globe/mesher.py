@@ -36,6 +36,45 @@ from .constants import (EARTH_R, R80, R220, R400, R600, R670, R771, RCMB, RICB,
 PREM_DISCONTINUITIES = (RICB, RCMB, R_TOP_DDOUBLEPRIME, R771, R670, R600, R400, R220, R80,
                         R_MOHO, R_MIDDLE_CRUST, EARTH_R)
 
+#: the crust and upper-mantle element faces of SPECFEM's global meshes of models with a 3-D crust
+#: (``CASE_3D`` and ``CRUSTAL``, not ``HONOR_1D_SPHERICAL_MOHO``; get_model_parameters.F90): its
+#: fictitious Moho ``RMOHO_FICTITIOUS_IN_MESHER = (R80 + R) / 2`` moved up by its
+#: ``RMOHO_STRETCH_ADJUSTMENT`` (5 km), 35 km deep, and its 80-km face moved down by its
+#: ``R80_STRETCH_ADJUSTMENT`` (-40 km), 120 km deep. A mesh with these faces in place of PREM's
+#: Moho and 80 km ones (``honor_moho=False``) puts its crust elements where SPECFEM's are, and
+#: :class:`~sweep.sem.globe.shape.MohoStretching` ``(mesh_moho=SPECFEM_RMOHO_FICTITIOUS)`` moves
+#: them as SPECFEM does.
+SPECFEM_RMOHO_FICTITIOUS = 0.5 * (R80 + EARTH_R) + 5e3
+SPECFEM_R80_FICTITIOUS = R80 - 40e3
+
+
+def specfem_crust_faces(ner: int = 2, *, top: float = EARTH_R, bottom: float = SPECFEM_RMOHO_FICTITIOUS,
+                        max_ratio: float = 0.75, step: float = 1e-3):
+    """The radii (m, top down, ``ner + 1`` of them) of the crust element faces of SPECFEM's global
+    mesh of a 3-D crust model, the surface to its fictitious Moho in ``ner`` element layers
+    (``NER_CRUST``, which SPECFEM makes at least 2 for these models) whose thicknesses grow
+    linearly downwards: as fractions of the crust, ``1/ner + k·step·(i − (ner−1)/2)`` for
+    layer ``i`` (0 at the top), with ``k`` the smallest integer that brings the ratio of the
+    top layer's thickness to the bottom one's to ``max_ratio`` or under (SPECFEM's
+    ``MAX_RATIO_CRUST_STRETCHING``, 0.75 for the Earth, and its step 0.001). ``ner = 2`` puts the
+    face at 14.9975 km depth, SPECFEM's ``RMIDDLE_CRUST`` for these models (the radius the Moho
+    stretching's shallow branch moves, :class:`~sweep.sem.globe.shape.MohoStretching`
+    ``middle_crust``)."""
+    if ner < 2:
+        raise ValueError("ner >= 2")
+    half = 0.5 * (ner - 1)
+    ratio = lambda k: (1.0 / ner - k * step * half) / (1.0 / ner + k * step * half)
+    k = max(0, math.ceil((1.0 - max_ratio) / ((1.0 + max_ratio) * ner * step * half)) - 1)
+    while ratio(k) > max_ratio:
+        k += 1
+    frac = 1.0 / ner + k * step * (np.arange(ner) - half)
+    below = np.concatenate([np.cumsum(frac[::-1])[::-1], [0.0]])     # crust fraction under face i
+    return [top] + [bottom + (top - bottom) * f for f in below[1:-1]] + [bottom]
+
+
+#: SPECFEM's crust faces with ``NER_CRUST = 2`` (its global meshes of 3-D crust models up to NEX 80 at least)
+SPECFEM_RMIDDLE_CRUST_FICTITIOUS = specfem_crust_faces(2)[1]
+
 #: SPECFEM3D_GLOBE's doublings of its global mesh (m): under the Moho, 1650 km deep
 #: and 3860 km deep (in the outer core); with all three ``nex`` must be a multiple of 16
 SPECFEM_DOUBLINGS = (R_MOHO, EARTH_R - 1650e3, EARTH_R - 3860e3)
@@ -169,7 +208,8 @@ def radial_layers(nex: int, radii=PREM_DISCONTINUITIES, *, aspect: float = 1.0,
 
 def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: float | None = None,
                       n_transition: int | None = None, n_order: int = 4,
-                      dtype: torch.dtype = torch.float64, device="cpu", shape=None):
+                      dtype: torch.dtype = torch.float64, device="cpu", shape=None,
+                      honor_moho: bool = True):
     """``(mesh, region)``: a whole-Earth :class:`HexMesh` with ``nex`` elements along a
     chunk side at the surface, and each element's region -- 1 crust and mantle,
     2 outer core, 3 inner core (SPECFEM's codes; ``region == 2`` is the fluid).
@@ -196,6 +236,14 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
     (:class:`~sweep.sem.globe.shape.MohoStretching`). The layers may leave out PREM's
     15 km discontinuity (one crust element layer from the Moho up, as SPECFEM meshes
     models with ``ONE_CRUST``): PREM on such a mesh needs ``one_crust=True``.
+    ``honor_moho=False``: the layers need not meet PREM's Moho and 80 km radii -- SPECFEM's
+    meshes of models with a 3-D crust put their faces at :data:`SPECFEM_RMOHO_FICTITIOUS`
+    and :data:`SPECFEM_R80_FICTITIOUS` instead (``labels['honors_moho']``); the crust and
+    upper-mantle elements may then span PREM's Moho and 80 km depth, and a model is
+    evaluated there as SPECFEM evaluates it on such a mesh, each node's radius kept inside its
+    element's mesh layer (``labels['layer_bounds']``, ``(E, 2)``: the bottom and top radius
+    of each element's layer, before any stretching; 0 and the innermost radius for the
+    central cube and its transition), not inside a PREM layer.
     """
     if nex < 1:
         raise ValueError("nex >= 1")
@@ -207,6 +255,11 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
     for r in dbl:
         if not np.isclose(layers, r, rtol=0, atol=1.0).any() or r <= layers[0] + 1.0:
             raise ValueError(f"doubling radius {r} m must be a layer radius above the innermost")
+    if honor_moho:
+        for r in (R_MOHO, R80):
+            if layers[0] < r < layers[-1] and not np.isclose(layers, r, rtol=0, atol=1.0).any():
+                raise ValueError(f"the layers miss PREM's {(EARTH_R - r) / 1e3:g} km face "
+                                 "(honor_moho=False: a mesh of a 3-D crust model)")
     r1 = float(layers[0])
     nex_b = nex >> len(dbl)                            # elements along a side at the bottom
     a = 0.5 * r1 if cube_half_side is None else float(cube_half_side)
@@ -214,13 +267,13 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
         raise ValueError("the central cube must fit inside the innermost sphere")
     if n_transition is None:
         n_transition = max(1, int(round((r1 - a) / (r1 * math.pi / (2 * nex_b)))))
-    ctrl, region = [], []
+    ctrl, region, bounds = [], [], []
     tq = np.linspace(0.0, 1.0, 3)
     uvw = np.stack(np.meshgrid(tq, tq, tq, indexing="ij"), -1)[..., ::-1].reshape(-1, 3)  # [w, v, u]
     tpl_nodes, tpl_hexes = doubling_template()
     tpl_ctrl = _trilinear(tpl_nodes[tpl_hexes], uvw)   # (28, 27, 3) in (xi, eta, r)
 
-    def pack(P, ne, nr, reg):
+    def pack(P, ne, nr, reg, lohi):
         """Element control nodes from a control grid P[(2nr+1), (2ne+1), (2ne+1), 3]
         indexed [r, β, α]: (E, 3, 3, 3, 3) as [k(γ=r), j(η=β), i(ξ=α)]."""
         for kr in range(nr):
@@ -228,6 +281,7 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
                 for ia in range(ne):
                     ctrl.append(P[2 * kr:2 * kr + 3, 2 * jb:2 * jb + 3, 2 * ia:2 * ia + 3])
                     region.append(reg)
+                    bounds.append(lohi)
 
     def grid(ne):
         return np.tan(np.linspace(-math.pi / 4, math.pi / 4, 2 * ne + 1))
@@ -241,6 +295,7 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
             for ix in range(nex_b):
                 ctrl.append(cube[2 * kz:2 * kz + 3, 2 * jy:2 * jy + 3, 2 * ix:2 * ix + 3])
                 region.append(3)
+                bounds.append((0.0, r1))
     s_tr = np.linspace(0.0, 1.0, 2 * n_transition + 1)
     for n, t1, t2 in _CHUNKS:
         n, t1, t2 = (np.asarray(v, dtype=np.float64) for v in (n, t1, t2))
@@ -254,7 +309,7 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
         # transition: cube face (s=0) to the sphere r1 (s=1)
         face, d = directions(nex_b)
         P = (1 - s_tr)[:, None, None, None] * (a * face)[None] + s_tr[:, None, None, None] * (r1 * d)[None]
-        pack(P, nex_b, n_transition, 3)
+        pack(P, nex_b, n_transition, 3, (0.0, r1))
         # the shells, control layers at the radii and their midpoints
         for lo, hi in zip(layers[:-1], layers[1:]):
             reg = 3 if hi <= RICB + 1.0 else (2 if hi <= RCMB + 1.0 else 1)
@@ -270,15 +325,18 @@ def cubed_sphere_mesh(nex: int, *, layers=None, doubling=(), cube_half_side: flo
                         xyz = rr[..., None] * v / np.linalg.norm(v, axis=-1, keepdims=True)
                         ctrl.extend(xyz.reshape(-1, 3, 3, 3, 3))
                         region.extend([reg] * len(xyz))
+                        bounds.extend([(lo, hi)] * len(xyz))
                 continue
             _, d = directions(ne)
             rr = np.array([lo, 0.5 * (lo + hi), hi])
-            pack(rr[:, None, None, None] * d[None], ne, 1, reg)
+            pack(rr[:, None, None, None] * d[None], ne, 1, reg, (lo, hi))
     control = np.stack(ctrl)
     mesh = hex_mesh_from_control_nodes(control, n_order=n_order, tol=1e-6 * EARTH_R,
                                        dtype=dtype, device=device)
     region = np.asarray(region)
     mesh.labels["region"] = region
+    mesh.labels["layer_bounds"] = np.asarray(bounds, dtype=np.float64)
+    mesh.labels["honors_moho"] = bool(honor_moho)
     if shape is not None and shape.spherical:
         mesh.labels["earth_shape"] = shape        # its one_crust, for gravity
     elif shape is not None:

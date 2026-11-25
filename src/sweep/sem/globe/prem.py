@@ -107,7 +107,8 @@ def _layers_and_radii(mesh, one_crust: bool = False):
             ra = r[:, a][:, :, a][:, :, :, a].reshape(len(r), -1)
             shape = mesh.labels.get("earth_shape")
             _refuse_crossings(layer, ra, one_crust=one_crust, tol=1.0,
-                              moho_stretched=getattr(shape, "moho", None) is not None)
+                              moho_stretched=(getattr(shape, "moho", None) is not None
+                                              or not mesh.labels.get("honors_moho", True)))
         return layer, r
     r = torch.sqrt(mesh.x_e ** 2 + mesh.y_e ** 2 + mesh.z_e ** 2).detach().cpu().double().numpy()
     return layer_of_elements(mesh, one_crust=one_crust), r
@@ -158,12 +159,15 @@ def layer_of_elements(mesh, *, tol: float = 1.0, one_crust: bool = False):
     discontinuity of its layer -- a mesh that does not honour it. ``one_crust``: PREM
     with one crust (SPECFEM's ``ONE_CRUST``), whose 15 km depth is no discontinuity, so
     a crust element may span both crust layers (a one-layer crust from the Moho up, as
-    SPECFEM meshes such models, takes the layer of its anchors' mean radius)."""
+    SPECFEM meshes such models, takes the layer of its anchors' mean radius). On a mesh
+    that does not honour PREM's Moho (``labels['honors_moho']`` false: SPECFEM's
+    fictitious crust faces) the crust's and the 80 km faces are not checked."""
     A = mesh.control_xyz if mesh.n_order % 2 == 0 else torch.stack(
         [mesh.x_e, mesh.y_e, mesh.z_e], -1)
     r = torch.linalg.vector_norm(A, dim=-1).flatten(1).detach().cpu().double().numpy()
     layer = layer_of_radius(r.mean(1))
-    _refuse_crossings(layer, r, one_crust=one_crust, tol=tol)
+    _refuse_crossings(layer, r, one_crust=one_crust, tol=tol,
+                      moho_stretched=not mesh.labels.get("honors_moho", True))
     return layer
 
 
