@@ -943,7 +943,9 @@ def test_specfem_interface_rho_per_reference_model():
     assert specfem_interface_radii("1D_transversely_isotropic_prem") == (3480000.0, 1221500.0)
     assert specfem_interface_radii("1D_iasp91") == specfem_interface_radii("jp3d1994") == (3482000.0, 1217000.0)
     assert specfem_interface_radii("sea99") == (3485700.0, 1217100.0)
-    assert specfem_interface_radii("s362ani_prem") == (3479958.0, 1221491.0)
+    assert specfem_interface_radii("s362ani") == (3479958.0, 1221491.0)
+    assert specfem_interface_radii("s362ani_prem") == (3480000.0, 1221500.0)    # s362ani on PREM
+    assert specfem_interface_rho("s362ani_prem") == f32(9903.4384, 12166.5888)
     # a crust suffix keeps the reference model
     assert specfem_interface_radii("1D_ref_onecrust") == (3479958.0, 1221491.0)
     assert specfem_interface_rho("1D_ref_onecrust") == f32(9903.48, 12166.35)

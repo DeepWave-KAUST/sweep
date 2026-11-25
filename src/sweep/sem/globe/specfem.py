@@ -354,6 +354,8 @@ def _reference_model(model: str) -> str:
         if m.endswith(suffix):
             m = m[:-len(suffix)]
             break
+    if m == "s362ani_prem":                         # the s362ani mantle on PREM (no reference model of its own)
+        return "prem"
     if m.startswith("s362") or m.startswith("s29ea") or m in ("1d_ref", "1d_ref_iso"):
         return "1dref"
     if "iasp91" in m or m in ("1d_jp3d", "jp3d1994"):
