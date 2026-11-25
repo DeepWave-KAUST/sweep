@@ -321,27 +321,55 @@ def specfem_ocean_load(sm: SpecfemMesh, *, dtype: torch.dtype = torch.float64, d
 
 
 #: the outer core's densities at the CMB and the ICB SPECFEM couples with, per reference
-#: 1-D model (``get_model_parameters.F90``; default-real literals, so float32-rounded)
-_RHO_OC = {"prem": (9903.4384, 12166.5888), "1dref": (9903.48, 12166.35),
-           "iasp91": (9900.2379, 12168.6383), "ak135f": (9914.5000, 12139.1000)}
+#: 1-D model (``get_model_parameters.F90``, v8.1), and whether its literal is a default real
+#: (float32-rounded) or a double; a reference model without its own pair (SEA1D, PREM2) keeps PREM's
+_RHO_OC = {"prem": (9903.4384, 12166.5888, True), "1dref": (9903.48, 12166.35, True),
+           "iasp91": (9900.2379, 12168.6383, True), "ak135f": (9914.5000, 12139.1000, True),
+           "1066a": (9917.4500, 12160.6500, True), "ccrem": (9913.1, 12147.8, False)}
 
 
 def specfem_interface_rho(model: str):
     """``(rho_cmb, rho_icb)`` (kg/m³) SPECFEM3D_GLOBE couples the outer core with for a
-    Par_file ``MODEL``: its reference 1-D model's (the s362ani family's is 1D_REF, the
-    IASP91 / AK135 ones theirs, PREM otherwise)."""
+    Par_file ``MODEL``: its reference 1-D model's -- 1D_REF for the s362ani family, IASP91's
+    for IASP91 and JP1D (jp3d), AK135F's, 1066A's, CCREM's; PREM's otherwise, SEA1D (the
+    sea99 models) included, which sets no pair of its own."""
+    key = _reference_model(model)
+    key = "prem" if key == "sea1d" else key           # SEA1D sets no pair of its own
+    cmb, icb, single = _RHO_OC[key]
+    return tuple(float(np.float32(v)) if single else float(v) for v in (cmb, icb))
+
+
+#: the CMB and ICB radii (m) of SPECFEM's reference 1-D models (get_model_parameters.F90, v8.1)
+_R_CORE = {"prem": (3480000.0, 1221500.0), "1dref": (3479958.0, 1221491.0),
+           "iasp91": (3482000.0, 1217000.0), "ak135f": (3479500.0, 1217500.0),
+           "1066a": (3484300.0, 1229480.0), "sea1d": (3485700.0, 1217100.0),
+           "ccrem": (6371000.0 - 2891000.0, 6371000.0 - 5153500.0)}
+
+
+def _reference_model(model: str) -> str:
     m = model.lower()
     for suffix in ("_aic", "_acm"):
         m = m[:-4] if m.endswith(suffix) else m
-    if m.startswith("s362") or m.startswith("s29ea") or m == "1d_ref" or m == "1d_ref_iso":
-        key = "1dref"
-    elif "iasp91" in m or m in ("1d_jp3d", "jp3d1994", "sea99", "sea99_jp3d1994"):
-        key = "iasp91"
-    elif "ak135" in m:
-        key = "ak135f"
-    else:
-        key = "prem"
-    return tuple(float(np.float32(v)) for v in _RHO_OC[key])
+    if m.startswith("s362") or m.startswith("s29ea") or m in ("1d_ref", "1d_ref_iso"):
+        return "1dref"
+    if "iasp91" in m or m in ("1d_jp3d", "jp3d1994"):
+        return "iasp91"          # JP1D has IASP91's core
+    if "ak135" in m:
+        return "ak135f"
+    if "1066a" in m:
+        return "1066a"
+    if "ccrem" in m:
+        return "ccrem"
+    if "sea99" in m:
+        return "sea1d"
+    return "prem"
+
+
+def specfem_interface_radii(model: str):
+    """``(r_cmb, r_icb)`` (m) of the reference 1-D model of a Par_file ``MODEL``: where
+    SPECFEM3D_GLOBE's mesh puts the core boundaries, and the radii its gravity reads ``g`` at
+    and clamps the fluid's ``−g/vp²`` around (``GlobeSEM3D.build(interface_radii=)``)."""
+    return _R_CORE[_reference_model(model)]
 
 
 # models whose case in get_model_parameters.F90 (v8.1) sets ONE_CRUST = .true.

@@ -109,14 +109,17 @@ class GravityTables:
         return np.clip(i, 1, NRAD_GRAVITY) - 1
 
 
-def gravity_tables(one_crust: bool = False) -> GravityTables:
+def gravity_tables(one_crust: bool = False, *, cmb: float = RCMB, icb: float = RICB) -> GravityTables:
     """Radial tables of ``NRAD_GRAVITY`` entries up to ``TOPO_MAXIMUM`` above the surface,
     read at the nearest entry as SPECFEM's ``prepare_gravity`` reads its own: ``g`` and
     ``dg/dr`` of PREM (:func:`gravity_nd`, the exact integral of its density), its density,
     and ``−g/vp²`` for the fluid, which within 3 km of the CMB / ICB takes the value of the
-    entry 3 km inside the core. Non-dimensional (radii in earth radii, ``g`` in units of
-    ``R π G ρ̄``: multiply by ``EARTH_R · π · G · RHOAV`` for m/s²); ``one_crust``: the lower
-    crust with the upper crust's density."""
+    entry 3 km inside the core, and ``g`` at the CMB and the ICB for the coupling. Non-dimensional
+    (radii in earth radii, ``g`` in units of ``R π G ρ̄``: multiply by ``EARTH_R · π · G · RHOAV``
+    for m/s²); ``one_crust``: the lower crust with the upper crust's density. ``cmb``, ``icb``
+    (m): where the mesh's core boundaries are -- PREM's by default; a mesh of another 1-D
+    reference model (IASP91's CMB at 3482 km, say) has its own, and SPECFEM clamps and reads
+    ``g`` at those (:func:`~sweep.sem.globe.specfem.specfem_interface_radii`)."""
     top = 1.0 + TOPO_MAXIMUM / EARTH_R
     n = NRAD_GRAVITY
     x = top * np.arange(1, n + 1, dtype=np.float64) / n
@@ -127,10 +130,10 @@ def gravity_tables(one_crust: bool = False) -> GravityTables:
     fluid = -g / (model["vp"] / v_unit) ** 2
     tab = GravityTables(r=x, minus_g=-g, minus_dg=-dg, rho=model["rho"] / RHOAV,
                         minus_rho_g_over_kappa=fluid, g_cmb=0.0, g_icb=0.0, range_max=top)
-    near_cmb = fluid[tab.index(np.array([(RCMB - 3e3) / EARTH_R]))[0]]
-    near_icb = fluid[tab.index(np.array([(RICB + 3e3) / EARTH_R]))[0]]
-    fluid = np.where(r_m > RCMB - 3e3, near_cmb, np.where(r_m < RICB + 3e3, near_icb, fluid))
-    g_ifc, _ = gravity_nd(np.array([RCMB, RICB]) / EARTH_R, one_crust)
+    near_cmb = fluid[tab.index(np.array([(cmb - 3e3) / EARTH_R]))[0]]
+    near_icb = fluid[tab.index(np.array([(icb + 3e3) / EARTH_R]))[0]]
+    fluid = np.where(r_m > cmb - 3e3, near_cmb, np.where(r_m < icb + 3e3, near_icb, fluid))
+    g_ifc, _ = gravity_nd(np.array([cmb, icb]) / EARTH_R, one_crust)
     tab.minus_rho_g_over_kappa = fluid
     tab.g_cmb, tab.g_icb = float(g_ifc[0]), float(g_ifc[1])
     return tab
@@ -150,16 +153,19 @@ class GlobeGravity:
 
     @classmethod
     def specfem(cls, solid_xyz, solid_is_ic, fluid_xyz, ifc_is_cmb, *, dtype=torch.float64,
-                device="cpu", ellipticity: bool = False, one_crust: bool = False) -> "GlobeGravity":
+                device="cpu", ellipticity: bool = False, one_crust: bool = False,
+                interface_radii=None) -> "GlobeGravity":
         """SPECFEM's arrays for nodes at ``solid_xyz`` ``(n_s, 3)`` (m; ``solid_is_ic``
         the inner-core ones), ``fluid_xyz`` ``(n_f, 3)``, and CMB/ICB points. With
         ``ellipticity`` the tables are read at the spherical radius of each node
         (``revert_ellipticity_rtheta``), the ``1/r`` of ``H`` keeps the node's own;
-        ``one_crust`` SPECFEM's ``ONE_CRUST`` (tables and ellipticity)."""
+        ``one_crust`` SPECFEM's ``ONE_CRUST`` (tables and ellipticity); ``interface_radii``
+        ``(r_cmb, r_icb)`` (m) the mesh's core boundaries (:func:`gravity_tables`), PREM's if ``None``."""
         from .anisotropy import radial_angles
         from .geo import radial_frame
         from .shape import revert_ellipticity
-        tab = gravity_tables(one_crust)
+        cmb, icb = interface_radii if interface_radii is not None else (RCMB, RICB)
+        tab = gravity_tables(one_crust, cmb=float(cmb), icb=float(icb))
         out = {}
         sx = np.asarray(solid_xyz, dtype=np.float64)
         th, ph, rr = radial_angles(sx, with_radius=True)

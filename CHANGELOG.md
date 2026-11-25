@@ -56,6 +56,15 @@ and this project adheres to
   process that started it dies, so when that process alone is killed (a
   subprocess timeout, `kill -9`) its compilers stop instead of running beside
   the next build. A holder on another machine is still waited on.
+- **Gravity and the CMB/ICB coupling of SPECFEM meshes of other reference models**
+  (`sweep.sem.globe`): the outer core's CMB/ICB densities `specfem_interface_rho(MODEL)` gave
+  IASP91's to sea99 (its reference SEA1D keeps PREM's) and PREM's to 1066A and CCREM (they have
+  their own); and gravity always clamped the fluid's `-g/vp^2` 3 km inside PREM's CMB/ICB and read
+  `g` for the coupling there, while the mesh's core boundaries are the reference model's (IASP91's
+  CMB at 3482 km, SEA1D's at 3485.7 km). `GlobeSEM3D.build(interface_radii=)` and
+  `gravity_tables(cmb=, icb=)` take them; `specfem_interface_radii(MODEL)` gives SPECFEM's. With
+  SPECFEM's gravity numerics, a compat run on its 1D_iasp91 / 1D_sea99 meshes went from
+  1.1e-5 / 1.6e-4 to 1.7e-13 (median relative L2, full 1-D physics but topography).
 - **sweep's own whole-Earth mesh with one crust element layer, on an elliptical Earth with
   topography and the ocean load** (`sweep.sem.globe`): `cubed_sphere_mesh(..., shape=)` refused a
   mesh whose layers leave out PREM's 15 km discontinuity -- one crust element layer from the

@@ -901,6 +901,46 @@ def _record(f, arr):
     f.write(struct.pack("<i", len(b)) + b + struct.pack("<i", len(b)))
 
 
+def test_specfem_interface_rho_per_reference_model():
+    """The outer core's CMB/ICB densities SPECFEM couples with follow each model's reference
+    1-D model: SEA1D (sea99) keeps PREM's, JP1D has IASP91's, 1066A and CCREM their own (CCREM's
+    a double literal, the others float32-rounded)."""
+    import numpy as np
+    from sweep.sem.globe.specfem import specfem_interface_rho
+    f32 = lambda a, b: (float(np.float32(a)), float(np.float32(b)))
+    assert specfem_interface_rho("1D_isotropic_prem") == f32(9903.4384, 12166.5888)
+    for m in ("1D_sea99", "sea99", "sea99_jp3d1994", "s40rts", "1D_transversely_isotropic_prem2"):
+        assert specfem_interface_rho(m) == f32(9903.4384, 12166.5888), m
+    for m in ("1D_iasp91", "1D_jp3d", "jp3d1994"):
+        assert specfem_interface_rho(m) == f32(9900.2379, 12168.6383), m
+    assert specfem_interface_rho("1D_1066a") == f32(9917.45, 12160.65)
+    assert specfem_interface_rho("1D_ak135f_no_mud") == f32(9914.5, 12139.1)
+    assert specfem_interface_rho("1D_CCREM") == (9913.1, 12147.8)
+    assert specfem_interface_rho("s362ani") == f32(9903.48, 12166.35)
+    from sweep.sem.globe.specfem import specfem_interface_radii
+    assert specfem_interface_radii("1D_transversely_isotropic_prem") == (3480000.0, 1221500.0)
+    assert specfem_interface_radii("1D_iasp91") == specfem_interface_radii("jp3d1994") == (3482000.0, 1217000.0)
+    assert specfem_interface_radii("sea99") == (3485700.0, 1217100.0)
+    assert specfem_interface_radii("s362ani_prem") == (3479958.0, 1221491.0)
+
+
+def test_gravity_tables_clamp_at_the_mesh_core_boundaries():
+    """The fluid's -g/vp^2 is clamped 3 km inside the core boundaries the mesh has, and g for the
+    CMB/ICB coupling read there: PREM's by default, IASP91's (CMB 3482 km, ICB 1217 km) when given."""
+    import numpy as np
+    from sweep.sem.globe.constants import EARTH_R
+    from sweep.sem.globe.gravity import gravity_nd, gravity_tables
+    a, b = gravity_tables(), gravity_tables(cmb=3482000.0, icb=1217000.0)
+    r = a.r * EARTH_R
+    inside = (r > 1224.5e3) & (r < 3477e3)              # away from both boundaries: the same
+    assert np.array_equal(a.minus_rho_g_over_kappa[inside], b.minus_rho_g_over_kappa[inside])
+    moved = (r > 3477.5e3) & (r < 3478.5e3)            # clamped for PREM, not for IASP91
+    assert np.all(a.minus_rho_g_over_kappa[moved] == a.minus_rho_g_over_kappa[moved][0])
+    assert not np.allclose(a.minus_rho_g_over_kappa[moved], b.minus_rho_g_over_kappa[moved])
+    assert b.g_cmb == float(gravity_nd(np.array([3482000.0 / EARTH_R]))[0][0])
+    assert a.g_cmb == float(gravity_nd(np.array([3480000.0 / EARTH_R]))[0][0])
+
+
 def test_one_crust_follows_specfem_models(tmp_path):
     """SPECFEM's ONE_CRUST: every model with a 3-D crust (s362ani's family, PREM plus a 3-D
     crust, crust suffixes) has it, 1-D models and a _1Dcrust suffix do not; it reaches the

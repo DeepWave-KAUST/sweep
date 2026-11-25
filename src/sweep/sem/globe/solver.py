@@ -415,7 +415,7 @@ class GlobeSEM3D:
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
               grad_ln_rho="mesh", interface_rho="fluid", attenuation=None,
               transverse=None, gravity: bool = False, rotation=False,
-              ocean=None, anisotropy=None) -> "GlobeSEM3D":
+              ocean=None, anisotropy=None, interface_radii=None) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
 
@@ -440,7 +440,9 @@ class GlobeSEM3D:
         TI) and ``cij`` ``(21, E, n, n, n)`` the Cartesian c11 .. c66 at the model's
         reference frequency; inner-core elements must be hexagonal about z (SPECFEM's
         ``ANISOTROPIC_INNER_CORE``), the others are any (``ANISOTROPIC_3D_MANTLE``);
-        ``kappa`` and ``mu`` are not used there. The sources
+        ``kappa`` and ``mu`` are not used there. ``interface_radii`` -- ``(r_cmb, r_icb)``
+        (m), where the mesh's core boundaries are, for gravity's tables (``None``: PREM's;
+        a SPECFEM mesh of another reference model: :func:`~sweep.sem.globe.specfem.specfem_interface_radii`). The sources
         and stations sit on the mesh's :class:`~sweep.sem.globe.shape.EarthShape`, and
         with gravity its ellipticity is removed before the radial tables are read.
         """
@@ -526,7 +528,8 @@ class GlobeSEM3D:
             shp = mesh_shape(mesh)
             grav = GlobeGravity.specfem(sx, np.linalg.norm(sx, axis=1) < 0.5 * (RICB + RCMB), fx,
                                         is_cmb, dtype=rho.dtype, device=dev,
-                                        ellipticity=shp.ellipticity, one_crust=shp.one_crust)
+                                        ellipticity=shp.ellipticity, one_crust=shp.one_crust,
+                                        interface_radii=interface_radii)
         if rotation is True:
             from .constants import OMEGA_EARTH
             omega = OMEGA_EARTH
