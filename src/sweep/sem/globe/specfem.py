@@ -350,6 +350,10 @@ def _reference_model(model: str) -> str:
     m = model.lower()
     for suffix in ("_aic", "_acm"):
         m = m[:-4] if m.endswith(suffix) else m
+    for suffix, _ in _CRUST_SUFFIXES:              # a crust suffix leaves the reference model alone
+        if m.endswith(suffix):
+            m = m[:-len(suffix)]
+            break
     if m.startswith("s362") or m.startswith("s29ea") or m in ("1d_ref", "1d_ref_iso"):
         return "1dref"
     if "iasp91" in m or m in ("1d_jp3d", "jp3d1994"):

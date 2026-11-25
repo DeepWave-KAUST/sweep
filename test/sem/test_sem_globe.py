@@ -944,6 +944,10 @@ def test_specfem_interface_rho_per_reference_model():
     assert specfem_interface_radii("1D_iasp91") == specfem_interface_radii("jp3d1994") == (3482000.0, 1217000.0)
     assert specfem_interface_radii("sea99") == (3485700.0, 1217100.0)
     assert specfem_interface_radii("s362ani_prem") == (3479958.0, 1221491.0)
+    # a crust suffix keeps the reference model
+    assert specfem_interface_radii("1D_ref_onecrust") == (3479958.0, 1221491.0)
+    assert specfem_interface_rho("1D_ref_onecrust") == f32(9903.48, 12166.35)
+    assert specfem_interface_rho("1D_iasp91_1Dcrust") == f32(9900.2379, 12168.6383)
 
 
 def test_gravity_tables_clamp_at_the_mesh_core_boundaries():
