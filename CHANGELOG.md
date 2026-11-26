@@ -67,7 +67,9 @@ and this project adheres to
 - **Gravity and the CMB/ICB coupling of SPECFEM meshes of other reference models**
   (`sweep.sem.globe`): the outer core's CMB/ICB densities `specfem_interface_rho(MODEL)` gave
   IASP91's to sea99 (its reference SEA1D keeps PREM's) and PREM's to 1066A and CCREM (they have
-  their own); and gravity always clamped the fluid's `-g/vp^2` 3 km inside PREM's CMB/ICB and read
+  their own), took a `MODEL` with a crust suffix (`1D_ref_onecrust`) for PREM, and took
+  `s362ani_prem` (s362ani on PREM) for 1D_REF; and gravity always clamped the fluid's `-g/vp^2`
+  3 km inside PREM's CMB/ICB and read
   `g` for the coupling there, while the mesh's core boundaries are the reference model's (IASP91's
   CMB at 3482 km, SEA1D's at 3485.7 km). `GlobeSEM3D.build(interface_radii=)` and
   `gravity_tables(cmb=, icb=)` take them; `specfem_interface_radii(MODEL)` gives SPECFEM's. With
