@@ -29,6 +29,7 @@ element edge is an :class:`EdgeStamp` over the elements that meet there.
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections import OrderedDict
 from dataclasses import astuple, dataclass
@@ -1226,6 +1227,51 @@ class SEMEquation(Protocol):
     def step(self, fields: tuple, src, dt: float) -> tuple: ...
 
 
+def _map_grad_tensors(obj, fn, memo=None, active=None):
+    """A copy of ``obj`` in which every tensor that requires grad -- at any depth of
+    attributes, dataclass fields, tuples, lists and dicts -- is ``fn(tensor)`` (once per
+    distinct tensor); containers holding no such tensor are returned as they are, so the
+    mesh and the constants stay shared (:func:`sweep.sem.ckpt_rollout.swap_grad_tensors`'s
+    walk with a free replacement)."""
+    memo = {} if memo is None else memo
+    active = set() if active is None else active
+    if isinstance(obj, torch.Tensor):
+        if not obj.requires_grad:
+            return obj
+        if id(obj) not in memo:
+            memo[id(obj)] = fn(obj)
+        return memo[id(obj)]
+    if id(obj) in active or isinstance(obj, (str, bytes, int, float, bool, complex,
+                                             type(None), type, torch.device, torch.dtype)):
+        return obj
+    active.add(id(obj))
+    try:
+        rec = lambda x: _map_grad_tensors(x, fn, memo, active)
+        if isinstance(obj, (tuple, list)):
+            new = [rec(x) for x in obj]
+            if all(a is b for a, b in zip(new, obj)):
+                return obj
+            return type(obj)(*new) if hasattr(obj, "_fields") else type(obj)(new)
+        if isinstance(obj, dict):
+            new = {k: rec(v) for k, v in obj.items()}
+            return obj if all(new[k] is obj[k] for k in obj) else type(obj)(new)
+        if hasattr(obj, "__dict__") and not callable(obj):
+            changed = {}
+            for k, v in vars(obj).items():
+                v2 = rec(v)
+                if v2 is not v:
+                    changed[k] = v2
+            if not changed:
+                return obj
+            c = copy.copy(obj)
+            for k, v in changed.items():
+                object.__setattr__(c, k, v)
+            return c
+        return obj
+    finally:
+        active.discard(id(obj))
+
+
 # --------------------------------------------------------------------------- #
 # Generic propagator.
 # --------------------------------------------------------------------------- #
@@ -1385,6 +1431,7 @@ class SEMPropagator:
         bs_store_dtype=None,
         checkpoint_chunk: int | None = None,
         illumination=None,
+        gradient_every: int = 1,
     ):
         """Run the time loop.
 
@@ -1431,8 +1478,25 @@ class SEMPropagator:
         ``range(0, nt, k)``. ``snapshot_times`` names the steps instead (any
         order, duplicates collapse; ``snaps`` follows them ascending); the two
         are exclusive.
+
+        ``gradient_every=S`` (the full tape only) samples the model gradients' time
+        integrals every ``S`` steps: on the steps ``n % S == 0`` the step reads the
+        equation through tensors carrying the model's value and ``S`` times its gradient
+        (``m.detach() + S (m - m.detach())``), on the other steps through detached ones,
+        so the forward is the same to the bit and autograd sums ``S`` times every
+        ``S``-th step's contribution -- the eager twin of the CUDA kernels'
+        ``grad_every`` (SPECFEM3D_GLOBE's ``NTSTEP_BETWEEN_COMPUTE_KERNELS``). The
+        wavelet's gradient, a value per step, is untouched. ``1`` (the default) is the
+        plain run.
         """
         per_source = self._check_wavelet(source_wavelet)
+        S = int(gradient_every)
+        if S != gradient_every or S < 1:
+            raise ValueError(f"gradient_every must be a whole number of steps, 1 or more, "
+                             f"not {gradient_every!r}")
+        if S > 1 and (checkpoint_chunk or memory == "boundary"):
+            raise ValueError("gradient_every > 1 runs on the full tape: no checkpoint_chunk "
+                             "or memory='boundary' with it")
         compile_options = _as_eager_options(compile_options)
         snap_at = self._snapshot_steps(record_field_every, snapshot_times)
         device, dtype = self._dev_dtype()
@@ -1466,6 +1530,13 @@ class SEMPropagator:
         seis = {i: torch.zeros(n_rec, self.nt, dtype=dtype, device=device)
                 for i in recv}
         snaps = []
+        # gradient_every: the equation as the sampled steps and the others read it (after
+        # init_state, so the operators it derives from the model are in the copies)
+        eqs = [(self.eq, step_fn)]
+        if S > 1:
+            eqs = [(eq, self._step_fn(compile_options, eq)) for eq in (
+                _map_grad_tensors(self.eq, lambda t: t.detach()),
+                _map_grad_tensors(self.eq, lambda t: t.detach() + float(S) * (t - t.detach())))]
         # The first steps run uncompiled while the fields pick up requires_grad
         # (SettledSteps): compiled, each would compile a graph of its own.
         settled = SettledSteps()
@@ -1475,7 +1546,8 @@ class SEMPropagator:
             else:
                 s_val = source_wavelet[n]
                 src = [p * s_val for p in source_spec]
-            step = step_fn if settled.compiled(n, state) else self.eq.step
+            eq_n, fn_n = eqs[-1] if n % S == 0 else eqs[0]
+            step = fn_n if settled.compiled(n, state) else eq_n.step
             old, state = state, step(state, src, self.dt)
             if sink is not None:
                 sink.after_step(old, state)
@@ -1593,14 +1665,19 @@ class SEMPropagator:
         return (self._build_per_source_patterns(device, dtype),
                 torch.zeros(self.eq.mesh.n_global, dtype=dtype, device=device))
 
-    def _step_fn(self, compile_options):
+    def _step_fn(self, compile_options, eq=None):
         """``eq.step``, or its ``torch.compile`` wrapper cached on the
         propagator (per compile settings) so the compilation is paid once
         across calls. A compiler that cannot build the step (CPU with g++ < 10)
         warns once and leaves it uncompiled -- see
-        :func:`sweep._compile.compile_or_fallback`."""
+        :func:`sweep._compile.compile_or_fallback`. ``eq`` (another copy of the
+        equation, ``gradient_every``'s): its step, compiled afresh, not cached."""
         if compile_options is None or not compile_options.use_compile:
-            return self.eq.step
+            return (self.eq if eq is None else eq).step
+        if eq is not None:
+            return compile_or_fallback(eq.step, self._dev_dtype()[0],
+                                       f"the {type(eq).__name__} step", compile_options,
+                                       size=self.grid_label)
         key = astuple(compile_options)
         if getattr(self, "_compiled_step", None) is None or self._compiled_key != key:
             self._compiled_step = compile_or_fallback(

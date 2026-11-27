@@ -145,8 +145,6 @@ class GlobeProp:
         self.source_jacobian, self.extrapolate = source_jacobian, extrapolate
         self.eager_options, self.checkpoint_chunk, self.devices = eager_options, checkpoint_chunk, devices
         self.gradient_every = check_gradient_every(gradient_every)
-        if self.gradient_every != 1 and impl == "eager":
-            raise ValueError("gradient_every needs impl='c' (impl='eager' differentiates every step)")
         if checkpoint_storage not in ("device", "host"):
             raise ValueError(f"checkpoint_storage must be 'device' or 'host', not {checkpoint_storage!r}")
         if checkpoint_storage != "device" and impl == "eager":
@@ -213,8 +211,10 @@ class GlobeProp:
         if impl is None:
             impl = ("c" if ref.device.type == "cuda" and ref.dtype == torch.float32
                     and snapshot_times is None and eager_options is None else "eager")
-        if gradient_every != 1 and impl != "c":
-            raise ValueError("gradient_every needs impl='c' (impl='eager' differentiates every step)")
+        if gradient_every != 1 and impl == "eager" and (isinstance(devices, str)
+                                                        or (devices is not None and len(devices) > 1)):
+            raise ValueError("gradient_every > 1 with impl='eager' runs on one device (the full "
+                             "tape); the decomposed run has it with impl='c'")
         if checkpoint_storage != "device" and impl != "c":
             raise ValueError("checkpoint_storage='host' needs impl='c'")
         arrays, src_info = self._source_arrays(cmts, sources_located)
@@ -287,7 +287,7 @@ class GlobeProp:
             sinks = EagerSinks() if illum is not None else None
             out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
                                checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times,
-                               illumination=sinks)
+                               illumination=sinks, gradient_every=gradient_every)
             seis, snaps = (out if snapshot_times is not None else (out, None))
             if illum is not None:
                 illum.add_solid(eq, sinks.source())
@@ -341,13 +341,18 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     and a ``checkpoint_chunk`` gradient replay each rank's chunks of steps as CUDA graphs).
     ``None`` (or one device) runs where ``eq`` is.
 
-    ``gradient_every`` (``impl='c'``): the gradients' time integrals -- every parameter's
-    but the source time function's -- are sampled every ``gradient_every`` steps of the
-    adjoint run (the steps ``k % gradient_every == 0`` of the whole run, each weighted by
+    ``gradient_every``: the gradients' time integrals -- every parameter's but the source
+    time function's -- are sampled every ``gradient_every`` steps of the adjoint run (the
+    steps ``k % gradient_every == 0`` of the whole run, each weighted by
     ``gradient_every``), SPECFEM3D_GLOBE's ``NTSTEP_BETWEEN_COMPUTE_KERNELS``: the adjoint
-    fields still step every step, only the imaging kernels run less often. The integrand
-    (a strain times an adjoint strain) has the band of the data squared, so a few samples
-    per shortest period lose nothing; ``1`` (the default) samples every step.
+    fields still step every step, only the gradient's accumulation runs less often. The
+    integrand (a strain times an adjoint strain) has the band of the data squared, so a few
+    samples per shortest period lose nothing; ``1`` (the default) samples every step and is
+    the plain run. ``impl='c'``: the imaging kernels run on the sampled steps only (one
+    device or decomposed). ``impl='eager'`` (one device, the full tape): the step reads the
+    model through tensors that carry its value and ``gradient_every`` times its gradient on
+    the sampled steps, and no gradient on the others, so autograd integrates the same sum
+    (:meth:`~sweep.sem.propagator.SEMPropagator.forward`).
 
     ``snapshot_times`` (``impl='eager'``, one device): the steps ``n`` after which to
     snapshot the whole Earth, at time ``(n + 1) dt - t0``; ``snapshot_field``

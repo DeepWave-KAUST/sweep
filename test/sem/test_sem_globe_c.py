@@ -108,7 +108,7 @@ def _run(impl, att=None, ti=False, rot=None, ocean=False, aniso=False, grad_ever
         sx, sy, sz = run_globe_c(eq, stamps, pats, wav, dt, ckpt=37, grad_every=grad_every)
         seis = torch.stack([sx, sy, sz], -1).transpose(0, 1).double()
     else:
-        seis = prop.forward(wav)
+        seis = prop.forward(wav, gradient_every=grad_every)
     W = torch.randn(seis.shape, generator=torch.Generator().manual_seed(5),
                     dtype=torch.float64).cuda()
     (seis * W).sum().backward()
@@ -148,6 +148,25 @@ def test_c_gradient_every(att):
     assert rel(g8[-1], g1[-1]) < 2e-5, rel(g8[-1], g1[-1])     # the wavelet's: the adjoint unchanged
     for a, b in zip(g8[:-1], g1[:-1]):
         assert rel(a, b) < 5e-3, rel(a, b)
+    # the eager twin (fp64): the same sampling through the model's gradient scale, so
+    # eager S=8 is to eager S=1 what c S=8 is to c S=1, and c S=8 is to eager S=8 what
+    # c is to eager at S=1 (fp32 against fp64)
+    oute1, ge1, _ = _run("eager", att, ocean=True, wavelet_grad=True)
+    oute8, ge8, _ = _run("eager", att, ocean=True, grad_every=8, wavelet_grad=True)
+    assert rel(oute8, oute1) < 1e-10
+    assert rel(ge8[-1], ge1[-1]) < 1e-10, rel(ge8[-1], ge1[-1])
+    for a, b in zip(ge8[:-1], ge1[:-1]):
+        assert rel(a, b) < 5e-3, rel(a, b)
+    for a, b, c1, d1 in zip(g8[:-1], ge8[:-1], g1[:-1], ge1[:-1]):
+        assert rel(a, b) < 3 * max(rel(c1, d1), 1e-5), (rel(a, b), rel(c1, d1))
+
+
+def test_eager_gradient_every_is_checked():
+    """The eager switch refuses what it cannot do: checkpointed or decomposed runs."""
+    from sweep.sem.globe import simulate
+    with pytest.raises(ValueError, match="gradient_every"):
+        simulate(None, [], [], dt=1.0, nt=1, impl="eager", devices=["cuda:0", "cuda:0"],
+                 gradient_every=2)
 
 
 def test_c_gradient_every_is_checked():

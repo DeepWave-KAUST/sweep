@@ -40,7 +40,11 @@ and this project adheres to
   band of the data squared, so a few samples per shortest period lose nothing. `S = 1` (the
   default) is the previous adjoint to the bit. `run_dd(gradient_every=)`,
   `run_dd_ranks(gradient_every=)`, `run_globe_c(grad_every=)` and `GlobeCParts(grad_every=)`
-  take it too, and `GlobeProp(gradient_every=)`; `impl='eager'` rejects it.
+  take it too, and `GlobeProp(gradient_every=)`. `impl='eager'` has the same switch on one device with the full tape
+  (`SEMPropagator.forward(gradient_every=)`, any SEM equation): the sampled steps read the
+  model through tensors carrying its value and `S` times its gradient, the other steps
+  through detached ones, so the forward is unchanged to the bit and autograd sums the same
+  sampled integral; checkpointed, boundary-saved and decomposed eager runs refuse `S > 1`.
 - **Monochromatic CMT sources and given source elements** (`sweep.sem.globe`):
   `read_cmtsolution(path, monochromatic=True)` reads SPECFEM's `USE_MONOCHROMATIC_CMT_SOURCE`
   (the half duration a period, a sine tapered in over the first 200 s, the run from `t = 0`);
