@@ -172,8 +172,6 @@ def test_eager_gradient_every_is_checked():
 def test_c_gradient_every_is_checked():
     from sweep.sem.globe import simulate
     with pytest.raises(ValueError, match="gradient_every"):
-        simulate(None, [], [], dt=1.0, nt=1, impl="eager", gradient_every=2)
-    with pytest.raises(ValueError, match="gradient_every"):
         simulate(None, [], [], dt=1.0, nt=1, impl="c", gradient_every=0)
     with pytest.raises(ValueError, match="gradient_every"):
         simulate(None, [], [], dt=1.0, nt=1, impl="c", gradient_every=2.5)
