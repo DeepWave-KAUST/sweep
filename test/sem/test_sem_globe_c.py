@@ -270,7 +270,7 @@ def test_c_matches_eager_ocean(rot):
     assert rel(dry, ref) > 1e-2                      # the water acts
 
 
-def _globe_run(impl, gravity, full=False, rot=None):
+def _globe_run(impl, gravity, full=False, rot=None, gradient_every=1):
     """A coarse whole Earth (nex = 4), records and the gradients of a fixed functional
     w.r.t. rho, kappa, mu: whole-Earth scales (w|J| ~ 1e16) are where fp32 products
     of the gradients can leave the normal range. ``full``: also PREM's Q (memory
@@ -308,7 +308,8 @@ def _globe_run(impl, gravity, full=False, rot=None):
     st = [Station("XX", "A", -30.0, -60.0, 0.0, 0.0), Station("XX", "B", 40.0, 30.0, 0.0, 0.0),
           Station("XX", "C", 10.0, 120.0, 0.0, 0.0)]
     vp = torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])
-    rec = simulate(eq, [cmt], st, dt=time_step(mesh, vp), nt=700, impl=impl)
+    rec = simulate(eq, [cmt], st, dt=time_step(mesh, vp), nt=700, impl=impl,
+                   gradient_every=gradient_every)
     seis = rec.seis.double()
     W = torch.randn(seis.shape, generator=torch.Generator().manual_seed(7),
                     dtype=torch.float64).cuda()
