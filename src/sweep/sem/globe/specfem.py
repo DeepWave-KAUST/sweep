@@ -553,7 +553,8 @@ def _anchor_map(ctrl, loc):
     return pos, J
 
 
-def specfem_locate(sm: SpecfemMesh, xyz, *, region: int = IREGION_CRUST_MANTLE):
+def specfem_locate(sm: SpecfemMesh, xyz, *, region: int = IREGION_CRUST_MANTLE,
+                   tie_m: float = 1e-6):
     """``(elem (P,), loc (P, 3))`` where SPECFEM3D_GLOBE locates points ``xyz (P, 3)``
     (m) for a mesh of at most 100 elements per chunk side: in each slice the element
     of the nearest inner GLL point, five Newton steps on its 27-anchor Q2 map from
@@ -579,7 +580,7 @@ def specfem_locate(sm: SpecfemMesh, xyz, *, region: int = IREGION_CRUST_MANTLE):
     ctrl_all = mesh.control_xyz.detach().cpu().double().numpy()
     nodes = mesh.xi.detach().cpu().double().numpy()
     inner = X[:, 1:n - 1, 1:n - 1, 1:n - 1]                     # (E, n-2, n-2, n-2, 3)
-    best = [(np.inf, -1, None) for _ in range(len(xyz))]
+    cands = [[] for _ in range(len(xyz))]                      # (dist, rank, elem, loc) per slice
     for proc in np.unique(sm.proc):
         elems = np.flatnonzero((sm.proc == proc) & (sm.region == region))
         if elems.size == 0:
@@ -601,10 +602,14 @@ def specfem_locate(sm: SpecfemMesh, xyz, *, region: int = IREGION_CRUST_MANTLE):
                 loc = np.clip(loc + step, -1.10, 1.10)
             pos, _ = _anchor_map(ctrl, loc)
             dist = float(np.sqrt(((xyz[p] - pos) ** 2).sum()))
-            if dist < best[p][0]:
-                best[p] = (dist, e, loc.copy())
-    elem = np.array([b[1] for b in best])
-    loc = np.stack([b[2] for b in best])
+            cands[p].append((dist, int(proc), e, loc.copy()))
+    best = []
+    for c in cands:
+        dmin = min(x[0] for x in c)
+        best.append(min((x for x in c if x[0] <= dmin + tie_m),
+                        key=lambda x: (float(np.abs(x[3]).max()), x[1])))
+    elem = np.array([b[2] for b in best])
+    loc = np.stack([b[3] for b in best])
     if (np.abs(loc) > 1.099).any():
         raise NotImplementedError("a point needs SPECFEM's neighbour search (|xi| > 1.099)")
     return elem, loc

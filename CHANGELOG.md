@@ -64,6 +64,13 @@ and this project adheres to
   process that started it dies, so when that process alone is killed (a
   subprocess timeout, `kill -9`) its compilers stop instead of running beside
   the next build. A holder on another machine is still waited on.
+- **`specfem_locate` decides a slice-boundary tie by the least extrapolation.** A station two
+  slices reach to rounding (1e-9 m; IU.XMAS, IU.CASY and IU.QSPA on the NEX = 64 meshes) was
+  taken in whichever slice came out closer in floating point, as in SPECFEM -- a choice the
+  two codes make differently, after which the records differ by the inter-element jump
+  (1.5e-4 of the record at IU.XMAS, 1e-13 at the other stations of the same elements). It now
+  takes the candidate with the smallest `max |ξ, η, γ|` among those within `tie_m` (1e-6 m) of
+  the closest.
 - **Gravity and the CMB/ICB coupling of SPECFEM meshes of other reference models**
   (`sweep.sem.globe`): the outer core's CMB/ICB densities `specfem_interface_rho(MODEL)` gave
   IASP91's to sea99 (its reference SEA1D keeps PREM's) and PREM's to 1066A and CCREM (they have

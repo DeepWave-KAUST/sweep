@@ -2528,8 +2528,18 @@ eigenvalue ratio of 1e-3) and the run blows up, so these two run at `NEX = 64` o
 
 IU.QSPA sits at the South Pole, where four of the 24 slices meet: each slice's element reaches
 the station by extrapolation (`|ξ|` up to 1.08) to within 1e-9 m, so which of them SPECFEM
-records in is decided by rounding, and ours is another; only one of the four holds it.
-62 other stations above the mesh's surface, extrapolated too, agree to rounding.
+records in is decided by rounding -- which slice's distance comes out a few 1e-10 m shorter in
+its arithmetic -- and nothing can reproduce that choice; IU.XMAS and IU.CASY, on a boundary
+between two slices, are such stations too, and on the `s362ani` mesh of the same NEX the
+rounding went the other way for them. The two candidates' polynomials differ at the point by
+the inter-element jump, about 1e-4 of the record where one of them extrapolates past a face
+by `|η| = 1.08` and 1e-13 where both hold the point; the records at 40 stations placed 10 to
+500 km around IU.XMAS confirm it: the five on its meridian, where SPECFEM's slice and
+`specfem_locate`'s differ, are off by 1.5e-4, every other one agrees to 1e-13, and with the
+stations put in the elements SPECFEM printed all of them agree to 1e-13. `specfem_locate`
+takes the candidate that extrapolates least on such a tie (`tie_m`), which is SPECFEM's choice
+at three of these four. 62 other stations above the mesh's surface, extrapolated too, agree
+to rounding.
 
 The gravity tables follow SPECFEM's arithmetic to the quirk: at a discontinuity its spline
 gives both copies of the radius the lower layer's density, so its `g` departs from the exact
