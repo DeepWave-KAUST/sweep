@@ -70,7 +70,7 @@ __global__ void globe_ocean_adjoint(
     const long* __restrict__ nodes, const float* __restrict__ nx, const float* __restrict__ ny,
     const float* __restrict__ nz, const float* __restrict__ inv_M, const float* __restrict__ rmo,
     const float* __restrict__ fnc, float* __restrict__ grad_rmo, float* __restrict__ grad_inv_M,
-    int np)
+    float gw, int np)
 {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= np) return;
@@ -78,9 +78,11 @@ __global__ void globe_ocean_adjoint(
     const float im = inv_M[g], r = rmo[p];
     const float a = nx[p], b = ny[p], c = nz[p];
     const float sb = Qx[g] * a + Qy[g] * b + Qz[g] * c;
-    const float f = fnc[p];
-    grad_rmo[p] += sb * f;
-    grad_inv_M[g] -= sb * f * r / im;          // one ocean point per node: no race
+    if (gw != 0.f) {                           // the gradient sample (weight gw)
+        const float f = fnc[p];
+        grad_rmo[p] += gw * sb * f;
+        grad_inv_M[g] -= gw * sb * f * r / im; // one ocean point per node: no race
+    }
     const float k = (r - im) / im * sb;
     const float qx = Qx[g] + k * a, qy = Qy[g] + k * b, qz = Qz[g] + k * c;
     Qx[g] = qx; Qy[g] = qy; Qz[g] = qz;
@@ -115,12 +117,12 @@ void globe_kick_drift_launch(float* const u[3], float* const v[3], float* const 
 
 void globe_ocean_adjoint_launch(const GlobeOceanLaunch& o, float* const Q[3], float* const rs[3],
                                 const float* inv_M, const float* fnc, float* grad_rmo,
-                                float* grad_inv_M, cudaStream_t st)
+                                float* grad_inv_M, float gw, cudaStream_t st)
 {
     if (o.np == 0) return;
     globe_ocean_adjoint<<<blocks(o.np), TPB, 0, st>>>(
         Q[0], Q[1], Q[2], rs[0], rs[1], rs[2], o.nodes, o.nx, o.ny, o.nz, inv_M, o.rmo, fnc,
-        grad_rmo, grad_inv_M, o.np);
+        grad_rmo, grad_inv_M, gw, o.np);
 }
 
 } // namespace sem3d

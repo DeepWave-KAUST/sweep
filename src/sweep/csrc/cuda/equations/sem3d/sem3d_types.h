@@ -566,4 +566,10 @@ struct Sem3dGlobeBackwardInput {
     // reverse
     int dd_phase = 0, dd_step = 0;
     int dd_e_outer = 0, dd_f_outer = 0, dd_ti_outer = 0, dd_e_split = 0, dd_ti_split = 0;
+    // the gradients' time integrals (every leaf's but the wavelet's) sampled every
+    // grad_every steps: their kernels run on the steps k % grad_every == 0 (k the step
+    // of the whole run) with the weight grad_every, SPECFEM3D_GLOBE's
+    // NTSTEP_BETWEEN_COMPUTE_KERNELS; the adjoint fields and grad_wavelet (a value per
+    // step) step every step. 1: every step
+    int grad_every = 1;
 };

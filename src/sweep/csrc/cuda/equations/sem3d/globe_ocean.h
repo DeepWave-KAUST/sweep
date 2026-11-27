@@ -26,9 +26,10 @@ void globe_kick_drift_launch(float* const u[3], float* const v[3], float* const 
                              int ng, cudaStream_t st);
 // the adjoint of compute_coupling_ocean: Q (the adjoint of A after it) becomes the adjoint
 // of A before it, Q += (rmo - invM) / invM (Q . n) n; rs = invM Q at the ocean nodes;
-// grad_rmo += (Q . n) fnc, grad_invM -= (Q . n) fnc rmo / invM (Q . n before the update)
+// grad_rmo += gw (Q . n) fnc, grad_invM -= gw (Q . n) fnc rmo / invM (Q . n before the
+// update; gw the gradient sample's weight, 0 on a step without one)
 void globe_ocean_adjoint_launch(const GlobeOceanLaunch& o, float* const Q[3], float* const rs[3],
                                 const float* inv_M, const float* fnc, float* grad_rmo,
-                                float* grad_inv_M, cudaStream_t st);
+                                float* grad_inv_M, float gw, cudaStream_t st);
 
 } // namespace sem3d

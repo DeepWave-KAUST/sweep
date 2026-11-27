@@ -31,6 +31,16 @@ and this project adheres to
   `read_solver_output`, `read_attenuation_bin` and `SpecfemMesh` are now exported from
   `sweep.sem.globe`, and the user guide's "From a SPECFEM3D_GLOBE run" says where each
   Par_file switch goes.
+- **`sweep.sem.globe.simulate(gradient_every=S)`** (`impl='c'`, one device or decomposed):
+  the gradients' time integrals -- every parameter's but the source time function's -- are
+  sampled every `S` steps of the adjoint run (the steps `k % S == 0` of the whole run, each
+  weighted by `S`; SPECFEM3D_GLOBE's `NTSTEP_BETWEEN_COMPUTE_KERNELS`). The adjoint fields
+  still step every step; the imaging kernels, the force read from the tape for the mass
+  gradient and the other gradient kernels run on the sampled steps only. The integrand has the
+  band of the data squared, so a few samples per shortest period lose nothing. `S = 1` (the
+  default) is the previous adjoint to the bit. `run_dd(gradient_every=)`,
+  `run_dd_ranks(gradient_every=)`, `run_globe_c(grad_every=)` and `GlobeCParts(grad_every=)`
+  take it too, and `GlobeProp(gradient_every=)`; `impl='eager'` rejects it.
 - **Monochromatic CMT sources and given source elements** (`sweep.sem.globe`):
   `read_cmtsolution(path, monochromatic=True)` reads SPECFEM's `USE_MONOCHROMATIC_CMT_SOURCE`
   (the half duration a period, a sine tapered in over the first 200 s, the run from `t = 0`);

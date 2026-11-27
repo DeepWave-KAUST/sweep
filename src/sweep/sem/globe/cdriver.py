@@ -66,6 +66,13 @@ adjoint is
 
 and ``ā₀`` takes ``ā``'s place in ``r̄_s``, ``∂/∂M⁻¹`` and the Coriolis adjoint, while
 ``P_s`` carries ``ā``. The tape keeps ``f`` per step.
+
+The gradients are time integrals of products of the forward and the adjoint fields
+(except ``∂/∂w[k]``, a value per step), so ``grad_every = S`` samples them on the steps
+``k % S == 0`` of the whole run, each weighted by ``S`` (SPECFEM3D_GLOBE's
+``NTSTEP_BETWEEN_COMPUTE_KERNELS``): the imaging kernels, ``∂/∂M⁻¹``'s force from the
+tape and the other gradient kernels run on those steps only, the adjoint fields step
+every step. ``S = 1`` is the plain adjoint to the bit.
 """
 
 from __future__ import annotations
@@ -85,6 +92,17 @@ _SOLID_STATE = ("ux", "uy", "uz", "vx", "vy", "vz")       # v: the half-step vel
 _FLUID_STATE = ("chi", "chi_v")
 _ATT_CONSTS = ("att_alpha", "att_beta", "att_gamma", "ti_elements", "grav_g", "grav_H",
                "grav_mgw", "ocean_nodes", "ocean_nx", "ocean_ny", "ocean_nz")
+
+
+def check_gradient_every(s):
+    """``s`` as the backward's ``grad_every``: a whole number of steps, 1 or more."""
+    try:
+        k = int(s)
+    except (TypeError, ValueError):
+        raise ValueError(f"gradient_every must be a whole number of steps, not {s!r}") from None
+    if k != s or k < 1:
+        raise ValueError(f"gradient_every must be a whole number of steps, 1 or more, not {s!r}")
+    return k
 
 
 def globe_consts(eq, stamps, patterns, nt, dt, device=None):
@@ -280,6 +298,7 @@ def _backward_struct(c, A, Af, leaves, wav_s, f, gseis, sb):
     b.grad_wavelet = torch.zeros(nt, device=dev)
     dims(b, c, 3, **_ints(c))
     b.rot_two_omega = c["rot_two_omega"]
+    b.grad_every = c.get("grad_every", 1)
     return b
 
 
@@ -380,16 +399,19 @@ class _GlobeC(torch.autograd.Function):
         return tuple(out) + (None,)
 
 
-def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None):
+def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1):
     """Seismograms ``(sx, sy, sz)``, each ``(nrec, nt)`` fp32, of ``eq`` driven by
     ``patterns · wavelet`` with step ``dt`` -- on the GPU, differentiable (through
     autograd from ``eq``'s own tensors) in the moduli, the masses, ``∇ln ρ``, the
     CMB/ICB densities and the wavelet (with attenuation through ``mu_U`` and the
     memory-variable rates as well; with gravity and rotation as SPECFEM). ``ckpt``: the chunk length (default
-    :func:`default_chunk`, which balances the checkpoints against one chunk's tape)."""
+    :func:`default_chunk`, which balances the checkpoints against one chunk's tape);
+    ``grad_every``: the gradients' time integrals sampled every so many steps (the module
+    note; 1: every step)."""
     nt = int(wavelet.shape[0])
     c = globe_consts(eq, stamps, patterns, nt, dt)
     c["ckpt"] = ckpt
+    c["grad_every"] = check_gradient_every(grad_every)
     f32 = lambda t: t.to(torch.device("cuda"), torch.float32).contiguous().reshape(-1)
     return apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), c)
 
@@ -521,12 +543,15 @@ class GlobeCParts:
     assembly with the inner elements). A part's pattern is the whole Earth's on its
     nodes (each copy of a node adds the whole source after the sum), its stations its
     own. The chunks are the same on every part, and so are the fp32 scales of the
-    backward (``reduce_max`` takes a maximum over the ranks)."""
+    backward (``reduce_max`` takes a maximum over the ranks). ``grad_every``: the
+    gradients' time integrals sampled every so many steps (the module note)."""
 
     def __init__(self, eqs, stamps, patterns, nt, dt, devices, exchange, ckpt=None,
-                 reduce_max=None):
+                 reduce_max=None, grad_every=1):
         self.c = [globe_consts(eq, st, pat, nt, dt, device=d)
                   for eq, st, pat, d in zip(eqs, stamps, patterns, devices)]
+        for c in self.c:
+            c["grad_every"] = check_gradient_every(grad_every)
         self.devices = [torch.device(d) for d in devices]
         self.nt, self.exchange, self.reduce_max = int(nt), exchange, reduce_max
         self.order = [_outer_first(c, exchange.shared(k, "solid"), exchange.shared(k, "fluid"))

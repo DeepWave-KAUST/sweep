@@ -238,12 +238,12 @@ __global__ void globe_att_stiffness(
 
 // Adjoint of step k (see the file note): u = u^k from the tape, rs the adjoint of the
 // step's right-hand side; rho (adjoint of R^k on entry, of R^{k-1} on exit), B
-// (beta x adjoint of R^{k+1} on entry, of R^k on exit), grad_c += e^k . q,
-// K -= E^T (sum_l c_l q_l).
+// (beta x adjoint of R^{k+1} on entry, of R^k on exit), grad_c += gw e^k . q (GRAD; a
+// step without a gradient sample leaves grad_c alone), K -= E^T (sum_l c_l q_l).
 // LT > 0: L == LT known at compile time (SPECFEM's three SLS): every memory variable's
 // loads issued before any store, so the solids' traffic overlaps instead of queueing one
 // SLS after the other (the stores of one aliased, for the compiler, the loads of the next)
-template <int LT>
+template <int LT, bool GRAD>
 __global__ void globe_att_adjoint(
     const float* __restrict__ rsx, const float* __restrict__ rsy, const float* __restrict__ rsz,
     const float* __restrict__ ux, const float* __restrict__ uy, const float* __restrict__ uz,
@@ -251,7 +251,7 @@ __global__ void globe_att_adjoint(
     MetricPtrs I,
     const float* __restrict__ c, const float* __restrict__ alpha, const float* __restrict__ beta,
     const float* __restrict__ gamma, int L,
-    float* __restrict__ rho, float* __restrict__ B, float* __restrict__ grad_c,
+    float* __restrict__ rho, float* __restrict__ B, float* __restrict__ grad_c, float gw,
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz, int ngll, int E,
     int e0)
 {
@@ -287,7 +287,7 @@ __global__ void globe_att_adjoint(
         for (int s = 0; s < NL; ++s) {
             const long co = static_cast<long>(s) * Em + off;
             cs[s] = c[co];
-            gc[s] = grad_c[co];
+            gc[s] = GRAD ? grad_c[co] : 0.f;
 #pragma unroll
             for (int j = 0; j < 5; ++j) {
                 r[s][j] = rho[(static_cast<long>(s) * 5 + j) * Em + off];
@@ -306,11 +306,11 @@ __global__ void globe_att_adjoint(
                 bv[s][j] = bs * r[s][j];
                 r[s][j] = as * r[s][j] + P[j];
             }
-            gc[s] += dot;
+            gc[s] += gw * dot;
         }
 #pragma unroll
         for (int s = 0; s < NL; ++s) {
-            grad_c[static_cast<long>(s) * Em + off] = gc[s];
+            if (GRAD) grad_c[static_cast<long>(s) * Em + off] = gc[s];
 #pragma unroll
             for (int j = 0; j < 5; ++j) {
                 rho[(static_cast<long>(s) * 5 + j) * Em + off] = r[s][j];
@@ -332,7 +332,7 @@ __global__ void globe_att_adjoint(
                 bb[j * Em] = bs * r;
                 rh[j * Em] = as * r + P[j];
             }
-            grad_c[co] += dot;
+            if (GRAD) grad_c[co] += gw * dot;
         }
     }
     // E^T ea: the tensor tau with tau : grad v = ea . e(v), unweighted
@@ -386,21 +386,22 @@ void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const 
 void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const float* rsy,
                               const float* rsz, const float* ux, const float* uy,
                               const float* uz, float* rho, float* B, float* grad_c,
-                              float* Kx, float* Ky, float* Kz, cudaStream_t st, int e0, int e1)
+                              float* Kx, float* Ky, float* Kz, cudaStream_t st, int e0, int e1,
+                              float gw)
 {
     if (e1 < 0) e1 = a.E;
     if (e1 <= e0) return;
     MetricPtrs I;
     for (int j = 0; j < 9; ++j) I.I[j] = a.I[j];
     const size_t shm = static_cast<size_t>(15 * a.m) * sizeof(float);
-    if (a.L == 3)
-        globe_att_adjoint<3><<<e1 - e0, a.m, shm, st>>>(
-            rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
-            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E, e0);
-    else
-        globe_att_adjoint<0><<<e1 - e0, a.m, shm, st>>>(
-            rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L,
-            rho, B, grad_c, Kx, Ky, Kz, a.ngll, a.E, e0);
+#define SWEEP_ATT_ADJ(NL, GR)                                                                \
+    globe_att_adjoint<NL, GR><<<e1 - e0, a.m, shm, st>>>(                                    \
+        rsx, rsy, rsz, ux, uy, uz, a.ibool, a.D, a.wJ, I, a.c, a.alpha, a.beta, a.gamma, a.L, \
+        rho, B, grad_c, gw, Kx, Ky, Kz, a.ngll, a.E, e0)
+    const bool gr = gw != 0.f;
+    if (a.L == 3) { if (gr) SWEEP_ATT_ADJ(3, true); else SWEEP_ATT_ADJ(3, false); }
+    else          { if (gr) SWEEP_ATT_ADJ(0, true); else SWEEP_ATT_ADJ(0, false); }
+#undef SWEEP_ATT_ADJ
 }
 
 } // namespace sem3d

@@ -2483,6 +2483,7 @@ struct Sem3dGlobeBackwardInputCore {
     int dd_ti_outer = 0;
     int dd_e_split = 0;
     int dd_ti_split = 0;
+    int grad_every = 1;
 };
 
 #include <type_traits>

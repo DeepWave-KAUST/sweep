@@ -2763,6 +2763,7 @@ class Sem3dGlobeBackwardInputCore(Structure):
         ("dd_ti_outer", c_int32),
         ("dd_e_split", c_int32),
         ("dd_ti_split", c_int32),
+        ("grad_every", c_int32),
     ]
 
 
@@ -5347,6 +5348,7 @@ FIELDS = {
         ("dd_ti_outer", "int", 0),
         ("dd_e_split", "int", 0),
         ("dd_ti_split", "int", 0),
+        ("grad_every", "int", 1),
     ],
 }
 
@@ -7944,6 +7946,7 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeBackwardInputCore", "dd_ti_outer"),
     ("Sem3dGlobeBackwardInputCore", "dd_e_split"),
     ("Sem3dGlobeBackwardInputCore", "dd_ti_split"),
+    ("Sem3dGlobeBackwardInputCore", "grad_every"),
     ("BoundaryDtype", "FP32"),
     ("BoundaryDtype", "FP16"),
     ("BoundaryDtype", "BF16"),

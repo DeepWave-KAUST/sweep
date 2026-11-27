@@ -744,7 +744,8 @@ class _Runner:
         pats = [tuple(p[plan.SN.to(p.device)].to(plan.device) for p in patterns) for plan in self.plans]
         return GlobeCParts([part.eq for part in parts], stamps, pats, self.nt, self.dt,
                            self.devices, self.exchange, ckpt,
-                           _max_over_ranks(self.devices[0]) if self.ranks else None)
+                           _max_over_ranks(self.devices[0]) if self.ranks else None,
+                           grad_every=getattr(self, "grad_every", 1))
 
 
 def _settled():
@@ -1218,16 +1219,28 @@ def _run_c(runner, eq, wavelet, patterns, ckpt):
                                          wavelet, keep=False))
 
 
+def _grad_every(runner, impl, gradient_every):
+    """``gradient_every`` checked and put on the ``runner`` for :meth:`_Runner.c_sim`."""
+    from .cdriver import check_gradient_every
+    gradient_every = check_gradient_every(gradient_every)
+    if gradient_every != 1 and impl != "c":
+        raise ValueError("gradient_every needs impl='c' (impl='eager' differentiates every step)")
+    runner.grad_every = gradient_every
+
+
 def run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options=None,
-           checkpoint_chunk=None, impl="eager", patterns=None):
+           checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1):
     """The decomposed run of ``eq`` over ``devices`` from this one process (element
     parts ``ps``, ``pf``): ``(nt, nrec, 3)`` displacement records (x, y, z) on the first
     device, differentiable in ``eq``'s tensors and the ``wavelet`` (``(nt,)``, or one row
     per source). Eager: with ``checkpoint_chunk`` and gradients, one state per chunk is
     kept (see :class:`_Run`), else every step's graph. ``impl='c'`` (``patterns``: the
     whole Earth's three source patterns; one source time function): the CUDA phases,
-    checkpointed every ``checkpoint_chunk`` steps (by default the one-device rule's)."""
+    checkpointed every ``checkpoint_chunk`` steps (by default the one-device rule's), the
+    gradients' time integrals sampled every ``gradient_every`` steps
+    (:func:`~sweep.sem.globe.simulate.simulate`)."""
     runner = _Runner(eq, devices, ps, pf, arrays, stamps, dt, nt, compile_options)
+    _grad_every(runner, impl, gradient_every)
     if impl == "c":
         return _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)
     params = _tensors(eq)
@@ -1249,13 +1262,13 @@ def rank_device():
 
 
 def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options=None,
-                 checkpoint_chunk=None, impl="eager", patterns=None):
+                 checkpoint_chunk=None, impl="eager", patterns=None, gradient_every=1):
     """The decomposed run with one part per ``torch.distributed`` rank (every rank
     calls it with the same equation, element parts, sources and stations): the whole
     ``(nt, nrec, 3)`` record on every rank, differentiable through the stations of this
     rank's part (the others' are its sum over the ranks, constant), so that a loss of
     the record, backpropagated on every rank, gives every rank the whole gradient --
-    see :class:`_Run`."""
+    see :class:`_Run`. ``gradient_every`` as :func:`run_dd`'s."""
     import torch.distributed as dist
     rank, world = dist.get_rank(), dist.get_world_size()
     if len(np.unique(ps)) != world:
@@ -1274,6 +1287,7 @@ def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options
                          "rank must build the same equation")
     runner = _Runner(eq, [dev] * world, ps, pf, arrays, stamps, dt, nt, compile_options,
                      ids=[rank], ranks=True)
+    _grad_every(runner, impl, gradient_every)
     params = _tensors(eq)
     if impl == "c":
         own = _run_c(runner, eq, wavelet, patterns, checkpoint_chunk)

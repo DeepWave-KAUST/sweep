@@ -2606,6 +2606,7 @@ const int64_t kLayout[] = {
     static_cast<int64_t>(offsetof(Sem3dGlobeBackwardInputCore, dd_ti_outer)),
     static_cast<int64_t>(offsetof(Sem3dGlobeBackwardInputCore, dd_e_split)),
     static_cast<int64_t>(offsetof(Sem3dGlobeBackwardInputCore, dd_ti_split)),
+    static_cast<int64_t>(offsetof(Sem3dGlobeBackwardInputCore, grad_every)),
     static_cast<int64_t>(BoundaryDtype::FP32),
     static_cast<int64_t>(BoundaryDtype::FP16),
     static_cast<int64_t>(BoundaryDtype::BF16),

@@ -38,7 +38,8 @@ def _stamp(mesh, p):
     return int(e[0]), w
 
 
-def _run(impl, att=None, ti=False, rot=None, ocean=False, aniso=False):
+def _run(impl, att=None, ti=False, rot=None, ocean=False, aniso=False, grad_every=1,
+         wavelet_grad=False):
     m27 = build_topography_hex27(3, 3, 6, 3000.0, 3000.0, 6000.0,
                                  lambda x, y: 80 * torch.sin(x / 700) + 120,
                                  n_order=4, dtype=torch.float64)
@@ -96,12 +97,15 @@ def _run(impl, att=None, ti=False, rot=None, ocean=False, aniso=False):
     nt, dt = 600, 2e-3
     t = torch.arange(nt, dtype=torch.float64, device="cuda") * dt - 0.4
     wav = (1 - 2 * (np.pi * 2 * t) ** 2) * torch.exp(-(np.pi * 2 * t) ** 2)
+    if wavelet_grad:
+        wav.requires_grad_()
+        leaves = leaves + [wav]
     prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=[0], receivers=stamps,
                             source_kinds=["array"], source_payloads=[None],
                             receiver_type=["u_x", "u_y", "u_z"], source_arrays=[(e, F)])
     if impl == "c":
         pats = prop._build_source_patterns(eq.mesh.n_global, wav.device, torch.float64)
-        sx, sy, sz = run_globe_c(eq, stamps, pats, wav, dt, ckpt=37)
+        sx, sy, sz = run_globe_c(eq, stamps, pats, wav, dt, ckpt=37, grad_every=grad_every)
         seis = torch.stack([sx, sy, sz], -1).transpose(0, 1).double()
     else:
         seis = prop.forward(wav)
@@ -122,6 +126,36 @@ def test_c_matches_eager():
     f = fluid.cpu()
     for a, b in zip(gc[:2], gref[:2]):
         assert rel(a[f.cuda()], b[f.cuda()]) < 1e-3
+
+
+@pytest.mark.parametrize("att", [None, "memory"])
+def test_c_gradient_every(att):
+    """``grad_every = S`` samples the gradients' time integrals every S steps (the weight
+    S), across chunk boundaries (chunks of 37 steps, S = 8): the adjoint fields are the
+    same, so the wavelet's gradient (a value per step) is the same to the bit and the
+    records are; the moduli (and memory-rate) gradients, integrals of a 2 Hz field's
+    products sampled at 62 Hz, agree with every step's to a fraction of a per cent;
+    ``grad_every = 1`` is the default to the bit."""
+    out1, g1, _ = _run("c", att, ocean=True, wavelet_grad=True)
+    out_d, g_d, _ = _run("c", att, ocean=True, grad_every=1, wavelet_grad=True)
+    assert torch.equal(out_d, out1)
+    assert all(torch.equal(a, b) for a, b in zip(g_d, g1))
+    out8, g8, _ = _run("c", att, ocean=True, grad_every=8, wavelet_grad=True)
+    assert torch.equal(out8, out1)
+    assert torch.equal(g8[-1], g1[-1])                 # the wavelet's: the adjoint unchanged
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    for a, b in zip(g8[:-1], g1[:-1]):
+        assert rel(a, b) < 5e-3, rel(a, b)
+
+
+def test_c_gradient_every_is_checked():
+    from sweep.sem.globe import simulate
+    with pytest.raises(ValueError, match="gradient_every"):
+        simulate(None, [], [], dt=1.0, nt=1, impl="eager", gradient_every=2)
+    with pytest.raises(ValueError, match="gradient_every"):
+        simulate(None, [], [], dt=1.0, nt=1, impl="c", gradient_every=0)
+    with pytest.raises(ValueError, match="gradient_every"):
+        simulate(None, [], [], dt=1.0, nt=1, impl="c", gradient_every=2.5)
 
 
 @pytest.mark.parametrize("att", ["memory", "dispersion"])

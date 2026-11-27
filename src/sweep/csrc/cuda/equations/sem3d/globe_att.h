@@ -26,11 +26,12 @@ void globe_att_stiffness_launch(const GlobeAttLaunch& a, const float* ux, const 
                                 const GlobeGravLaunch* grav = nullptr, int e0 = 0, int e1 = -1,
                                 const GlobeTiLaunch* ti = nullptr, int t0 = 0, int t1 = 0);
 // the adjoint of the memory variables of one step (K -= E^T sum_l c_l q_l), over the
-// elements [e0, e1)
+// elements [e0, e1); grad_c += gw e . q (gw the gradient sample's weight; 0: grad_c is
+// neither read nor written)
 void globe_att_adjoint_launch(const GlobeAttLaunch& a, const float* rsx, const float* rsy,
                               const float* rsz, const float* ux, const float* uy,
                               const float* uz, float* rho, float* B, float* grad_c,
                               float* Kx, float* Ky, float* Kz, cudaStream_t st, int e0 = 0,
-                              int e1 = -1);
+                              int e1 = -1, float gw = 1.f);
 
 } // namespace sem3d
