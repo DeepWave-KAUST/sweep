@@ -64,6 +64,11 @@ and this project adheres to
   process that started it dies, so when that process alone is killed (a
   subprocess timeout, `kill -9`) its compilers stop instead of running beside
   the next build. A holder on another machine is still waited on.
+- **`reduce_angles(specfem_nudge=True)`** reproduces SPECFEM's `reduce`, which moves a point on
+  the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; sweep's
+  default leaves the point where it was asked for. Stations at longitude 0 and at the north
+  pole were the last unexplained differences of the SPECFEM comparison (1e-7, and 4e-5 at a
+  station 11 km from the source).
 - **`specfem_locate` decides a slice-boundary tie by the least extrapolation.** A station two
   slices reach to rounding (1e-9 m; IU.XMAS, IU.CASY and IU.QSPA on the NEX = 64 meshes) was
   taken in whichever slice came out closer in floating point, as in SPECFEM -- a choice the

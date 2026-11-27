@@ -2539,7 +2539,11 @@ by `|η| = 1.08` and 1e-13 where both hold the point; the records at 40 stations
 stations put in the elements SPECFEM printed all of them agree to 1e-13. `specfem_locate`
 takes the candidate that extrapolates least on such a tie (`tie_m`), which is SPECFEM's choice
 at three of these four. 62 other stations above the mesh's surface, extrapolated too, agree
-to rounding.
+to rounding. One more placement quirk: SPECFEM's `reduce` moves a station or source exactly on
+the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; stations on
+longitude 0 therefore differ by 1e-7 (4e-5 at one 11 km from the source) unless the comparison
+asks for the same move (`reduce_angles(specfem_nudge=True)`); sweep itself leaves the point
+where it is asked for.
 
 The gravity tables follow SPECFEM's arithmetic to the quirk: at a discontinuity its spline
 gives both copies of the radius the lower layer's density, so its `g` departs from the exact

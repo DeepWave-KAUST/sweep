@@ -20,10 +20,20 @@ def geocentric_colatitude(lat_deg):
     return np.pi / 2 - np.arctan(ONE_MINUS_F_SQUARED * np.tan(lat))
 
 
-def reduce_angles(theta, phi):
-    """SPECFEM's ``reduce``: θ into [0, π], φ into [0, 2π)."""
+def reduce_angles(theta, phi, *, specfem_nudge: bool = False):
+    """SPECFEM's ``reduce``: θ into [0, π], φ into [0, 2π). SPECFEM's version first moves
+    a point on the polar axis (``|θ| < 1e-9``) or on the prime meridian (``|φ| < 1e-9``)
+    by 1e-7 rad -- 0.64 m -- "to avoid roundoff problems"; a station at longitude 0 or at
+    the north pole is therefore recorded 0.64 m east (north pole: off the pole) of where it
+    was asked for, a source there radiates from 0.64 m aside. sweep places such points
+    where they are asked for; ``specfem_nudge=True`` reproduces SPECFEM's move (a
+    comparison on the same mesh needs it: the records 11 km from a source differ by 4e-5
+    without it, 1e-7 farther away)."""
     theta = np.asarray(theta, dtype=np.float64).copy()
     phi = np.asarray(phi, dtype=np.float64).copy()
+    if specfem_nudge:
+        theta = np.where(np.abs(theta) < 1e-9, theta + 1e-7, theta)
+        phi = np.where(np.abs(phi) < 1e-9, phi + 1e-7, phi)
     th = np.mod(theta, 2 * np.pi)
     flip = th > np.pi
     theta = np.where(flip, 2 * np.pi - th, th)
