@@ -132,18 +132,20 @@ def test_c_matches_eager():
 def test_c_gradient_every(att):
     """``grad_every = S`` samples the gradients' time integrals every S steps (the weight
     S), across chunk boundaries (chunks of 37 steps, S = 8): the adjoint fields are the
-    same, so the wavelet's gradient (a value per step) is the same to the bit and the
-    records are; the moduli (and memory-rate) gradients, integrals of a 2 Hz field's
-    products sampled at 62 Hz, agree with every step's to a fraction of a per cent;
-    ``grad_every = 1`` is the default to the bit."""
+    same, so the wavelet's gradient (a value per step) and the records agree with every
+    step's to the run-to-run spread of the assembly's atomics (about 1e-6; the same
+    kernels run in the same order), and the moduli (and memory-rate) gradients, integrals
+    of a 2 Hz field's products sampled at 62 Hz, to a fraction of a per cent;
+    ``grad_every = 1`` is the default to that spread."""
+    rel = lambda a, b: float((a - b).norm() / b.norm())
     out1, g1, _ = _run("c", att, ocean=True, wavelet_grad=True)
     out_d, g_d, _ = _run("c", att, ocean=True, grad_every=1, wavelet_grad=True)
-    assert torch.equal(out_d, out1)
-    assert all(torch.equal(a, b) for a, b in zip(g_d, g1))
+    assert rel(out_d, out1) < 2e-5
+    for a, b in zip(g_d, g1):
+        assert rel(a, b) < 2e-5, rel(a, b)
     out8, g8, _ = _run("c", att, ocean=True, grad_every=8, wavelet_grad=True)
-    assert torch.equal(out8, out1)
-    assert torch.equal(g8[-1], g1[-1])                 # the wavelet's: the adjoint unchanged
-    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out8, out1) < 2e-5
+    assert rel(g8[-1], g1[-1]) < 2e-5, rel(g8[-1], g1[-1])     # the wavelet's: the adjoint unchanged
     for a, b in zip(g8[:-1], g1[:-1]):
         assert rel(a, b) < 5e-3, rel(a, b)
 
