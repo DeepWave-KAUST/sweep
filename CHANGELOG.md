@@ -107,6 +107,23 @@ and this project adheres to
   0.14 s with `BoundarySaving()` (1.0 GB), against 0.42 s on eager (compiled,
   its default checkpointing; 0.49 GB).
 
+### Changed
+- **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from
+  the formulas, with a cancellation in the convolution weights fixed.** In `sem.cpml.elastic`
+  the recursive-convolution weights (Xie et al. 2014) are computed in a cancellation-free
+  form, the stretched-strain and inertia coefficients as the partial fractions of a ratio
+  and of a product of the two axes' stretches (`_ratio_residues`, `_inertia_residues`), and
+  the corner pole separation as a general `pole_gap` (a new keyword of `build_elastic_cpml`);
+  `ViscoElasticSEM2DDeformed` updates its memories as one recursion on the strain triple
+  (`r_iso, r_dev, r_sh`, renaming `e1, e11, e13`). The coefficients move by rounding
+  (≤ 3e-14 in double) except at the nodes where `alpha dt / 2` is below the precision's
+  epsilon (in double the outer-edge nodes whose frequency shift rounds to ~1e-14 instead of
+  0; in float32 every node with `alpha < 1e-4 / dt`, which is the whole layer when
+  `f_dominant` is set near 0): there the old weights `(1 - exp(-alpha dt / 2)) / alpha`
+  cancelled to 0, freezing those memories, and are now the correct limit `dt/2`. The records
+  against SPECFEM2D's C-PML are unchanged (6.8e-7 elastic, 2.45e-7 attenuating,
+  `test/sem/specfem_compare`).
+
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a
   `DeprecationWarning` that names the current one: `use_ckpt=` on `PropTorch`

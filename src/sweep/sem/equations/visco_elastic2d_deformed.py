@@ -1,45 +1,48 @@
-"""2nd-order displacement visco-elastic SEM on Quad9: :class:`ElasticSEM2DDeformed` with
-SPECFEM2D's ``ATTENUATION_VISCOELASTIC`` as its Newmark path runs it.
+"""2nd-order displacement visco-elastic SEM on Quad9: :class:`ElasticSEM2DDeformed` with ``L``
+standard linear solids on the bulk modulus ``kappa = lambda + mu`` (2-D) and on the shear
+modulus, their strengths ``w_l`` fitted for constant ``Qkappa`` and ``Qmu`` over ``f_band``
+(Emmerich & Korn 1987; Carcione 2007, ch. 2-3).
 
-``L`` standard linear solids relax the bulk modulus ``kappa = lambda + mu`` (2-D) and the shear
-modulus, with strengths ``w_l`` fitted for constant ``Qkappa`` and ``Qmu`` over ``f_band``. At
-every element GLL node, from the current and the last step's strains ``theta = dux/dx +
-duz/dz``, ``dev = dux/dx - theta / 2`` and ``sh = dux/dz + duz/dx``::
+The memories are advanced by the second-order recursive convolution of Wang, Lee & Teixeira
+(2006, eq. 21). At every element GLL node the strain is split into the isotropic part
+``theta = dux/dx + duz/dz`` and the two deviatoric ones ``dev = dux/dx - theta / 2`` and ``sh =
+dux/dz + duz/dx``; each mechanism ``l`` keeps a memory of each, ``m_l = (r_iso_l, r_dev_l,
+r_sh_l)``, which the current and the last step's strain ``eps = (theta, dev, sh)`` drive::
 
-    e1_l  = A_l^2 e1_l  + B1_l (theta + A_l theta_old),   A_l = exp(-dt / (2 tau_sigma_l)),
-    e11_l = A_l^2 e11_l + B2_l (dev + A_l dev_old),         B_l = -w_l (1 - A_l) / (1 + sum w)
-    e13_l = A_l^2 e13_l + B2_l (sh + A_l sh_old)
+    m_l <- A_l^2 m_l + B_l (eps + A_l eps_old),   A_l = exp(-dt / (2 tau_sigma_l)),
+                                                  B_l = -w_l (1 - A_l) / (1 + sum w)
 
-and the stress gains ``(lambda + mu)_U sum e1 + 2 mu_U sum e11`` (xx), ``... - 2 mu_U sum e11``
-(zz) and ``mu_U sum e13`` (xz): SPECFEM2D's ``compute_attenuation_viscoelastic`` (its
-``phi_l tau_sigma_l (1 - A_l)`` is ``B_l``) and ``compute_forces_viscoelastic``. The models are
-SPECFEM2D's, ``vp, vs, rho, Qkappa, Qmu``, and so are the defaults: the band
-``f_ref / 10 .. 10 f_ref``, and ``vp``, ``vs`` read as the unrelaxed velocities
-(``velocities="unrelaxed"``; ``"real_modulus"`` is its ``READ_VELOCITIES_AT_f0``, which sets the
-real part of the bulk and of the shear modulus at ``f_ref``). ``Q = inf`` gives ``w_l = 0`` and
-the elastic step.
+with the bulk mechanism's ``A, B`` on ``r_iso`` and the shear one's on ``r_dev, r_sh``. The
+stress the memories carry, with ``S = sum_l m_l`` and the unrelaxed moduli, is ``kappa_U S_iso
++ 2 mu_U S_dev`` on ``sigma_xx``, ``kappa_U S_iso - 2 mu_U S_dev`` on ``sigma_zz`` and ``mu_U
+S_sh`` on ``sigma_xz``. The records match SPECFEM2D's ``ATTENUATION_VISCOELASTIC`` (the same
+rheology and recursion; ``test/sem/specfem_compare/run_compare_visco.py``). The models are
+``vp, vs, rho, Qkappa, Qmu``, read as SPECFEM2D reads them: the band ``f_ref / 10 .. 10 f_ref``,
+and ``vp``, ``vs`` the unrelaxed velocities (``velocities="unrelaxed"``; ``"real_modulus"`` is
+its ``READ_VELOCITIES_AT_f0``, which sets the real part of the bulk and of the shear modulus at
+``f_ref``). ``Q = inf`` gives ``w_l = 0`` and the elastic step.
 
-The fit (``fit``) is SPECFEM2D's either way: ``"linear"`` its default, the relaxation times
-fixed, log-spaced over the band, and the strengths the linear least squares at ``2 n_sls - 1``
-frequencies (:class:`sweep.equations.visco_elastic.GSLSFit`); ``"nonlinear"`` its
-``USE_SOLVOPT``, relaxation times and strengths fitted together for each Q at ``4 n_sls``
-frequencies (:class:`sweep.equations.gsls_nonlinear.GSLSNonlinearFit`) -- a far flatter Q(f)
-for few mechanisms or a low Q, with each node's own relaxation times, ``tau_kappa`` from
-``Qkappa`` and ``tau_mu`` from ``Qmu``.
+The fit (``fit``): ``"linear"`` fixes the relaxation times, log-spaced over the band, and takes
+the strengths from a linear least squares at ``2 n_sls - 1`` frequencies
+(:class:`sweep.equations.visco_elastic.GSLSFit`; SPECFEM2D's default); ``"nonlinear"`` fits
+relaxation times and strengths together for each Q at ``4 n_sls`` frequencies
+(:class:`sweep.equations.gsls_nonlinear.GSLSNonlinearFit`; what its ``USE_SOLVOPT`` does) -- a
+far flatter Q(f) for few mechanisms or a low Q, with each node's own relaxation times,
+``tau_kappa`` from ``Qkappa`` and ``tau_mu`` from ``Qmu``.
 
 The absorbing layer attenuates too, as SPECFEM2D's visco-elastic C-PML does: the C-PML stress
 there is ``(kappa + mu)(w) (s_z / s_x) dux/dx + (kappa - mu)(w) duz/dz`` and so on, the moduli
 the complex ``M(w)``. The memories take the stretched strains in place of the strains: those
 of ``sigma_xx`` (``dux/dx`` stretched), of ``sigma_zz`` (``duz/dz`` stretched) and of the two
-shear stresses each their own, so on the band elements every memory has a second copy (``e1z_l,
-e11z_l, e13z_l`` and their last strains, for ``sigma_zz`` and ``sigma_xz``). SPECFEM2D expands
-the product of the stretching and the relaxation in partial fractions, one recursion per pole;
-the recursions here run one after the other, the relaxation on the stretched strain, which is
-the same operator to second order in ``dt`` and has no pole to coincide (SPECFEM2D's
-coefficients blow up where a relaxation frequency meets a C-PML ``alpha`` or ``beta``).
-Without attenuation in the layer the medium's modulus would jump at its edge, by the
-dispersion of the band (a few percent at ``Q = 30``), and the layer would reflect that.
-Eager only; no boundary saving, since the attenuation is dissipative.
+shear stresses each their own, so on the band elements every memory has a second copy
+(``r_isoz_l, r_devz_l, r_shz_l`` and their last strains, for ``sigma_zz`` and ``sigma_xz``).
+SPECFEM2D expands the product of the stretching and the relaxation in partial fractions, one
+recursion per pole; the recursions here run one after the other, the relaxation on the
+stretched strain, which is the same operator to second order in ``dt`` and has no pole to
+coincide (SPECFEM2D's coefficients blow up where a relaxation frequency meets a C-PML
+``alpha`` or ``beta``). Without attenuation in the layer the medium's modulus would jump at
+its edge, by the dispersion of the band (a few percent at ``Q = 30``), and the layer would
+reflect that. Eager only; no boundary saving, since the attenuation is dissipative.
 """
 
 from __future__ import annotations
@@ -64,11 +67,18 @@ def _decay(dt, tau):
     return torch.exp(-0.5 * dt / tau) if torch.is_tensor(tau) else math.exp(-0.5 * dt / tau)
 
 
+def _triple(bulk, shear, like):
+    """``(bulk, shear, shear)`` stacked along a new leading axis, floats and per-node tensors
+    alike, to act on a strain triple shaped like ``like``."""
+    as_t = lambda v: v if torch.is_tensor(v) else like.new_tensor(v).expand(like.shape[1:])
+    return torch.stack(torch.broadcast_tensors(as_t(bulk), as_t(shear), as_t(shear)))
+
+
 @dataclass
 class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
-    """Visco-elastic displacement SEM (SPECFEM2D's attenuation): the elastic state, then the
-    element memories ``e1_l, e11_l, e13_l`` and the last step's strains, and with a C-PML the
-    band's second copies of them. See the module docstring."""
+    """Visco-elastic displacement SEM: the elastic state, then the element memories
+    ``r_iso_l, r_dev_l, r_sh_l`` and the last step's strains, and with a C-PML the band's
+    second copies of them. See the module docstring."""
 
     # what picks this class: see sweep.sem.equations.find; a subclass states
     # only what differs from its bases
@@ -138,31 +148,39 @@ class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
             g.f_ref, g.f_band, g.n_sls, n_fit, velocities, fit)
         mems = lambda layout, z="": (
             [FieldSpec(f"{c}{z}_{l}", internal=True, layout=layout)
-             for l in range(g.n_sls) for c in ("e1", "e11", "e13")]
+             for l in range(g.n_sls) for c in ("r_iso", "r_dev", "r_sh")]
             + [FieldSpec(f"{n}{z}_old", internal=True, layout=layout)
                for n in ("theta", "dev", "sh")])
         eq.field_specs = (ElasticSEM2DDeformed.field_specs + mems("element")
                           + (mems("band", "z") if cpml is not None else []))
         return eq
 
-    def _memories(self, e, drivers, olds, dt, rows=None):
-        """The memories ``e`` (``e1_l, e11_l, e13_l`` per mechanism) one step on, driven by
-        ``drivers = (theta, dev, sh)`` now and ``olds`` a step back, on the element ``rows``
-        (``None``: all)."""
+    def _memories(self, mem, eps, eps_old, dt, rows=None):
+        """The memories one step on: per mechanism the triple ``(r_iso, r_dev, r_sh)`` in
+        ``mem``, driven by the strain triple ``eps = (theta, dev, sh)`` now and ``eps_old`` a step
+        back, ``m <- A^2 m + B (eps + A eps_old)``, the bulk mechanism on the first component
+        and the shear one on the other two. ``rows``: the elements a band copy lives on."""
         pick = (lambda t: t) if rows is None else (
             lambda t: t[rows] if torch.is_tensor(t) else t)
-        s1, s2 = pick(1.0 + sum(self._w1)), pick(1.0 + sum(self._w2))
-        (theta, dev, sh), (theta_o, dev_o, sh_o) = drivers, olds
-        new_e = []
+        norm_k, norm_mu = pick(1.0 + sum(self._w1)), pick(1.0 + sum(self._w2))
+        eps, eps_old = torch.stack(eps), torch.stack(eps_old)
+        out = []
         for l in range(self.n_sls):
-            a1, a2 = _decay(dt, pick(self._tau_k[l])), _decay(dt, pick(self._tau_mu[l]))
-            b1 = -pick(self._w1[l]) * (1.0 - a1) / s1
-            b2 = -pick(self._w2[l]) * (1.0 - a2) / s2
-            e1, e11, e13 = e[3 * l:3 * l + 3]
-            new_e += [a1 * a1 * e1 + b1 * (theta + a1 * theta_o),
-                      a2 * a2 * e11 + b2 * (dev + a2 * dev_o),
-                      a2 * a2 * e13 + b2 * (sh + a2 * sh_o)]
-        return new_e
+            a_k, a_mu = _decay(dt, pick(self._tau_k[l])), _decay(dt, pick(self._tau_mu[l]))
+            decay = _triple(a_k, a_mu, eps)
+            gain = _triple(-pick(self._w1[l]) * (1.0 - a_k) / norm_k,
+                           -pick(self._w2[l]) * (1.0 - a_mu) / norm_mu, eps)
+            m = torch.stack(mem[3 * l:3 * l + 3])
+            out.extend((decay * decay * m + gain * (eps + decay * eps_old)).unbind(0))
+        return out
+
+    def _stress(self, mem, rows=None):
+        """The stress the memories carry, ``(sigma_xx, sigma_zz, sigma_xz)``: ``kappa_U S_iso
+        +- 2 mu_U S_dev`` and ``mu_U S_sh``, ``S`` the sum over the mechanisms."""
+        pick = (lambda t: t) if rows is None else (lambda t: t[rows])
+        s_iso, s_dev, s_sh = (sum(mem[i::3]) for i in range(3))
+        iso, dev = pick(self._kappa_U) * s_iso, 2.0 * pick(self._mu_U) * s_dev
+        return iso + dev, iso - dev, pick(self._mu_U) * s_sh
 
     def step(self, fields: tuple, src, dt: float) -> tuple:
         n_base, L = len(ElasticSEM2DDeformed.field_specs), self.n_sls
@@ -175,10 +193,8 @@ class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
         sh = dux_dz + duz_dx
         if self.cpml is None:
             new_e = self._memories(e, (theta, dev, sh), olds, dt)
-            bulk = self._kappa_U * sum(new_e[0::3])
-            dvt = 2.0 * self._mu_U * sum(new_e[1::3])
-            sig_xz = self._mu_U * sum(new_e[2::3])
-            R_x, R_z = self._assemble_stress(bulk + dvt, bulk - dvt, sig_xz, sig_xz, base[0])
+            sig_xx, sig_zz, sig_xz = self._stress(new_e)
+            R_x, R_z = self._assemble_stress(sig_xx, sig_zz, sig_xz, sig_xz, base[0])
             band_out = []
         else:
             # the C-PML's stretched strains on the band, from the memories the elastic step
@@ -200,14 +216,10 @@ class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
             band_e, band_olds = mem[3 * L + 3:6 * L + 3], mem[6 * L + 3:]
             new_e = self._memories(e, (theta, dev, sh), olds, dt)
             new_ez = self._memories(band_e, drv_z, band_olds, dt, rows=eb)
-            k_U, m_U = self._kappa_U, self._mu_U
-            s1, s11, s13 = (sum(new_e[i::3]) for i in range(3))
-            z1, z11, z13 = (sum(new_ez[i::3]) for i in range(3))
-            sig_xx = k_U * s1 + 2.0 * m_U * s11
-            sig_zx = m_U * s13
-            sig_zz = (k_U * s1 - 2.0 * m_U * s11).index_copy(
-                0, eb, k_U[eb] * z1 - 2.0 * m_U[eb] * z11)
-            sig_xz = sig_zx.index_copy(0, eb, m_U[eb] * z13)
+            sig_xx, sig_zz, sig_zx = self._stress(new_e)
+            _, band_zz, band_xz = self._stress(new_ez, rows=eb)
+            sig_zz = sig_zz.index_copy(0, eb, band_zz)
+            sig_xz = sig_zx.index_copy(0, eb, band_xz)
             R_x, R_z = self._assemble_stress(sig_xx, sig_zz, sig_xz, sig_zx, base[0])
             band_out = [*new_ez, *drv_z]
         dt2 = dt * dt
