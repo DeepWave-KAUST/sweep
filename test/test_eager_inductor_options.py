@@ -109,7 +109,7 @@ def fresh_failures(monkeypatch):
     """No C++ wrapper failure remembered from earlier tests, no warning given yet."""
     monkeypatch.setattr(TE, "_CPP_WRAPPER_FAILED", {})
     monkeypatch.setattr(TE, "_COMBO_FAILED_WARNED", False)
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)      # torch 2.3 would not compile on CPU at all
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)   # torch < 2.6 would not compile at all
 
 
 # --------------------------------------------------------------------------- #
@@ -117,7 +117,7 @@ def fresh_failures(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 def test_on_cpu_the_default_compiles_as_before(monkeypatch):
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
     calls = _spy_compile(monkeypatch)
     solver = _solver("cpu")
     assert solver._backend_impl._inductor_extras == {}
@@ -203,7 +203,7 @@ def test_the_options_reach_torch_compile(monkeypatch):
 
 
 def test_explicit_values_reach_torch_compile_on_cpu(monkeypatch):
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
     calls = _spy_compile(monkeypatch)
     _gradient(_solver("cpu", compile_cpp_wrapper=True, compile_combo_kernels=False), "cpu")
     assert calls and all("mode" not in c and _extras(c) == {"cpp_wrapper": True, "combo_kernels": False}

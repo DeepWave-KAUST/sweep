@@ -15,7 +15,7 @@ import sweep.sem.prop_base as PB
 from sweep.propagator import BoundarySaving, Ckpt, EagerOptions
 from sweep.sem import PropSEM, AcousticSEM2D, ElasticVSSEM2DDeformed
 
-from conftest import requires_compile
+from conftest import requires_torch_compile
 
 SHAPE, NT = (21, 33), 40
 
@@ -242,7 +242,7 @@ def test_a_new_set_of_models_that_require_grad_is_announced(compiles, capsys, mo
     assert _announced(capsys) == []
 
 
-@requires_compile
+@requires_torch_compile
 @pytest.mark.parametrize("memory, nshots", [(None, 1), (None, 2), (Ckpt(chunks=8), 2)],
                          ids=["loop", "vmapped", "vmapped_ckpt"])
 def test_a_gradient_rollout_compiles_one_graph(memory, nshots):

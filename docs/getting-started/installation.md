@@ -94,7 +94,9 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
   };
   var notes = {
     cu121: "Driver >= 525. This index stops at <strong>torch 2.5</strong>; pip picks 2.5.1. " +
-           "sweep loads its prebuilt <code>cu12</code> core &mdash; nothing compiles.",
+           "sweep loads its prebuilt <code>cu12</code> core &mdash; nothing compiles. " +
+           "PropTorch's <code>impl='eager'</code> runs uncompiled on it (it compiles from torch 2.6); " +
+           "cu124 and cu126 bring 2.6 or later for the same driver, V100 kernels included.",
     cu124: "Driver >= 525. This index stops at <strong>torch 2.6</strong>; pip picks 2.6.0. " +
            "sweep loads its prebuilt <code>cu12</code> core &mdash; nothing compiles.",
     cu126: "Driver >= 525 (<code>nvidia-smi</code> shows <em>CUDA Version: 12.x</em> or newer). " +
@@ -156,7 +158,9 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
 - **Which CUDA?** `nvidia-smi` shows the newest *CUDA Version* your driver supports;
   pick that or lower. Combinations your GPU cannot run are greyed out.
 - **Older CUDA 12 builds come with an older torch** (cu121: 2.5, cu124: 2.6, cu128:
-  2.11, cu129: 2.13). sweep runs on all of them. CUDA 11 supports `impl='eager'` only.
+  2.11, cu129: 2.13). sweep runs on all of them; PropTorch's `impl='eager'`
+  compiles its step from torch 2.6 and runs it uncompiled (several times slower)
+  on cu121's 2.5. CUDA 11 supports `impl='eager'` only.
 - **Wrong torch already installed?** Reinstall just torch with the command above plus
   `--force-reinstall`; sweep stays as is.
 

@@ -20,7 +20,7 @@ NT = 12
 def fake_compile(monkeypatch):
     """torch.compile that returns the step as it is: the announcements, not the compiler."""
     monkeypatch.setattr(C, "_ANNOUNCED", set())
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: fn)
 
 

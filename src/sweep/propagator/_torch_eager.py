@@ -26,7 +26,19 @@ from sweep.propagator._torch_eager_custom_grad import _CustomGradientMixin
 
 
 _DYNAMO_LIMIT_WARNED = False
+# Once-per-process notices: PropSEM's "this torch cannot compile the step"
+# (sweep._compile), and PropTorch's own, below DYNAMO_TOO_OLD's floor.
 _NO_COMPILE_WARNED = False
+_TOO_OLD_WARNED = False
+
+# The step compiles from torch 2.6.0; on an older torch -- a 2.6 pre-release
+# included -- it runs uncompiled and says so once (_too_old_to_compile).  Older
+# Dynamo breaks the graph at every stencil of the compiled step: 2.2 and 2.3
+# trace no autograd.Function with ``setup_context``, the form of the stencils'
+# transposed derivative (``sweep.operators.torch._Taps``), and 2.4 and 2.5 hand
+# its ``forward`` a ctx (ArgsMismatchError) wherever they see no gradient to
+# take.
+DYNAMO_TOO_OLD = torch.__version__ < (2, 6)
 
 # Compiling inside a checkpointed forward breaks its recompute before torch 2.5
 # (see _rollout_ckpt).
@@ -46,14 +58,16 @@ HOIST_INVARIANTS = True
 # which other torch versions keep.
 OWN_CODE_PER_COMPILE = (2, 2) <= torch.__version__ < (2, 3)
 
-# torch 2.3's Inductor has two bugs, fixed in 2.4, that the step runs into.
+# torch 2.3's Inductor has two bugs, fixed in 2.4, that the step ran into.
 # Its buffer reuse misses that a complex result's ``.real`` still points into
 # the buffer and hands it to the next FFT's input: ViscoAcoustic's forward
 # turns to NaN, on GPU as on CPU.  Turning reuse off cures that and costs the
 # fused step no memory we could measure.  Its C++ backend also fuses a flat
 # loop into a group of loops of another shape and fails an assertion, mostly
 # while compiling the backward, where no fallback can catch it.  Nothing turns
-# that off, so on CPU the step runs uncompiled.
+# that off, so on CPU the step runs uncompiled.  PropTorch's step no longer
+# compiles on torch 2.3 at all (DYNAMO_TOO_OLD); PropSEM's (sweep._compile)
+# still does, on a GPU with reuse off.
 INDUCTOR_23 = (2, 3) <= torch.__version__ < (2, 4)
 
 # Two Inductor options the step compiles with on a 2-D grid on a CUDA device
@@ -152,14 +166,12 @@ def _cpp_wrapper_companions():
 
 def _compile_kwargs(mode, dynamic, fullgraph, backend, extras):
     """torch.compile's keywords for the step: the EagerOptions settings, with
-    the Inductor ``extras`` (see INDUCTOR_EXTRAS) and torch 2.3's buffer-reuse
-    fix as options.  Without either, the mode is passed as it is."""
+    the Inductor ``extras`` (see INDUCTOR_EXTRAS) as options.  Without them,
+    the mode is passed as it is."""
     kwargs = {"mode": mode, "dynamic": dynamic, "fullgraph": fullgraph}
     if backend is not None:
         kwargs["backend"] = backend
     options = {**_cpp_wrapper_companions(), **extras} if extras.get("cpp_wrapper") else dict(extras)
-    if INDUCTOR_23 and backend in (None, "inductor"):
-        options["allow_buffer_reuse"] = False
     if options:
         kwargs["options"] = {**_mode_options(kwargs.pop("mode"), dynamic), **options}
     return kwargs
@@ -304,6 +316,8 @@ class _PropTorchEager(
         super().__init__(*args, **kwargs)
         self._check_compile_mode()
         self._inductor_extras = self._resolve_inductor_extras()
+        if self.use_compile and DYNAMO_TOO_OLD:
+            self._too_old_to_compile()
 
         self.register_buffer("dt", torch.tensor(self._dt, device=self.dev, dtype=torch.float32))
         self.register_buffer("dh", torch.tensor(self._grid_spacing, device=self.dev, dtype=torch.float32))
@@ -452,17 +466,9 @@ class _PropTorchEager(
         (that of a step that records) fails there, out of this wrapper's reach;
         the forward graph of the same step compiles first, with the same
         options and toolchain, and meets a failing C++ compiler before it.
-        On torch 2.3, Inductor runs with buffer reuse off, and not at all on
-        CPU (INDUCTOR_23)."""
+        Before torch 2.6 compilation is off from construction
+        (DYNAMO_TOO_OLD)."""
         if not self.use_compile:
-            return fn
-        if not hasattr(torch, "compile"):
-            self._no_compile(f"torch {torch.__version__} has no torch.compile (it needs torch >= 2.0)")
-            return fn
-        inductor = self.compile_backend in (None, "inductor")
-        if INDUCTOR_23 and inductor and "cuda" not in str(self.dev):
-            self._no_compile(f"torch {torch.__version__}'s Inductor miscompiles the step on CPU "
-                             "(fixed in torch 2.4)")
             return fn
         _raise_dynamo_recompile_limit()
         settings = (self.compile_mode, self.compile_dynamic, self.compile_fullgraph, self.compile_backend)
@@ -669,19 +675,22 @@ class _PropTorchEager(
             return
         refuse_forward_ad(what, why, instead=instead)
 
-    def _no_compile(self, why):
-        """This torch cannot compile the step (``why``): run uncompiled, and
-        say so once per process (the step is built per propagator and per
-        rollout)."""
-        global _NO_COMPILE_WARNED
+    def _too_old_to_compile(self):
+        """torch < 2.6 (DYNAMO_TOO_OLD): run uncompiled -- with the results of
+        use_compile=False; steps_per_call and the compile_* options, accepted
+        already, do nothing -- and say so once per process, on a flag of its
+        own (PropSEM's notices name another floor)."""
+        global _TOO_OLD_WARNED
         self.use_compile = False
-        if not _NO_COMPILE_WARNED:
-            _NO_COMPILE_WARNED = True
+        if not _TOO_OLD_WARNED:
+            _TOO_OLD_WARNED = True
             warnings.warn(
-                f"{why}: the eager propagator runs uncompiled, which gives the same result but "
-                "is several times slower (3-6x measured on GPU). Pass "
-                "eager_options=EagerOptions(use_compile=False) to skip this notice.",
-                RuntimeWarning, stacklevel=4)
+                f"torch {torch.__version__} predates 2.6.0, the first torch whose Dynamo compiles "
+                "the eager step as one graph: the eager propagator runs uncompiled, which gives "
+                "the same result but is several times slower (3-6x measured on GPU), and "
+                "steps_per_call and the compile_* options do nothing. Install torch 2.6 or "
+                "newer, or pass eager_options=EagerOptions(use_compile=False), without those "
+                "options, to skip this notice.", RuntimeWarning, stacklevel=4)
 
     def _disable_compile(self, exc):
         """Run uncompiled from now on, and say so once."""
@@ -1017,9 +1026,9 @@ class _PropTorchEager(
         """
         records = self._records(runtime_models, wavelet_steps)
         k = 1 if return_wavefield else self._resolved_steps_per_call(records)
-        # Set up compiling the calls before deciding on the dict: a torch
-        # without torch.compile (or torch 2.3 on a CPU) turns compiling off
-        # right there, and the rollout then runs as an uncompiled one does.
+        # Set up compiling the calls (nothing compiles yet), then decide on the
+        # dict, which follows use_compile: off from construction before torch
+        # 2.6 (DYNAMO_TOO_OLD), or since a compiler failed (_disable_compile).
         self._steps_fn(k)
         invariants = {} if self._hoists_invariants() else None
         advance = self._stepper(runtime_models, wavelet_steps, src, rec, nt, adj, _SettledSteps(), k,

@@ -146,6 +146,7 @@ def test_more_than_one_step_a_call_needs_compile():
                   eager_options={"use_compile": False, "steps_per_call": 4})
 
 
+@requires_compile
 def test_the_default_is_four_for_2d_gradients_on_a_gpu_and_one_elsewhere():
     assert _default_steps_per_call(2, "cuda", records=True) == 4
     assert _default_steps_per_call(2, torch.device("cuda", 1), records=True) == 4
@@ -169,6 +170,7 @@ def test_a_rollout_records_when_grad_mode_is_on_and_an_input_requires_grad():
         assert not impl._records([m], w)
 
 
+@requires_compile
 def test_boundary_saving_takes_steps_per_call():
     impl = _prop(memory=lambda: BoundarySaving(storage="gpu"), steps_per_call=4)._backend_impl
     assert impl._eager_bs and impl._resolved_steps_per_call() == 4
@@ -186,7 +188,7 @@ def test_the_compile_notice_names_the_steps_per_call(monkeypatch, capsys):
     import sweep._compile as C
     import sweep.propagator._torch_eager as TE
     monkeypatch.setattr(C, "_ANNOUNCED", set())
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: fn)
     _run(_prop(steps_per_call=4), grad=False)
     lines = [ln for ln in capsys.readouterr().err.splitlines()
