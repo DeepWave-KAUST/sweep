@@ -792,8 +792,12 @@ and this project adheres to
   from 4 shots, 2.4-2.5x (acoustic) and 1.65x (elastic), within 1.71x and
   1.21x of `impl='c'` at 8 shots. A 160^3 gradient with `steps_per_call=2`
   ran 1.45x (acoustic) and 1.56x (elastic) faster than before. The first
-  compile of a gradient takes 45-150 s. Previously an explicit
-  `steps_per_call > 1` was refused with boundary saving.
+  compile of a gradient takes 45-150 s. Each step's reconstructed input joins
+  the gradient path as an exact `+ 0` (`s + (z - z.detach())`): as an
+  `autograd.Function` returning a copy of it, which does not depend on the
+  path, Inductor on torch 2.6 to 2.8 compiled it as needing no gradient and
+  the backward raised. Previously an explicit `steps_per_call > 1` was refused
+  with boundary saving.
 - **The compiled slice stencils differentiate as their transpose.** The
   zero-padded correlation that `torch.compile`d eager steps evaluate
   (`sweep.operators.torch._apply_taps`) is an `autograd.Function` whose

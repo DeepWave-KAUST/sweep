@@ -485,6 +485,29 @@ def test_boundary_saving_calls_start_on_multiples_of_k_once_the_inputs_settle(mo
     assert calls == [1] * first + [k] * ((last - first) // k) + [1] * (NT - last)
 
 
+def test_the_reconstructed_state_joins_the_gradient_path_exactly():
+    """``_at_state(z, s)``: ``s``'s value bit for bit (a negative zero turns
+    positive), ``z``'s gradient unchanged, none for ``s``.  Its value depends
+    on ``z`` in the graph, so a compiled call keeps the gradient path (an
+    autograd.Function returning a copy of ``s`` lost it under Inductor on
+    torch 2.6 to 2.8)."""
+    from sweep.propagator._eager_boundary_saving import _at_state
+    g = torch.Generator().manual_seed(0)
+    z = torch.randn(3, 5, generator=g).requires_grad_(True)
+    s = torch.randn(3, 5, generator=g)
+    s[0, 0] = -0.0
+    out = _at_state(z, s)
+    assert out.requires_grad
+    assert torch.equal(out, s) and not torch.signbit(out[0, 0])
+    assert torch.equal(out[1:], s[1:]) and torch.equal(out[0, 1:], s[0, 1:])
+    w = torch.randn(3, 5, generator=g)
+    (gz,) = torch.autograd.grad((out * w).sum(), z)
+    assert torch.equal(gz, w)
+    s.requires_grad_(True)
+    (gs,) = torch.autograd.grad((_at_state(z, s) * w).sum(), s, allow_unused=True)
+    assert gs is None
+
+
 @requires_compile
 @pytest.mark.usefixtures("traced_everywhere")
 @pytest.mark.parametrize("eq, strips", [(Acoustic, False), (Elastic, False), (Elastic, True)],
