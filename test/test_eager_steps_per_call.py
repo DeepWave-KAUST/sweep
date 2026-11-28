@@ -6,7 +6,7 @@ runs ``k`` steps, the source injection and the receiver sampling inside.  The
 calls start on multiples of ``k`` once the inputs' ``requires_grad`` settles;
 the steps before and the ``nt % k`` after run alone, uncompiled, so no graph
 is compiled for a remainder.  These tests pin that schedule, that every path
-cut at multiples of ``k`` (full tape, checkpoint chunks, the plain warm-up)
+cut at multiples of ``k`` (full tape, checkpoint chunks)
 takes it, and that the numbers are those of one step a call.
 
 The bitwise checks run the traced code uncompiled too (``traced_everywhere``:
@@ -113,17 +113,6 @@ def _counting(prop):
     impl._steps_fn = steps_fn_counted
     impl._step_alone_fn = lambda: alone_counted
     return calls
-
-
-def _forward_calls(calls, nt=NT):
-    """The calls of the forward pass: up to the one that reaches step nt
-    (the checkpoint's recomputes come after)."""
-    done = 0
-    for i, (_, n) in enumerate(calls):
-        done += n
-        if done == nt:
-            return calls[:i + 1]
-    raise AssertionError(f"the calls advance {done} steps, not {nt}")
 
 
 # ---- options -------------------------------------------------------------------
@@ -334,28 +323,6 @@ def test_checkpointing_and_the_full_tape_agree_bitwise(k):
                                   steps_per_call=k))
     _assert_bitwise(ckpt, full)
     for g, r in zip(ckpt_grads, full_grads):
-        _assert_bitwise(g, r)
-
-
-@requires_compile
-@pytest.mark.usefixtures("traced_everywhere")
-def test_the_plain_warmup_takes_the_same_steps(monkeypatch):
-    """Before torch 2.5 a checkpointed rollout runs up to its first compiled
-    call on the plain tape; that call ends on a multiple of k, as the chunks
-    do, so the steps compiled are the same and so are the numbers."""
-    import sweep.propagator._torch_eager as TE
-    runs = []
-    for warm in (False, True):
-        monkeypatch.setattr(TE, "CKPT_PLAIN_WARMUP", warm)
-        prop = _prop(memory=lambda: Ckpt(chunks=8), use_compile=True, compile_backend="aot_eager",
-                     steps_per_call=4)
-        calls = _counting(prop)
-        result = _run(prop)
-        runs.append((result, _forward_calls(calls)))
-    ((out0, g0), calls0), ((out1, g1), calls1) = runs
-    assert calls0 == calls1
-    _assert_bitwise(out1, out0)
-    for g, r in zip(g1, g0):
         _assert_bitwise(g, r)
 
 

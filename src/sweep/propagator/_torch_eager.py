@@ -40,10 +40,6 @@ _TOO_OLD_WARNED = False
 # take.
 DYNAMO_TOO_OLD = torch.__version__ < (2, 6)
 
-# Compiling inside a checkpointed forward breaks its recompute before torch 2.5
-# (see _rollout_ckpt).
-CKPT_PLAIN_WARMUP = torch.__version__ < (2, 5)
-
 # An uncompiled rollout makes the step's time-invariant coefficients once
 # (``sweep.equations._invariants``).  A/B switch: False recomputes them every
 # step, as compiled steps do.
@@ -771,7 +767,7 @@ class _PropTorchEager(
         ones, up to the first multiple of ``k`` after the inputs settle, and
         the last ``nt % k`` -- with no graph compiled for a remainder.  The
         calls sit on multiples of ``k`` whatever ``end`` is, so a rollout cut
-        at multiples of ``k`` (checkpoint chunks, the plain warm-up) takes the
+        at multiples of ``k`` (checkpoint chunks) takes the
         same steps compiled as one that is not, and a checkpoint's recompute
         the same as its forward.  ``invariants`` is the rollout's (or the
         checkpoint chunk's) dict of time-invariant coefficients
@@ -969,19 +965,6 @@ class _PropTorchEager(
         hoist = self._hoists_invariants()
         chunk_records = []
         start = 0
-        if self.use_compile and CKPT_PLAIN_WARMUP:
-            # Before torch 2.5, compiling inside a checkpointed forward saves
-            # tensors its recompute does not, and backward raises a
-            # CheckpointError.  Only the first compiled call compiles (see
-            # _SettledSteps), so run the steps up to and including it on the
-            # plain tape; it ends on a multiple of k, as the chunks then do.
-            advance = self._stepper(models, wavelet_steps, src, rec, nt, adj, settled, k, records=records)
-            compiled = False
-            while start < min(nt, 8 + 2 * k) and not compiled:
-                wavefield, block, n = advance(wavefield, start, nt)
-                compiled = n == k and settled.first is not None
-                chunk_records.append(block)
-                start += n
         if self.use_compile:
             # The first compile of the process initializes CUDA, which the
             # checkpointed forward it runs in refuses (sweep._compile).
