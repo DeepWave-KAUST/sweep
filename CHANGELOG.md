@@ -10,6 +10,15 @@ and this project adheres to
 ## [Unreleased]
 
 ### Fixed
+- On torch 2.6 to 2.8 a compiled eager step with its CPML memories on the
+  absorbing strips -- `EagerOptions(cpml_strips=True)`, and now the 3-D default
+  -- raised `InternalTorchDynamoError` ("unexpected keyword argument
+  'dynamic_attributes'") from inside Dynamo, past the compile fallback: their
+  Dynamo fails on the slice of a `NamedTuple`, with which each strip-held field
+  was rebuilt. The fields are rebuilt field by field now, and the step
+  compiles there (3-D gradients through Inductor on a GPU matched the
+  uncompiled step to 1.3e-6). The same tensors make the same `Strips`, so
+  other torch versions trace the same graphs as before.
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook
   kernel, a cancelled job) no longer hangs every later build in the same
   extension directory. Its lock file stayed behind, and the next process
