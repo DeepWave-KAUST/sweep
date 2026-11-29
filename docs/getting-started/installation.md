@@ -200,13 +200,19 @@ dev = torch.device("cuda" if torch.cuda.is_available()
 - **Not available on a Mac**, because these come from `impl='c'` or need several NVIDIA
   GPUs: illumination (`solver.source_illumination`), space-lag ADCIGs, the split RWI
   gradient, domain decomposition, multi-GPU runs and nvCOMP compression. The notebooks
-  that need them (07, 12, 22, 25, 26, 32, 33, 35) stop at the top with a message;
-  08 runs and shows its RTM image without the illumination compensation.
+  that need them (07, 12, 22, 25, 26, 32, 33, 35, and 54, whose memory tables read
+  CUDA's peak memory) stop at the top with a message; 08 runs and shows its RTM image
+  without the illumination compensation.
 - **Memory is shared.** The CPU and the GPU draw on the same RAM, so a large 3-D model
   or a full-storage adjoint can exhaust a laptop. Prefer `BoundarySaving()` or `Ckpt()`
   and smaller shot batches. `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.6` (with
   `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.5`) makes MPS raise an out-of-memory error instead
   of pushing macOS into swap.
+- **Notebooks sized for a large NVIDIA GPU.** 27, 34, 48 and 56 ran a 36 GB Mac out of
+  memory, so off CUDA they stop at the top below 64 GB of memory; set
+  `SWEEP_NB_TRY_ANYWAY=1` to try them anyway. 13, 19, 31, 44, 45 and 60 run, but each
+  takes more than 25 minutes on an M3 Max. Measured on an M3 Max (36 GB), 42 of the
+  62 notebooks run to the end on MPS.
 
 ## From source
 
