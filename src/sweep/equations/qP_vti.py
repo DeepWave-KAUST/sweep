@@ -201,7 +201,8 @@ def qp_stability_ratio(vp, epsilon, delta, dt, spacing, spatial_order, tilted=Fa
     nyquist = sum(float(cm) * (1 - (-1) ** m) for m, cm in enumerate(c, 1))
     dz, dx = float(spacing[-2]), float(spacing[-1])
     ix2, iz2 = 1.0 / dx ** 2, 1.0 / dz ** 2
-    vp, eps, dl = (torch.as_tensor(m).detach().double() for m in (vp, epsilon, delta))
+    # float64 on the host: a GPU model moves first (MPS has no float64).
+    vp, eps, dl = (torch.as_tensor(m).detach().cpu().double() for m in (vp, epsilon, delta))
     if tilted:
         s_max = torch.clamp((dl - eps) / (torch.sqrt(1 + 2 * eps) + 1 + dl), min=0.0)
         k2 = (1 + 2 * eps + s_max) * (ix2 + iz2)

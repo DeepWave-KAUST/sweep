@@ -115,9 +115,14 @@ def _gsls_strength_function():
         return _GSLS_STRENGTHS
     import torch
 
+    def _host64(t):
+        # float64 on the host: a GPU tensor moves first, then casts (MPS has no
+        # float64, and casting there first is what fails).
+        return t.detach().cpu().double()
+
     class _GSLSStrengths(torch.autograd.Function):
         """``tau_l = q N_l(q) / D(q)`` elementwise with ``q = 1/Q`` (float64
-        internally).  Saves only ``Q``; the backward is the analytic
+        internally, on the host).  Saves only ``Q``; the backward is the analytic
         derivative, so the per-cell ``L x L`` solve never materialises."""
 
         @staticmethod
@@ -125,31 +130,31 @@ def _gsls_strength_function():
             ctx.fit = fit
             ctx.save_for_backward(Q)
             ctx.save_for_forward(Q)
-            q = 1.0 / Q.double()
+            q = 1.0 / _host64(Q)
             d = _horner(fit.D, q)
-            return tuple((q * _horner(n, q) / d).to(Q.dtype) for n in fit.N)
+            return tuple((q * _horner(n, q) / d).to(device=Q.device, dtype=Q.dtype) for n in fit.N)
 
         @staticmethod
         def jvp(ctx, Q_tangent, fit_tangent):
             # d tau_l = tau_l'(q) dq with dq = -q^2 dQ, the backward's derivative
             (Q,) = ctx.saved_tensors
             fit = ctx.fit
-            q = 1.0 / Q.double()
+            q = 1.0 / _host64(Q)
             d = _horner(fit.D, q)
             dd = _horner(fit.dD, q)
-            dq = -(q * q) * Q_tangent.double()
+            dq = -(q * q) * _host64(Q_tangent)
             out = []
             for n_c, dn_c in zip(fit.N, fit.dN):
                 n = _horner(n_c, q)
                 dtau = (n + q * _horner(dn_c, q)) / d - q * n * dd / (d * d)
-                out.append((dtau * dq).to(Q.dtype))
+                out.append((dtau * dq).to(device=Q.device, dtype=Q.dtype))
             return tuple(out)
 
         @staticmethod
         def backward(ctx, *grads):
             (Q,) = ctx.saved_tensors
             fit = ctx.fit
-            q = 1.0 / Q.double()
+            q = 1.0 / _host64(Q)
             d = _horner(fit.D, q)
             dd = _horner(fit.dD, q)
             gq = torch.zeros_like(q)
@@ -158,8 +163,8 @@ def _gsls_strength_function():
                     continue
                 n = _horner(n_c, q)
                 dtau = (n + q * _horner(dn_c, q)) / d - q * n * dd / (d * d)
-                gq = gq + g.double() * dtau
-            return (-(q * q) * gq).to(Q.dtype), None
+                gq = gq + _host64(g) * dtau
+            return (-(q * q) * gq).to(device=Q.device, dtype=Q.dtype), None
 
     _GSLS_STRENGTHS = _GSLSStrengths
     return _GSLS_STRENGTHS
