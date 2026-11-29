@@ -175,3 +175,27 @@ def test_sem_equation_runs_without_device_float64(name, topo):
         seis = prop(wav, src, rec, models=models)
         seis.square().sum().backward()
     assert torch.isfinite(seis).all()
+
+
+@needs_gpu
+def test_sem_illumination_runs_without_device_float64():
+    """PropSEM.compute_illumination sums squares on the device every step; it
+    did so in float64 (MPS has none). It now sums in float64 where the device
+    has it and float32 where it does not."""
+    import sweep.sem as S
+    no, dh, f0, nt = 2, 25.0, 8.0, 6
+    dt = 0.30 * (0.172 * no * dh) / (2400.0 * 1.2)
+    shape = (9, 13)
+    t = np.arange(nt) * dt
+    a = (np.pi * f0 * (t - 1.5 / f0)) ** 2
+    wav = torch.tensor(((1 - 2 * a) * np.exp(-a) * 1e9).astype(np.float32), device=GPU)
+    with NoDeviceFloat64():
+        prop = S.PropSEM(_sem_eqs.AcousticSEM2D, shape=shape, dh=dh, dt=dt, nt=nt, n_order=no,
+                         free_surface=("top",), abcn=2 * no, f_dominant=f0, dev=GPU, impl="eager")
+        prop.compute_illumination = True
+        vp = torch.full(shape, 2400.0, device=GPU).requires_grad_(True)
+        seis = prop(wav, np.array([[6, 3]]), np.array([[[ix, 2] for ix in range(2, 11)]]), models=[vp])
+        seis.square().sum().backward()
+        src, rec = prop.source_illumination, prop.receiver_illumination
+    assert torch.isfinite(src).all() and src.abs().max() > 0
+    assert rec is not None and torch.isfinite(rec).all()

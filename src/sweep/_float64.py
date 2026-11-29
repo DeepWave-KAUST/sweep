@@ -31,3 +31,11 @@ def float64_device(device) -> torch.device:
     if d.type == "mps" or _FORCE_HOST:
         return torch.device("cpu")
     return d
+
+
+def accumulate_dtype(device) -> torch.dtype:
+    """The dtype for a running sum kept ON ``device`` (one add per time step,
+    where a round trip to the host each step would cost more than the sum):
+    float64 where the device has it, float32 where it does not (MPS)."""
+    d = torch.device(device)
+    return torch.float64 if float64_device(d) == d else torch.float32
