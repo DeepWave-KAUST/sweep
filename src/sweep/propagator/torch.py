@@ -762,12 +762,28 @@ class PropTorch(torch.nn.Module):
         self._backend_impl = backend_impl
         self.__signature__ = _public_forward_signature(type(self).forward)
 
+    # Outputs only the compiled core computes (inside its kernels).  The eager
+    # backend has no such attribute, and a bare "'_PropTorchEager' object has
+    # no attribute 'source_illumination'" did not say why -- on a Mac, where
+    # eager is the only backend, every RTM/ADCIG script stopped on it.
+    _COMPILED_ONLY_OUTPUTS = ("source_illumination", "receiver_illumination", "adcig")
+
     def __getattr__(self, name):
         try:
             return super().__getattr__(name)
         except AttributeError:
             backend_impl = super().__getattr__("_backend_impl")
-            return getattr(backend_impl, name)
+            try:
+                return getattr(backend_impl, name)
+            except AttributeError:
+                if name in PropTorch._COMPILED_ONLY_OUTPUTS:
+                    raise AttributeError(
+                        f"solver.{name} is computed by the compiled core (impl='c'), and this "
+                        f"propagator runs impl={getattr(backend_impl, 'impl', 'eager')!r}. The compiled "
+                        "core needs a CUDA GPU, or the CPU host core (Linux with g++ >= 9 and OpenMP; "
+                        "not macOS). sweep.precompile() says why impl='c' is unavailable here."
+                    ) from None
+                raise
 
     # Illumination controls/outputs live on the backend; delegate writes so that
     # ``solver.compute_illumination = True`` (and the source/receiver illumination
