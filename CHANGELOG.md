@@ -143,6 +143,18 @@ and this project adheres to
   as well; GPU results are unchanged bit for bit.
 
 ### Added
+- `impl='c'` runs `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`,
+  `AcousticTTIBorn`, `ElasticBorn` and `ViscoAcoustic` on a CPU device: the
+  host core now builds every `PropTorch` equation (only the SEM kernels stay
+  CUDA-only). The visco-acoustic spectral step runs its 2-D FFT on pocketfft
+  (header-only, BSD-3, `csrc/host/third_party/pocketfft`) in the host core;
+  cuFFT stays on CUDA. The six run their kernels on the plain virtual-grid
+  launcher (no SIMD row split yet). Each matches eager on the CPU as closely
+  as the CUDA core does (ViscoAcoustic and ElasticBorn within 2.5e-6 of the
+  CUDA core), and is bit-identical run to run and at any thread count. The
+  CUDA core's machine code is unchanged (SASS and register use of the touched
+  translation units identical on sm_70-sm_90). The visco-acoustic cuFFT work
+  area is now sized by the core of the model's device.
 - Domain decomposition of the eager propagator: `ModelParallel(prop, mesh,
   exchange_steps=...)` with an `impl="eager"` propagator runs one tile per
   rank -- x strips in 2-D, an x/y tile grid in 3-D -- by autograd alone -- each tile is the single-domain eager

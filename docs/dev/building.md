@@ -70,11 +70,10 @@ it, the first CPU construction with `impl='auto'` builds the same core (the
 compiler's output kept in `build.log` there; a failed build warns once and that
 process runs eager), and so does the first `impl='c'` call. `SWEEP_CORE_CPU=<path>`
 points at a core built elsewhere; `python -m sweep.build --cpu --core` files one
-under `sweep/lib/cpu/` with its `core.json` for a wheel. `ViscoAcoustic` (cuFFT)
-and the equations not ported yet (`ElasticBorn`, the qP equations, the SEM
-kernels; `sweep.backend.c.hostcore.HOST_UNPORTED`) are not built into it: on a
-CPU device `impl='c'` falls back to eager with a warning for them (`PropSEM`
-refuses `impl='c'` off CUDA, as it always has).
+under `sweep/lib/cpu/` with its `core.json` for a wheel. Every `PropTorch`
+equation is built into it; the SEM kernels are not
+(`sweep.backend.c.hostcore.HOST_UNPORTED`; `PropSEM` refuses `impl='c'` off
+CUDA, as it always has).
 Architecture, numerics and the kernel rules are in
 [The host (CPU) core](host_core.md).
 

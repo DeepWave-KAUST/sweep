@@ -92,6 +92,8 @@ exclude = ["sweep.csrc*", "sweep.lib*"]
 sweep = [
     "csrc/**/*.cu", "csrc/**/*.cuh", "csrc/**/*.cpp",
     "csrc/**/*.h", "csrc/**/*.hpp", "csrc/**/CMakeLists.txt",
+    # Third-party notices beside the vendored headers (csrc/host/third_party).
+    "csrc/**/LICENSE.md",
     # Prebuilt core (python -m sweep.build --core) + its core.json sidecar.
     # Wheel-only: MANIFEST.in prunes it from the sdist and git ignores it.
     "lib/**/*.so", "lib/**/*.json",

@@ -737,20 +737,20 @@ SWEEP_BY_ORDER_DECL(qp_born_image_fn, qp_born_image_tti_by_order);
 
 template <bool TILT> struct Tables;
 template <> struct Tables<false> {
-    static const qp_forward_fn* forward() { return qp_forward_vti_by_order; }
-    static const qp_reverse_fn* reverse() { return qp_reverse_vti_by_order; }
-    static const qp_adjoint_prep_fn* prep() { return qp_adjoint_prep_vti_by_order; }
-    static const qp_born_forward_fn* born_forward() { return qp_born_forward_vti_by_order; }
-    static const qp_born_reverse_fn* born_reverse() { return qp_born_reverse_vti_by_order; }
-    static const qp_born_image_fn* born_image() { return qp_born_image_vti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_forward_fn)* forward() { return qp_forward_vti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_reverse_fn)* reverse() { return qp_reverse_vti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_adjoint_prep_fn)* prep() { return qp_adjoint_prep_vti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_born_forward_fn)* born_forward() { return qp_born_forward_vti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_born_reverse_fn)* born_reverse() { return qp_born_reverse_vti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_born_image_fn)* born_image() { return qp_born_image_vti_by_order; }
 };
 template <> struct Tables<true> {
-    static const qp_forward_fn* forward() { return qp_forward_tti_by_order; }
-    static const qp_reverse_fn* reverse() { return qp_reverse_tti_by_order; }
-    static const qp_adjoint_prep_fn* prep() { return qp_adjoint_prep_tti_by_order; }
-    static const qp_born_forward_fn* born_forward() { return qp_born_forward_tti_by_order; }
-    static const qp_born_reverse_fn* born_reverse() { return qp_born_reverse_tti_by_order; }
-    static const qp_born_image_fn* born_image() { return qp_born_image_tti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_forward_fn)* forward() { return qp_forward_tti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_reverse_fn)* reverse() { return qp_reverse_tti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_adjoint_prep_fn)* prep() { return qp_adjoint_prep_tti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_born_forward_fn)* born_forward() { return qp_born_forward_tti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_born_reverse_fn)* born_reverse() { return qp_born_reverse_tti_by_order; }
+    static const SWEEP_BY_ORDER_ENTRY(qp_born_image_fn)* born_image() { return qp_born_image_tti_by_order; }
 };
 
 } // namespace qp2d

@@ -1,6 +1,7 @@
-"""ViscoAcoustic on ``impl='c'`` (CUDA): forward + gradients vs the eager
-reference, per-edge free surfaces included, across full / ckpt / recursive
-checkpoint memory modes.
+"""ViscoAcoustic on ``impl='c'`` -- the CUDA core and the host (CPU) core,
+every test once per device (the ``DEV`` fixture below; eager on the same
+device) -- forward + gradients vs the eager reference, per-edge free surfaces
+included, across full / ckpt / recursive checkpoint memory modes.
 
 Geometry DISCRIMINATES (central source, receiver grid over the physical
 interior, long NT — see test_free_surface_per_edge_cuda.py for why), and the
@@ -26,12 +27,36 @@ from sweep.propagator.options import (
 )
 from sweep.signal import ricker
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="visco_acoustic2d impl='c' requires CUDA",
-)
 
+
+def _host_core():
+    import os
+    if os.environ.get("SWEEP_TEST_HOST_CORE", "1").lower() in ("0", "false", "no", "off"):
+        return False
+    from sweep.backend.c import hostcore
+    return hostcore.available()
+
+
+DEVICES = [pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")),
+           pytest.param("cpu", marks=pytest.mark.skipif(not _host_core(), reason="no host (CPU) core at hand"))]
 DEV = "cuda"
+
+
+@pytest.fixture(params=DEVICES, autouse=True)
+def _device(request):
+    """Every test runs on each device; the helpers read the module's DEV."""
+    global DEV
+    DEV = request.param
+    yield DEV
+    DEV = "cuda"
+
+
+def _cpu_runs(case, keep):
+    """The host core runs the CUDA core's kernels, so on the CPU (where eager,
+    the reference, costs 3-4x the compiled run) one case per code path is
+    enough: ``keep`` lists the cases the CPU runs; CUDA runs the whole matrix."""
+    if DEV == "cpu" and case not in keep:
+        pytest.skip("the CPU runs a representative subset of this matrix (CI time); CUDA runs all of it")
 NZ, NX, DH, DT, NT, SO, ABCN = 64, 64, 8.0, 1.0e-3, 450, 4, 16
 PHYS = NZ - 2 * (ABCN + SO)
 F0 = 10.0
@@ -61,6 +86,13 @@ def _models(req=False):
 
 
 def _prop(fs, mode, phase=True, amp=True):
+    prop = _build(fs, mode, phase, amp)
+    want = "eager" if mode == "eager" else "c"
+    assert prop.impl == want, f"impl={want!r} resolved to {prop.impl!r}"   # no silent fallback
+    return prop
+
+
+def _build(fs, mode, phase=True, amp=True):
     eq = ViscoAcoustic(spatial_order=SO, device=DEV, backend="torch",
                        phase_shift=phase, amplitude_damping=amp)
     common = dict(shape=(NZ, NX), free_surface=fs, abcn=ABCN, dh=DH, dt=DT)
@@ -126,6 +158,8 @@ ALL4 = ["top", "bottom", "left", "right"]
 @pytest.mark.parametrize("phase,amp", [
     (True, True), (True, False), (False, True), (False, False)])
 def test_forward_matches_eager(fs, tag, phase, amp):
+    # CPU: the closed box (tightest) with both terms, each term alone with PML
+    _cpu_runs((tag, phase, amp), {("all4", True, True), ("noFS", False, True), ("left", True, False)})
     e = _record(fs, "eager", phase, amp)
     c = _record(fs, "full", phase, amp)
     tol = 1e-4 if tag == "all4" else 6e-3   # PML band = pre-existing c-vs-eager floor
@@ -133,11 +167,15 @@ def test_forward_matches_eager(fs, tag, phase, amp):
 
 
 def test_forward_discriminates():
+    _cpu_runs("eager only", ())   # no compiled core involved
     assert _rel(_record(["left"], "eager"), _record(True, "eager")) > 0.10
 
 
 @pytest.mark.parametrize("fs,tag", [(True, "top"), (["left"], "left"), (ALL4, "all4")])
 def test_gradients_match_eager(fs, tag):
+    # CPU: covered by the closed box (test_ncq_closed_box_grads_tight) and the
+    # damping-only toggle with PML (test_gradients_match_eager_toggles)
+    _cpu_runs(tag, ())
     ge = _grads(fs, "eager")
     gc = _grads(fs, "full")
     # NCQ: the reference frequency omega is a REAL parameter of the
@@ -151,6 +189,9 @@ def test_gradients_match_eager(fs, tag):
 @pytest.mark.parametrize("phase,amp", [(True, True), (False, True)])
 @pytest.mark.parametrize("mode", ["ckpt", "rec", "default"])
 def test_ckpt_modes_match_full(mode, phase, amp):
+    # CPU: chunked replay, which also binds the damping's UPREV slot (the
+    # schedulers themselves are test_host_core's)
+    _cpu_runs((mode, phase, amp), {("ckpt", True, True)})
     gf = _grads(True, "full", phase, amp)
     gm = _grads(True, mode, phase, amp)
     for name, a, b in zip(["wavelet", "vp", "Q", "omega"], gm, gf):
@@ -200,6 +241,7 @@ def test_gradients_match_eager_toggles(phase, amp):
     acoustic, so the Q and omega gradients are exactly zero on BOTH backends.
     Otherwise both are compared like vp (omega is a real parameter, module
     docstring)."""
+    _cpu_runs((phase, amp), {(False, True)})   # CPU: the damping-only adjoint
     ge = _grads(True, "eager", phase, amp)
     gc = _grads(True, "full", phase, amp)
     for name, a, b in zip(["wavelet", "vp"], gc[:2], ge[:2]):
@@ -218,6 +260,7 @@ def test_gradients_match_eager_toggles(phase, amp):
 def test_c_gradients_repeat_bitwise(phase, amp):
     """Two identical impl='c' backward passes give the same bits (the race
     above made the damping-only gradients change from run to run)."""
+    _cpu_runs((phase, amp), {(False, True)})
     g1 = _grads(True, "full", phase, amp)
     g2 = _grads(True, "full", phase, amp)
     for name, a, b in zip(["wavelet", "vp", "Q", "omega"], g1, g2):

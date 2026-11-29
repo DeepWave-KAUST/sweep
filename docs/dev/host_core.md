@@ -36,8 +36,8 @@ provided by `csrc/host/include/` (section 2).  A kernel launch is written once
 as a macro (section 3) that nvcc expands to `<<<>>>` and g++ to the virtual-grid
 launcher (section 4).  The few places that genuinely need CUDA -- block-shared
 memory in the int8/fp16 boundary quantisers and the tiled VRZ gradients, cuFFT
-in the visco-acoustic spectral step -- get a host body, take another path, or
-are left out of the host core by name (section 5).
+in the visco-acoustic spectral step -- get a host body or take another path
+(section 5); the SEM kernels are left out of the host core by name.
 
 Two facts make this cheap.  Every kernel in the tree is "decode `(ix[, iy],
 iz, b)` from `blockIdx` / `threadIdx` / `blockDim`, bounds early-return,
@@ -179,8 +179,9 @@ the bounds returns, the PML-or-interior branch, the free-surface and
 topography tests, the optional outputs (`if (u_this != nullptr)`).  In the
 interior of the grid every cell takes the same branch, so a kernel can hand
 that part to the host as a straight loop.  Every equation the host core
-builds does this for its stencil kernels (section 5 lists the ones it does
-not build).
+builds does this for its stencil kernels, except the six ported last
+(`elastic_born2d`, the four `qp2d` equations, `visco_acoustic2d`), whose
+kernels run unsplit on `launch()` (section 5).
 
 * **The kernel is split, nothing is copied.**  The `__global__` function keeps
   the index decode and the bounds returns; everything after them moves,
@@ -275,7 +276,8 @@ What stays scalar: the PML band and edges (the kernel itself, inlined in
 which takes the same spans with the kernels' run-time halo but whose row loop
 does not vectorise (its tap loops do); acoustic_vti_1st's gradient (a `sqrtf`
 keeps an errno branch); the DAS adjoints, which scatter with `atomicAdd` (a
-gather rewrite would change the CUDA numerics); point and strip kernels.
+gather rewrite would change the CUDA numerics); point and strip kernels; every
+kernel of the six equations ported without the row launcher (section 5).
 
 **Nothing moves on either side.**  The host result is bit-identical to the
 pre-port core and to `SWEEP_HOST_ROWS=0` (`-ffp-contract=off`: every lane
@@ -405,19 +407,44 @@ in the ratio, so read the table to a factor, not a digit.
   CUDA core keeps for order 2 and the runtime orders (same per-cell result,
   same operand order), and the boundary-saving reverse step its unfused
   reconstruction + gradient sequence.
-* **CUDA libraries, and what came later.**  `visco_acoustic2d` needs cuFFT;
-  `elastic_born2d`, the qP pair (`qp2d`: `qp_vti2d`, `qp_tti2d` and their Born
-  twins) and the SEM kernels (`sem2d`, `sem3d`) came to the CUDA core after the
-  host port and are not ported yet (`sweep.sem`'s compiled path is CUDA-only
-  anyway).  They are named in `sweep.backend.c.hostcore.HOST_UNPORTED`
+* **cuFFT.**  The visco-acoustic spectral step's 2-D C2C transform
+  (`visco_acoustic2d/fft.cu`, `ViscoFFT`) has a host body under
+  `SWEEP_HOST_CORE`: pocketfft's 1-D plans (`csrc/host/third_party/pocketfft`,
+  header-only, BSD-3, built with `POCKETFFT_NO_MULTITHREADING`), every `(b, z)`
+  row along x out of place, then every `(b, x)` column along z in place, the
+  lines spread over `parallel_for`; each line is one transform whatever thread
+  runs it, so the result does not depend on `OMP_NUM_THREADS`.  The inverse's
+  `1/(nz nx)` is the same `visco_ops::cscale` launch as on the device.  It
+  needs no work area (`sweep_visco_fft_workspace_bytes` answers 0 on the host
+  core) and allocates its lines' scratch inside pocketfft.  The visco
+  residency checks say `sweep::on_compute_device` (rule 3); under nvcc the
+  SASS of the four visco translation units is dev's on sm_70-sm_90.
+* **Ported without the row launcher.**  `elastic_born2d`, the qP equations
+  (`qp2d`: `qp_vti2d`, `qp_tti2d` and their Born twins) and
+  `visco_acoustic2d` run their kernels as written, through `launch()`: no cell
+  functions, so no kernel body changed for them.  The qP drivers launch from
+  per-`TILT` tables (`qp2d/kernels.cu` `QP2D_TABLE`), which hold
+  `ByOrderLauncher`s on the host like `SWEEP_BY_ORDER_TABLE`, launched with
+  `SWEEP_LAUNCH_ENTRY` (`launch/by_order.cuh`; under nvcc the same
+  `table[slot]<<<>>>`).  A row-launcher split would make them faster on the
+  CPU and has to pass rule 7 below.  As they are (256^2 + PML, 600 steps,
+  forward + backward, full storage, 8 threads of a Xeon 8176):
+  AcousticVTI, AcousticTTI, AcousticVTIBorn and ElasticBorn 1.1-1.9 s,
+  10-20x uncompiled eager; ViscoAcoustic 9.7 s, 1.7x, of which its spectral
+  terms take 8.9 s (0.9 s with both off).  The 256^2 model's padded grid is
+  292^2, and 292 = 4 x 73: one 2-D transform alone takes pocketfft 0.72 ms
+  at 8 threads (0.27 ms at 256^2 or 300^2), and the step makes several per
+  time step.
+* **What came later.**  The SEM kernels (`sem2d`, `sem3d`) came to the CUDA
+  core after the host port and are not ported (`sweep.sem`'s compiled path is
+  CUDA-only anyway).  They are named in `sweep.backend.c.hostcore.HOST_UNPORTED`
   (directory -> the namespaces its header declares, i.e. the entry prefixes and
   the equations' `C_NAME`), which drives three things: their translation units
   are left out, a generated `host_unported.cpp` defines every function their
   headers declare to throw `"<namespace>::<name>: <namespace> is not built into
   the host (CPU) core"`, and `equation_available()` answers no for their
   `C_NAME`.  The C API answers
-  `sweep_entry_available(entry) == 0` for them and
-  `sweep_visco_fft_workspace_bytes` returns 0.  The entry *table* is the same
+  `sweep_entry_available(entry) == 0` for them.  The entry *table* is the same
   in both cores (the loader checks), so entry ids never diverge.
 * **Host staging.**  `boundary_on_cpu`, `boundary_on_disk`,
   `checkpoint_on_cpu` and pinned memory describe moving data off the compute
@@ -619,7 +646,23 @@ workstation cap it at 8.
   storage (fp16 /
   bf16 / int8) differs from the CUDA core by at most 1e-3 -- a few quantisation
   buckets flip on ULP-level input differences -- which is 3-50x below each
-  storage's own error against fp32 boundary saving.  The tests
+  storage's own error against fp32 boundary saving.
+  The six equations ported later (2026-11-29, dev 6df26ce2; full, boundary
+  saving and fp16 boundary storage for qP, all four modes for ElasticBorn,
+  full / chunked / recursive for ViscoAcoustic): ViscoAcoustic within
+  2.3e-6 of the CUDA core and 2.1e-6 of eager; ElasticBorn within 2.5e-6 of
+  the CUDA core, both cores the same 7.5e-4..1.0e-3 from eager (the elastic
+  family's backend floor); the qP equations with `s_gradient='frozen'` within
+  3.8e-5 of the CUDA core in full mode and 1.0e-4 with boundary saving -- the
+  epsilon / delta gradients, which read the reconstructed forward field
+  through S_n's normalised direction: boundary saving moves them from full
+  mode by up to 6e-5 on the CUDA core and 2e-4 on the host even with
+  epsilon == delta, where vp and theta stay within 2.3e-7 (the host's
+  larger drift is the same with FMA contraction on, so it is not the
+  un-fused rounding) -- the Born records 1.4e-4 (eager itself puts GPU and
+  CPU 1.2e-4 apart there), and with `s_gradient='adjoint'` 3e-3..1e-2, that
+  mode's own fp32 spread (eager GPU vs eager CPU: 3e-3..1e-2).  All six
+  bit-identical run to run and at 1, 3 and 8 threads.  The tests
   (`test/test_host_core.py`) pin 1e-5 on acoustic2d (1e-4 for the checkpoint
   modes, next points) and 1e-3 on elastic2d's lossy storage.
 * **Denormals are flushed to zero, as on the device.**  The CUDA core runs
@@ -679,12 +722,12 @@ workstation cap it at 8.
    write resolves by block order on the GPU and by `OMP_NUM_THREADS` on the
    host.
 3. Residency: `sweep::on_compute_device(buf)`, not `buf.is_cuda()`.
-4. A CUDA library dependency (cuFFT, cuBLAS, NCCL), or an equation not
-   ported yet, puts its directory and `C_NAME`s in `hostcore.HOST_UNPORTED` --
+4. A CUDA library call gets a host body under `SWEEP_HOST_CORE` (the
+   visco-acoustic FFT on pocketfft is the pattern); an equation that cannot
+   have one yet puts its directory and `C_NAME`s in `hostcore.HOST_UNPORTED` --
    that one table produces the stubs, the availability answers and the
    resolver's fallback message (the stub generator checks it against the
    header).
-   Prefer a host-side replacement under `SWEEP_HOST_CORE` when one is small.
 5. Allocate nothing in C++ (that rule predates the host core; it is what makes
    the runtime stand-in short).
 6. Rebuild both cores after touching `csrc/` (`python -m sweep.build` and
@@ -719,3 +762,4 @@ workstation cap it at 8.
 | `test/test_host_core.py::TestRowLauncher` | the row launcher is bit-identical to `SWEEP_HOST_ROWS=0` (acoustic2d, full and boundary saving, orders 2/4/8, two shots, topography) |
 | `test/test_host_core.py::TestLossyBoundary3DRestore` | 3-D int8 / fp16 boundary saving (acoustic3d both dtypes, acoustic_vti_1st_3d int8 for the multi-field restore): gradient bit-identical at 1 and 4 threads and with `SWEEP_BOUNDARY_NO_COMPACT=1` |
 | `test/test_dd_two_rank_cpu.py` | `ModelParallel` on two CPU tiles (gloo, no GPU visible, overlapped forward): gathered record and summed gradients equal one domain bit for bit (`Acoustic`, `AcousticVRZ3D`) |
+| `test/test_qp_aniso_cuda.py`, `test/test_elastic_born_c.py`, `test/test_visco_acoustic_cuda.py` | the six equations ported later, c against eager on the same device: the whole matrix on the CUDA core, and on the host core one case per code path (each memory mode the equation takes, each TILT, each visco spectral term, the refusals, run-to-run bit-exactness; eager costs the CPU 3-10x the compiled run, so the rest skip there -- 34 s on 4 cores); a `cpu` case asserts it ran on the host core, not a fallback |

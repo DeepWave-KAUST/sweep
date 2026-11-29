@@ -43,9 +43,8 @@ except `equation` and `shape`; unknown keywords raise `TypeError`.
 On a CPU device `None` takes the host core unless you pass eager options or host staging
 (`storage="cpu"`/`"disk"`). The wheel ships the host core; a git clone builds it once with g++
 (1-3 min, on the first CPU construction, then cached). A failed build warns once and the
-process runs eager; with no compiler `None` is `'eager'` quietly. The host core lacks
-`ViscoAcoustic`, `ElasticBorn` and the pure-qP `AcousticVTI`/`AcousticTTI` (+ Born): those
-run eager on the CPU.
+process runs eager; with no compiler `None` is `'eager'` quietly. Every `PropTorch`
+equation is in the host core.
 
 The first eager call compiles the time step (seconds to minutes, cached on disk per grid size).
 For tiny or one-off runs pass `impl="eager", eager_options=EagerOptions(use_compile=False)`.
