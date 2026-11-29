@@ -119,8 +119,9 @@ def _gsls_strength_function():
 
     def _host64(t):
         # float64 where the device has it, else on the host (MPS): move, then
-        # cast -- casting on an MPS tensor first is what fails.
-        return t.detach().to(float64_device(t.device)).double()
+        # cast -- casting on an MPS tensor first is what fails. No detach: a
+        # double backward (create_graph) differentiates through Q and g here.
+        return t.to(float64_device(t.device)).double()
 
     class _GSLSStrengths(torch.autograd.Function):
         """``tau_l = q N_l(q) / D(q)`` elementwise with ``q = 1/Q`` (float64
