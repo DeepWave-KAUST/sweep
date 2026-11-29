@@ -34,7 +34,7 @@ pip install sweep-solver          # solver only, Python >= 3.9
   wheel ships it; a git clone builds it once (g++ >= 9 or clang++ >= 10, with OpenMP) on the
   first CPU run (1-3 min, announced on stderr, then cached; ahead of time:
   `python -m sweep.build --cpu`).
-  With no such compiler, or for an equation the host core lacks, CPU runs are `impl='eager'`.
+  With no such compiler, CPU runs are `impl='eager'`.
 - Check an environment: `python scripts/check_env.py`.
 
 ## Minimal forward + gradient
@@ -82,8 +82,7 @@ else stays.
 
 ## Choose
 
-**Equation by physics** (2-D unless noted; `impl='c'` yes = on CUDA and the CPU, CUDA only = the
-host core lacks it; full table with fields and flags in `references/equations.md`):
+**Equation by physics** (2-D unless noted; `impl='c'` yes = on CUDA and the CPU (host core); full table with fields and flags in `references/equations.md`):
 
 | Physics | Class | `models=[...]` order | `impl='c'` | Free surface |
 |---|---|---|---|---|
@@ -91,11 +90,11 @@ host core lacks it; full table with fields and flags in `references/equations.md
 | Variable density acoustic | `AcousticVRZ` / `AcousticVRZ3D` (`z` = impedance) | `vp, z` | yes | top |
 | | `Acoustic1st` (velocity-pressure; default `backend='jax'`!) | `vp, rho` | no | **not modelled correctly**, see Pitfalls |
 | Born / LSRTM | `AcousticBorn` / `AcousticBorn3D` | `vp, mp` | yes | top |
-| Elastic Born / LSRTM | `ElasticBorn` (2-D) | `vp, vs, rho, dvp, dvs, drho` | CUDA only | yes (2-D per-edge) |
-| Visco-acoustic (const. Q) | `ViscoAcoustic` | `vp, Q, omega` | CUDA only | yes (2-D per-edge) |
+| Elastic Born / LSRTM | `ElasticBorn` (2-D) | `vp, vs, rho, dvp, dvs, drho` | yes | yes (2-D per-edge) |
+| Visco-acoustic (const. Q) | `ViscoAcoustic` | `vp, Q, omega` | yes | yes (2-D per-edge) |
 | Isotropic elastic | `Elastic` / `Elastic3D` | `vp, vs, rho` | yes | yes (2-D per-edge) |
 | Visco-elastic | `ViscoElastic` | `vp, vs, rho, Qp, Qs` | yes | yes |
-| VTI / TTI acoustic (pure qP) | `AcousticVTI` / `AcousticTTI` | `vp, epsilon, delta[, theta]` | CUDA only | **refused** |
+| VTI / TTI acoustic (pure qP) | `AcousticVTI` / `AcousticTTI` | `vp, epsilon, delta[, theta]` | yes | **refused** |
 | VTI acoustic 1st order | `AcousticVTI1st` / `AcousticVTI1st3D` | `vp, epsilon, delta, rho` | yes | refused |
 | Elastic TTI | `ElasticTTISG` / `ElasticTTISG3D` | `vp0, vs0, rho, epsilon, delta, gamma, theta, phi` | yes | refused |
 | DAS (strain / strain rate) | `DASZhao`, `DASMu` (+`3D`) | `vp, vs, rho` | yes | top |

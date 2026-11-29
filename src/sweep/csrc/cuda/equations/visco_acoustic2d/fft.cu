@@ -25,6 +25,14 @@
 #include "../../../core/check.h"
 #include "../../../core/device.h"
 
+#if defined(SWEEP_HOST_CORE)
+#include <cstring>
+#include <vector>
+#include "../../../core/compute_device.h"
+#define POCKETFFT_NO_MULTITHREADING
+#include "../../../host/third_party/pocketfft/pocketfft_hdronly.h"
+#endif
+
 // cuFFT status check.  ATen has one (at::native::CUFFT_CHECK) but it is in the
 // private header this file exists to stop including.
 #define VISCO_CUFFT_CHECK(call)                                                   \
@@ -65,6 +73,35 @@ std::shared_ptr<ViscoFFT> ViscoFFT::get(int device, int64_t B, int64_t nz, int64
     return it->second;
 }
 
+#if defined(SWEEP_HOST_CORE)
+// Host core: the same 2-D C2C transform (unnormalised forward, unnormalised
+// inverse; ViscoFFT::inverse applies ATen's 1/(nz*nx) through
+// visco_ops::cscale as on the device) with pocketfft's 1-D plans: every
+// (b, z) row along x, out of place, then every (b, x) column along z, in
+// place.  Each line is one transform whatever thread runs it, so the result
+// does not depend on OMP_NUM_THREADS.  No work area: workspace_bytes() is 0.
+// The plans are const after construction and pocketfft's exec on a shared
+// plan is thread-safe (its own threaded mode shares plans the same way); its
+// plan cache is not used (POCKETFFT_NO_MULTITHREADING leaves it unlocked).
+struct ViscoFFT::HostPlans {
+    pocketfft::detail::pocketfft_c<float> along_x, along_z;
+    HostPlans(size_t nz, size_t nx) : along_x(nx), along_z(nz) {}
+};
+
+ViscoFFT::ViscoFFT(int device, int64_t B, int64_t nz, int64_t nx)
+    : device_(device), B_(B), nz_(nz), nx_(nx)
+{
+    int64_t signal_numel = 1;
+    signal_numel *= nz;
+    signal_numel *= nx;
+    inverse_scale_ = 1.0 / static_cast<double>(signal_numel);
+    host_.reset(new HostPlans(static_cast<size_t>(nz), static_cast<size_t>(nx)));
+    ws_bytes_ = 0;
+}
+
+ViscoFFT::~ViscoFFT() = default;
+
+#else
 ViscoFFT::ViscoFFT(int device, int64_t B, int64_t nz, int64_t nx)
     : device_(device), B_(B), nz_(nz), nx_(nx)
 {
@@ -123,11 +160,56 @@ ViscoFFT::~ViscoFFT()
     }
 }
 
+
+#endif  // SWEEP_HOST_CORE
+
 int64_t ViscoFFT::workspace_bytes() const
 {
     return ws_bytes_;
 }
 
+#if defined(SWEEP_HOST_CORE)
+void ViscoFFT::exec(const Buf& in, const Buf& out, const Buf& work_area, bool forward)
+{
+    (void)work_area;
+    auto check = [&](const Buf& t, const char* name) {
+        SWEEP_CHECK(sweep::on_compute_device(t),
+                    "ViscoFFT: ", name, " must be a tensor on the host");
+        SWEEP_CHECK(t.element_size() == 4 && t.is_contiguous() && t.dim() >= 3 && t.size(-1) == 2,
+                    "ViscoFFT: ", name, " must be a contiguous (..., 2) float32 slot (complex64 pairs)");
+        SWEEP_CHECK(t.size(-3) == nz_ && t.size(-2) == nx_ && t.numel() == 2 * B_ * nz_ * nx_,
+                    "ViscoFFT: ", name, " has shape ", t.sizes(), " but the plan is for ",
+                    B_, " x (", nz_, ", ", nx_, ") complex");
+    };
+    check(in, "in");
+    check(out, "out");
+    SWEEP_CHECK(in.data_ptr() != out.data_ptr(),
+                "ViscoFFT: the transform is out of place (in and out must be distinct slots)");
+
+    using cf = pocketfft::detail::cmplx<float>;
+    const cf* src = reinterpret_cast<const cf*>(in.data_ptr<float>());
+    cf* dst = reinterpret_cast<cf*>(out.data_ptr<float>());
+    const int64_t nz = nz_, nx = nx_, B = B_;
+    const HostPlans& plans = *host_;
+
+    // Rows: copy each (b, z) row to out and transform it there.
+    sweep::host::parallel_for(B * nz, [&](long long r) {
+        cf* row = dst + r * nx;
+        std::memcpy(row, src + r * nx, static_cast<size_t>(nx) * sizeof(cf));
+        plans.along_x.exec(row, 1.f, forward);
+    });
+    // Columns: gather each (b, x) column, transform, scatter back.  (Gathering
+    // 16-column strips instead measured no faster: the transforms dominate.)
+    sweep::host::parallel_for(B * nx, [&](long long c) {
+        thread_local std::vector<cf> line;
+        line.resize(static_cast<size_t>(nz));
+        cf* base = dst + (c / nx) * nz * nx + (c % nx);
+        for (int64_t z = 0; z < nz; ++z) line[z] = base[z * nx];
+        plans.along_z.exec(line.data(), 1.f, forward);
+        for (int64_t z = 0; z < nz; ++z) base[z * nx] = line[z];
+    });
+}
+#else
 void ViscoFFT::exec(const Buf& in, const Buf& out, const Buf& work_area, bool forward)
 {
     // A complex64 slot is (..., nz, nx, 2) contiguous float pairs.
@@ -166,6 +248,8 @@ void ViscoFFT::exec(const Buf& in, const Buf& out, const Buf& work_area, bool fo
     VISCO_CUFFT_CHECK(cufftXtExec(plan_, in.data_ptr(), out.data_ptr(),
                                   forward ? CUFFT_FORWARD : CUFFT_INVERSE));
 }
+
+#endif  // SWEEP_HOST_CORE
 
 void ViscoFFT::forward(const Buf& in, const Buf& out, const Buf& work_area)
 {

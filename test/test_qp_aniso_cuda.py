@@ -1,4 +1,5 @@
-"""impl='c' (qp_vti2d / qp_tti2d, qp_vti_born2d / qp_tti_born2d) against eager.
+"""impl='c' (qp_vti2d / qp_tti2d, qp_vti_born2d / qp_tti_born2d) against eager,
+on the CUDA core and on the host (CPU) core (``dev``: eager on the same device).
 
 The pure-qP operators take S_n from the wavefield's gradient direction, so the
 discrete step is nonlinear in p; ``s_gradient`` picks the backward:
@@ -16,6 +17,8 @@ must agree to round-off (that is the CPML / stencil / imaging check).
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 import pytest
 import torch
@@ -27,7 +30,21 @@ from sweep.equations import AcousticTTI, AcousticTTIBorn, AcousticVTI, AcousticV
 from sweep.propagator.options import BoundarySaving, Ckpt, EagerOptions, Full  # noqa: E402
 from sweep.propagator.torch import PropTorch  # noqa: E402
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="impl='c' runs on CUDA")
+
+
+def _host_core():
+    import os
+    if os.environ.get("SWEEP_TEST_HOST_CORE", "1").lower() in ("0", "false", "no", "off"):
+        return False
+    from sweep.backend.c import hostcore
+    return hostcore.available()
+
+
+cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason="impl='c' on CUDA needs a GPU")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() and not _host_core(),
+                                reason="impl='c' needs a GPU or the host (CPU) core")
+DEVICES = [pytest.param("cuda", marks=cuda_only),
+           pytest.param("cpu", marks=pytest.mark.skipif(not _host_core(), reason="no host (CPU) core at hand"))]
 
 SHAPE, ABCN, NT, DT, DH = (40, 48), 16, 200, 0.0015, 10.0
 
@@ -66,7 +83,9 @@ def _prop(cls, impl, memory, s_gradient, dev="cuda"):
     kw = dict(shape=SHAPE, abcn=ABCN, dh=DH, dt=DT, dev=dev, nt=NT, B=1)
     if impl == "eager":
         return PropTorch(eq, impl="eager", eager_options=EagerOptions(use_compile=False), memory=Full(), **kw)
-    return PropTorch(eq, impl="c", memory=memory, **kw)
+    prop = PropTorch(eq, impl="c", memory=memory, **kw)
+    assert prop.impl == "c", "impl='c' fell back to eager"   # the host core builds qP too
+    return prop
 
 
 def _run(cls, impl, memory, s_gradient, eps_eq_delta=False, dev="cuda", grads=None):
@@ -93,58 +112,73 @@ def _cos(a, b):
     return float((a.flatten() @ b.flatten()) / (a.norm() * b.norm()))
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
-def test_forward_record_matches_eager(cls):
-    rc, _ = _run(cls, "c", Full(), "frozen", grads=[])
-    re, _ = _run(cls, "eager", None, "frozen", grads=[])
+def test_forward_record_matches_eager(cls, dev):
+    rc, _ = _run(cls, "c", Full(), "frozen", grads=[], dev=dev)
+    re, _ = _run(cls, "eager", None, "frozen", grads=[], dev=dev)
     assert float(re.abs().max()) > 1e-3
     assert _rel(rc, re) < 1e-4
 
 
+@cuda_only
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 def test_forward_is_the_same_in_every_mode(cls):
     recs = [_run(cls, "eager", None, sg, grads=[])[0] for sg in ("adjoint", "frozen", "exact")]
     assert torch.equal(recs[0], recs[1]) and torch.equal(recs[0], recs[2])
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 @pytest.mark.parametrize("s_gradient", ["adjoint", "frozen", "exact"])
-def test_linear_case_every_mode_matches_eager(cls, s_gradient):
+def test_linear_case_every_mode_matches_eager(cls, s_gradient, dev):
     """epsilon == delta: S_n == 0, the adjoint is linear in every mode."""
-    _, ge = _run(cls, "eager", None, s_gradient, eps_eq_delta=True)
-    _, gc = _run(cls, "c", Full(), s_gradient, eps_eq_delta=True)
+    if dev == "cpu" and (cls is not AcousticTTI or s_gradient == "frozen"):
+        # every s_gradient is the same kernels (a run-time flag in the prep
+        # kernel), frozen runs in test_frozen_full_and_bs_match_eager: on the
+        # CPU, where eager costs 10x the compiled run, TTI's other two suffice
+        pytest.skip("the CPU runs a representative subset of this matrix (CI time); CUDA runs all of it")
+    _, ge = _run(cls, "eager", None, s_gradient, eps_eq_delta=True, dev=dev)
+    _, gc = _run(cls, "c", Full(), s_gradient, eps_eq_delta=True, dev=dev)
     for k in ge:
         assert _rel(gc[k], ge[k]) < 5e-4, (k, _rel(gc[k], ge[k]))
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
-def test_frozen_full_and_bs_match_eager(cls):
-    _, ge = _run(cls, "eager", None, "frozen")
-    for mem in (Full(), BoundarySaving(storage="gpu"), BoundarySaving(storage="cpu", transfer_interval=4)):
-        _, gc = _run(cls, "c", mem, "frozen")
+def test_frozen_full_and_bs_match_eager(cls, dev):
+    _, ge = _run(cls, "eager", None, "frozen", dev=dev)
+    mems = [Full(), BoundarySaving(storage="gpu")]
+    if dev == "cuda":   # host staging: the host core has no second tier
+        mems.append(BoundarySaving(storage="cpu", transfer_interval=4))
+    for mem in mems:
+        _, gc = _run(cls, "c", mem, "frozen", dev=dev)
         for k in ge:
             assert _rel(gc[k], ge[k]) < 2e-3, (type(mem).__name__, k, _rel(gc[k], ge[k]))
             assert _cos(gc[k], ge[k]) > 0.99999
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 @pytest.mark.parametrize("s_gradient", ["adjoint", "frozen"])
-def test_boundary_saving_reproduces_full(cls, s_gradient):
-    _, gf = _run(cls, "c", Full(), s_gradient)
-    _, gb = _run(cls, "c", BoundarySaving(storage="gpu"), s_gradient)
+def test_boundary_saving_reproduces_full(cls, s_gradient, dev):
+    _, gf = _run(cls, "c", Full(), s_gradient, dev=dev)
+    _, gb = _run(cls, "c", BoundarySaving(storage="gpu"), s_gradient, dev=dev)
     for k in gf:
         assert _rel(gb[k], gf[k]) < 1e-3, (k, _rel(gb[k], gf[k]))
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI, AcousticVTIBorn])
 @pytest.mark.parametrize("s_gradient", ["adjoint", "frozen"])
-def test_int8_boundary_storage_is_refused(cls, s_gradient):
+def test_int8_boundary_storage_is_refused(cls, s_gradient, dev):
     """int8 frames move the qP gradients by 8-15% away from the source."""
     grads = ["mp"] if "mp" in cls(spatial_order=4).models else None
     with pytest.raises(NotImplementedError, match="int8 boundary storage"):
-        _run(cls, "c", BoundarySaving(storage="gpu", storage_dtype="int8"), s_gradient, grads=grads)
+        _run(cls, "c", BoundarySaving(storage="gpu", storage_dtype="int8"), s_gradient, grads=grads, dev=dev)
 
 
+@cuda_only
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 def test_adjoint_mode_matches_eager_to_its_floor(cls):
     """The adjoint recursion is nonlinear in lambda: compare against eager's own
@@ -157,30 +191,43 @@ def test_adjoint_mode_matches_eager_to_its_floor(cls):
         assert _rel(gc[k], gg[k]) < max(3 * floor, 1e-4), (k, _rel(gc[k], gg[k]), floor)
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTIBorn])
-def test_exact_with_boundary_saving_is_refused(cls):
+def test_exact_with_boundary_saving_is_refused(cls, dev):
     with pytest.raises(NotImplementedError, match="s_gradient='exact'"):
         names = cls(spatial_order=4).models
-        _run(cls, "c", BoundarySaving(storage="gpu"), "exact", grads=["mp"] if "mp" in names else None)
+        _run(cls, "c", BoundarySaving(storage="gpu"), "exact", grads=["mp"] if "mp" in names else None, dev=dev)
 
 
-def test_checkpointing_is_refused():
+@pytest.mark.parametrize("dev", DEVICES)
+def test_checkpointing_is_refused(dev):
     with pytest.raises(Exception, match="no checkpoint backward"):
-        _run(AcousticVTI, "c", Ckpt(mode="chunk", chunks=20), "frozen")
+        _run(AcousticVTI, "c", Ckpt(mode="chunk", chunks=20), "frozen", dev=dev)
 
 
-def _born_mp_gradient(cls, impl, memory, s_gradient, dev="cuda"):
-    """The reflectivity gradient at mp = 0 (the RTM image) of 0.5 |d - d_obs|^2,
-    d_obs the eager Born data of a flat reflector."""
+@functools.lru_cache(maxsize=None)
+def _born_observed(cls, s_gradient, obs_dev):
+    """The eager Born data of a flat reflector (one computation per class,
+    mode and device: every caller only reads it)."""
     names = cls(spatial_order=4).models
     mp_true = np.zeros(SHAPE, np.float32)
     mp_true[int(0.6 * SHAPE[0])] = 0.2
     bg = _models(names[:-1])
-    wav = torch.tensor(_wavelet(), device="cuda")
+    wav = torch.tensor(_wavelet(), device=obs_dev)
     src, rec = _geometry()
     with torch.no_grad():
-        d_obs = _prop(cls, "eager", None, s_gradient)(
-            wav, src, rec, models=[torch.tensor(a, device="cuda") for a in bg + [mp_true]])
+        return _prop(cls, "eager", None, s_gradient, obs_dev)(
+            wav, src, rec, models=[torch.tensor(a, device=obs_dev) for a in bg + [mp_true]])
+
+
+def _born_mp_gradient(cls, impl, memory, s_gradient, dev="cuda", obs_dev="cuda"):
+    """The reflectivity gradient at mp = 0 (the RTM image) of 0.5 |d - d_obs|^2,
+    d_obs the eager Born data of a flat reflector (computed on ``obs_dev``)."""
+    names = cls(spatial_order=4).models
+    bg = _models(names[:-1])
+    wav = torch.tensor(_wavelet(), device=obs_dev)
+    src, rec = _geometry()
+    d_obs = _born_observed(cls, s_gradient, obs_dev)
     prop = _prop(cls, impl, memory, s_gradient, dev)
     mp = torch.zeros(SHAPE, device=dev, requires_grad=True)
     d = prop(wav.to(dev), src, rec, models=[torch.tensor(a, device=dev) for a in bg] + [mp])
@@ -188,17 +235,19 @@ def _born_mp_gradient(cls, impl, memory, s_gradient, dev="cuda"):
     return mp.grad.detach().double().cpu()
 
 
+@pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTIBorn, AcousticTTIBorn])
-def test_born_reflectivity_gradient_frozen(cls):
+def test_born_reflectivity_gradient_frozen(cls, dev):
     """'frozen' is linear in the residual: impl='c' matches eager to round-off."""
-    ge = _born_mp_gradient(cls, "eager", None, "frozen")
-    gf = _born_mp_gradient(cls, "c", Full(), "frozen")
-    gb = _born_mp_gradient(cls, "c", BoundarySaving(storage="gpu"), "frozen")
+    ge = _born_mp_gradient(cls, "eager", None, "frozen", dev, dev)
+    gf = _born_mp_gradient(cls, "c", Full(), "frozen", dev, dev)
+    gb = _born_mp_gradient(cls, "c", BoundarySaving(storage="gpu"), "frozen", dev, dev)
     assert float(ge.abs().max()) > 0
     assert _cos(gf, ge) > 0.9999, _cos(gf, ge)
     assert _rel(gb, gf) < 1e-3, _rel(gb, gf)
 
 
+@cuda_only
 @pytest.mark.parametrize("cls", [AcousticVTIBorn, AcousticTTIBorn])
 def test_born_reflectivity_gradient_adjoint(cls):
     """'adjoint' is nonlinear in the residual (percent-level fp32 spread for the
@@ -213,6 +262,7 @@ def test_born_reflectivity_gradient_adjoint(cls):
     assert _rel(gb, gf) < 1e-3, _rel(gb, gf)
 
 
+@cuda_only
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 @pytest.mark.parametrize("s_gradient", ["adjoint", "frozen"])
 def test_eager_compiled_matches_uncompiled(cls, s_gradient):
@@ -234,6 +284,7 @@ def test_eager_compiled_matches_uncompiled(cls, s_gradient):
         assert _cos(a, b) > 0.999, (n, _cos(a, b))
 
 
-def test_born_refuses_background_gradients():
+@pytest.mark.parametrize("dev", DEVICES)
+def test_born_refuses_background_gradients(dev):
     with pytest.raises(NotImplementedError, match="reflectivity"):
-        _run(AcousticVTIBorn, "c", Full(), "adjoint", grads=["vp", "mp"])
+        _run(AcousticVTIBorn, "c", Full(), "adjoint", grads=["vp", "mp"], dev=dev)

@@ -134,7 +134,7 @@ class TestIdentity:
         names = [lib.sweep_entry_name(i).decode() for i in range(lib.sweep_entry_count())]
         avail = {n: lib.sweep_entry_available(i) for i, n in enumerate(names)}
         unported = {n for n in names if any(n.startswith(c + "_") for c in hostcore.HOST_UNPORTED_NAMES)}
-        assert unported, "the unported list names at least visco_acoustic2d"
+        assert unported, "the unported list names at least the SEM kernels"
         assert {n for n, a in avail.items() if a == 0} == unported
         assert all(a == 1 for n, a in avail.items() if n not in unported)
         assert lib.sweep_entry_available(len(names)) == -1 and lib.sweep_entry_available(-1) == -1
@@ -156,13 +156,16 @@ class TestIdentity:
         import ctypes
         lib = loader.core_lib("cpu")
         names = [lib.sweep_entry_name(i).decode() for i in range(lib.sweep_entry_count())]
-        entry = names.index("visco_acoustic2d_forward")
-        from sweep.backend.c import abi
-        core, out = abi.ForwardInputCore(), abi.ForwardOutputCore()
+        entry = names.index("sem2d_acoustic_forward")
+        blank = ctypes.create_string_buffer(1 << 16)   # never read: the stub throws first
         err = ctypes.create_string_buffer(loader._ERR_CAP)
-        rc = lib.sweep_call(entry, ctypes.addressof(core), ctypes.addressof(out), err, loader._ERR_CAP)
-        assert rc != 0 and b"visco_acoustic2d is not built into the host (CPU) core" in err.value
-        assert lib.sweep_visco_fft_workspace_bytes(1, 16, 16) == 0
+        rc = lib.sweep_sem_call(entry, ctypes.addressof(blank), 0, err, loader._ERR_CAP)
+        assert rc != 0 and b"sem2d is not built into the host (CPU) core" in err.value, err.value
+
+    def test_visco_fft_needs_no_work_area_on_the_host(self):
+        """The host core's visco-acoustic spectral step (pocketfft) takes no
+        cuFFT work area: the pool's slot is sized from this answer."""
+        assert loader.core_lib("cpu").sweep_visco_fft_workspace_bytes(1, 16, 16) == 0
 
     def test_stub_generator_reads_every_equation_header(self):
         from sweep.backend.c import jit
@@ -445,8 +448,11 @@ class TestCpuDevicePolicy:
         assert "building the host (CPU) core" in err and "host core built and cached" in err
         assert "ninja" not in err
 
-    def test_unported_equation_falls_back_with_a_warning(self):
+    def test_unported_equation_falls_back_with_a_warning(self, monkeypatch):
+        # Every PropTorch equation is built into the host core (only the SEM
+        # kernels, outside PropTorch, are not): mark one unported here.
         from sweep.equations import ViscoAcoustic
+        monkeypatch.setattr(hostcore, "HOST_UNPORTED_NAMES", hostcore.HOST_UNPORTED_NAMES + ("visco_acoustic2d",))
         eq = ViscoAcoustic(spatial_order=CFG.spatial_order, device=CPU, backend="torch")
         with pytest.warns(UserWarning, match="not built into the host \\(CPU\\) core"):
             solver = PropTorch(eq, backend="torch", impl="c", use_ckpt=False,

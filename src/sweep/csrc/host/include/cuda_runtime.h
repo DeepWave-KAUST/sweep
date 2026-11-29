@@ -81,6 +81,11 @@ struct dim3 {
     constexpr dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
 };
 
+// float2 as CUDA lays it out (8-byte aligned pair): the visco-acoustic
+// spectral slots are complex64 seen as float2.
+struct alignas(8) float2 { float x, y; };
+inline float2 make_float2(float x, float y) { return float2{x, y}; }
+
 // C++17 inline thread_local: one definition across all TUs AND a visible
 // constant initializer, so the compiler emits a direct %fs: access instead of a
 // TLS-init wrapper call per read (an ``extern thread_local`` would cost six

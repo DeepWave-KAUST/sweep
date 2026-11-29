@@ -113,7 +113,8 @@ Keep everything the backward needs in memory. No parameters, by nature.
 BoundarySaving(storage: "Literal['gpu', 'cpu', 'disk']" = 'gpu', transfer_interval: 'int | None' =
     None, pinned_memory: 'bool | None' = None, disk_dir: 'str | None' = None, ring_buffers: 'int |
     None' = None, disk_async_read: 'bool' = False, storage_dtype: "Literal['fp32', 'fp16', 'bf16',
-    'int8']" = 'fp32', tail_steps: 'int | None' = None) -> None
+    'int8']" = 'fp32', tail_steps: 'int | None' = None, compress: "Literal['bitcomp'] | None" =
+    None, compress_budget: 'float' = 0.75) -> None
 ```
 
 Reconstruct the forward wavefield from saved boundary values.
@@ -286,7 +287,8 @@ Load an embedded Marmousi preset as a float32 numpy array.
 ### `sweep.parallel.ModelParallel`
 
 ```text
-ModelParallel(prop, mesh: 'MeshTopology') -> 'None'
+ModelParallel(prop, mesh: 'MeshTopology', *, halo: 'str' = 'nccl', overlap: 'bool' = True, balance:
+    'bool' = False) -> 'None'
 ```
 
 Run a single-domain :class:`PropTorch` decomposed across GPUs (model parallel / domain decomposition) — a strategy wrapper in the spirit of ``torch.nn.parallel.DistributedDataParallel``::
@@ -327,23 +329,23 @@ Instantiated on the CPU with defaults (`backend='torch'`). `src`/`rec` = default
 | `AcousticBorn` | 2 | `['vp', 'mp']` | `['h1']` | `['h1']` | `['sh1']` | `['sh1']` | `cpmlr` | yes | yes | no/no | yes/yes | no |
 | `AcousticBorn3D` | 3 | `['vp', 'mp']` | `['h1']` | `['h1']` | `['sh1']` | `['sh1']` | `cpmlr` | yes | yes | no/no | yes/yes | no |
 | `AcousticCurvilinear` | 2 | `['vp']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | no | yes | no/no | yes/yes | no |
-| `AcousticTTI` | 2 | `['vp', 'epsilon', 'delta', 'theta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
-| `AcousticTTIBorn` | 2 | `['vp', 'epsilon', 'delta', 'theta', 'mp']` | `['h1']` | `['h1']` | `['sh1']` | `['sh1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
-| `AcousticTTILiang` (= `qP_tti.AcousticTTI`) | 2 | `['vp', 'epsilon', 'delta', 'theta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
+| `AcousticTTI` | 2 | `['vp', 'epsilon', 'delta', 'theta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | no | no/no | yes/no | no |
+| `AcousticTTIBorn` | 2 | `['vp', 'epsilon', 'delta', 'theta', 'mp']` | `['h1']` | `['h1']` | `['sh1']` | `['sh1']` | `cpmlr` | yes | no | no/no | yes/no | no |
+| `AcousticTTILiang` (= `qP_tti.AcousticTTI`) | 2 | `['vp', 'epsilon', 'delta', 'theta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | no | no/no | yes/no | no |
 | `AcousticTariq` | 2 | `['vv', 'v', 'eta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | no | no | no/no | yes/yes | no |
 | `AcousticVRR` | 2 | `['vp', 'rx', 'rz']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | no | yes | no/no | yes/yes | no |
 | `AcousticVRZ` | 2 | `['vp', 'z']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | yes | no/no | yes/yes | no |
 | `AcousticVRZ3D` | 3 | `['vp', 'z']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | yes | no/no | yes/yes | no |
-| `AcousticVTI` | 2 | `['vp', 'epsilon', 'delta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
+| `AcousticVTI` | 2 | `['vp', 'epsilon', 'delta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | no | no/no | yes/no | no |
 | `AcousticVTI1st` | 2 | `['vp', 'epsilon', 'delta', 'rho']` | `['sH', 'sV']` | `['sH', 'sV']` | `['vz']` | `['vx', 'vz', 'sH', 'sV']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `AcousticVTI1st3D` | 3 | `['vp', 'epsilon', 'delta', 'rho']` | `['sH', 'sV']` | `['sH', 'sV']` | `['vz']` | `['vx', 'vy', 'vz', 'sH', 'sV']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `AcousticVTIAlkhalifah` (= `qP_tariq.AcousticTariq`) | 2 | `['vv', 'v', 'eta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | no | no | no/no | yes/yes | no |
-| `AcousticVTIBorn` | 2 | `['vp', 'epsilon', 'delta', 'mp']` | `['h1']` | `['h1']` | `['sh1']` | `['sh1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
-| `AcousticVTIDefault` (= `qP_vti.AcousticVTI`) | 2 | `['vp', 'epsilon', 'delta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
+| `AcousticVTIBorn` | 2 | `['vp', 'epsilon', 'delta', 'mp']` | `['h1']` | `['h1']` | `['sh1']` | `['sh1']` | `cpmlr` | yes | no | no/no | yes/no | no |
+| `AcousticVTIDefault` (= `qP_vti.AcousticVTI`) | 2 | `['vp', 'epsilon', 'delta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | no | no/no | yes/no | no |
 | `AcousticVTIDefault3D` (= `acoustic_vti_1st.AcousticVTI1st3D`) | 3 | `['vp', 'epsilon', 'delta', 'rho']` | `['sH', 'sV']` | `['sH', 'sV']` | `['vz']` | `['vx', 'vy', 'vz', 'sH', 'sV']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `AcousticVTIDuveneck` (= `acoustic_vti_1st.AcousticVTI1st`) | 2 | `['vp', 'epsilon', 'delta', 'rho']` | `['sH', 'sV']` | `['sH', 'sV']` | `['vz']` | `['vx', 'vz', 'sH', 'sV']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `AcousticVTIDuveneck3D` (= `acoustic_vti_1st.AcousticVTI1st3D`) | 3 | `['vp', 'epsilon', 'delta', 'rho']` | `['sH', 'sV']` | `['sH', 'sV']` | `['vz']` | `['vx', 'vy', 'vz', 'sH', 'sV']` | `cpmls` | yes | no | no/no | yes/yes | no |
-| `AcousticVTILiang` (= `qP_vti.AcousticVTI`) | 2 | `['vp', 'epsilon', 'delta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | CUDA | no | no/no | yes/no | no |
+| `AcousticVTILiang` (= `qP_vti.AcousticVTI`) | 2 | `['vp', 'epsilon', 'delta']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | no | no/no | yes/no | no |
 | `Biot` | 2 | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b']` | `['sxx', 'szz']` | `['vx', 'vz', 'qx', 'qz', 'sxx', 'szz', 'sxz', 'p']` | `['vx', 'vz']` | `['vx', 'vz', 'qx', 'qz', 'sxx', 'szz', 'sxz', 'p']` | `cpmls` | no | yes | no/no | no/no | yes |
 | `DASElastic` (= `das.DASZhao`) | 2 | `['vp', 'vs', 'rho']` | `['sxx', 'szz']` | `['sxx', 'szz']` | `['exx_t', 'ezz_t']` | `['exx_t', 'ezz_t', 'sxx', 'szz', 'das35_t', 'das54x_t', 'das54z_t']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `DASElastic3D` (= `das.DASZhao3D`) | 3 | `['vp', 'vs', 'rho']` | `['sxx', 'syy', 'szz']` | `['sxx', 'syy', 'szz']` | `['exx_t', 'eyy_t', 'ezz_t']` | `['exx_t', 'eyy_t', 'ezz_t', 'sxx', 'syy', 'szz', 'das35_t', 'das54x_t', 'das54y_t', 'das54z_t']` | `cpmls` | yes | no | no/no | no/yes | no |
@@ -353,14 +355,16 @@ Instantiated on the CPU with defaults (`backend='torch'`). `src`/`rec` = default
 | `DASZhao3D` | 3 | `['vp', 'vs', 'rho']` | `['sxx', 'syy', 'szz']` | `['sxx', 'syy', 'szz']` | `['exx_t', 'eyy_t', 'ezz_t']` | `['exx_t', 'eyy_t', 'ezz_t', 'sxx', 'syy', 'szz', 'das35_t', 'das54x_t', 'das54y_t', 'das54z_t']` | `cpmls` | yes | no | no/no | no/yes | no |
 | `Elastic` | 2 | `['vp', 'vs', 'rho']` | `['sxx', 'szz']` | `['vx', 'vz', 'sxx', 'szz', 'sxz']` | `['vx', 'vz']` | `['vx', 'vz', 'sxx', 'szz']` | `cpmls` | yes | yes | yes/yes | yes/yes | yes |
 | `Elastic3D` (= `elastic3d.Elastic`) | 3 | `['vp', 'vs', 'rho']` | `['sxx', 'syy', 'szz']` | `['vx', 'vy', 'vz', 'sxx', 'syy', 'szz', 'sxy', 'sxz', 'syz']` | `['vx', 'vy', 'vz']` | `['vx', 'vy', 'vz', 'sxx', 'syy', 'szz']` | `cpmls` | yes | yes | no/no | yes/yes | no |
-| `ElasticBorn` | 2 | `['vp', 'vs', 'rho', 'dvp', 'dvs', 'drho']` | `['sxx', 'szz']` | `['vx', 'vz', 'sxx', 'szz', 'sxz']` | `['svx', 'svz']` | `['vx', 'vz', 'sxx', 'szz', 'svx', 'svz', 'ssxx', 'sszz']` | `cpmls` | CUDA | yes | yes/yes | yes/yes | yes |
+| `ElasticBorn` | 2 | `['vp', 'vs', 'rho', 'dvp', 'dvs', 'drho']` | `['sxx', 'szz']` | `['vx', 'vz', 'sxx', 'szz', 'sxz']` | `['svx', 'svz']` | `['vx', 'vz', 'sxx', 'szz', 'svx', 'svz', 'ssxx', 'sszz']` | `cpmls` | yes | yes | yes/yes | yes/yes | yes |
 | `ElasticCurvilinear` | 2 | `['vp', 'vs', 'rho']` | `['sxx', 'szz']` | `['sxx', 'szz', 'sxz']` | `['vx', 'vz']` | `['vx', 'vz', 'sxx', 'szz']` | `cpmls` | no | yes | no/no | yes/yes | no |
 | `ElasticTTI` | 2 | `['vp0', 'vs0', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | `['sxx', 'szz']` | `['vx', 'vy', 'vz', 'sxx', 'szz', 'syz', 'sxz', 'sxy']` | `['vx', 'vz']` | `['vx', 'vy', 'vz', 'sxx', 'szz']` | `cpmlr` | no | no | no/no | yes/yes | no |
 | `ElasticTTI2nd` | 2 | `['vh', 'vs', 'rho', 'epsilon', 'eta', 'theta']` | `['uz']` | `['ux', 'uz']` | `['ux', 'uz']` | `['ux', 'uz']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `ElasticTTISG` | 2 | `['vp0', 'vs0', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | `['sxx', 'szz']` | `['vx', 'vy', 'vz', 'sxx', 'szz', 'syz', 'sxz', 'sxy']` | `['vx', 'vz']` | `['vx', 'vy', 'vz', 'sxx', 'szz']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `ElasticTTISG3D` | 3 | `['vp0', 'vs0', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | `['sxx', 'syy', 'szz']` | `['vx', 'vy', 'vz', 'sxx', 'syy', 'szz', 'sxy', 'sxz', 'syz']` | `['vx', 'vy', 'vz']` | `['vx', 'vy', 'vz', 'sxx', 'syy', 'szz']` | `cpmls` | yes | no | no/no | yes/yes | no |
 | `ElasticVRR` | 2 | `['vp', 'vs', 'Rp_x', 'Rp_z', 'Rs_x', 'Rs_z']` | `['sxx', 'szz']` | `['px', 'pz', 'sxx', 'szz', 'sxz']` | `['px', 'pz']` | `['px', 'pz', 'sxx', 'szz']` | `cpmls` | yes | yes | no/no | yes/yes | no |
-| `ViscoAcoustic` | 2 | `['vp', 'Q', 'omega']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | CUDA | yes | yes/yes | no/no | yes |
+| `PseudoelasticP` | 2 | `['vp', 'vs', 'rho']` | `['sxx', 'szz']` | `['vx', 'vz', 'sxx', 'szz', 'sxz']` | `['vx', 'vz']` | `['vx', 'vz', 'sxx', 'szz']` | `cpmls` | no | yes | no/yes | no/no | no |
+| `PureP` (= `pseudoelastic_p.PseudoelasticP`) | 2 | `['vp', 'vs', 'rho']` | `['sxx', 'szz']` | `['vx', 'vz', 'sxx', 'szz', 'sxz']` | `['vx', 'vz']` | `['vx', 'vz', 'sxx', 'szz']` | `cpmls` | no | yes | no/yes | no/no | no |
+| `ViscoAcoustic` | 2 | `['vp', 'Q', 'omega']` | `['h1']` | `['h1']` | `['h1']` | `['h1']` | `cpmlr` | yes | yes | yes/yes | no/no | yes |
 | `ViscoElastic` | 2 | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | `['sxx', 'szz']` | `['vx', 'vz', 'sxx', 'szz', 'sxz']` | `['vx', 'vz']` | `['vx', 'vz', 'sxx', 'szz']` | `cpmls` | yes | yes | yes/yes | no/yes | no |
 
 ### Constructors
@@ -400,6 +404,7 @@ ElasticTTI2nd(spatial_order=4, device='cpu', backend='torch', mpml_ratio=0.05)
 ElasticTTISG(spatial_order=8, device='cpu', backend='torch')
 ElasticTTISG3D(spatial_order=4, device='cpu', backend='torch')
 ElasticVRR(spatial_order=4, device='cpu', backend='torch')
+PseudoelasticP(spatial_order=4, device='cpu', backend='torch')
 ViscoAcoustic(spatial_order=4, device='cpu', backend='torch', dim=2, phase_shift=True,
     amplitude_damping=True)
 ViscoElastic(spatial_order=4, device='cpu', backend='torch', f_ref=10.0, f_band=None, n_sls=3)

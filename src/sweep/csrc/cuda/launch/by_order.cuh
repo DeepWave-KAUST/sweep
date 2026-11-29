@@ -81,6 +81,14 @@ template <class... A, void (*Kern)(A...)> struct ByOrderLauncher<void (*)(A...),
 
 #define SWEEP_LAUNCH_BY_ORDER(table, order, grid, block, ...) \
     table[sweep_order_slot(order)](grid, block, __VA_ARGS__)
+
+// Launch one entry of a by-order table already picked by the caller
+// (``table[slot]``): the launcher on the host, the kernel under nvcc.
+#define SWEEP_LAUNCH_ENTRY(entry, grid, block, ...) \
+    entry(grid, block, __VA_ARGS__)
+
+// The element type of a by-order table of fn_type.
+#define SWEEP_BY_ORDER_ENTRY(fn_type) ::sweep::host::ByOrderLauncherType<fn_type>::type
 #else
 #define SWEEP_BY_ORDER_DECL(fn_type, table) extern fn_type const table[5]
 
@@ -92,4 +100,9 @@ template <class... A, void (*Kern)(A...)> struct ByOrderLauncher<void (*)(A...),
 
 #define SWEEP_LAUNCH_BY_ORDER(table, order, grid, block, ...) \
     SWEEP_LAUNCH(table[sweep_order_slot(order)], grid, block, __VA_ARGS__)
+
+#define SWEEP_LAUNCH_ENTRY(entry, grid, block, ...) \
+    SWEEP_LAUNCH(entry, grid, block, __VA_ARGS__)
+
+#define SWEEP_BY_ORDER_ENTRY(fn_type) fn_type
 #endif
