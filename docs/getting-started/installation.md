@@ -200,7 +200,8 @@ dev = torch.device("cuda" if torch.cuda.is_available()
 - **Not available on a Mac**, because these come from `impl='c'` or need several NVIDIA
   GPUs: illumination (`solver.source_illumination`), space-lag ADCIGs, the split RWI
   gradient, domain decomposition, multi-GPU runs and nvCOMP compression. The notebooks
-  that need them (07, 08, 12, 22, 25, 26, 32, 33, 35) stop at the top with a message.
+  that need them (07, 12, 22, 25, 26, 32, 33, 35) stop at the top with a message;
+  08 runs and shows its RTM image without the illumination compensation.
 - **Memory is shared.** The CPU and the GPU draw on the same RAM, so a large 3-D model
   or a full-storage adjoint can exhaust a laptop. Prefer `BoundarySaving()` or `Ckpt()`
   and smaller shot batches. `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.6` (with
