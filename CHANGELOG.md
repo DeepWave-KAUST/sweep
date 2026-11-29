@@ -10,6 +10,15 @@ and this project adheres to
 ## [Unreleased]
 
 ### Fixed
+- On torch 2.6 to 2.8 a compiled eager step with its CPML memories on the
+  absorbing strips -- `EagerOptions(cpml_strips=True)`, and now the 3-D default
+  -- raised `InternalTorchDynamoError` ("unexpected keyword argument
+  'dynamic_attributes'") from inside Dynamo, past the compile fallback: their
+  Dynamo fails on the slice of a `NamedTuple`, with which each strip-held field
+  was rebuilt. The fields are rebuilt field by field now, and the step
+  compiles there (3-D gradients through Inductor on a GPU matched the
+  uncompiled step to 1.3e-6). The same tensors make the same `Strips`, so
+  other torch versions trace the same graphs as before.
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook
   kernel, a cancelled job) no longer hangs every later build in the same
   extension directory. Its lock file stayed behind, and the next process
@@ -724,6 +733,20 @@ and this project adheres to
   min.
 
 ### Changed
+- **The eager step (`PropTorch(impl='eager')`) compiles from torch 2.6.** On an
+  older torch, a 2.6 pre-release included (NGC's `2.6.0a0` builds, nightlies),
+  it runs uncompiled and says so once: the records and gradients of
+  `use_compile=False`, several times slower; `steps_per_call` and the
+  `compile_*` options are accepted and do nothing, and `sweep.autodiff`'s
+  `route='auto'` on `memory=Full()` takes forward mode, as uncompiled. Older
+  Dynamo breaks the compiled step's graph at every stencil: 2.2 and 2.3 cannot
+  trace an `autograd.Function` with `setup_context`, the form of the stencils'
+  transposed derivative (below), and 2.4 and 2.5 hand its `forward` a context
+  wherever no gradient is taken (15 breaks a step for an `Acoustic` gradient,
+  22 for `Elastic`; `compile_fullgraph=True` raised). The cu121 index stops at
+  torch 2.5; cu124 and cu126 bring 2.6 or later for the same driver (>= 525)
+  and still carry V100 kernels. `PropSEM(impl='eager')` still compiles from
+  torch 2.0.
 - **`ModelParallel(prop, mesh, overlap=...)`** chooses between the overlapped
   forward (each step's halo exchange on a comm stream while the interior
   computes; the default, where the cut geometry allows it) and the serial
@@ -856,8 +879,12 @@ and this project adheres to
   from 4 shots, 2.4-2.5x (acoustic) and 1.65x (elastic), within 1.71x and
   1.21x of `impl='c'` at 8 shots. A 160^3 gradient with `steps_per_call=2`
   ran 1.45x (acoustic) and 1.56x (elastic) faster than before. The first
-  compile of a gradient takes 45-150 s. Previously an explicit
-  `steps_per_call > 1` was refused with boundary saving.
+  compile of a gradient takes 45-150 s. Each step's reconstructed input joins
+  the gradient path as an exact `+ 0` (`s + (z - z.detach())`): as an
+  `autograd.Function` returning a copy of it, which does not depend on the
+  path, Inductor on torch 2.6 to 2.8 compiled it as needing no gradient and
+  the backward raised. Previously an explicit `steps_per_call > 1` was refused
+  with boundary saving.
 - **The compiled slice stencils differentiate as their transpose.** The
   zero-padded correlation that `torch.compile`d eager steps evaluate
   (`sweep.operators.torch._apply_taps`) is an `autograd.Function` whose
@@ -976,10 +1003,11 @@ and this project adheres to
   dict) replaces the call argument `compile_step`, which is gone (passing it
   raises a `TypeError` that names the replacement): `use_compile` -- default
   `True`, as on PropTorch -- `compile_mode`, `compile_dynamic`, `compile_backend`
-  and `compile_fullgraph` reach `torch.compile`, behind the FD eager path's guards
-  (no `torch.compile`, torch 2.3's Inductor on CPU, Dynamo's recompile cap, the
-  compile notices). As on PropTorch, `eager_options` with
-  `impl='c'` raises; `store_last_wavefield` and `cpml_strips` have no SEM
+  and `compile_fullgraph` reach `torch.compile`, behind the guards the FD eager
+  path had until it needed torch 2.6 (above): no `torch.compile`, torch 2.3's
+  Inductor on CPU, Dynamo's recompile cap, the compile notices. As on
+  PropTorch, `eager_options` with `impl='c'` raises; `store_last_wavefield` and
+  `cpml_strips` have no SEM
   counterpart and raise when set, and so do the CUDA-graph compile modes
   (`reduce-overhead`, `max-autotune`) together with `BoundarySaving()` or `Ckpt()`
   on CUDA, whose rollouts step again from kept states that those graphs overwrite. The low-level `SEMPropagator.forward` takes

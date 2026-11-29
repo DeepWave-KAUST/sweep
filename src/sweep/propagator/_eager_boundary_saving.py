@@ -806,9 +806,10 @@ def _check_reconstruction(cfg, recomputed, frame):
         )
 
 
-class _AtState(torch.autograd.Function):
-    """``s``'s value on ``z``'s gradient path: forward returns a copy of ``s``,
-    backward hands the gradient to ``z`` unchanged.
+def _at_state(z, s):
+    """``s``'s value on ``z``'s gradient path: ``s`` plus the exact zero
+    ``z - z.detach()``, whose derivative hands the gradient to ``z``
+    unchanged (``s`` takes none).
 
     The backward of a call of k steps (``_BoundarySaveSteps``) differentiates
     the k steps in one graph.  Chained from the first step's reconstructed
@@ -818,15 +819,15 @@ class _AtState(torch.autograd.Function):
     each step runs from its own reconstructed input ``s`` -- the state a
     ``_BoundarySaveStep`` linearises its step at -- while the gradient passes
     from step to step through ``z``: k steps give the gradient of k one-step
-    calls."""
+    calls.
 
-    @staticmethod
-    def forward(ctx, z, s):
-        return s.clone()
-
-    @staticmethod
-    def backward(ctx, grad):
-        return grad, None
+    Written out, not as an autograd.Function returning a copy of ``s``: that
+    copy does not depend on ``z``, and Dynamo marked it as needing no
+    gradient where Inductor compiled the call on torch 2.6 to 2.8, so the
+    backward raised ("element 1 of tensors does not require grad").  For a
+    finite ``z`` the value is ``s`` bit for bit, but for a negative zero,
+    which turns positive."""
+    return s.detach() + (z - z.detach())
 
 
 class _BoundarySaveSteps(torch.autograd.Function):
@@ -845,7 +846,7 @@ class _BoundarySaveSteps(torch.autograd.Function):
     Ada).  Backward reconstructs the
     steps' inputs backwards in time (``steps_rev``: the reverse driver of
     ``_BoundarySaveStep``, k times) and differentiates the k steps, each at its
-    own reconstructed input (``_AtState``), in one compiled call
+    own reconstructed input (``_at_state``), in one compiled call
     (``steps_back``) or two (``steps_rev`` and ``steps_bwd``), as
     ``_fused_backward`` picks.  The gradient is autograd's, as in ``_BoundarySaveStep``,
     and k steps give what k one-step calls do, up to float32 round-off.
@@ -1138,11 +1139,11 @@ class _EagerBoundarySavingMixin:
 
         def steps_bwd(z0, recon, models, dt, h, samples, source, receivers):
             """The steps again for autograd, step ``i > 0`` from its
-            reconstructed input ``recon[i - 1]`` (``_AtState``)."""
+            reconstructed input ``recon[i - 1]`` (``_at_state``)."""
             z, columns = tuple(z0), []
             for i, sample in enumerate(samples):
                 if i:
-                    z = tuple(_AtState.apply(a, s) for a, s in zip(z, recon[i - 1]))
+                    z = tuple(_at_state(a, s) for a, s in zip(z, recon[i - 1]))
                 z = tuple(step(*z, *models, dt, h, None, source=(sample, *source)))
                 columns.append(_record_column(z, at, *receivers))
             return z, torch.stack(columns, dim=1)
@@ -1210,7 +1211,7 @@ class _EagerBoundarySavingMixin:
             reconstructed from ``z``'s values -- the fields after the last step
             -- by ``steps_rev`` (forward physics, outside autograd), then the
             steps again for autograd, each from its reconstructed input
-            (``_AtState``), the gradient chained through ``z``.  The schemes
+            (``_at_state``), the gradient chained through ``z``.  The schemes
             are time-reversible, so reconstructing a step's input and stepping
             from it evaluate the same spatial derivatives of the same field;
             in one graph Inductor can compute them once.  Returns the steps'
@@ -1223,7 +1224,7 @@ class _EagerBoundarySavingMixin:
                                   tuple(s.detach() for s in samples), source, rows, zero)
             x, columns = tuple(z), []
             for i, sample in enumerate(samples):
-                x = tuple(_AtState.apply(a, s) for a, s in zip(x, recon[i]))
+                x = tuple(_at_state(a, s) for a, s in zip(x, recon[i]))
                 x = tuple(step(*x, *models, dt, h, None, source=(sample, *source)))
                 columns.append(_record_column(x, at, *receivers))
             return recon, x, torch.stack(columns, dim=1)

@@ -6,7 +6,7 @@ runs ``k`` steps, the source injection and the receiver sampling inside.  The
 calls start on multiples of ``k`` once the inputs' ``requires_grad`` settles;
 the steps before and the ``nt % k`` after run alone, uncompiled, so no graph
 is compiled for a remainder.  These tests pin that schedule, that every path
-cut at multiples of ``k`` (full tape, checkpoint chunks, the plain warm-up)
+cut at multiples of ``k`` (full tape, checkpoint chunks)
 takes it, and that the numbers are those of one step a call.
 
 The bitwise checks run the traced code uncompiled too (``traced_everywhere``:
@@ -115,17 +115,6 @@ def _counting(prop):
     return calls
 
 
-def _forward_calls(calls, nt=NT):
-    """The calls of the forward pass: up to the one that reaches step nt
-    (the checkpoint's recomputes come after)."""
-    done = 0
-    for i, (_, n) in enumerate(calls):
-        done += n
-        if done == nt:
-            return calls[:i + 1]
-    raise AssertionError(f"the calls advance {done} steps, not {nt}")
-
-
 # ---- options -------------------------------------------------------------------
 
 @pytest.mark.parametrize("bad", [0, -2, 2.0, True, "4"])
@@ -146,6 +135,7 @@ def test_more_than_one_step_a_call_needs_compile():
                   eager_options={"use_compile": False, "steps_per_call": 4})
 
 
+@requires_compile
 def test_the_default_is_four_for_2d_gradients_on_a_gpu_and_one_elsewhere():
     assert _default_steps_per_call(2, "cuda", records=True) == 4
     assert _default_steps_per_call(2, torch.device("cuda", 1), records=True) == 4
@@ -169,6 +159,7 @@ def test_a_rollout_records_when_grad_mode_is_on_and_an_input_requires_grad():
         assert not impl._records([m], w)
 
 
+@requires_compile
 def test_boundary_saving_takes_steps_per_call():
     impl = _prop(memory=lambda: BoundarySaving(storage="gpu"), steps_per_call=4)._backend_impl
     assert impl._eager_bs and impl._resolved_steps_per_call() == 4
@@ -186,7 +177,7 @@ def test_the_compile_notice_names_the_steps_per_call(monkeypatch, capsys):
     import sweep._compile as C
     import sweep.propagator._torch_eager as TE
     monkeypatch.setattr(C, "_ANNOUNCED", set())
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: fn)
     _run(_prop(steps_per_call=4), grad=False)
     lines = [ln for ln in capsys.readouterr().err.splitlines()
@@ -336,28 +327,6 @@ def test_checkpointing_and_the_full_tape_agree_bitwise(k):
 
 
 @requires_compile
-@pytest.mark.usefixtures("traced_everywhere")
-def test_the_plain_warmup_takes_the_same_steps(monkeypatch):
-    """Before torch 2.5 a checkpointed rollout runs up to its first compiled
-    call on the plain tape; that call ends on a multiple of k, as the chunks
-    do, so the steps compiled are the same and so are the numbers."""
-    import sweep.propagator._torch_eager as TE
-    runs = []
-    for warm in (False, True):
-        monkeypatch.setattr(TE, "CKPT_PLAIN_WARMUP", warm)
-        prop = _prop(memory=lambda: Ckpt(chunks=8), use_compile=True, compile_backend="aot_eager",
-                     steps_per_call=4)
-        calls = _counting(prop)
-        result = _run(prop)
-        runs.append((result, _forward_calls(calls)))
-    ((out0, g0), calls0), ((out1, g1), calls1) = runs
-    assert calls0 == calls1
-    _assert_bitwise(out1, out0)
-    for g, r in zip(g1, g0):
-        _assert_bitwise(g, r)
-
-
-@requires_compile
 @pytest.mark.parametrize("eq", [Acoustic, Elastic], ids=["acoustic", "elastic"])
 def test_compiled_calls_match_the_uncompiled_step(eq):
     """Without the traced forms forced: the compiled slices against the
@@ -481,6 +450,29 @@ def test_boundary_saving_calls_start_on_multiples_of_k_once_the_inputs_settle(mo
     first = -(-2 // k) * k
     last = NT - NT % k
     assert calls == [1] * first + [k] * ((last - first) // k) + [1] * (NT - last)
+
+
+def test_the_reconstructed_state_joins_the_gradient_path_exactly():
+    """``_at_state(z, s)``: ``s``'s value bit for bit (a negative zero turns
+    positive), ``z``'s gradient unchanged, none for ``s``.  Its value depends
+    on ``z`` in the graph, so a compiled call keeps the gradient path (an
+    autograd.Function returning a copy of ``s`` lost it under Inductor on
+    torch 2.6 to 2.8)."""
+    from sweep.propagator._eager_boundary_saving import _at_state
+    g = torch.Generator().manual_seed(0)
+    z = torch.randn(3, 5, generator=g).requires_grad_(True)
+    s = torch.randn(3, 5, generator=g)
+    s[0, 0] = -0.0
+    out = _at_state(z, s)
+    assert out.requires_grad
+    assert torch.equal(out, s) and not torch.signbit(out[0, 0])
+    assert torch.equal(out[1:], s[1:]) and torch.equal(out[0, 1:], s[0, 1:])
+    w = torch.randn(3, 5, generator=g)
+    (gz,) = torch.autograd.grad((out * w).sum(), z)
+    assert torch.equal(gz, w)
+    s.requires_grad_(True)
+    (gs,) = torch.autograd.grad((_at_state(z, s) * w).sum(), s, allow_unused=True)
+    assert gs is None
 
 
 @requires_compile
