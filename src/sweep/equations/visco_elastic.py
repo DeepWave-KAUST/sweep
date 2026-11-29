@@ -115,14 +115,16 @@ def _gsls_strength_function():
         return _GSLS_STRENGTHS
     import torch
 
+    from sweep._float64 import float64_device
+
     def _host64(t):
-        # float64 on the host: a GPU tensor moves first, then casts (MPS has no
-        # float64, and casting there first is what fails).
-        return t.detach().cpu().double()
+        # float64 where the device has it, else on the host (MPS): move, then
+        # cast -- casting on an MPS tensor first is what fails.
+        return t.detach().to(float64_device(t.device)).double()
 
     class _GSLSStrengths(torch.autograd.Function):
         """``tau_l = q N_l(q) / D(q)`` elementwise with ``q = 1/Q`` (float64
-        internally, on the host).  Saves only ``Q``; the backward is the analytic
+        internally; on the host for MPS).  Saves only ``Q``; the backward is the analytic
         derivative, so the per-cell ``L x L`` solve never materialises."""
 
         @staticmethod

@@ -110,3 +110,68 @@ def test_equation_runs_without_device_float64(name):
         record = out[0] if isinstance(out, tuple) else out
         record.square().sum().backward()
     assert torch.isfinite(record).all()
+
+
+# --------------------------------------------------------------------------- #
+# every SEM equation on a real GPU (eager)
+# --------------------------------------------------------------------------- #
+import sweep.sem.equations as _sem_eqs  # noqa: E402
+
+SEM_EQUATIONS = sorted(_sem_eqs.__all__)
+SEM_VALUES = {"vp": 2400.0, "vs": 1250.0, "rho": 2000.0, "epsilon": 0.2, "delta": 0.1, "gamma": 0.15,
+              "theta": 0.4, "phi": 0.6, "Qp": 40.0, "Qs": 30.0, "Qk": 40.0, "Qmu": 30.0}
+
+
+def _sem_values(names):
+    if "M" in names:                          # Biot: its own mu and rho (test_sem_backend_parity)
+        from sweep.equations.biot import biot_from_rock
+        c = [float(x) for x in biot_from_rock(k_s=36e9, rho_s=2650.0, k_f=2.25e9, rho_f=1000.0, eta=1e-3,
+                                              k_d=9e9, mu=7e9, phi=0.2, kappa=1e-10, tortuosity=2.0)]
+        v = dict(zip(("H", "mu", "C", "M", "rho", "rho_f", "m", "b"), c))
+        v.update(b_xx=c[7], b_xz=0.3 * c[7], b_zz=2.0 * c[7], Qp=40.0, Qs=30.0)
+        return [v[n] for n in names]
+    return [SEM_VALUES[n] for n in names]
+
+
+@needs_gpu
+@pytest.mark.parametrize("topo", [False, True], ids=["flat", "topography"])
+@pytest.mark.parametrize("name", SEM_EQUATIONS)
+def test_sem_equation_runs_without_device_float64(name, topo):
+    import sweep.sem as S
+    from sweep.sem.prop_base import propsem_models
+    cls = getattr(_sem_eqs, name)
+    three_d = "3D" in name
+    if topo and not name.endswith("Deformed"):
+        pytest.skip("topography needs a deformed-mesh equation")
+    no, dh, f0, nt = 2, 25.0, 8.0, 6
+    dt = 0.30 * (0.172 * no * dh) / (2400.0 * 1.2)
+    shape = (9, 9, 9) if three_d else (9, 13)          # (n - 1) divisible by n_order
+    nx = shape[-1]
+    if three_d:
+        src = np.array([[nx // 2, shape[1] // 2, 3]])
+        rec = np.array([[[ix, shape[1] // 2, 2] for ix in range(2, nx - 2)]])
+        top = (1.0 + 0.5 * np.sin(np.linspace(0, np.pi, nx)))[None].repeat(shape[1], 0) if topo else None
+    else:
+        src = np.array([[nx // 2, 3]])
+        rec = np.array([[[ix, 2] for ix in range(2, nx - 2)]])
+        top = 1.0 + 0.5 * np.sin(np.linspace(0, np.pi, nx)) if topo else None
+    t = np.arange(nt) * dt
+    a = (np.pi * f0 * (t - 1.5 / f0)) ** 2
+    wav = torch.tensor(((1 - 2 * a) * np.exp(-a) * 1e9).astype(np.float32), device=GPU)
+    with NoDeviceFloat64():
+        kw = dict(shape=shape, dh=dh, dt=dt, nt=nt, n_order=no, free_surface=("top",), topography=top,
+                  f_dominant=f0, dev=GPU, impl="eager")
+        try:
+            prop = S.PropSEM(cls, abcn=2 * no, **kw)
+        except NotImplementedError as e:          # an equation with no CPML: a bare box
+            if "cpml" not in str(e):
+                raise
+            try:
+                prop = S.PropSEM(cls, abcn=0, **kw)
+            except NotImplementedError as e2:
+                pytest.skip(str(e2)[:120])
+        models = [torch.full(shape, v, device=GPU).requires_grad_(True)
+                  for v in _sem_values(propsem_models(cls))]
+        seis = prop(wav, src, rec, models=models)
+        seis.square().sum().backward()
+    assert torch.isfinite(seis).all()

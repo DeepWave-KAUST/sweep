@@ -15,6 +15,10 @@ raises :class:`DeviceFloat64Error` naming the op and the first sweep frame
 that issued it.  float64 on the CPU stays allowed (host-side setup such as
 stencil coefficients does it on purpose).
 
+While it runs, ``sweep._float64.float64_device`` answers "the CPU" for every
+device, so code that keeps float64 on CUDA for speed takes the host path a Mac
+takes, and that path is what gets checked.
+
 It is a dispatch mode, so the backward pass is checked too.  It needs a
 non-CPU device to see anything: CUDA, MPS, or ``meta`` (what the self-tests
 use, so they run on a CPU-only runner).
@@ -48,11 +52,21 @@ def _where():
     if frames:
         f = frames[-1]
         return f"{f.filename}:{f.lineno} ({f.name}): {f.line}"
-    return "<unknown>"
+    return "<no Python frame: the backward pass>"
 
 
 class NoDeviceFloat64(TorchDispatchMode):
     """``with NoDeviceFloat64(): ...`` -- see the module docstring."""
+
+    def __enter__(self):
+        import sweep._float64 as f64
+        self._prev_force_host, f64._FORCE_HOST = f64._FORCE_HOST, True
+        return super().__enter__()
+
+    def __exit__(self, *exc):
+        import sweep._float64 as f64
+        f64._FORCE_HOST = self._prev_force_host
+        return super().__exit__(*exc)
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}

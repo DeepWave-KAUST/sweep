@@ -434,7 +434,7 @@ class BiotVSSEM2DDeformed:
         ``sqrt(M / m)`` in a fluid."""
         from ...equations.biot import biot_wave_velocities
         h, mu, c, bm, rho, rho_f, m = torch.broadcast_tensors(
-            *(torch.as_tensor(x).detach().double() for x in models[:7]))
+            *(torch.as_tensor(x).detach().cpu().double() for x in models[:7]))  # host float64 (MPS)
         solid, fluid = rho > 0, bm > 0
         speeds = []
         if bool((solid & fluid).any()):
@@ -463,10 +463,12 @@ class BiotVSSEM2DDeformed:
         ``(n_global, kmax, kmax)`` (both components alike), or ``(n_global, 2 kmax,
         2 kmax)`` over ``(q_x copies, q_z copies)`` with a drag tensor. ``chunk`` nodes at a
         time: the exponential's work arrays are ~10 times its input."""
-        wm, wr = self._wm.double(), self._wr.double()
-        wb = [t.double() for t in self._wb]
-        inv_rho = masked_inv_mass(self.mass_rho.double(), self._inv_M != 0)
-        dtype = self.mass_rho.dtype
+        from sweep._float64 import float64_device
+        device, dtype = self.mass_rho.device, self.mass_rho.dtype
+        work = float64_device(device)               # the CPU on MPS (no float64 there)
+        wm, wr = self._wm.to(work).double(), self._wr.to(work).double()
+        wb = [t.to(work).double() for t in self._wb]
+        inv_rho = masked_inv_mass(self.mass_rho.to(work).double(), (self._inv_M != 0).to(work))
         Es, Psis = [], []
         for i in range(0, wm.shape[0], chunk):
             n = slice(i, i + chunk)
@@ -482,8 +484,8 @@ class BiotVSSEM2DDeformed:
             A_inv = torch.linalg.inv(A)
             top = torch.cat([-A_inv @ WB, A_inv], 2)
             X = torch.linalg.matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
-            Es.append(X[:, :k, :k].to(dtype))
-            Psis.append(X[:, :k, k:].to(dtype))
+            Es.append(X[:, :k, :k].to(dtype).to(device))   # cast, then move: the backward moves, then casts
+            Psis.append(X[:, :k, k:].to(dtype).to(device))   # cast, then move: the backward moves, then casts
         return torch.cat(Es), torch.cat(Psis)
 
     def init_state(self, dt: float, device, dtype) -> tuple:
