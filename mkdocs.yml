@@ -119,6 +119,11 @@ nav:
       - Overview: examples/index.md
       - Notebooks:
           - Hello · SWEEP: notebooks/00_hello_fwi.ipynb
+          - FD equations:
+              - examples/fd-equations/index.md
+              - Acoustic · wavefields, receiver lines, gathers: notebooks/63_fd_acoustic.ipynb
+              - Elastic · source and receiver types, gathers: notebooks/64_fd_elastic.ipynb
+              - DAS · surface, borehole and helical fibres: notebooks/65_fd_das.ipynb
           - FWI:
               - examples/fwi/index.md
               - Acoustic · Marmousi: notebooks/01_fwi_acoustic_marmousi.ipynb

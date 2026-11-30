@@ -143,6 +143,16 @@ and this project adheres to
   as well; GPU results are unchanged bit for bit.
 
 ### Added
+- **FD equation notebooks** (new *FD equations* section of the examples): one
+  notebook per finite-difference equation, each with a parameter cell for the
+  source and receiver types, the list of what the equation accepts, wavefield
+  snapshots, shot gathers, and its Born and 3-D versions. Notebook 63
+  (`Acoustic`: a marine model with a salt dome, surface and borehole lines,
+  free surface, `AcousticBorn`, `Acoustic3D`, Marmousi), 64 (`Elastic`: a land
+  model with a weathering layer, explosion and vertical and horizontal forces
+  on `vx` / `vz`, `ElasticBorn`, `Elastic3D`) and 65 (`DASZhao`: surface and
+  borehole fibres next to geophones, straight and helical fibres, `DASMu` with
+  a free surface, `DASZhao3D`).
 - `impl='c'` runs `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`,
   `AcousticTTIBorn`, `ElasticBorn` and `ViscoAcoustic` on a CPU device: the
   host core now builds every `PropTorch` equation (only the SEM kernels stay
