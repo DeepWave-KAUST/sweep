@@ -93,9 +93,11 @@ class IlluminationSink:
     def __init__(self, eq, dt: float, like: torch.Tensor):
         self.fields = kinematic_fields(eq)
         self.dt = float(dt)
-        n = eq.mesh.n_global            # sums of squares over every step: fp64
-        self.src = torch.zeros(n, dtype=torch.float64, device=like.device)
-        self.rec = torch.zeros(n, dtype=torch.float64, device=like.device)
+        n = eq.mesh.n_global            # sums of squares over every step: fp64,
+        from sweep._float64 import accumulate_dtype   # fp32 on MPS (no fp64)
+        self.acc = accumulate_dtype(like.device)
+        self.src = torch.zeros(n, dtype=self.acc, device=like.device)
+        self.rec = torch.zeros(n, dtype=self.acc, device=like.device)
         self.rec_seen = False
 
     def after_step(self, old, new):
@@ -106,7 +108,7 @@ class IlluminationSink:
                     a = (new[i] - old[i]) / dt
                 else:
                     a = (new[i] - 2.0 * old[i] + old[prev]) / (dt * dt)
-                self.src += a.detach().double() ** 2
+                self.src += a.detach().to(self.acc) ** 2
         for i, _, inv in self.fields:
             t = new[i]
             if t.requires_grad:
@@ -115,7 +117,7 @@ class IlluminationSink:
     def _hook(self, inv):
         def add(g):
             with torch.no_grad():
-                self.rec += (g.detach().double() * inv.double()) ** 2
+                self.rec += (g.detach().to(self.acc) * inv.to(self.acc)) ** 2
             self.rec_seen = True
             return None
         return add

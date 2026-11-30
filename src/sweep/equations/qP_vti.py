@@ -201,7 +201,10 @@ def qp_stability_ratio(vp, epsilon, delta, dt, spacing, spatial_order, tilted=Fa
     nyquist = sum(float(cm) * (1 - (-1) ** m) for m, cm in enumerate(c, 1))
     dz, dx = float(spacing[-2]), float(spacing[-1])
     ix2, iz2 = 1.0 / dx ** 2, 1.0 / dz ** 2
-    vp, eps, dl = (torch.as_tensor(m).detach().double() for m in (vp, epsilon, delta))
+    from sweep._float64 import float64_device
+    # float64 where the device has it, else on the host (MPS): move, then cast.
+    vp, eps, dl = (torch.as_tensor(m).detach() for m in (vp, epsilon, delta))
+    vp, eps, dl = (m.to(float64_device(m.device)).double() for m in (vp, eps, dl))
     if tilted:
         s_max = torch.clamp((dl - eps) / (torch.sqrt(1 + 2 * eps) + 1 + dl), min=0.0)
         k2 = (1 + 2 * eps + s_max) * (ix2 + iz2)

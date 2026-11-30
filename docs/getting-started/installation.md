@@ -8,6 +8,9 @@ built for CUDA 13 and needs driver >= 580. With an older driver torch cannot sta
 CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
 `impl='c'` reports no visible GPU. Install the matching torch first, then sweep:
 
+!!! tip "On a Mac?"
+    The selector below is for Linux and NVIDIA GPUs. See [macOS (Apple silicon)](#macos-apple-silicon).
+
 <div class="sweep-install" id="sweep-install">
   <div class="sweep-install__row" data-key="pkg">
     <div class="sweep-install__label">Package</div>
@@ -166,6 +169,51 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     installs the solver alone (Python >= 3.9). Either way you `import sweep`: the bare
     name `sweep` is taken on PyPI.
 
+## macOS (Apple silicon)
+
+sweep runs on a Mac on the eager backend (`impl='eager'`), on the Apple GPU (MPS) or
+the CPU. A Mac has no NVIDIA GPU, so `impl='c'` is unavailable: there is no CUDA core,
+and the CPU host core needs OpenMP and the GNU linker, which Apple's toolchain does
+not have. A script that asks for `impl='c'` runs eager instead.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch      # the macOS wheel already includes MPS
+pip install sweepx     # or: pip install sweep-solver
+```
+
+PyPI has a prebuilt wheel only for Linux x86-64, so on a Mac pip builds sweep from the
+source distribution. That takes about a minute and needs no compiler.
+
+Pick the device in this order:
+
+```python
+dev = torch.device("cuda" if torch.cuda.is_available()
+                   else "mps" if torch.backends.mps.is_available() else "cpu")
+```
+
+- **MPS has no float64.** Keep models, wavelets and records in float32. For float64
+  post-processing, move to the CPU first and then cast: `x.cpu().double()`, not
+  `x.double().cpu()`.
+- **sweep 0.3.6 and earlier fail on MPS** with `RuntimeError: Undefined type Double`
+  when an equation is built. Use `device="cpu"` there, or install from source.
+- **Not available on a Mac**, because these come from `impl='c'` or need several NVIDIA
+  GPUs: illumination (`solver.source_illumination`), space-lag ADCIGs, the split RWI
+  gradient, domain decomposition, multi-GPU runs and nvCOMP compression. The notebooks
+  that need them (07, 12, 22, 25, 26, 32, 33, 35, and 54, whose memory tables read
+  CUDA's peak memory) stop at the top with a message; 08 runs and shows its RTM image
+  without the illumination compensation.
+- **Memory is shared.** The CPU and the GPU draw on the same RAM, so a large 3-D model
+  or a full-storage adjoint can exhaust a laptop. Prefer `BoundarySaving()` or `Ckpt()`
+  and smaller shot batches. `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.6` (with
+  `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.5`) makes MPS raise an out-of-memory error instead
+  of pushing macOS into swap.
+- **Notebooks sized for a large NVIDIA GPU.** 27, 34, 48 and 56 ran a 36 GB Mac out of
+  memory, so off CUDA they stop at the top below 64 GB of memory; set
+  `SWEEP_NB_TRY_ANYWAY=1` to try them anyway. 13, 19, 31, 44, 45 and 60 run, but each
+  takes more than 25 minutes on an M3 Max. Measured on an M3 Max (36 GB), 42 of the
+  62 notebooks run to the end on MPS.
+
 ## From source
 
 Install torch first, as above, then:
@@ -190,7 +238,8 @@ from sweep.equations import Acoustic
 from sweep.propagator.torch import PropTorch
 from sweep.signal import ricker
 
-dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+dev = torch.device("cuda" if torch.cuda.is_available()
+                   else "mps" if torch.backends.mps.is_available() else "cpu")
 solver = PropTorch(Acoustic(device=dev), shape=(64, 64), dh=10.0, dt=1e-3, dev=dev)
 wavelet = ricker(np.arange(500) * 1e-3 - 0.1, f=15.0).astype(np.float32)
 gather = solver(wavelet, np.array([[32, 4]]), np.array([[[ix, 4] for ix in range(64)]]),
@@ -209,12 +258,14 @@ device: cuda | backend: c
 gather: (1, 500, 64, 1) | finite: True
 ```
 
+On a Mac, expect `device: mps | backend: eager`.
+
 `backend: c` means the compiled CUDA backend is working. If you see `device: cpu` on
 a GPU machine, torch cannot use your GPU: reinstall it with the selector above. If you
 see `device: cuda | backend: eager`, run `python -c "import sweep; sweep.precompile()"`:
 its error says why `impl='c'` is unavailable. Without a GPU, `backend: eager` is expected. With
 g++ older than 10, `torch.compile` cannot build the CPU step: sweep warns and runs it uncompiled
-(slower, same result).
+(slower, same result). On macOS, `torch.compile` builds the CPU step with Apple clang.
 
 How the core is picked, when nvcc is needed, building without a GPU and developer
 builds: [Building the CUDA core](../dev/building.md).

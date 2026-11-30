@@ -268,16 +268,19 @@ class _SurfaceRows:
         return i0, (i0 + 1).clamp(max=n - 1), c - i0
 
     def __call__(self, x, y=None):
-        z = self.z.to(x.device)
-        x0, x1, fx = self._axis(x, self.origin[-1], z.shape[-1])
+        # float64 on the host (MPS has no float64): the coordinates move to the
+        # CPU, the surface comes back in x's device and dtype.
+        device, dtype = x.device, x.dtype
+        z = self.z.cpu()
+        x0, x1, fx = self._axis(x.cpu(), self.origin[-1], z.shape[-1])
         if y is None:
             out = z[x0] + fx * (z[x1] - z[x0])
         else:
-            y0, y1, fy = self._axis(y, self.origin[0], z.shape[0])
+            y0, y1, fy = self._axis(y.cpu(), self.origin[0], z.shape[0])
             lo = z[y0, x0] + fx * (z[y0, x1] - z[y0, x0])
             hi = z[y1, x0] + fx * (z[y1, x1] - z[y1, x0])
             out = lo + fy * (hi - lo)
-        return out.to(x.dtype)
+        return out.to(device=device, dtype=dtype)
 
 
 class _FlatTop:
