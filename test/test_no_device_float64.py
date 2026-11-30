@@ -24,6 +24,12 @@ from sweep.propagator.torch import PropTorch
 # --------------------------------------------------------------------------- #
 # the guard itself (meta device: runs anywhere)
 # --------------------------------------------------------------------------- #
+# Made outside the guard: a binary op must be caught by its float64 OUTPUT.
+# (torch.tensor(..., device="meta") skips the dispatcher on some torch
+# versions, so it cannot stand in for a device float64 operand.)
+_META_F64 = torch.zeros(3, device="meta", dtype=torch.float64)
+
+
 @pytest.mark.parametrize("make", [
     lambda: torch.zeros(3, device="meta", dtype=torch.float64),           # factory on the device
     lambda: torch.arange(4, device="meta", dtype=torch.float64),
@@ -31,7 +37,7 @@ from sweep.propagator.torch import PropTorch
     lambda: torch.zeros(3, device="meta").to(torch.float64),
     lambda: torch.zeros(3, device="meta").to("cpu", torch.float64),       # cast on the device, THEN move
     lambda: torch.zeros(3, dtype=torch.float64).to("meta"),               # move float64 to the device
-    lambda: torch.zeros(3, device="meta") * torch.tensor(2.0, dtype=torch.float64, device="meta"),
+    lambda: torch.zeros(3, device="meta") * _META_F64,                   # float32 x float64 -> float64
 ], ids=["zeros", "arange", "double", "to_dtype", "to_cpu_and_dtype", "move_f64", "binary_op"])
 def test_guard_catches(make):
     with NoDeviceFloat64(), pytest.raises(DeviceFloat64Error, match="float64"):
