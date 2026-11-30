@@ -18,7 +18,7 @@ sets the equation apart, each on a model chosen to show it. The linearised
     recorded in one run, the free surface, `AcousticBorn`, `Acoustic3D` and
     Marmousi.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/63_fd_acoustic.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/fd-equations/63_fd_acoustic.ipynb)
 
 -   ![Elastic](../../figures/gallery/64_fd_elastic.png){ loading=lazy }
 
@@ -30,7 +30,7 @@ sets the equation apart, each on a model chosen to show it. The linearised
     vertical and horizontal force side by side on `vx` and `vz`, `ElasticBorn`
     with `dvp` and `dvs`, and `Elastic3D`.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/64_fd_elastic.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/fd-equations/64_fd_elastic.ipynb)
 
 -   ![DAS](../../figures/gallery/65_fd_das.png){ loading=lazy }
 
@@ -42,6 +42,6 @@ sets the equation apart, each on a model chosen to show it. The linearised
     straight against helical fibres, `DASMu` under a free surface, and fibres
     along x and y in `DASZhao3D`.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/65_fd_das.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/fd-equations/65_fd_das.ipynb)
 
 </div>

@@ -314,7 +314,7 @@ self.my_kernel = register_stencil(my_kernel)   # (1, 1, kz, kx) or (1, 1, kz, ky
   `LaplaceGradientOps`, `StaggeredDerivative`, `RSGDerivative`.
 - [Extending: Adding a New Equation](extending.md) — full lifecycle of a new
   equation (`FIELD_SPECS`, registration, `C_NAME`, CUDA path).
-- [Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb)
+- [Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
   — runnable walkthrough of a 2-D scalar equation using
   `self.laplacian_2d` end-to-end.
 - [`Acoustic` source](https://github.com/DeepWave-KAUST/sweep/blob/dev/src/sweep/equations/acoustic.py)

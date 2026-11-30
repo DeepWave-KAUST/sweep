@@ -76,7 +76,7 @@ free surfaces and topography are refused.
 - No S waves: data windows dominated by converted waves (e.g. the vertical
   geophone of ocean-bottom nodes at late times) are not modelled.
 
-[Notebook 62](../../notebooks/62_wavefield_pseudoelastic_p.ipynb) shows
+[Notebook 62](../../notebooks/wavefields/62_wavefield_pseudoelastic_p.ipynb) shows
 `Elastic` and `PseudoelasticP` snapshots side by side on a three-layer model,
 and the acoustic equation against the pure P-mode on a shear-only interface.
 

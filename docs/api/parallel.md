@@ -2,8 +2,8 @@
 
 Model-parallel / domain-decomposition entry points. Usage guide:
 [Domain decomposition](../user-guide/parallel.md); hands-on notebooks
-[25](../notebooks/25_domain_decomposition.ipynb) and
-[26](../notebooks/26_dd_overthrust_3d.ipynb).
+[25](../notebooks/hpc/25_domain_decomposition.ipynb) and
+[26](../notebooks/hpc/26_dd_overthrust_3d.ipynb).
 
 ## Rank grid
 

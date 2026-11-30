@@ -17,7 +17,7 @@ trade-off.
     sensitivity behind
     multiparameter trade-off. Reproduces Operto et al. (2013) Fig. 2.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/20_radiation_acoustic.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sensitivity/20_radiation_acoustic.ipynb)
 
 -   ![Elastic radiation pattern](../../figures/gallery/21_radiation_elastic.png){ loading=lazy }
 
@@ -31,7 +31,7 @@ trade-off.
     ≈ 0.6), and
     scattered-wavefield snapshots. Cf. Operto Fig. 8(c,d) / Forgues & Lambaré.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/21_radiation_elastic.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sensitivity/21_radiation_elastic.ipynb)
 
 -   ![Poroelastic traveltime kernels](../../figures/gallery/38_kernels_poroelastic.png){ loading=lazy }
 
@@ -44,7 +44,7 @@ trade-off.
     `torch.autograd` through `Biot`, no adjoint code. Reproduces Morency et al.
     (2009).
 
-    [:material-notebook-outline: Open notebook](../../notebooks/38_kernels_poroelastic.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sensitivity/38_kernels_poroelastic.ipynb)
 
 -   ![Poroelastic radiation pattern](../../figures/gallery/39_radiation_poroelastic.png){ loading=lazy }
 
@@ -57,7 +57,7 @@ trade-off.
     against `sweep`'s numerics, and why low-frequency scattering is elastic.
     After Yang et al. (2019).
 
-    [:material-notebook-outline: Open notebook](../../notebooks/39_radiation_poroelastic.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sensitivity/39_radiation_poroelastic.ipynb)
 
 -   ![Hessian-vector products](../../figures/gallery/46_hessian_vector_product.png){ loading=lazy }
 
@@ -72,6 +72,6 @@ trade-off.
     their accuracy, memory and time, and the full Hessian of a small model from
     batched products, with its eigenvalues.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/46_hessian_vector_product.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sensitivity/46_hessian_vector_product.ipynb)
 
 </div>

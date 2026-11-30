@@ -25,7 +25,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     `PropSEM` on a two-layer model: one shot gather, then one `.backward()`
     for the vp gradient on the grid.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/43_sem_forward_backward.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/43_sem_forward_backward.ipynb)
 
 -   ![SEM mesh and time step](../../figures/gallery/50_sem_mesh_and_time_step.png){ loading=lazy }
 
@@ -38,7 +38,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     a topography and internal interfaces (`interfaces=`, `layered_model`), and
     what a too-large `dt` does.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/50_sem_mesh_and_time_step.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/50_sem_mesh_and_time_step.ipynb)
 
 -   ![SEM equations](../../figures/gallery/51_sem_equations_and_models.png){ loading=lazy }
 
@@ -49,7 +49,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     The equation table, what each equation takes as `models=` and which run on
     `impl='c'`, four 2-D equations on one model, and the SH equation.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/51_sem_equations_and_models.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/51_sem_equations_and_models.ipynb)
 
 -   ![SEM sources and receivers](../../figures/gallery/52_sem_sources_and_receivers.png){ loading=lazy }
 
@@ -61,7 +61,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     sources with their radiation, derived receiver components, and several shots
     with their own wavelets in one call.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/52_sem_sources_and_receivers.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/52_sem_sources_and_receivers.ipynb)
 
 -   ![SEM boundaries](../../figures/gallery/53_sem_boundaries_and_snapshots.png){ loading=lazy }
 
@@ -72,7 +72,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     `abcn` from none to the default, `free_surface` by edge, an elastic surface
     over a hill, and wavefield snapshots.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/53_sem_boundaries_and_snapshots.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/53_sem_boundaries_and_snapshots.ipynb)
 
 -   ![SEM gradients](../../figures/gallery/54_sem_gradients_and_memory.png){ loading=lazy }
 
@@ -85,7 +85,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     smaller rings (rim mode, bf16 and int8), and the same gradients on a
     velocity-stress class.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/54_sem_gradients_and_memory.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/54_sem_gradients_and_memory.ipynb)
 
 -   ![SEM fluid-solid](../../figures/gallery/55_sem_fluid_solid.png){ loading=lazy }
 
@@ -97,7 +97,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     (`interfaces=`, `layered_model`), and pressure and particle velocity at
     hydrophones and ocean-bottom nodes in one call.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/55_sem_fluid_solid.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/55_sem_fluid_solid.ipynb)
 
 -   ![SEM 3-D](../../figures/gallery/56_sem_3d.png){ loading=lazy }
 
@@ -109,7 +109,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     topography, one 3-D gradient and a poroelastic rock: the same call with one
     more axis.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/56_sem_3d.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/56_sem_3d.ipynb)
 
 -   ![SEM VTI and Biot](../../figures/gallery/57_sem_vti_and_biot.png){ loading=lazy }
 
@@ -121,7 +121,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     its slow P wave, anisotropic permeability, `equation_options` and an
     attenuating frame.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/57_sem_vti_and_biot.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/57_sem_vti_and_biot.ipynb)
 
 </div>
 
@@ -139,7 +139,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     acoustic, the boundary-fitted curvilinear grid elastic) and SEM on a
     Quad9 mesh deformed to the surface, snapshots and gathers side by side.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/41_fd_vs_sem_topography.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/41_fd_vs_sem_topography.ipynb)
 
 -   ![FWI Acoustic Marmousi SEM](../../figures/gallery/42_fwi_acoustic_marmousi_sem.png){ loading=lazy }
 
@@ -151,7 +151,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     interpolated onto the GLL nodes and the gradient comes back on the grid.
     `impl='eager'` or `'c'`.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/42_fwi_acoustic_marmousi_sem.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/42_fwi_acoustic_marmousi_sem.ipynb)
 
 -   ![FWI batched local windows SEM](../../figures/gallery/44_sem_batched_local_window_fwi.png){ loading=lazy }
 
@@ -163,7 +163,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     `PropSEM` call (`impl='c'`, `memory=BoundarySaving()`), frequency continuation
     from a smooth start.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/44_sem_batched_local_window_fwi.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/44_sem_batched_local_window_fwi.ipynb)
 
 -   ![SEM receivers](../../figures/gallery/47_sem_receivers.png){ loading=lazy }
 
@@ -175,7 +175,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     in the water, nodes on the sea floor (velocity, pressure, rotation) and a
     DAS fibre's strain rate.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/47_sem_receivers.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/47_sem_receivers.ipynb)
 
 -   ![SEM illumination](../../figures/gallery/48_sem_illumination.png){ loading=lazy }
 
@@ -187,7 +187,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     (`compute_illumination`, the pseudo-Hessian), with the receiver
     illumination beside it.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/48_sem_illumination.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/48_sem_illumination.ipynb)
 
 -   ![SEM attenuation](../../figures/gallery/49_sem_attenuation.png){ loading=lazy }
 
@@ -199,7 +199,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     (`ViscoElasticVSSEM2DDeformed`, `ViscoAcousticPotentialSEM2D`), and the Q
     that the default and the nonlinear (`fit="nonlinear"`) constant-Q fits realise.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/49_sem_attenuation.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/49_sem_attenuation.ipynb)
 
 -   ![SEM plane waves](../../figures/gallery/58_sem_plane_wave.png){ loading=lazy }
 
@@ -211,7 +211,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     the critical angle, a Rayleigh wave, a P wave and an SH wave, entering
     through a band around a box, then a hill, a canyon and a soft basin inside it.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/58_sem_plane_wave.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/58_sem_plane_wave.ipynb)
 
 -   ![SEM visco-elastic in 3-D](../../figures/gallery/59_sem_visco_elastic3d.png){ loading=lazy }
 
@@ -223,7 +223,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     attenuation; `ViscoElasticVSSEM3DDeformed`: the same under a hill, with a
     free surface.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/59_sem_visco_elastic3d.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/59_sem_visco_elastic3d.ipynb)
 
 -   ![SEM anisotropy in 3-D](../../figures/gallery/60_sem_tti3d.png){ loading=lazy }
 
@@ -235,7 +235,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     and a tilted medium, a shear wave splitting across a horizontal symmetry axis,
     and the tilted medium under a hill with a free surface.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/60_sem_tti3d.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/60_sem_tti3d.ipynb)
 
 -   ![SEM curved sea floor in 3-D](../../figures/gallery/61_sem_seafloor3d.png){ loading=lazy }
 
@@ -247,6 +247,6 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     seamount, water and rock in `BiotVSSEM3DDeformed`, an air gun recorded by
     hydrophones and sea-floor geophones.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/61_sem_seafloor3d.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/61_sem_seafloor3d.ipynb)
 
 </div>

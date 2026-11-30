@@ -17,7 +17,7 @@ The guide is in two parts you can read independently:
 
 For a **runnable walkthrough** that builds a toy `MyScalar` from Part 1 end
 to end, see the
-[Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb).
+[Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb).
 
 ## Registration is two lines
 
@@ -146,7 +146,7 @@ and add the `psix / psiz / zetax / zetaz` CPML auxiliary fields to
 
 After your class is in place, add the decorator and the module import shown
 under [Registration is two lines](#registration-is-two-lines). The
-[Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb)
+[Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
 runs exactly this class end-to-end against `PropTorch` and plots the
 propagating P-wave ring.
 
@@ -446,7 +446,7 @@ outside this guide.
 
 ## See also
 
-- [Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb)
+- [Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
   — runnable walkthrough for Part 1 (builds and runs `MyScalar` end-to-end).
 - [Equations](equations.md) — user-facing summary of every shipped equation.
 - [Propagators](propagators.md) — how `PropTorch` / `PropJax` consume the

@@ -139,7 +139,7 @@ obs.pow(2).sum().backward()
 
   <div class="sweep-qs__cards">
 
-    <a class="sweep-qs__card" href="../../notebooks/01_fwi_acoustic_marmousi/">
+    <a class="sweep-qs__card" href="../../notebooks/fwi/01_fwi_acoustic_marmousi/">
       <img src="../../figures/gallery/01_fwi_acoustic_marmousi.png" alt="Marmousi FWI">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">NOTEBOOK</div>
@@ -148,7 +148,7 @@ obs.pow(2).sum().backward()
       </div>
     </a>
 
-    <a class="sweep-qs__card" href="../../notebooks/12_multi_gpu/">
+    <a class="sweep-qs__card" href="../../notebooks/hpc/12_multi_gpu/">
       <img src="../../assets/logo/sweep-icon-256.png" alt="Multi-GPU DDP">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">NOTEBOOK</div>
@@ -157,7 +157,7 @@ obs.pow(2).sum().backward()
       </div>
     </a>
 
-    <a class="sweep-qs__card" href="../../notebooks/10_wavefield_elastic_tti/">
+    <a class="sweep-qs__card" href="../../notebooks/anisotropic/10_wavefield_elastic_tti/">
       <img src="../../figures/gallery/10_wavefield_elastic_tti.png" alt="Anisotropic TTI">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">DOCS</div>

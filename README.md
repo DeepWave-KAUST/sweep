@@ -93,9 +93,10 @@ Swap `Acoustic` for `Elastic`, `AcousticVTI`, `ElasticTTI`, ... — the surround
 ## Notebooks & examples
 
 - **Hello SWEEP** — forward / backward / 5-line FWI loop: [`docs/notebooks/00_hello_fwi.ipynb`](docs/notebooks/00_hello_fwi.ipynb)
-- **FWI on Marmousi** (acoustic / elastic / multiscale): see [`docs/notebooks/01_*`–`03_*`](docs/notebooks/)
-- **Wavefields, DAS, anisotropic, RTM**: [`docs/notebooks/04_*`–`08_*`](docs/notebooks/)
-- **Memory**: boundary saving on GPU / host / disk, low-precision rings and lossless nvCOMP compression (`BoundarySaving(compress="bitcomp")`): [`docs/notebooks/07_*`](docs/notebooks/07_memory_strategies.ipynb), [`19_*`](docs/notebooks/19_fwi_boundary_dtype.ipynb), [`35_*`](docs/notebooks/35_boundary_ring_compression.ipynb)
+- **One notebook per FD equation** (wavefields, source and receiver types, shot gathers): [`docs/notebooks/fd-equations/`](docs/notebooks/fd-equations/)
+- **FWI on Marmousi** (acoustic / elastic / multiscale): [`docs/notebooks/fwi/`](docs/notebooks/fwi/)
+- **Wavefields, DAS, anisotropic, RTM**: [`wavefields/`](docs/notebooks/wavefields/), [`anisotropic/`](docs/notebooks/anisotropic/), [`imaging/`](docs/notebooks/imaging/); every examples section has its own folder under [`docs/notebooks/`](docs/notebooks/)
+- **Memory**: boundary saving on GPU / host / disk, low-precision rings and lossless nvCOMP compression (`BoundarySaving(compress="bitcomp")`): [`docs/notebooks/07_*`](docs/notebooks/hpc/07_memory_strategies.ipynb), [`19_*`](docs/notebooks/hpc/19_fwi_boundary_dtype.ipynb), [`35_*`](docs/notebooks/hpc/35_boundary_ring_compression.ipynb)
 - **AI coding assistants**: `sweep skill install` installs the [Agent Skill](https://sweepx.deepwave.group/solver/user-guide/agent-skills/) ([`skills/sweep-solver/`](skills/sweep-solver/)) so Claude Code or Codex write `sweep` code with the real API; `sweep skill zip` makes the zip for Claude.ai
 - **Production scripts** (multi-GPU shot parallelism and domain decomposition, topography demos): under [`examples/`](examples/)
 

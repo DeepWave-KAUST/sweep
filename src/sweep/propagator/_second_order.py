@@ -23,12 +23,12 @@ HESSIAN_ALTERNATIVES = (
     "size, take H h from first derivatives: exactly as the gradient of the Born system "
     "(AcousticBorn, impl='c' with BoundarySaving()), or as a central difference of two "
     "gradients, (g(m + eps*h) - g(m - eps*h)) / (2*eps), with every impl and memory strategy "
-    "(examples/notebooks/46_hessian_vector_product.ipynb).")
+    "(examples/notebooks/sensitivity/46_hessian_vector_product.ipynb).")
 
 DIFFERENCE_ALTERNATIVES = (
     "Take H h as a central difference of two gradients, (g(m + eps*h) - g(m - eps*h)) / (2*eps), "
     "which runs with every impl and memory strategy "
-    "(examples/notebooks/46_hessian_vector_product.ipynb).")
+    "(examples/notebooks/sensitivity/46_hessian_vector_product.ipynb).")
 
 JVP_ALTERNATIVES = (
     "Forward-mode AD runs through impl='eager' with memory=Full() and "

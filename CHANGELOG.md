@@ -659,6 +659,13 @@ and this project adheres to
   min.
 
 ### Changed
+- The example notebooks live in one folder per examples section:
+  `docs/notebooks/<section>/NN_name.ipynb` (`fd-equations`, `fwi`, `nn-fwi`,
+  `wavefields`, `anisotropic`, `sem`, `imaging`, `hpc`, `extending`,
+  `sensitivity`); `00_hello_fwi.ipynb` stays at the top. The rendered pages
+  move with them, to `notebooks/<section>/NN_name/`. Links between notebooks
+  that pointed at `NN_name.ipynb` (which did not resolve on the rendered site)
+  now point at the pages.
 - **`ModelParallel(prop, mesh, overlap=...)`** chooses between the overlapped
   forward (each step's halo exchange on a comm stream while the interior
   computes; the default, where the cut geometry allows it) and the serial
