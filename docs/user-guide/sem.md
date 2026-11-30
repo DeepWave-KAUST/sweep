@@ -25,7 +25,7 @@ seis = solver(wavelet, sources, receivers, models=[vp])   # (nshots, nt, nrec, 1
 ```
 
 One forward and one gradient, end to end, is
-[Hello · SEM](../notebooks/43_sem_forward_backward.ipynb).
+[Hello · SEM](../notebooks/sem/43_sem_forward_backward.ipynb).
 
 The options PropTorch has mean what they mean there:
 
@@ -658,9 +658,9 @@ only in its material crops. Practical notes:
 - the window width `W` must satisfy `(W - 1) % n_order == 0`.
 
 A complete Marmousi inversion in this style is
-[notebook 44](../notebooks/44_sem_batched_local_window_fwi.ipynb) — the SEM
+[notebook 44](../notebooks/sem/44_sem_batched_local_window_fwi.ipynb) — the SEM
 twin of the FD
-[notebook 23](../notebooks/23_batched_local_window_fwi.ipynb), same recipe on
+[notebook 23](../notebooks/fwi/23_batched_local_window_fwi.ipynb), same recipe on
 both solvers.
 
 ## FD-aligned receiver components

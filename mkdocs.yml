@@ -119,85 +119,102 @@ nav:
       - Overview: examples/index.md
       - Notebooks:
           - Hello · SWEEP: notebooks/00_hello_fwi.ipynb
+          - FD equations:
+              - examples/fd-equations/index.md
+              - Acoustic · wavefields, receiver lines, gathers: notebooks/fd-equations/63_fd_acoustic.ipynb
+              - Elastic · source and receiver types, gathers: notebooks/fd-equations/64_fd_elastic.ipynb
+              - DAS · surface, borehole and helical fibres: notebooks/fd-equations/65_fd_das.ipynb
+              - Acoustic1st · pressure, velocity, up/down separation: notebooks/fd-equations/66_fd_acoustic1st.ipynb
+              - AcousticVRZ / VRR · reflections from density alone: notebooks/fd-equations/67_fd_acoustic_vrz.ipynb
+              - AcousticCurvilinear · free surface on topography: notebooks/fd-equations/68_fd_acoustic_curvilinear.ipynb
+              - ViscoAcoustic · a gas cloud, constant Q: notebooks/fd-equations/69_fd_visco_acoustic.ipynb
+              - Pure-qP VTI / TTI · wavefronts, a tilted layer: notebooks/fd-equations/70_fd_acoustic_qp.ipynb
+              - AcousticVTI1st · velocities and two stresses: notebooks/fd-equations/71_fd_acoustic_vti1st.ipynb
+              - PseudoelasticP · P waves only, under the sea: notebooks/fd-equations/72_fd_pseudoelastic_p.ipynb
+              - ElasticVRR · impedance reflectivities: notebooks/fd-equations/73_fd_elastic_vrr.ipynb
+              - ElasticCurvilinear · ground roll over topography: notebooks/fd-equations/74_fd_elastic_curvilinear.ipynb
+              - ViscoElastic · a lossy weathering layer: notebooks/fd-equations/75_fd_visco_elastic.ipynb
+              - Elastic TTI · three discretisations: notebooks/fd-equations/76_fd_elastic_tti.ipynb
+              - Biot · fast P, slow P and S: notebooks/fd-equations/77_fd_biot.ipynb
           - FWI:
               - examples/fwi/index.md
-              - Acoustic · Marmousi: notebooks/01_fwi_acoustic_marmousi.ipynb
-              - Acoustic VRZ · FWI imaging: notebooks/17_fwi_vrz_marmousi.ipynb
-              - Elastic · Marmousi: notebooks/02_fwi_elastic_marmousi.ipynb
-              - Multiscale: notebooks/03_fwi_multiscale.ipynb
-              - Frequency-selection encoding · multiscale: notebooks/31_fwi_frequency_selection.ipynb
-              - Batched local windows · streamer: notebooks/23_batched_local_window_fwi.ipynb
-              - 3D Overthrust: notebooks/11_fwi_acoustic_overthrust_3d.ipynb
+              - Acoustic · Marmousi: notebooks/fwi/01_fwi_acoustic_marmousi.ipynb
+              - Acoustic VRZ · FWI imaging: notebooks/fwi/17_fwi_vrz_marmousi.ipynb
+              - Elastic · Marmousi: notebooks/fwi/02_fwi_elastic_marmousi.ipynb
+              - Multiscale: notebooks/fwi/03_fwi_multiscale.ipynb
+              - Frequency-selection encoding · multiscale: notebooks/fwi/31_fwi_frequency_selection.ipynb
+              - Batched local windows · streamer: notebooks/fwi/23_batched_local_window_fwi.ipynb
+              - 3D Overthrust: notebooks/fwi/11_fwi_acoustic_overthrust_3d.ipynb
           - NN · FWI:
               - examples/nn-fwi/index.md
-              - IFWI · SIREN: notebooks/13_ifwi_siren.ipynb
+              - IFWI · SIREN: notebooks/nn-fwi/13_ifwi_siren.ipynb
           - Wavefields:
               - examples/wavefields/index.md
-              - DAS: notebooks/04_das_zhao_vs_mu.ipynb
-              - Elastic: notebooks/06_wavefield_elastic.ipynb
-              - Pseudoelastic pure P-mode: notebooks/62_wavefield_pseudoelastic_p.ipynb
-              - Elastic vector-reflectivity: notebooks/16_elastic_vector_reflectivity.ipynb
-              - Topography (irregular FS): notebooks/15_wavefield_topography.ipynb
-              - Per-edge free surface (4 faces): notebooks/24_wavefield_per_edge_free_surface.ipynb
-              - Visco-acoustic · constant-Q: notebooks/29_wavefield_visco_acoustic.ipynb
-              - Visco-elastic · GSLS (Qp, Qs): notebooks/30_wavefield_visco_elastic.ipynb
-              - Poroelastic · Biot (fast P, slow P, S): notebooks/40_wavefield_poroelastic.ipynb
-              - Solver hyperparameters: notebooks/09_solver_hyperparams.ipynb
+              - DAS: notebooks/wavefields/04_das_zhao_vs_mu.ipynb
+              - Elastic: notebooks/wavefields/06_wavefield_elastic.ipynb
+              - Pseudoelastic pure P-mode: notebooks/wavefields/62_wavefield_pseudoelastic_p.ipynb
+              - Elastic vector-reflectivity: notebooks/wavefields/16_elastic_vector_reflectivity.ipynb
+              - Topography (irregular FS): notebooks/wavefields/15_wavefield_topography.ipynb
+              - Per-edge free surface (4 faces): notebooks/wavefields/24_wavefield_per_edge_free_surface.ipynb
+              - Visco-acoustic · constant-Q: notebooks/wavefields/29_wavefield_visco_acoustic.ipynb
+              - Visco-elastic · GSLS (Qp, Qs): notebooks/wavefields/30_wavefield_visco_elastic.ipynb
+              - Poroelastic · Biot (fast P, slow P, S): notebooks/wavefields/40_wavefield_poroelastic.ipynb
+              - Solver hyperparameters: notebooks/wavefields/09_solver_hyperparams.ipynb
           - Anisotropic:
               - examples/anisotropic/index.md
-              - Acoustic VTI: notebooks/05_wavefield_vti.ipynb
-              - Pure-qP VTI / TTI · Born, LSRTM: notebooks/34_lsrtm_qp_vti_tti.ipynb
-              - Elastic TTI · rotation (2-D RSG): notebooks/10_wavefield_elastic_tti.ipynb
-              - Elastic TTI · 3-D: notebooks/27_wavefield_elastic_tti_3d.ipynb
-              - Elastic TTI · displacement (Oh 2020): notebooks/28_wavefield_elastic_tti_2nd.ipynb
+              - Acoustic VTI: notebooks/anisotropic/05_wavefield_vti.ipynb
+              - Pure-qP VTI / TTI · Born, LSRTM: notebooks/anisotropic/34_lsrtm_qp_vti_tti.ipynb
+              - Elastic TTI · rotation (2-D RSG): notebooks/anisotropic/10_wavefield_elastic_tti.ipynb
+              - Elastic TTI · 3-D: notebooks/anisotropic/27_wavefield_elastic_tti_3d.ipynb
+              - Elastic TTI · displacement (Oh 2020): notebooks/anisotropic/28_wavefield_elastic_tti_2nd.ipynb
           - SEM:
               - examples/sem/index.md
-              - Hello · SEM · forward and backward: notebooks/43_sem_forward_backward.ipynb
-              - Mesh and time step · tiling, topography, interfaces: notebooks/50_sem_mesh_and_time_step.ipynb
-              - Equations · choosing one, and its models: notebooks/51_sem_equations_and_models.ipynb
-              - Sources and receivers · positions, types, shots: notebooks/52_sem_sources_and_receivers.ipynb
-              - Boundaries · C-PML, free surfaces, snapshots: notebooks/53_sem_boundaries_and_snapshots.ipynb
-              - Gradients · backends and memory: notebooks/54_sem_gradients_and_memory.ipynb
-              - Fluid-solid · water over an elastic sea floor: notebooks/55_sem_fluid_solid.ipynb
-              - 3-D · acoustic, elastic, topography, Biot: notebooks/56_sem_3d.ipynb
-              - Anisotropic and poroelastic · VTI, TTI, Biot: notebooks/57_sem_vti_and_biot.ipynb
-              - FD vs SEM · topography: notebooks/41_fd_vs_sem_topography.ipynb
-              - Acoustic · Marmousi · FWI: notebooks/42_fwi_acoustic_marmousi_sem.ipynb
-              - Batched local windows · FWI: notebooks/44_sem_batched_local_window_fwi.ipynb
-              - Receivers · pressure, velocity, rotation, DAS: notebooks/47_sem_receivers.ipynb
-              - Illumination · RTM under a hill: notebooks/48_sem_illumination.ipynb
-              - Attenuation · records with and without Q, the constant-Q fit: notebooks/49_sem_attenuation.ipynb
-              - Plane waves · P, SV, SH, Rayleigh through an injection band: notebooks/58_sem_plane_wave.ipynb
-              - Attenuation · visco-elastic in 3-D: notebooks/59_sem_visco_elastic3d.ipynb
-              - Anisotropy · VTI and TTI in 3-D: notebooks/60_sem_tti3d.ipynb
-              - Interfaces · a curved sea floor in 3-D: notebooks/61_sem_seafloor3d.ipynb
+              - Hello · SEM · forward and backward: notebooks/sem/43_sem_forward_backward.ipynb
+              - Mesh and time step · tiling, topography, interfaces: notebooks/sem/50_sem_mesh_and_time_step.ipynb
+              - Equations · choosing one, and its models: notebooks/sem/51_sem_equations_and_models.ipynb
+              - Sources and receivers · positions, types, shots: notebooks/sem/52_sem_sources_and_receivers.ipynb
+              - Boundaries · C-PML, free surfaces, snapshots: notebooks/sem/53_sem_boundaries_and_snapshots.ipynb
+              - Gradients · backends and memory: notebooks/sem/54_sem_gradients_and_memory.ipynb
+              - Fluid-solid · water over an elastic sea floor: notebooks/sem/55_sem_fluid_solid.ipynb
+              - 3-D · acoustic, elastic, topography, Biot: notebooks/sem/56_sem_3d.ipynb
+              - Anisotropic and poroelastic · VTI, TTI, Biot: notebooks/sem/57_sem_vti_and_biot.ipynb
+              - FD vs SEM · topography: notebooks/sem/41_fd_vs_sem_topography.ipynb
+              - Acoustic · Marmousi · FWI: notebooks/sem/42_fwi_acoustic_marmousi_sem.ipynb
+              - Batched local windows · FWI: notebooks/sem/44_sem_batched_local_window_fwi.ipynb
+              - Receivers · pressure, velocity, rotation, DAS: notebooks/sem/47_sem_receivers.ipynb
+              - Illumination · RTM under a hill: notebooks/sem/48_sem_illumination.ipynb
+              - Attenuation · records with and without Q, the constant-Q fit: notebooks/sem/49_sem_attenuation.ipynb
+              - Plane waves · P, SV, SH, Rayleigh through an injection band: notebooks/sem/58_sem_plane_wave.ipynb
+              - Attenuation · visco-elastic in 3-D: notebooks/sem/59_sem_visco_elastic3d.ipynb
+              - Anisotropy · VTI and TTI in 3-D: notebooks/sem/60_sem_tti3d.ipynb
+              - Interfaces · a curved sea floor in 3-D: notebooks/sem/61_sem_seafloor3d.ipynb
           - Imaging:
               - examples/imaging/index.md
-              - RTM · Marmousi: notebooks/08_rtm_acoustic_marmousi.ipynb
-              - Custom gradient: notebooks/14_custom_gradient.ipynb
-              - Reflection FWI · RWI gradient: notebooks/32_rwi_acoustic_vs_lsrtm_gradient.ipynb
-              - Elastic · Born, LSRTM, RWI gradient: notebooks/45_lsrtm_elastic.ipynb
-              - ADCIG · Poynting (custom backward): notebooks/16_adcig.ipynb
-              - ADCIG · space-lag (2D & 3D): notebooks/22_adcig_space_lag.ipynb
+              - RTM · Marmousi: notebooks/imaging/08_rtm_acoustic_marmousi.ipynb
+              - Custom gradient: notebooks/imaging/14_custom_gradient.ipynb
+              - Reflection FWI · RWI gradient: notebooks/imaging/32_rwi_acoustic_vs_lsrtm_gradient.ipynb
+              - Elastic · Born, LSRTM, RWI gradient: notebooks/imaging/45_lsrtm_elastic.ipynb
+              - ADCIG · Poynting (custom backward): notebooks/imaging/16_adcig.ipynb
+              - ADCIG · space-lag (2D & 3D): notebooks/imaging/22_adcig_space_lag.ipynb
           - HPC:
               - examples/hpc/index.md
-              - Memory strategies: notebooks/07_memory_strategies.ipynb
-              - FWI · boundary compression: notebooks/19_fwi_boundary_dtype.ipynb
-              - Boundary ring · nvCOMP compression: notebooks/35_boundary_ring_compression.ipynb
-              - eager vs c · time & memory: notebooks/33_eager_vs_c.ipynb
-              - Multi-GPU · DDP vs 1 GPU: notebooks/12_multi_gpu.ipynb
-              - Domain decomposition · model-parallel: notebooks/25_domain_decomposition.ipynb
-              - Domain decomposition · Overthrust 3-D: notebooks/26_dd_overthrust_3d.ipynb
+              - Memory strategies: notebooks/hpc/07_memory_strategies.ipynb
+              - FWI · boundary compression: notebooks/hpc/19_fwi_boundary_dtype.ipynb
+              - Boundary ring · nvCOMP compression: notebooks/hpc/35_boundary_ring_compression.ipynb
+              - eager vs c · time & memory: notebooks/hpc/33_eager_vs_c.ipynb
+              - Multi-GPU · DDP vs 1 GPU: notebooks/hpc/12_multi_gpu.ipynb
+              - Domain decomposition · model-parallel: notebooks/hpc/25_domain_decomposition.ipynb
+              - Domain decomposition · Overthrust 3-D: notebooks/hpc/26_dd_overthrust_3d.ipynb
           - Extending:
               - examples/extending/index.md
-              - Add a new equation: notebooks/18_extending_add_new_equation.ipynb
+              - Add a new equation: notebooks/extending/18_extending_add_new_equation.ipynb
           - Sensitivity & resolution:
               - examples/sensitivity/index.md
-              - Acoustic · radiation (Vp, ρ): notebooks/20_radiation_acoustic.ipynb
-              - Elastic · radiation P-P/P-S/S-S: notebooks/21_radiation_elastic.ipynb
-              - Poroelastic · traveltime kernels: notebooks/38_kernels_poroelastic.ipynb
-              - Poroelastic · radiation (fast P → P, S): notebooks/39_radiation_poroelastic.ipynb
-              - Hessian-vector products: notebooks/46_hessian_vector_product.ipynb
+              - Acoustic · radiation (Vp, ρ): notebooks/sensitivity/20_radiation_acoustic.ipynb
+              - Elastic · radiation P-P/P-S/S-S: notebooks/sensitivity/21_radiation_elastic.ipynb
+              - Poroelastic · traveltime kernels: notebooks/sensitivity/38_kernels_poroelastic.ipynb
+              - Poroelastic · radiation (fast P → P, S): notebooks/sensitivity/39_radiation_poroelastic.ipynb
+              - Hessian-vector products: notebooks/sensitivity/46_hessian_vector_product.ipynb
       - Scripts:
           - Multi-GPU DDP: examples/multi_gpu_dist.md
           - SEM · multi-GPU domain decomposition: examples/sem_dd.md

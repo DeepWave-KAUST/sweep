@@ -320,7 +320,7 @@ Two entry points:
 - [Extending: Adding a New Equation](extending.md) — the reference: the
   interface contract, the `CUDALayoutSpec` field table, and the C++
   registration pattern.
-- [Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb)
+- [Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
   — a runnable walkthrough that builds and runs a toy `MyScalar` against
   `PropTorch` end-to-end.
 
@@ -336,5 +336,5 @@ Two entry points:
 - [Pure-qP VTI / TTI](qp_born.md) — the forward, adjoint and Born equations
   of `AcousticVTI` / `AcousticTTI`.
 - [Extending](extending.md) — adding a new equation class (reference) and the
-  [companion notebook](../notebooks/18_extending_add_new_equation.ipynb)
+  [companion notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
   (runnable walkthrough).

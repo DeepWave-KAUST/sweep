@@ -6,7 +6,7 @@ own `PropTorch`, owns a slice of the global shot list, and exchanges
 gradients through NCCL.
 
 This page documents the production script
-[`examples/multi-gpu/torch/fwi_marmousi_dist.py`](https://github.com/DeepWave-KAUST/sweep/blob/dev/examples/multi-gpu/torch/fwi_marmousi_dist.py) — it is **not** a notebook because notebooks run inside one Python kernel, while DDP requires *N* independent interpreters. The [multi-GPU notebook](../notebooks/12_multi_gpu.ipynb) drives the same pattern from a notebook: it writes a small DDP driver, launches it with `torchrun`, and times it against a single-GPU loop.
+[`examples/multi-gpu/torch/fwi_marmousi_dist.py`](https://github.com/DeepWave-KAUST/sweep/blob/dev/examples/multi-gpu/torch/fwi_marmousi_dist.py) — it is **not** a notebook because notebooks run inside one Python kernel, while DDP requires *N* independent interpreters. The [multi-GPU notebook](../notebooks/hpc/12_multi_gpu.ipynb) drives the same pattern from a notebook: it writes a small DDP driver, launches it with `torchrun`, and times it against a single-GPU loop.
 
 ## Launch
 
@@ -139,9 +139,9 @@ optimizer iteration) and from the work that is *not* per-shot — observed
 data preparation, figure writing, optimizer step. For very small jobs
 (few shots, low spatial order) the per-step kernel time can become
 comparable to the NCCL handshake and you may want to stay on one GPU (the
-[multi-GPU notebook](../notebooks/12_multi_gpu.ipynb) times both).
+[multi-GPU notebook](../notebooks/hpc/12_multi_gpu.ipynb) times both).
 
 ## See also
 
 - [`examples/multi-gpu/jax/fwi_marmousi_pmap.py`](https://github.com/DeepWave-KAUST/sweep/blob/dev/examples/multi-gpu/jax/fwi_marmousi_pmap.py) — the same idea with `jax.pmap` (single-process, but truly multi-device thanks to XLA SPMD).
-- [Multi-GPU notebook](../notebooks/12_multi_gpu.ipynb) — a 1-GPU baseline against a `torchrun` DDP run launched from the notebook.
+- [Multi-GPU notebook](../notebooks/hpc/12_multi_gpu.ipynb) — a 1-GPU baseline against a `torchrun` DDP run launched from the notebook.

@@ -156,7 +156,7 @@ Support matrix:
   for any free surface: their step has no free-surface condition.  For DAS
   under a free surface use ``DASMu`` / ``DASMu3D``.
 
-See the [per-edge free surface notebook](../notebooks/24_wavefield_per_edge_free_surface.ipynb) for
+See the [per-edge free surface notebook](../notebooks/wavefields/24_wavefield_per_edge_free_surface.ipynb) for
 snapshots of each configuration and a closed-box energy check.
 
 ## Implementation-specific options
@@ -380,7 +380,7 @@ touches none of this storage, whatever `requires_grad` its inputs carry.
 a backward is pending (see [Parallel](parallel.md)).
 
 A runnable comparison of these options lives in the
-[Memory · strategies notebook](../notebooks/07_memory_strategies.ipynb), which
+[Memory · strategies notebook](../notebooks/hpc/07_memory_strategies.ipynb), which
 exercises full-wavefield, boundary saving, and checkpointing on the same
 Marmousi shot and prints the per-mode peak GPU / host memory.
 
@@ -541,7 +541,7 @@ backward gives the symmetric one; keep directions off that ring when the routes 
 compared or when a solver needs a symmetric operator.
 
 The
-[Hessian-vector products notebook](../notebooks/46_hessian_vector_product.ipynb)
+[Hessian-vector products notebook](../notebooks/sensitivity/46_hessian_vector_product.ipynb)
 compares the routes, shows how to choose `rel_step`, and assembles the full Hessian and the
 Gauss-Newton matrix of a small model with `hessian_vector_products`.
 
@@ -716,7 +716,7 @@ memory=BoundarySaving(storage="gpu", storage_dtype="int8",
   The hand-written drivers, the eager backend and the host core raise
   `NotImplementedError` rather than ignoring the option.  `ModelParallel`
   inherits it per tile like `storage_dtype`.  Worked example:
-  [Compress the saved boundary with nvCOMP](../notebooks/35_boundary_ring_compression.ipynb).
+  [Compress the saved boundary with nvCOMP](../notebooks/hpc/35_boundary_ring_compression.ipynb).
 
 ## Several time steps per compiled call {#steps-per-call}
 

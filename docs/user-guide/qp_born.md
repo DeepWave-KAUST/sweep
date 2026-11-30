@@ -7,7 +7,7 @@
 page writes down the three operators the code implements: the forward step, its
 adjoint (the FWI gradient) and the Born equation. A worked example, RTM and LSRTM
 of a tilted anisotropic bed, is the notebook
-[LSRTM · pure-qP VTI / TTI](../notebooks/34_lsrtm_qp_vti_tti.ipynb).
+[LSRTM · pure-qP VTI / TTI](../notebooks/anisotropic/34_lsrtm_qp_vti_tti.ipynb).
 
 ## Forward
 

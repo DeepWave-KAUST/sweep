@@ -21,8 +21,8 @@ rank (`shot_group * py * px`). With the default `shot_groups=1` that root is
 rank 0 and every other rank gets `None`.
 
 Hands-on companions: notebook
-[25 · Domain decomposition](../notebooks/25_domain_decomposition.ipynb),
-notebook [26 · Overthrust 3-D](../notebooks/26_dd_overthrust_3d.ipynb), and
+[25 · Domain decomposition](../notebooks/hpc/25_domain_decomposition.ipynb),
+notebook [26 · Overthrust 3-D](../notebooks/hpc/26_dd_overthrust_3d.ipynb), and
 the runnable FWI scripts under `examples/multi-gpu/torch/dd_fwi_*.py`.
 
 ## Two classes
@@ -286,7 +286,7 @@ The stepped `impl="c"` tiles; the eager propagator's are in the section above.
   [Propagators](propagators.md#boundary-tail-truncation-boundarysavingtail_steps));
   it composes with cpu staging.
 - RTM: take the image through the gradient path (notebook
-  [08](../notebooks/08_rtm_acoustic_marmousi.ipynb) shows how); there is no
+  [08](../notebooks/imaging/08_rtm_acoustic_marmousi.ipynb) shows how); there is no
   separate `rtm()` entry. Encoded supershots (a `(nsrc, nt)` wavelet) *are*
   supported: each tile keeps the rows of the sources it owns
   (`test/dd_encoded_check.py`).

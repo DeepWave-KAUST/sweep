@@ -19,6 +19,17 @@ linked at the bottom of this page.
 
 <div class="grid cards" markdown>
 
+-   [![FD equations](../figures/gallery/64_fd_elastic.png){ loading=lazy }](fd-equations/index.md)
+
+    **FD equations**
+
+    ---
+
+    One notebook per finite-difference equation: wavefields, the source and
+    receiver types it accepts, shot gathers, its Born and 3-D versions.
+
+    [:octicons-arrow-right-24: 15 notebooks](fd-equations/index.md)
+
 -   [![FWI](../figures/gallery/01_fwi_acoustic_marmousi.png){ loading=lazy }](fwi/index.md)
 
     **FWI**
