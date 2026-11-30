@@ -274,12 +274,14 @@ class BiotVSSEM3DDeformed:
         by ``q <- E q + Psi r`` over a step of frozen forces ``r`` (all three components
         alike): from ``A dq/dt + W_B q = r``, ``A = diag(w m) - w rho_f (w rho_f)^T /
         M_rho``, the exponential of the 2-D class, in float64. ``chunk`` nodes at a time."""
-        inv_rho = masked_inv_mass(self.mass_rho.double(), self._inv_M != 0)
-        dtype = self.mass_rho.dtype
+        from sweep._float64 import float64_device
+        device, dtype = self.mass_rho.device, self.mass_rho.dtype
+        work = float64_device(device)               # the CPU on MPS (no float64 there)
+        inv_rho = masked_inv_mass(self.mass_rho.to(work).double(), (self._inv_M != 0).to(work))
         Es, Psis = [], []
         for blk in self._blocks:
-            wm, wr, wb = blk.wm.double(), blk.wr.double(), blk.wb.double()
-            ir = inv_rho[blk.nodes]
+            wm, wr, wb = (t.to(work).double() for t in (blk.wm, blk.wr, blk.wb))
+            ir = inv_rho[blk.nodes.to(work)]
             e_parts, p_parts = [], []
             for i in range(0, wm.shape[0], chunk):
                 n = slice(i, i + chunk)
@@ -287,8 +289,8 @@ class BiotVSSEM3DDeformed:
                 A_inv = torch.linalg.inv(A)
                 top = torch.cat([-A_inv @ torch.diag_embed(wb[n]), A_inv], 2)
                 X = torch.linalg.matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
-                e_parts.append(X[:, :blk.k, :blk.k].to(dtype))
-                p_parts.append(X[:, :blk.k, blk.k:].to(dtype))
+                e_parts.append(X[:, :blk.k, :blk.k].to(dtype).to(device))   # cast, then move: the backward moves, then casts
+                p_parts.append(X[:, :blk.k, blk.k:].to(dtype).to(device))   # cast, then move: the backward moves, then casts
             Es.append(torch.cat(e_parts))
             Psis.append(torch.cat(p_parts))
         return tuple(Es), tuple(Psis)

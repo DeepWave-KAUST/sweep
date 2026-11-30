@@ -792,7 +792,7 @@ def _local_in(mesh, e, x, z, xi0, eta0):
         ex, ez = e % mesh.nex, e // mesh.nex
         return (2.0 * (x - ex * mesh.dx_e) / mesh.dx_e - 1.0,
                 2.0 * (z - ez * mesh.dz_e) / mesh.dz_e - 1.0)
-    xi, eta, ok = _newton_xi_eta(mesh.control_xy[e].double(), x, z,
+    xi, eta, ok = _newton_xi_eta(mesh.control_xy[e].cpu().double(), x, z,  # host float64 (MPS)
                                  xi0=xi0, eta0=eta0)
     return (xi, eta) if ok else None
 
