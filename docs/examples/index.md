@@ -28,7 +28,7 @@ linked at the bottom of this page.
     One notebook per finite-difference equation: wavefields, the source and
     receiver types it accepts, shot gathers, its Born and 3-D versions.
 
-    [:octicons-arrow-right-24: 3 notebooks](fd-equations/index.md)
+    [:octicons-arrow-right-24: 15 notebooks](fd-equations/index.md)
 
 -   [![FWI](../figures/gallery/01_fwi_acoustic_marmousi.png){ loading=lazy }](fwi/index.md)
 

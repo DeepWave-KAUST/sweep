@@ -124,6 +124,18 @@ nav:
               - Acoustic · wavefields, receiver lines, gathers: notebooks/fd-equations/63_fd_acoustic.ipynb
               - Elastic · source and receiver types, gathers: notebooks/fd-equations/64_fd_elastic.ipynb
               - DAS · surface, borehole and helical fibres: notebooks/fd-equations/65_fd_das.ipynb
+              - Acoustic1st · pressure, velocity, up/down separation: notebooks/fd-equations/66_fd_acoustic1st.ipynb
+              - AcousticVRZ / VRR · reflections from density alone: notebooks/fd-equations/67_fd_acoustic_vrz.ipynb
+              - AcousticCurvilinear · free surface on topography: notebooks/fd-equations/68_fd_acoustic_curvilinear.ipynb
+              - ViscoAcoustic · a gas cloud, constant Q: notebooks/fd-equations/69_fd_visco_acoustic.ipynb
+              - Pure-qP VTI / TTI · wavefronts, a tilted layer: notebooks/fd-equations/70_fd_acoustic_qp.ipynb
+              - AcousticVTI1st · velocities and two stresses: notebooks/fd-equations/71_fd_acoustic_vti1st.ipynb
+              - PseudoelasticP · P waves only, under the sea: notebooks/fd-equations/72_fd_pseudoelastic_p.ipynb
+              - ElasticVRR · impedance reflectivities: notebooks/fd-equations/73_fd_elastic_vrr.ipynb
+              - ElasticCurvilinear · ground roll over topography: notebooks/fd-equations/74_fd_elastic_curvilinear.ipynb
+              - ViscoElastic · a lossy weathering layer: notebooks/fd-equations/75_fd_visco_elastic.ipynb
+              - Elastic TTI · three discretisations: notebooks/fd-equations/76_fd_elastic_tti.ipynb
+              - Biot · fast P, slow P and S: notebooks/fd-equations/77_fd_biot.ipynb
           - FWI:
               - examples/fwi/index.md
               - Acoustic · Marmousi: notebooks/fwi/01_fwi_acoustic_marmousi.ipynb
