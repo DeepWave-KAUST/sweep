@@ -19,6 +19,18 @@ linked at the bottom of this page.
 
 <div class="grid cards" markdown>
 
+-   [![From scratch](../figures/gallery/84_scratch_fwi.png){ loading=lazy }](from-scratch/index.md)
+
+    **From scratch**
+
+    ---
+
+    An acoustic simulator and FWI written step by step in plain PyTorch:
+    finite differences, time stepping, boundaries, gradients by autograd and
+    by a hand-written adjoint, and an inversion of Marmousi.
+
+    [:octicons-arrow-right-24: 8 notebooks](from-scratch/index.md)
+
 -   [![FD equations](../figures/gallery/64_fd_elastic.png){ loading=lazy }](fd-equations/index.md)
 
     **FD equations**
