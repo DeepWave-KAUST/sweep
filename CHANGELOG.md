@@ -143,6 +143,19 @@ and this project adheres to
   as well; GPU results are unchanged bit for bit.
 
 ### Added
+- **Sources and receivers between grid points**: `PropTorch(...,
+  location_interp='linear' | 'hicks', hicks_halfwidth=4)` takes fractional
+  `(x, [y,] z)` grid indices. Each point is spread over the grid points around
+  it (bilinear/trilinear, or the Kaiser-windowed sinc of Hicks 2002 on
+  `2 * hicks_halfwidth` points per axis); on `impl='c'` and `'eager'`, every
+  memory strategy, one shot, several shots and encoded shots. A point on the
+  grid stays one point, so whole-index runs are unchanged bit for bit. On a
+  homogeneous 2-D model the median misfit of off-grid receivers to the analytic
+  solution was 1.0 % (15 Hz) and 2.8 % (25 Hz) with `'hicks'`, the same as with
+  every point on the grid (0.8 %, 2.9 %), against 14 % and 23 % rounded to the
+  grid. Weights that would fall beyond a free surface, above the topography or
+  outside the padded grid raise. Not on `PropJax`, curvilinear grids or domain
+  decomposition.
 - **FD equation notebooks** (new *FD equations* section of the examples): one
   notebook per finite-difference equation, each with a parameter cell for the
   source and receiver types, the list of what the equation accepts, wavefield
@@ -665,6 +678,10 @@ and this project adheres to
   min.
 
 ### Changed
+- A fractional source or receiver coordinate without `location_interp` raises
+  a `ValueError` instead of being truncated toward zero (`12.6` ran at `12`). A
+  float within `1e-6` of a grid index is rounded to it (`9.9999999` ran at `9`,
+  now at `10`).
 - The example notebooks live in one folder per examples section:
   `docs/notebooks/<section>/NN_name.ipynb` (`fd-equations`, `fwi`, `nn-fwi`,
   `wavefields`, `anisotropic`, `sem`, `imaging`, `hpc`, `extending`,

@@ -113,6 +113,10 @@ class PropJax(PropBase):
         kwargs["use_ckpt"] = (strategy == "ckpt")
 
         super().__init__(*args, **kwargs)
+        if self.location_interp is not None:
+            raise NotImplementedError(
+                "location_interp is implemented for PropTorch (impl='c' and 'eager'), "
+                "not for PropJax.")
         self.backend = backend
         self._bs_options = None
         # lax.scan unroll factor for the time loop (forward and the
