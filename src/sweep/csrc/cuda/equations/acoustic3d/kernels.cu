@@ -253,8 +253,10 @@ __global__ void accumulate_source_grad_3d(
     int nsrc,
     SolverContext solver
 ) {
-    int s = blockIdx.x * blockDim.x + threadIdx.x;
-    int b = blockIdx.y * blockDim.y + threadIdx.y;
+    // fdtd::Geom layout (launched on source_config): shot in blockIdx.x,
+    // source in blockIdx.y * blockDim.x + threadIdx.x -- as add_source_3d.
+    int b = blockIdx.x;
+    int s = blockIdx.y * blockDim.x + threadIdx.x;
 
     if (b >= solver.B || s >= nsrc) {
         return;
