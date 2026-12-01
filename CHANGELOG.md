@@ -156,6 +156,14 @@ and this project adheres to
   as well; GPU results are unchanged bit for bit.
 
 ### Added
+- **From-scratch notebooks** (new *From scratch* section of the examples,
+  78–85): an acoustic finite-difference simulator and FWI written step by step
+  in plain PyTorch, for readers new to FWI. Finite-difference weights and the
+  2-D Laplacian; time stepping, the CFL limit and numerical dispersion; a
+  damping layer and the free surface; a batched forward function; the gradient
+  by autograd with a finite-difference check; a hand-written adjoint that
+  matches autograd to rounding error; an inversion of Marmousi; gradient
+  checkpointing and the same problem solved with `Acoustic`.
 - **FD equation notebooks** (new *FD equations* section of the examples): one
   notebook per finite-difference equation, each with a parameter cell for the
   source and receiver types, the list of what the equation accepts, wavefield

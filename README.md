@@ -93,6 +93,7 @@ Swap `Acoustic` for `Elastic`, `AcousticVTI`, `ElasticTTI`, ... — the surround
 ## Notebooks & examples
 
 - **Hello SWEEP** — forward / backward / 5-line FWI loop: [`docs/notebooks/00_hello_fwi.ipynb`](docs/notebooks/00_hello_fwi.ipynb)
+- **From scratch** — an acoustic simulator and FWI written step by step in plain PyTorch, adjoint included: [`docs/notebooks/from-scratch/`](docs/notebooks/from-scratch/)
 - **One notebook per FD equation** (wavefields, source and receiver types, shot gathers): [`docs/notebooks/fd-equations/`](docs/notebooks/fd-equations/)
 - **FWI on Marmousi** (acoustic / elastic / multiscale): [`docs/notebooks/fwi/`](docs/notebooks/fwi/)
 - **Wavefields, DAS, anisotropic, RTM**: [`wavefields/`](docs/notebooks/wavefields/), [`anisotropic/`](docs/notebooks/anisotropic/), [`imaging/`](docs/notebooks/imaging/); every examples section has its own folder under [`docs/notebooks/`](docs/notebooks/)
