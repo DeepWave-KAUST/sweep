@@ -160,6 +160,7 @@ nav:
               - Visco-elastic · GSLS (Qp, Qs): notebooks/wavefields/30_wavefield_visco_elastic.ipynb
               - Poroelastic · Biot (fast P, slow P, S): notebooks/wavefields/40_wavefield_poroelastic.ipynb
               - Solver hyperparameters: notebooks/wavefields/09_solver_hyperparams.ipynb
+              - Sources and receivers between grid points: notebooks/wavefields/78_wavefield_off_grid_locations.ipynb
           - Anisotropic:
               - examples/anisotropic/index.md
               - Acoustic VTI: notebooks/anisotropic/05_wavefield_vti.ipynb

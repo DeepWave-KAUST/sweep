@@ -155,7 +155,9 @@ and this project adheres to
   every point on the grid (0.8 %, 2.9 %), against 14 % and 23 % rounded to the
   grid. Weights that would fall beyond a free surface, above the topography or
   outside the padded grid raise. Not on `PropJax`, curvilinear grids or domain
-  decomposition.
+  decomposition. Docs: `docs/user-guide/propagators.md#location-interp`;
+  notebook 78 (*Wavefields*); the agent skill's conventions and
+  `references/propagators.md`.
 - **FD equation notebooks** (new *FD equations* section of the examples): one
   notebook per finite-difference equation, each with a parameter cell for the
   source and receiver types, the list of what the equation accepts, wavefield

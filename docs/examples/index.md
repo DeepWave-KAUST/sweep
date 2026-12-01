@@ -59,9 +59,10 @@ linked at the bottom of this page.
     ---
 
     Elastic sources, DAS, topography, per-edge free surfaces, attenuation,
-    poroelastic waves and solver settings.
+    poroelastic waves, solver settings, and sources and receivers between grid
+    points.
 
-    [:octicons-arrow-right-24: 9 notebooks](wavefields/index.md)
+    [:octicons-arrow-right-24: 11 notebooks](wavefields/index.md)
 
 -   [![Anisotropic](../figures/gallery/27_wavefield_elastic_tti_3d.png){ loading=lazy }](anisotropic/index.md)
 
