@@ -119,6 +119,16 @@ nav:
       - Overview: examples/index.md
       - Notebooks:
           - Hello · SWEEP: notebooks/00_hello_fwi.ipynb
+          - From scratch:
+              - examples/from-scratch/index.md
+              - Finite differences · weights and the Laplacian: notebooks/from-scratch/78_scratch_finite_differences.ipynb
+              - Time stepping · stability and dispersion: notebooks/from-scratch/79_scratch_time_stepping.ipynb
+              - Absorbing boundaries and the free surface: notebooks/from-scratch/80_scratch_boundaries.ipynb
+              - A forward modeller in one function: notebooks/from-scratch/81_scratch_forward_modeller.ipynb
+              - Gradients through the time loop: notebooks/from-scratch/82_scratch_gradient_autograd.ipynb
+              - Writing the adjoint by hand: notebooks/from-scratch/83_scratch_adjoint.ipynb
+              - FWI from scratch · Marmousi: notebooks/from-scratch/84_scratch_fwi.ipynb
+              - Memory, speed, and SWEEP: notebooks/from-scratch/85_scratch_memory_speed_sweep.ipynb
           - FD equations:
               - examples/fd-equations/index.md
               - Acoustic · wavefields, receiver lines, gathers: notebooks/fd-equations/63_fd_acoustic.ipynb
@@ -160,7 +170,7 @@ nav:
               - Visco-elastic · GSLS (Qp, Qs): notebooks/wavefields/30_wavefield_visco_elastic.ipynb
               - Poroelastic · Biot (fast P, slow P, S): notebooks/wavefields/40_wavefield_poroelastic.ipynb
               - Solver hyperparameters: notebooks/wavefields/09_solver_hyperparams.ipynb
-              - Sources and receivers between grid points: notebooks/wavefields/78_wavefield_off_grid_locations.ipynb
+              - Sources and receivers between grid points: notebooks/wavefields/86_wavefield_off_grid_locations.ipynb
           - Anisotropic:
               - examples/anisotropic/index.md
               - Acoustic VTI: notebooks/anisotropic/05_wavefield_vti.ipynb

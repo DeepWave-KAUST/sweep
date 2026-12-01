@@ -110,7 +110,7 @@ the surface; closer points raise, and `'linear'` or a smaller `hicks_halfwidth`
 places them. `location_interp` is applied by `PropTorch.forward`; it is not
 supported by `PropJax`, curvilinear grids or domain decomposition.
 
-Notebook [78](../notebooks/wavefields/78_wavefield_off_grid_locations.ipynb)
+Notebook [86](../notebooks/wavefields/86_wavefield_off_grid_locations.ipynb)
 slides a source by quarter cells, compares the two weightings and places a
 streamer given in metres under a free surface.
 

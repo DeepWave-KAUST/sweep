@@ -10,6 +10,19 @@ and this project adheres to
 ## [Unreleased]
 
 ### Fixed
+- `impl='c'` gradients with more than one shot: `Acoustic3D`'s wavelet
+  gradient and `ElasticTTI2nd`'s rho gradient (CUDA and host core). The two
+  per-source kernels behind them (`accumulate_source_grad_3d`,
+  `tti2nd_rho_grad_source_correction`) read the shot from `blockIdx.y` and the
+  source from `blockIdx.x`, while their launch grid puts the shot in
+  `blockIdx.x` and the source in `blockIdx.y * blockDim.x + threadIdx.x`, as
+  every other per-source kernel does; only shot 0 was visited. The Acoustic3D
+  wavelet gradient of every later shot stayed zero, and the source-cell term of
+  ElasticTTI2nd's rho gradient was added for shot 0 only. Both kernels now use
+  the launch grid's layout. Two shots against eager (relative L2): Acoustic3D
+  wavelet gradient 0.51-0.54 before, 2-4e-3 after (one shot: 3-4e-3);
+  ElasticTTI2nd rho gradient 0.47-0.89 before, ~1e-6 after. Single-shot
+  gradients, and every other gradient of a multi-shot run, are bit-identical.
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook
   kernel, a cancelled job) no longer hangs every later build in the same
   extension directory. Its lock file stayed behind, and the next process
@@ -156,8 +169,16 @@ and this project adheres to
   grid. Weights that would fall beyond a free surface, above the topography or
   outside the padded grid raise. Not on `PropJax`, curvilinear grids or domain
   decomposition. Docs: `docs/user-guide/propagators.md#location-interp`;
-  notebook 78 (*Wavefields*); the agent skill's conventions and
+  notebook 86 (*Wavefields*); the agent skill's conventions and
   `references/propagators.md`.
+- **From-scratch notebooks** (new *From scratch* section of the examples,
+  78–85): an acoustic finite-difference simulator and FWI written step by step
+  in plain PyTorch, for readers new to FWI. Finite-difference weights and the
+  2-D Laplacian; time stepping, the CFL limit and numerical dispersion; a
+  damping layer and the free surface; a batched forward function; the gradient
+  by autograd with a finite-difference check; a hand-written adjoint that
+  matches autograd to rounding error; an inversion of Marmousi; gradient
+  checkpointing and the same problem solved with `Acoustic`.
 - **FD equation notebooks** (new *FD equations* section of the examples): one
   notebook per finite-difference equation, each with a parameter cell for the
   source and receiver types, the list of what the equation accepts, wavefield

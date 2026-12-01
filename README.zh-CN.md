@@ -81,6 +81,7 @@ print("vp gradient shape:", tuple(vp_t.grad.shape))
 ## Notebooks 与示例
 
 - **Hello SWEEP** —— forward / backward / 5 行 FWI 循环: [`docs/notebooks/00_hello_fwi.ipynb`](docs/notebooks/00_hello_fwi.ipynb)
+- **从零开始** —— 用纯 PyTorch 一步步写出声波正演和 FWI,包括手写伴随: [`docs/notebooks/from-scratch/`](docs/notebooks/from-scratch/)
 - **每个 FD 方程一个 notebook**(波场、震源和检波器类型、炮记录): [`docs/notebooks/fd-equations/`](docs/notebooks/fd-equations/)
 - **Marmousi 上的 FWI**(声波 / 弹性 / 多尺度): [`docs/notebooks/fwi/`](docs/notebooks/fwi/)
 - **波场、DAS、各向异性、RTM**: [`wavefields/`](docs/notebooks/wavefields/)、[`anisotropic/`](docs/notebooks/anisotropic/)、[`imaging/`](docs/notebooks/imaging/);示例的每一组在 [`docs/notebooks/`](docs/notebooks/) 下各有一个目录

@@ -132,7 +132,7 @@ points.
 
     [:material-notebook-outline: Open notebook](../../notebooks/wavefields/09_solver_hyperparams.ipynb)
 
--   ![Sources and receivers between grid points](../../figures/gallery/78_wavefield_off_grid_locations.png){ loading=lazy }
+-   ![Sources and receivers between grid points](../../figures/gallery/86_wavefield_off_grid_locations.png){ loading=lazy }
 
     **Sources and receivers between grid points**
 
@@ -142,6 +142,6 @@ points.
     a source slid by quarter cells, the two weightings on a survey moved off
     the grid, and a 12.5 m streamer given in metres under a free surface.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/wavefields/78_wavefield_off_grid_locations.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/wavefields/86_wavefield_off_grid_locations.ipynb)
 
 </div>
