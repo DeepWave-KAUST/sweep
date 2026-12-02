@@ -105,6 +105,11 @@ PROP_DEFAULTS = PropagatorDefaults()
 class EagerOptions:
     """Options of ``impl='eager'``, passed as ``PropTorch(eager_options=...)``.
 
+    ``use_compile`` (the default) compiles the step with ``torch.compile``:
+    PropTorch's from torch 2.6 on (an older torch runs it uncompiled, says so
+    once, and accepts ``steps_per_call`` and the ``compile_*`` options to no
+    effect), PropSEM's from torch 2.0.
+
     ``cpml_strips`` keeps the CPML memory fields (those whose spec names a
     ``cpml_axis``) on the absorbing strips only; see ``sweep.equations._cpml``.
     ``None``, the default, decides by grid: strips on a 3-D grid, the full grid

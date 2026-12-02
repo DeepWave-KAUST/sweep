@@ -261,7 +261,9 @@ without it bit for bit. `True` turns it on, also where the default does not
 (3-D, an older torch, no toolkit found, `cpp_wrapper` on a CPU). A value that
 cannot take effect raises `ValueError`: either option with `use_compile=False`
 or a `compile_backend` other than Inductor, `compile_cpp_wrapper=True` with a
-mode that replays CUDA graphs, and `compile_combo_kernels=True` on a CPU. On a
+mode that replays CUDA graphs, and `compile_combo_kernels=True` on a CPU. Below
+torch 2.6, where the step runs uncompiled (it compiles from 2.6), a value that
+passes these checks is accepted and does nothing, as `steps_per_call` is. On a
 CUDA device the `compile_mode`s that replay CUDA graphs (`"reduce-overhead"`,
 `"max-autotune"`) raise `ValueError` themselves: a replay writes over the
 outputs of the replay before, which the time loop still holds (the records of
