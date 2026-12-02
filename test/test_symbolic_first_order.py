@@ -226,10 +226,14 @@ def test_per_shot_batched_models(kind):
     assert d.shape[0] == batch and all(gr.shape == (batch, *shape) for gr in grads)
     for b in range(batch):
         d_b, grads_b = _run_shots(gen(4, device=DEV), src_type, rec_type, [m[b] for m in models], src[b:b + 1], rec[b:b + 1])
-        assert torch.equal(d[b], d_b[0])
-        # The record is bit for bit; the model gradient of the batched run is
-        # accumulated by the backward of a batch of two, in another order than
-        # the single shot's: 2e-9 .. 5e-7 relative (CPU).
+        # The record is bit for bit on CUDA, Apple silicon and AVX2/AVX-512
+        # CPUs, but not on every CPU: oneDNN may pick another convolution
+        # kernel for a batch of two than for one (4.8e-7 .. 8.7e-7 relative
+        # with ONEDNN_MAX_CPU_ISA=SSE41, seen on a GitHub runner). The model
+        # gradient of the batched run is accumulated by the backward of a
+        # batch of two, in another order than the single shot's: 2e-9 .. 5e-7
+        # relative (CPU).
+        assert _rel(d[b], d_b[0]) <= 2e-6
         for gr, gr_b in zip(grads, grads_b):
             assert _rel(gr[b], gr_b) <= 2e-6
     if getattr(hand(4), "supports_batched_models", False):
