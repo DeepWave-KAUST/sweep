@@ -109,6 +109,7 @@ nav:
           - AI assistants (Agent Skills): user-guide/agent-skills.md
       - Extending:
           - Add a new equation: user-guide/extending.md
+          - Symbolic PDEs: user-guide/symbolic.md
           - Operators: user-guide/operators.md
   - Developer:
       - CUDA driver skeletons: dev/cuda_drivers.md
@@ -219,6 +220,25 @@ nav:
           - Extending:
               - examples/extending/index.md
               - Add a new equation: notebooks/extending/18_extending_add_new_equation.ipynb
+          - Symbolic PDEs:
+              - examples/symbolic/index.md
+              - Acoustic · free surface: notebooks/symbolic/87_symbolic_acoustic.ipynb
+              - Pseudo-acoustic VTI: notebooks/symbolic/88_symbolic_vti.ipynb
+              - Klein-Gordon: notebooks/symbolic/89_symbolic_klein_gordon.ipynb
+              - Flexural waves · fourth derivatives: notebooks/symbolic/90_symbolic_flexural.ipynb
+              - Acoustic · pressure-velocity: notebooks/symbolic/91_symbolic_acoustic_first_order.ipynb
+              - Elliptic anisotropy: notebooks/symbolic/92_symbolic_elliptic_anisotropic.ipynb
+              - Elastic · velocity-stress: notebooks/symbolic/93_symbolic_elastic.ipynb
+              - Maxwell TM · ground-penetrating radar: notebooks/symbolic/94_symbolic_maxwell_tm.ipynb
+              - Shallow water · tsunami: notebooks/symbolic/95_symbolic_shallow_water.ipynb
+              - Linear MHD: notebooks/symbolic/96_symbolic_mhd.ipynb
+              - Heat equation: notebooks/symbolic/97_symbolic_heat.ipynb
+              - Unsteady Stokes: notebooks/symbolic/98_symbolic_stokes.ipynb
+              - Lossy radar · conductivity: notebooks/symbolic/99_symbolic_lossy_gpr.ipynb
+              - Damped acoustic · telegraph: notebooks/symbolic/100_symbolic_damped_acoustic.ipynb
+              - Variable density · tilted anisotropy: notebooks/symbolic/101_symbolic_variable_density_tti.ipynb
+              - Viscoacoustic · memory variable: notebooks/symbolic/102_symbolic_sls_viscoacoustic.ipynb
+              - CPU, CUDA or MPS: notebooks/symbolic/103_symbolic_devices.ipynb
           - Sensitivity & resolution:
               - examples/sensitivity/index.md
               - Acoustic · radiation (Vp, ρ): notebooks/sensitivity/20_radiation_acoustic.ipynb
@@ -267,6 +287,7 @@ nav:
           - PropJax: api/propagators/prop_jax.md
       - Parallel (DD): api/parallel.md
       - Derivative products: api/autodiff.md
+      - Symbolic PDEs: api/symbolic.md
       - Spectral element (SEM):
           - api/sem/index.md
           - PropSEM: api/sem/prop_sem.md

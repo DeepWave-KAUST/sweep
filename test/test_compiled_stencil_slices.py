@@ -240,23 +240,3 @@ def test_compiled_strips_rollout_is_one_conv_free_graph_matching_uncompiled(cls,
     assert len(counts) == 1, f"{len(counts)} graphs compiled for one rollout"
     assert counts == [0], f"conv left in the compiled step: {counts}"
     _assert_matches(run, _run(cls, shape, surface, False))
-
-
-@requires_compile
-@pytest.mark.usefixtures("_release_compiled_state")
-def test_plain_warmup_prefix_changes_nothing(monkeypatch):
-    """Before torch 2.5 a checkpointed rollout runs its first, compiling steps
-    on the plain tape, because compiling inside the checkpoint breaks its
-    recompute.  The record and gradients must not notice."""
-    import sweep.propagator._torch_eager as TE
-    if TE.CKPT_PLAIN_WARMUP:
-        pytest.skip("this torch cannot compile inside the checkpoint at all; "
-                    "test_compiled_rollout_is_one_conv_free_graph_matching_uncompiled covers the warm-up here")
-    runs = []
-    for warm in (False, True):
-        torch._dynamo.reset()
-        monkeypatch.setattr(TE, "CKPT_PLAIN_WARMUP", warm)
-        runs.append(_run(Acoustic, (40, 44), {}, True, "aot_eager"))
-    (out0, g0), (out1, g1) = runs
-    assert torch.equal(out0, out1)
-    assert all(torch.equal(a, b) for a, b in zip(g0, g1))

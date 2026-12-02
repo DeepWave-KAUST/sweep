@@ -29,6 +29,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 from sweep.equations import AcousticTTI, AcousticTTIBorn, AcousticVTI, AcousticVTIBorn  # noqa: E402
 from sweep.propagator.options import BoundarySaving, Ckpt, EagerOptions, Full  # noqa: E402
 from sweep.propagator.torch import PropTorch  # noqa: E402
+from conftest import requires_compile  # noqa: E402
 
 
 
@@ -263,6 +264,7 @@ def test_born_reflectivity_gradient_adjoint(cls):
 
 
 @cuda_only
+@requires_compile
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 @pytest.mark.parametrize("s_gradient", ["adjoint", "frozen"])
 def test_eager_compiled_matches_uncompiled(cls, s_gradient):

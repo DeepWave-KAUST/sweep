@@ -1,6 +1,6 @@
 import numpy as np
 
-from ._cpml import Strips
+from ._cpml import Strips, _with_strips
 
 
 def to_backend(arr, backend, device=None):
@@ -64,7 +64,7 @@ def zero_edge_halo(field, halo, axis, side="low"):
             lo = zero_edge_halo(lo, min(halo, field.widths[0]), axis, side)
         else:
             hi = zero_edge_halo(hi, min(halo, field.widths[1]), axis, side)
-        return Strips(lo, hi, *field[2:])
+        return _with_strips(field, lo, hi)
     ndim = len(field.shape)
     axis = axis if axis >= 0 else ndim + axis
     n = field.shape[axis]

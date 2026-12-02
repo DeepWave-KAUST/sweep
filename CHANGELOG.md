@@ -23,6 +23,15 @@ and this project adheres to
   wavelet gradient 0.51-0.54 before, 2-4e-3 after (one shot: 3-4e-3);
   ElasticTTI2nd rho gradient 0.47-0.89 before, ~1e-6 after. Single-shot
   gradients, and every other gradient of a multi-shot run, are bit-identical.
+- On torch 2.6 to 2.8 a compiled eager step with its CPML memories on the
+  absorbing strips -- `EagerOptions(cpml_strips=True)`, and now the 3-D default
+  -- raised `InternalTorchDynamoError` ("unexpected keyword argument
+  'dynamic_attributes'") from inside Dynamo, past the compile fallback: their
+  Dynamo fails on the slice of a `NamedTuple`, with which each strip-held field
+  was rebuilt. The fields are rebuilt field by field now, and the step
+  compiles there (3-D gradients through Inductor on a GPU matched the
+  uncompiled step to 1.3e-6). The same tensors make the same `Strips`, so
+  other torch versions trace the same graphs as before.
 - A core build killed midway (SIGKILLed by a timeout, a restarted notebook
   kernel, a cancelled job) no longer hangs every later build in the same
   extension directory. Its lock file stayed behind, and the next process
@@ -327,6 +336,93 @@ and this project adheres to
   backward on the same model. It assembles the full Hessian and the Gauss-Newton
   matrix of a small model with `hessian_vector_products`. The user guide
   (*Propagators*, "Second derivatives") and the Agent Skill describe the routes.
+- **`sweep.symbolic`: write a wave equation as a PDE, get an eager equation
+  class.** `PDE([Eq(p.dt2, vp**2 * laplace(p))], name=..., free_surface="zero")
+  .build(ndim=2)` writes the class as Python source (`PDE.source`, `PDE.export`)
+  and runs through `PropTorch(impl="eager")` with autograd gradients,
+  `torch.compile`, eager boundary saving and `cpml_strips`. Supported: second-order
+  fields, any number of them coupled, right-hand sides linear in the fields with
+  model-only coefficients on per-axis second derivatives (`p.dz2`, `p.dx2`,
+  `laplace(p)`) or on fields; C-PML on every second derivative; a pressure-release
+  free surface (flat, per edge in 2-D, topography). First-order staggered-grid
+  systems: `Field("vx", time_order=1, stagger="x")`, `Eq(vx.dt, ...)`, each
+  right-hand side a model-only coefficient times first derivatives of the other
+  fields, taken as forward or backward staggered differences from the fields'
+  declared positions; C-PML (`cpmls`) on every derivative; the step's sub-steps
+  double as the `interior_substeps` of eager boundary saving; no free surface
+  yet. A first-order equation may add dissipative terms, a model-only
+  coefficient times second derivatives of its own field (`nu * laplace(vx)`,
+  `kappa * T.dz2`: unsteady Stokes flow, heat conduction), stepped explicitly
+  with the second-order stencil and no CPML (stable for
+  `dt <= h**2 / (2 * ndim * nu)` at spatial order 2, 0.62 times that at order
+  8); such a class refuses boundary saving, naming the terms, and runs with
+  `Full()` and `Ckpt()`. A 2-D generated class takes per-shot batched models,
+  `(B, nz, nx)`, as `Acoustic` and `Elastic` do. `PDE.latex()` prints the
+  system, and its coefficients' definitions, as LaTeX (`vp` as `v_p`, `sxz`
+  as `\sigma_{xz}`, overridable). `Coefficient("mu", rho * vs**2)` is computed once per run
+  (`prepare_models`); the step's products of models and `dt` (`dt/rho`) once
+  per uncompiled rollout, as in the shipped equations. Anything else raises
+  when the PDE is built. Restating `Acoustic` / `Acoustic3D` reproduces them bit
+  for bit, record and gradient, with the same peak memory; restating
+  `Acoustic1st` bit for bit uncompiled, the 2-D `Elastic` too but for its `rho`
+  gradient (~1e-8: it computes `dt / rho` twice), the 3-D `Elastic` record bit
+  for bit and gradients to ~4e-7. Docs page *Symbolic PDEs*;
+  `test/test_symbolic_pde.py`, `test/test_symbolic_first_order.py`.
+- **`sweep.operators.Derivative`: a finite-difference derivative of any order
+  along one axis.** `Derivative(order, accuracy, ndim, stagger=None)`, called
+  as `d.dx(u, h)`, takes stencil weights from Fornberg's recursion in exact
+  rational arithmetic (`sweep.scalars.fd_weights`, `fd_stencil`): centred for
+  any order, or half a cell forward or backward for an odd order (the
+  staggered-grid convention). Order 2 centred is bitwise the second derivative
+  of `separable_d2_2d/3d` in float32, where it takes the equations' zero-sum
+  float32 coefficients (float64 keeps the exact weights), and order 1
+  staggered is bitwise `StaggeredDerivative`; mixed derivatives compose
+  (`d.dz(d.dx(u))`). It runs
+  as a conv uncompiled and as fused slices under `torch.compile`, with no
+  absorbing layer. `test/test_fd_derivative.py`.
+- **`sweep.symbolic`: derivatives of order 3 and higher.** `u.dx3`, `u.dz4`,
+  `u.deriv("x", 4)` or a chain (`u.dx2.dx2`), taken with
+  `sweep.operators.Derivative` where the result lands on the field updated. A
+  second-order equation takes even orders of any field (a plate's flexural
+  waves, `u_tt = -kappa * (u.dx4 + u.dz4)`). A first-order system takes odd
+  orders of the other fields as staggered differences, and even orders of the
+  field itself as dissipative terms (hyperdiffusion). None gets a CPML
+  correction. Odd derivatives in a second-order equation, odd derivatives of a
+  first-order field in its own equation (Airy, KdV) and mixed derivatives
+  raise. Against their Fourier solutions, flexural waves converge as `dt**2`
+  and hyperdiffusion as `dt`. The flexural gradient matches finite differences.
+  `Ckpt()` and `BoundarySaving()` work, and the step compiles as one graph.
+  `test/test_symbolic_high_order.py`.
+- **`sweep.symbolic`: damping and coupling terms in first-order systems.** A
+  field without a derivative times a model-only coefficient: the field itself
+  (`-r / ts`, a relaxation, stepped with the trapezoidal rule, stable for any
+  `dt`) or another field at the same position (`- r` in a stress equation,
+  read at the time centre of the step: the mean of its values before and after
+  its update when it is updated earlier in the same sub-step). Memory-variable
+  attenuation can now be written: the GSLS system of `ViscoElastic` reproduces
+  it to float32 round-off, record and gradients. A damping refuses
+  `BoundarySaving()`. `test/test_symbolic_local_terms.py`.
+- **`sweep.symbolic`: damping in second-order equations.** `p.dt2 + eta *
+  p.dt = ...`: the field's own first time derivative times a model-only
+  coefficient, taken centred in time (second order in `dt`). Sponge and
+  Rayleigh damping, the telegraph equation. At `eta = 0` the class is the
+  undamped one bit for bit. A damping refuses `BoundarySaving()`.
+  `test/test_symbolic_second_order_damping.py`.
+- **`sweep.symbolic`: first, mixed and model derivatives in second-order
+  equations.** `p.dx`, `p.dz.dx` and `rho.dx`, taken as `AcousticTTI` takes
+  its mixed term (centred, the first derivative stretched by the CPML of
+  `p.dx2`). Variable density, `vp**2 * (laplace(p) - grad(rho).grad(p) /
+  rho)`, and TTI can be written: elliptic TTI matches `AcousticTTI` at
+  `epsilon = delta` to 2.4e-6. A first or mixed derivative needs the field's
+  second derivative along that axis. `cpml_stretch` in `equations/_cpml.py`
+  reads strip-held memory. `test/test_symbolic_mixed_derivatives.py`.
+- **`sweep.symbolic`: memory fields in second-order systems.** A first-order
+  field without a stagger, `Field("r", time_order=1)`, next to second-order
+  fields: `p.dt2 = vp**2 * (laplace(p) + r)`, `r.dt = -r / tau + k *
+  laplace(p)`, a standard linear solid. The memory field sits at the half time
+  levels and the second-order fields read the mean around their time (second
+  order in `dt`). It takes no derivative of its own; the class refuses
+  `BoundarySaving()`. `test/test_symbolic_mixed_order.py`.
 - **Agent Skill for AI coding assistants** in `skills/sweep-solver/`
   ([agentskills.io](https://agentskills.io) format): a `SKILL.md` entry point
   plus on-demand references (equations, propagators, boundaries, gradients,
@@ -708,10 +804,24 @@ and this project adheres to
 - The example notebooks live in one folder per examples section:
   `docs/notebooks/<section>/NN_name.ipynb` (`fd-equations`, `fwi`, `nn-fwi`,
   `wavefields`, `anisotropic`, `sem`, `imaging`, `hpc`, `extending`,
-  `sensitivity`); `00_hello_fwi.ipynb` stays at the top. The rendered pages
+  `symbolic`, `sensitivity`); `00_hello_fwi.ipynb` stays at the top. The rendered pages
   move with them, to `notebooks/<section>/NN_name/`. Links between notebooks
   that pointed at `NN_name.ipynb` (which did not resolve on the rendered site)
   now point at the pages.
+- **The eager step (`PropTorch(impl='eager')`) compiles from torch 2.6.** On an
+  older torch, a 2.6 pre-release included (NGC's `2.6.0a0` builds, nightlies),
+  it runs uncompiled and says so once: the records and gradients of
+  `use_compile=False`, several times slower; `steps_per_call` and the
+  `compile_*` options are accepted and do nothing, and `sweep.autodiff`'s
+  `route='auto'` on `memory=Full()` takes forward mode, as uncompiled. Older
+  Dynamo breaks the compiled step's graph at every stencil: 2.2 and 2.3 cannot
+  trace an `autograd.Function` with `setup_context`, the form of the stencils'
+  transposed derivative (below), and 2.4 and 2.5 hand its `forward` a context
+  wherever no gradient is taken (15 breaks a step for an `Acoustic` gradient,
+  22 for `Elastic`; `compile_fullgraph=True` raised). The cu121 index stops at
+  torch 2.5; cu124 and cu126 bring 2.6 or later for the same driver (>= 525)
+  and still carry V100 kernels. `PropSEM(impl='eager')` still compiles from
+  torch 2.0.
 - **`ModelParallel(prop, mesh, overlap=...)`** chooses between the overlapped
   forward (each step's halo exchange on a comm stream while the interior
   computes; the default, where the cut geometry allows it) and the serial
@@ -844,8 +954,12 @@ and this project adheres to
   from 4 shots, 2.4-2.5x (acoustic) and 1.65x (elastic), within 1.71x and
   1.21x of `impl='c'` at 8 shots. A 160^3 gradient with `steps_per_call=2`
   ran 1.45x (acoustic) and 1.56x (elastic) faster than before. The first
-  compile of a gradient takes 45-150 s. Previously an explicit
-  `steps_per_call > 1` was refused with boundary saving.
+  compile of a gradient takes 45-150 s. Each step's reconstructed input joins
+  the gradient path as an exact `+ 0` (`s + (z - z.detach())`): as an
+  `autograd.Function` returning a copy of it, which does not depend on the
+  path, Inductor on torch 2.6 to 2.8 compiled it as needing no gradient and
+  the backward raised. Previously an explicit `steps_per_call > 1` was refused
+  with boundary saving.
 - **The compiled slice stencils differentiate as their transpose.** The
   zero-padded correlation that `torch.compile`d eager steps evaluate
   (`sweep.operators.torch._apply_taps`) is an `autograd.Function` whose
@@ -964,10 +1078,11 @@ and this project adheres to
   dict) replaces the call argument `compile_step`, which is gone (passing it
   raises a `TypeError` that names the replacement): `use_compile` -- default
   `True`, as on PropTorch -- `compile_mode`, `compile_dynamic`, `compile_backend`
-  and `compile_fullgraph` reach `torch.compile`, behind the FD eager path's guards
-  (no `torch.compile`, torch 2.3's Inductor on CPU, Dynamo's recompile cap, the
-  compile notices). As on PropTorch, `eager_options` with
-  `impl='c'` raises; `store_last_wavefield` and `cpml_strips` have no SEM
+  and `compile_fullgraph` reach `torch.compile`, behind the guards the FD eager
+  path had until it needed torch 2.6 (above): no `torch.compile`, torch 2.3's
+  Inductor on CPU, Dynamo's recompile cap, the compile notices. As on
+  PropTorch, `eager_options` with `impl='c'` raises; `store_last_wavefield` and
+  `cpml_strips` have no SEM
   counterpart and raise when set, and so do the CUDA-graph compile modes
   (`reduce-overhead`, `max-autotune`) together with `BoundarySaving()` or `Ckpt()`
   on CUDA, whose rollouts step again from kept states that those graphs overwrite. The low-level `SEMPropagator.forward` takes

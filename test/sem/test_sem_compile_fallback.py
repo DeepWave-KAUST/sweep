@@ -98,3 +98,71 @@ def test_step_errors_still_propagate(monkeypatch):
     monkeypatch.setattr(torch, "compile", fake_compile)
     with pytest.raises(ValueError, match="a bug in the step"):
         _run(True)
+
+
+# ---- the guards PropSEM's compile keeps (PropTorch's step needs torch 2.6 instead) ----
+
+def _recording_compile(calls):
+    def fake_compile(fn, **kwargs):
+        calls.append(kwargs)
+        return fn
+    return fake_compile
+
+
+def _step(x):
+    return x + 1
+
+
+def _notices(caught, text):
+    return [w for w in caught if text in str(w.message) and issubclass(w.category, RuntimeWarning)]
+
+
+def test_a_torch_without_compile_runs_uncompiled_and_says_so_once(monkeypatch):
+    """torch < 2.0 has no torch.compile at all."""
+    monkeypatch.setattr(C, "_FAILED", {})
+    monkeypatch.setattr(TE, "_NO_COMPILE_WARNED", False)
+    monkeypatch.delattr(torch, "compile")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = C.compile_or_fallback(_step, "cpu", "the step", EagerOptions())
+        C.compile_or_fallback(_step, "cpu", "the step", EagerOptions())
+    assert out is _step
+    assert len(_notices(caught, "has no torch.compile")) == 1, "once per process"
+
+
+def test_torch_23_runs_uncompiled_on_cpu_and_says_so_once(monkeypatch):
+    """torch 2.3's Inductor miscompiles the step on CPU (an assertion, mostly
+    while compiling the backward, where no fallback catches it)."""
+    calls = []
+    monkeypatch.setattr(C, "_FAILED", {})
+    monkeypatch.setattr(TE, "INDUCTOR_23", True)
+    monkeypatch.setattr(TE, "_NO_COMPILE_WARNED", False)
+    monkeypatch.setattr(torch, "compile", _recording_compile(calls))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = C.compile_or_fallback(_step, "cpu", "the step", EagerOptions())
+        C.compile_or_fallback(_step, "cpu", "the step", EagerOptions())
+    assert out is _step and calls == []
+    assert len(_notices(caught, "fixed in torch 2.4")) == 1, "once per process"
+
+
+def test_torch_23_on_cpu_still_compiles_for_other_backends(monkeypatch):
+    calls = []
+    monkeypatch.setattr(C, "_FAILED", {})
+    monkeypatch.setattr(TE, "INDUCTOR_23", True)
+    monkeypatch.setattr(torch, "compile", _recording_compile(calls))
+    C.compile_or_fallback(_step, "cpu", "the step", EagerOptions(compile_backend="aot_eager"))
+    assert len(calls) == 1 and calls[0]["backend"] == "aot_eager" and "options" not in calls[0]
+
+
+def test_torch_23_compiles_on_gpu_with_buffer_reuse_off(monkeypatch):
+    """Buffer reuse hands a complex result still read through ``.real`` to the
+    next FFT (ViscoAcoustic's forward turned NaN); with reuse off the GPU step
+    still compiles.  Only the compile's keywords are read: no GPU is needed."""
+    calls = []
+    monkeypatch.setattr(C, "_FAILED", {})
+    monkeypatch.setattr(TE, "INDUCTOR_23", True)
+    monkeypatch.setattr(torch, "compile", _recording_compile(calls))
+    C.compile_or_fallback(_step, "cuda", "the step", EagerOptions())
+    assert len(calls) == 1 and calls[0]["options"] == {"allow_buffer_reuse": False}
+    assert "mode" not in calls[0]

@@ -154,7 +154,8 @@ work of issuing them, and at large sizes to the memory traffic between them.
 Three things speed it up, and they combine:
 
 - **Compiling the step.** By default the step is compiled with `torch.compile`,
-  as on PropTorch; `eager_options=EagerOptions(use_compile=False)` runs it as it
+  as on PropTorch (here from torch 2.0, PropTorch's from torch 2.6);
+  `eager_options=EagerOptions(use_compile=False)` runs it as it
   is, and the other `compile_*` options of `EagerOptions` pass through. Inductor
   fuses the pointwise work, and when it compiles for CUDA the GLL
   reference-derivative contractions are written out as multiply-adds that it

@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+from conftest import requires_compile
 from sweep.equations._free_surface import _concat
 
 
@@ -52,6 +53,7 @@ def test_concat_with_torch_cpu_tensor():
 # ---------------------------------------------------------------------------
 
 
+@requires_compile
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for compile path")
 def test_concat_with_cuda_compile():
     """Flat elastic free-surface with ``use_compile=True`` on CUDA.

@@ -232,10 +232,11 @@ def compile_or_fallback(fn, device, what: str, options, size=None, captured=None
     """``torch.compile(fn)`` with the compile settings of ``options`` (an
     :class:`~sweep.propagator.EagerOptions`), run as ``fn`` once the compiler fails.
 
-    ``options=None`` or ``use_compile=False`` returns ``fn`` itself. The guards are the
-    FD eager path's, read from ``sweep.propagator._torch_eager`` at call time: a torch
-    without ``torch.compile``, or torch 2.3's Inductor on CPU, runs uncompiled after
-    one notice per process; Dynamo's recompile cap is raised. Every new compile -- new
+    ``options=None`` or ``use_compile=False`` returns ``fn`` itself. The guards are
+    PropSEM's own, with flags read from ``sweep.propagator._torch_eager`` at call
+    time: a torch without ``torch.compile``, or torch 2.3's Inductor on CPU, runs
+    uncompiled after one notice per process (PropTorch's eager step instead needs
+    torch 2.6: ``DYNAMO_TOO_OLD``); Dynamo's recompile cap is raised. Every new compile -- new
     input shapes or dtype, a new set of tensors that require grad -- is announced
     before it starts (:func:`compile_notice`), for ``size`` (e.g. "a 201x401 grid";
     the inputs' shape when ``None``); ``captured`` is the object ``fn`` reads its
@@ -291,8 +292,8 @@ def compile_or_fallback(fn, device, what: str, options, size=None, captured=None
 
 
 def _no_compile(fd, why):
-    """This torch cannot compile the step (``why``): say so once per process, on the
-    flag the FD eager path uses for the same notice."""
+    """This torch cannot compile the step (``why``): say so once per process, on
+    ``_torch_eager._NO_COMPILE_WARNED`` (PropTorch's torch-2.6 notice has its own flag)."""
     if not fd._NO_COMPILE_WARNED:
         fd._NO_COMPILE_WARNED = True
         warnings.warn(

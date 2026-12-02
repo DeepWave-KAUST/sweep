@@ -60,7 +60,7 @@ def cpml_update(d, m, a, b, src=None):
         return d + m, m
     if not (isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor)) and a == 0 and b == 0:
         # Scalar zero profiles (a lossless interior sub-step): nothing absorbs.
-        return d, Strips(torch.zeros_like(m.lo), torch.zeros_like(m.hi), *m[2:])
+        return d, _with_strips(m, torch.zeros_like(m.lo), torch.zeros_like(m.hi))
 
     axis, (w_lo, w_hi) = m.axis, m.widths
     n = d.shape[axis]
@@ -71,7 +71,7 @@ def cpml_update(d, m, a, b, src=None):
         d_s = _strip_derivative(d, src, axis, start, width)
         return a.narrow(axis, start, width) * m_s + b.narrow(axis, start, width) * d_s
 
-    m = Strips(side(0, w_lo, m.lo), side(n - w_hi, w_hi, m.hi), *m[2:])
+    m = _with_strips(m, side(0, w_lo, m.lo), side(n - w_hi, w_hi, m.hi))
     # d + m' with m' zero past its strips: the strips go in padded, so the step's
     # main kernel reads them back from m' instead of retaking d on them, and the
     # backward hands d its gradient unmasked.
@@ -124,6 +124,23 @@ def cpml_axis_update(lap_axis, du, psi, zeta, a, b, dbd, h, axis, grad_op,
     return _on_strips(lap_axis, (psi, zeta), side)
 
 
+def cpml_stretch(du, psi, a, b):
+    """The CPML-stretched first derivative ``(1 + b) du + a psi`` of a
+    second-order field (``AcousticTTI``'s ``dpdx``), ``psi`` its memory variable
+    before the step's update, held whole or as :class:`Strips` (``a psi`` is
+    zero between the strips)."""
+    if not isinstance(psi, Strips):
+        return (1 + b) * du + a * psi
+    axis, (w_lo, w_hi) = psi.axis, psi.widths
+    n = du.shape[axis]
+    out = (1 + b) * du
+    if w_lo:
+        out = out + _pad_axis(a.narrow(axis, 0, w_lo) * psi.lo, axis, 0, n - w_lo)
+    if w_hi:
+        out = out + _pad_axis(a.narrow(axis, n - w_hi, w_hi) * psi.hi, axis, n - w_hi, 0)
+    return out
+
+
 def _axis_terms(lap_axis, du, g, a, b, dbd, psi, zeta):
     tmp = ((1 + b) * lap_axis + dbd * du) + g
     contrib = (1 + b) * tmp + a * zeta
@@ -149,6 +166,16 @@ class Strips(NamedTuple):
     widths: tuple
     keep: tuple
     inner: torch.Tensor
+
+
+def _with_strips(m, lo, hi):
+    """``m`` with the strips ``lo`` and ``hi``, rebuilt field by field.  Not
+    ``m._replace``: Dynamo cannot rebuild a NamedTuple made by ``_replace`` in
+    a frame resumed after a graph break.  Not ``Strips(lo, hi, *m[2:])``:
+    Dynamo 2.6 to 2.8 fail on the slice of a NamedTuple
+    (InternalTorchDynamoError, "unexpected keyword argument
+    'dynamic_attributes'"), so every compiled step on the strips raised."""
+    return Strips(lo, hi, m.axis, m.widths, m.keep, m.inner)
 
 
 _AXES = {2: {"z": -2, "x": -1}, 3: {"z": -3, "y": -2, "x": -1}}
@@ -324,9 +351,7 @@ def _on_strips(d, mems, side):
             for new_m, u in zip(new, updated):
                 new_m[k] = u
     out = _assemble(d, parts, axis, widths, first.inner) if parts else d
-    # Strips(...), not _replace: Dynamo cannot rebuild a NamedTuple made by
-    # _replace in a frame resumed after a graph break.
-    return (out, *(Strips(lo, hi, *m[2:]) for m, (lo, hi) in zip(mems, new)))
+    return (out, *(_with_strips(m, lo, hi) for m, (lo, hi) in zip(mems, new)))
 
 
 def _assemble(d, parts, axis, widths, inner):

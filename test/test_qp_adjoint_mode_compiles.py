@@ -15,6 +15,7 @@ from sweep.equations import AcousticTTI, AcousticTTIBorn, AcousticVTI, AcousticV
 from sweep.propagator import Full
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from conftest import requires_compile
 
 SHAPE, ABCN, NT, DT, DH = (24, 28), 8, 24, 0.0015, 10.0
 
@@ -40,6 +41,7 @@ def _shoot(prop, models):
     return prop(wav, src, rec, models=models)
 
 
+@requires_compile
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI, AcousticVTIBorn, AcousticTTIBorn])
 def test_the_adjoint_mode_gradient_compiles_without_a_graph_break(cls):
     torch._dynamo.reset()
