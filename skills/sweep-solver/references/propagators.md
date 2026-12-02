@@ -88,6 +88,50 @@ print(tuple(a1.shape), tuple(a2.shape), tuple(b.shape))  # (3,200,12,1) (3,200,1
 assert torch.allclose(b[0], a1.sum(0), atol=1e-4 * a1.abs().max().item())
 ```
 
+### Points between grid nodes (`location_interp`)
+
+Coordinates are whole grid indices by default: a fractional one raises `ValueError` (older
+versions truncated it silently), and a float within `1e-6` of an index is taken as that index.
+`PropTorch(..., location_interp='linear' | 'hicks')` takes fractional indices, so metres go in
+as `x / dh`. Each off-grid point is spread over its neighbours (2 per axis for `'linear'`,
+`2 * hicks_halfwidth` for `'hicks'`, default 4 -> 8); the call, the output shape (one trace per
+receiver you passed) and the gradients are as before. `'hicks'` (Kaiser-windowed sinc, Hicks
+2002) is the accurate one, about as close to the analytic solution as on-grid points.
+
+- Works on `impl='c'` and `'eager'`, every memory strategy, every non-curvilinear FD equation
+  and every source/receiver field; whole-index points run exactly as without it.
+- Raises when a point's weights would leave the grid: near a free surface or `topography` a
+  `'hicks'` point needs `hicks_halfwidth - 1` rows above it to the surface; use `'linear'` or a
+  smaller `hicks_halfwidth` there. Also refused: `PropJax`, curvilinear equations,
+  `model_parallel` / `EagerModelParallel`, calling the backend directly.
+- A coordinate is the node of the field it injects or reads; no staggered half-cell shift.
+
+```python
+import numpy as np, torch
+from sweep.equations import Acoustic
+from sweep.propagator.torch import PropTorch
+from sweep.signal import ricker
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+shape, dh, dt, nt = (40, 48), 10.0, 1e-3, 200
+vp = torch.full(shape, 2000.0, device=device)
+w = ricker(np.arange(nt) * dt - 0.05, f=15.0).astype(np.float32)
+src = np.array([[123.0 / dh, 3.4]])                             # x = 123 m, z = 34 m
+rec = np.array([[[ix + 0.5, 6.25] for ix in range(4, 44, 4)]])  # 10 receivers between nodes
+
+solver = PropTorch(Acoustic(device=device), shape=shape, dh=dh, dt=dt, abcn=15, device=device,
+                   location_interp="hicks")
+with torch.no_grad():
+    d = solver(w, src, rec, models=[vp])
+print(tuple(d.shape))                                           # (1, 200, 10, 1)
+
+plain = PropTorch(Acoustic(device=device), shape=shape, dh=dh, dt=dt, abcn=15, device=device)
+try:
+    plain(w, src, rec, models=[vp])
+except ValueError as e:
+    print("without location_interp:", str(e).split(".")[0])
+```
+
 ## 4. Batching and per-shot models
 
 - One call simulates all shots of the batch in parallel; gradients are summed over shots.

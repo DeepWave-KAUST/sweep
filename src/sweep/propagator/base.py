@@ -21,6 +21,7 @@ from sweep.equations._edges import (
     fs_faces_to_c_bitmask,
 )
 from sweep.propagator.options import BOUNDARY_DEFAULTS, CKPT_DEFAULTS, PROP_DEFAULTS, check_boundary_compress
+from sweep.propagator import offgrid
 
 class PropBase:
 
@@ -53,6 +54,8 @@ class PropBase:
                  allow_growth=PROP_DEFAULTS.allow_growth,
                  boundary_saving_config=None,
                  boundary_buffer=None,
+                 location_interp=None,
+                 hicks_halfwidth=None,
                  **kwargs):
         """Base class for the Propagator
 
@@ -84,6 +87,18 @@ class PropBase:
                 ``free_surface=True + topography`` (without
                 ``topo_method``) still selects image method, with a
                 ``DeprecationWarning``.
+            location_interp (str, optional): How a source or receiver at
+                fractional grid indices is put on the grid. ``None``
+                (default): coordinates must be whole grid indices, and a
+                fractional one raises. ``'linear'``: bilinear / trilinear
+                weights on the 2 points per axis around it. ``'hicks'``: the
+                Kaiser-windowed sinc of Hicks (2002) on ``2 * hicks_halfwidth``
+                points per axis. A point on the grid stays one point either
+                way. Applied by ``PropTorch.forward``
+                (see :mod:`sweep.propagator.offgrid`).
+            hicks_halfwidth (int, optional): Half-width of the ``'hicks'``
+                weights, 1 to 10; default 4 (8 points per axis). Only read
+                with ``location_interp='hicks'``.
             dh (float or sequence, optional): Grid spacing in model-axis order.
                 For 2D use ``(dz, dx)`` and for 3D use ``(dz, dy, dx)``.
                 Defaults to 10..
@@ -277,6 +292,17 @@ class PropBase:
         # through rank-local PML widths and source/receiver / model tile work
         # is performed in subclasses. None = single-rank behaviour (unchanged).
         self.model_parallel = kwargs.pop('model_parallel', None)
+        self.location_interp, self.hicks_halfwidth = offgrid.validate_location_interp(
+            location_interp, hicks_halfwidth)
+        if self.location_interp is not None:
+            if getattr(equation, "is_curvilinear", False):
+                raise NotImplementedError(
+                    "location_interp is not supported on a curvilinear grid: its source and "
+                    "receiver rows are already fractional and go on the nearest grid row.")
+            if self.model_parallel is not None:
+                raise NotImplementedError(
+                    "location_interp is not supported with model_parallel: a receiver's "
+                    "grid points can fall on different tiles.")
         if kwargs:
             # Every named option and every legacy spelling has been consumed by
             # now, so anything left is a typo -- swallowing it silently turns
@@ -851,7 +877,47 @@ class PropBase:
         return validation.shape_tuple(value)
 
     def _normalize_io(self, wavelet, sources, receivers):
-        return validation.normalize_io(wavelet, sources, receivers, self.ndim)
+        out = validation.normalize_io(wavelet, sources, receivers, self.ndim,
+                                      multipoint_shots=getattr(self, "_multipoint_shots", False))
+        if self.curvilinear_grid is None:
+            where = offgrid.describe_off_grid(sources, receivers)
+            if where is not None:
+                if self.location_interp is None:
+                    raise ValueError(
+                        f"{where} is not on a grid point. Source and receiver coordinates "
+                        "are whole grid indices unless the propagator is built with "
+                        "location_interp='linear' or 'hicks'.")
+                raise ValueError(
+                    f"{where} is not on a grid point, and this entry point does not apply "
+                    f"location_interp={self.location_interp!r}: only PropTorch.forward does "
+                    "(not imaging, domain decomposition or the backends called directly).")
+        return out
+
+    def _location_plan(self, sources, receivers):
+        """``(plan, sources, receivers)`` for a call: ``plan`` a
+        :class:`~sweep.propagator.offgrid.LocationPlan` when ``location_interp``
+        is set and some point is off the grid, else None, with the coordinates
+        within :data:`~sweep.propagator.offgrid.EPS` of a grid index rounded to
+        it (a float ``9.9999999`` used to be truncated to ``9``)."""
+        if self.curvilinear_grid is not None:
+            return None, sources, receivers
+        off = offgrid.off_grid_mask(sources).any() or offgrid.off_grid_mask(receivers).any()
+        if not off or self.location_interp is None:
+            # off grid without location_interp raises in _normalize_io
+            return (None,
+                    sources if off else offgrid.round_to_grid(sources),
+                    receivers if off else offgrid.round_to_grid(receivers))
+        validation.normalize_io(np.zeros(1), sources, receivers, self.ndim)  # shapes only
+        lo, hi, fs = [], [], []
+        for c in range(self.ndim):                 # (x, [y,] z) -> axis-major
+            ax = self.ndim - 1 - c
+            lo.append(-self.pad[2 * ax])
+            hi.append(self._shape_phys[ax] - 1 + self.pad[2 * ax + 1])
+            fs.append((bool(self.fs_faces[2 * ax]), bool(self.fs_faces[2 * ax + 1])))
+        plan = offgrid.LocationPlan(
+            sources, receivers, self.location_interp, self.hicks_halfwidth, lo, hi,
+            free_surface=fs, topography=self.topography)
+        return plan, sources, receivers
 
     def _normalize_boundary_saving_config(self, config):
         default = {

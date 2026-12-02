@@ -2293,6 +2293,8 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             wavelet = wavelet[None, None, :].repeat(batch_size, 1, 1)
         elif mode == 'A2':
             wavelet = wavelet[:, None, :]
+        elif mode == 'A3':
+            pass  # (B, nsrc, nt) already
         else:  # mode == 'B'
             if wavelet.ndim == 1:
                 wavelet = wavelet[None, None, :].repeat(1, nsrc_per_shot, 1)
@@ -2302,7 +2304,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         sources = torch.from_numpy(sources).to(self.dev).int()
         if mode in ('A1', 'A2'):
             sources = sources[:, None, :]
-        # mode == 'B': already (1, nsrc, ndim)
+        # modes 'A3' / 'B': already (B, nsrc, ndim)
         receivers = torch.from_numpy(receivers).to(self.dev).int()
         source_field_indices = self._field_indices_tensor(self.source_type, is_source=True)
         receiver_field_indices = self._field_indices_tensor(self.receiver_type, is_source=False)

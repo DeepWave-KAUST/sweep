@@ -827,15 +827,37 @@ class PropTorch(torch.nn.Module):
     def forward(self, wavelet, sources, receivers, models=None, adj=False, return_wavefield=False, **kwargs):
         # An equation with a known stability condition (the pure-qP pair) checks
         # this call's models against dt and the grid; it warns, it does not stop.
-        check = getattr(self._backend_impl.equation, "check_stability", None)
+        backend = self._backend_impl
+        check = getattr(backend.equation, "check_stability", None)
         if callable(check) and models is not None:
-            check(models, self._backend_impl._dt, self._backend_impl._grid_spacing)
-        return self._backend_impl(
-            wavelet,
-            sources,
-            receivers,
-            models=models,
-            adj=adj,
-            return_wavefield=return_wavefield,
-            **kwargs,
-        )
+            check(models, backend._dt, backend._grid_spacing)
+        # Off-grid points (location_interp): the backend runs the whole-index
+        # points they spread over, and the record is summed back to the
+        # original receivers.
+        plan, sources, receivers = backend._location_plan(sources, receivers)
+        if plan is None:
+            return backend(
+                wavelet,
+                sources,
+                receivers,
+                models=models,
+                adj=adj,
+                return_wavefield=return_wavefield,
+                **kwargs,
+            )
+        backend._multipoint_shots = True
+        try:
+            out = backend(
+                plan.grid_wavelet(wavelet),
+                plan.grid_sources(sources),
+                plan.grid_receivers(receivers),
+                models=models,
+                adj=adj,
+                return_wavefield=return_wavefield,
+                **kwargs,
+            )
+        finally:
+            backend._multipoint_shots = False
+        if isinstance(out, tuple):
+            return (plan.record(out[0]),) + tuple(out[1:])
+        return plan.record(out)

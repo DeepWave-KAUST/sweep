@@ -59,8 +59,8 @@ PropTorch(equation, shape, source_type=None, receiver_type=None, abcn=50, free_s
     topography=None, topo_method='auto', dh=10.0, dt=0.002, dev=None, device=None, use_ckpt=None,
     ckpt_chunks=100, ckpt_mode='chunk', ckpt_num=0, ckpt_storage='gpu', ckpt_pinned_memory=None,
     pml_type=None, nt=-1, B=1, allow_growth=True, boundary_saving_config=None, boundary_buffer=None,
-    *, backend=None, impl=None, backend_options=None, eager_options=None, cuda_options=None,
-    memory=None)
+    location_interp=None, hicks_halfwidth=None, *, backend=None, impl=None, backend_options=None,
+    eager_options=None, cuda_options=None, memory=None)
 ```
 
 `PropTorch.__init__` is `(*args, backend, impl, backend_options, eager_options, cuda_options, memory, **kwargs)`; `*args`/`**kwargs` go to the base constructor shown here (parameters of `PropBase.__init__`). Any other keyword raises `TypeError`.

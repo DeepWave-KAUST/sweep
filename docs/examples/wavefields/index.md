@@ -1,8 +1,9 @@
 # Wavefields
 
 Forward modelling: elastic sources, DAS, topography and per-edge free surfaces,
-visco-acoustic and visco-elastic attenuation, poroelastic (Biot) waves, and how
-solver settings change the wavefield.
+visco-acoustic and visco-elastic attenuation, poroelastic (Biot) waves, how
+solver settings change the wavefield, and sources and receivers between grid
+points.
 
 <div class="grid cards" markdown>
 
@@ -130,5 +131,17 @@ solver settings change the wavefield.
     change boundary reflections and grid dispersion on a single shot.
 
     [:material-notebook-outline: Open notebook](../../notebooks/wavefields/09_solver_hyperparams.ipynb)
+
+-   ![Sources and receivers between grid points](../../figures/gallery/86_wavefield_off_grid_locations.png){ loading=lazy }
+
+    **Sources and receivers between grid points**
+
+    ---
+
+    `location_interp='linear'` or `'hicks'` takes fractional grid indices:
+    a source slid by quarter cells, the two weightings on a survey moved off
+    the grid, and a 12.5 m streamer given in metres under a free surface.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/wavefields/86_wavefield_off_grid_locations.ipynb)
 
 </div>

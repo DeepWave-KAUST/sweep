@@ -69,6 +69,51 @@ plotting with depth growing downward. The propagator reverses the user-supplied
 `(x, z)` / `(x, y, z)` coordinate tuples internally before indexing into the
 wavefield tensor.
 
+### Sources and receivers between grid points {#location-interp}
+
+Coordinates are whole grid indices by default, and a fractional one raises a
+`ValueError`. A float within `1e-6` of a grid index is taken as that index.
+To put sources and receivers anywhere, build the propagator with
+`location_interp`:
+
+```python
+prop = PropTorch(eq, shape=(nz, nx), dh=dh, dt=dt, location_interp="hicks")
+src = np.array([[100.4, 2.6]])                 # (x, z), fractional grid indices
+rec = np.stack([np.arange(20, 180) + 0.5, np.full(160, 3.3)], -1)[None]
+d = prop(wavelet, src, rec, models=[vp])
+```
+
+Each off-grid point is spread over the grid points around it, one weight per
+point: a source becomes several point sources carrying the weighted wavelet, and
+a receiver records the weighted sum of its grid points. Both backends
+(`impl='c'` and `'eager'`) and every memory strategy run it, and the gradients
+with respect to the wavelet and the models follow the weights.
+
+| `location_interp` | Points per axis | |
+|---|---|---|
+| `None` (default) | 1 | whole grid indices only |
+| `'linear'` | 2 | bilinear / trilinear |
+| `'hicks'` | `2 * hicks_halfwidth` (default 8) | Kaiser-windowed sinc (Hicks, 2002) |
+
+On a homogeneous 2-D model with 24 receivers at random fractional positions
+(8th order, `dh = 10 m`, `v = 2000 m/s`), the median misfit to the analytic
+Green's function was:
+
+| Peak frequency | All on the grid | Rounded to the grid | `'linear'` | `'hicks'` |
+|---|---|---|---|---|
+| 15 Hz | 0.8 % | 14 % | 4.5 % | 1.0 % |
+| 25 Hz | 2.9 % | 23 % | 12 % | 2.8 % |
+
+The weights of a point must stay inside the grid. Near a free surface, or near
+`topography`, a `'hicks'` point needs `hicks_halfwidth - 1` rows between it and
+the surface; closer points raise, and `'linear'` or a smaller `hicks_halfwidth`
+places them. `location_interp` is applied by `PropTorch.forward`; it is not
+supported by `PropJax`, curvilinear grids or domain decomposition.
+
+Notebook [86](../notebooks/wavefields/86_wavefield_off_grid_locations.ipynb)
+slides a source by quarter cells, compares the two weightings and places a
+streamer given in metres under a free surface.
+
 ## Boundaries: free surface and PML
 
 Every propagator takes ``free_surface=`` and ``abcn=`` (PML thickness).

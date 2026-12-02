@@ -126,7 +126,7 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
 | Item | Convention |
 |---|---|
 | Model arrays | `(nz, nx)` / `(nz, ny, nx)`, depth first, **physical region only** (CPML padded outside internally). Pass a list in `eq.models` order |
-| Source / receiver coordinates | integer **grid indices** in `(x, z)` / `(x, y, z)` order (depth **last**, opposite to arrays). Floats are truncated toward zero |
+| Source / receiver coordinates | **grid indices** in `(x, z)` / `(x, y, z)` order (depth **last**, opposite to arrays). Whole indices by default (a fractional one raises); `location_interp='linear'`/`'hicks'` takes fractional ones (`references/propagators.md` §3) |
 | `sources` | `(nshots, ndim)` one point source per shot; or `(1, nsrc, ndim)` = one encoded super-shot |
 | `receivers` | always 3-D `(nshots, nrec, ndim)`; repeat a fixed spread per shot |
 | `wavelet` | `(nt,)` shared, `(nshots, nt)` per shot, or `(nsrc, nt)` when encoded; `nt` = its length |
@@ -152,7 +152,8 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
    equation with `device=device`.
 4. **Coordinates are `(x, z)` but `shape`/`dh`/models are `(z, x)`.** Swapping them gives a
    valid-looking but wrong survey. Out-of-range indices are **not checked**: a source at
-   `x >= nx` or `z < 0` silently lands in the CPML. Convert metres with `round(x / dh)`.
+   `x >= nx` or `z < 0` silently lands in the CPML. Convert metres with `round(x / dh)`, or
+   pass `x / dh` to a propagator built with `location_interp='hicks'`.
 5. **`impl='c'` ignores `return_wavefield=True`** (returns the record only). Snapshots need
    `impl='eager'` with `memory=Full()` (or `use_ckpt=False`); eager's default checkpointing raises.
 6. **`impl='c'` needs float32 torch tensors on the propagator's device** (numpy arrays and
