@@ -1,0 +1,48 @@
+{
+  "title": "SWEEP (sweep-solver): Seismic Wave Equation Exploration Platform",
+  "upload_type": "software",
+  "description": "<p>sweep-solver is the differentiable wave-equation engine of the SWEEP ecosystem: forward modelling, reverse-time migration, and full-waveform and least-squares inversion in PyTorch and JAX, with a compiled CUDA and CPU backend. It covers acoustic, visco-acoustic, elastic, VTI/TTI, VRZ, DAS, Biot poroelastic and spectral-element physics, and turns a PDE written in symbols into a differentiable solver (<code>sweep.symbolic</code>). Install with <code>pip install sweep-solver</code> and <code>import sweep</code>.</p><p>Documentation: <a href=\"https://sweepx.deepwave.group/solver/\">https://sweepx.deepwave.group/solver/</a></p>",
+  "creators": [
+    {
+      "name": "Wang, Shaowen",
+      "affiliation": "King Abdullah University of Science and Technology (KAUST)"
+    },
+    {
+      "name": "Alkhalifah, Tariq",
+      "affiliation": "King Abdullah University of Science and Technology (KAUST)"
+    }
+  ],
+  "license": "MIT",
+  "access_right": "open",
+  "keywords": [
+    "full-waveform inversion",
+    "seismic modelling",
+    "wave equation",
+    "differentiable physics",
+    "geophysics",
+    "reverse-time migration",
+    "PyTorch",
+    "JAX",
+    "CUDA"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "arXiv:2604.14189",
+      "relation": "isSupplementTo",
+      "resource_type": "publication-preprint",
+      "scheme": "arxiv"
+    },
+    {
+      "identifier": "https://sweepx.deepwave.group/solver/",
+      "relation": "isDocumentedBy",
+      "resource_type": "publication-softwaredocumentation",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://pypi.org/project/sweep-solver/",
+      "relation": "isIdenticalTo",
+      "resource_type": "software",
+      "scheme": "url"
+    }
+  ]
+}
