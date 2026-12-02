@@ -9,7 +9,26 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-02
+
 ### Fixed
+- Apple GPUs (MPS): sweep runs there on the eager backend. MPS has no
+  float64, and 0.3.6 cast device tensors to float64 in several places, so
+  every generated equation failed at construction with
+  `RuntimeError: Undefined type Double` (the stencil taps were cast before
+  they were moved to the CPU), and so did the qP family, `PseudoelasticP`,
+  `ViscoElastic`, every SEM run with topography, every Biot SEM run and SEM
+  illumination. The float64 setup work now runs on the CPU and returns in the
+  caller's device and dtype, keeping the autograd graph; float64 work inside
+  the time step stays on the device where the device has float64 (CPU, CUDA:
+  unchanged) and moves to the CPU on MPS (`sweep._float64.float64_device`);
+  SEM illumination sums in float32 on MPS (`accumulate_dtype`). CPU and MPS
+  agree to float32 round-off (record 2e-7, gradient 8e-8). A test guard,
+  `NoDeviceFloat64`, raises on any float64 tensor on a non-CPU device, so a
+  CUDA run catches what would fail on MPS. Measured on an M3 Max (36 GB),
+  42 of the 62 notebooks run to the end on MPS; the ones that need
+  `impl='c'` or several NVIDIA GPUs stop at the top with a message
+  ([Installation, macOS](https://sweepx.deepwave.group/solver/getting-started/installation/#macos-apple-silicon)).
 - `impl='c'` gradients with more than one shot: `Acoustic3D`'s wavelet
   gradient and `ElasticTTI2nd`'s rho gradient (CUDA and host core). The two
   per-source kernels behind them (`accumulate_source_grad_3d`,
@@ -1317,7 +1336,10 @@ and this project adheres to
   those cells (the second-order reach is measured on the equation) and each
   sub-step's fields are restored as soon as it is inverted, on the k-steps-a-call
   path too: the interior matches to round-off (fp64 1e-15 on the 15 2-D and
-  3-D equations checked).  The outermost M to M + 1 cells next to an absorbing
+  3-D equations checked).  The wider ring costs memory: a 2-D `Acoustic` ring
+  at the default order holds twice the cells, so its boundary storage doubles
+  (Marmousi at 25 m, 141 x 681, 2000 steps: 31 to 63 MiB in fp32, a
+  gradient's peak 70 to 101 MiB on an RTX 6000 Ada).  The outermost M to M + 1 cells next to an absorbing
   face keep an error (`impl='c'` has none): the backward re-runs the step from
   a state without CPML memory, up to 4e-3 of the gradient's maximum on the
   first cell of `AcousticVRR` and `ElasticVRR`.  The default keeps it; a
@@ -3101,7 +3123,8 @@ see the
 [GitHub commit history](https://github.com/DeepWave-KAUST/sweep/commits/dev)
 for changes prior to this entry.
 
-[Unreleased]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.6...dev
+[Unreleased]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.7...dev
+[0.3.7]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.3...v0.3.4
