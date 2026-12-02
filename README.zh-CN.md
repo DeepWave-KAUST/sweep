@@ -11,6 +11,7 @@
   <a href="https://sweepx.deepwave.group/solver/"><img alt="Docs" src="https://img.shields.io/badge/docs-online-blue?logo=readthedocs&logoColor=white"></a>
   <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
+  <a href="https://doi.org/10.5281/zenodo.24745403"><img alt="DOI" src="https://zenodo.org/badge/DOI/10.5281/zenodo.24745403.svg"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | 中文</p>
@@ -91,6 +92,8 @@ print("vp gradient shape:", tuple(vp_t.grad.shape))
 
 ## 引用
 
+如果你使用了 SWEEP，请引用论文：
+
 ```bibtex
 @misc{wang2026sweep,
   title  = {{SWEEP} ({S}eismic {W}ave {E}quation {E}xploration {P}latform):
@@ -100,6 +103,19 @@ print("vp gradient shape:", tuple(vp_t.grad.shape))
   eprint = {2604.14189},
   archivePrefix = {arXiv},
   url    = {https://arxiv.org/abs/2604.14189},
+}
+```
+
+引用软件本身请用 Zenodo DOI：[10.5281/zenodo.24745403](https://doi.org/10.5281/zenodo.24745403) 始终指向最新版本；每个版本也有自己的 DOI，见 Zenodo 页面（0.3.7：[10.5281/zenodo.24745404](https://doi.org/10.5281/zenodo.24745404)）。GitHub 仓库页的 "Cite this repository" 按钮会从 [`CITATION.cff`](CITATION.cff) 给出同样的条目。
+
+```bibtex
+@software{wang2026sweep_software,
+  title     = {{SWEEP} (sweep-solver): {S}eismic {W}ave {E}quation {E}xploration {P}latform},
+  author    = {Wang, Shaowen and Alkhalifah, Tariq},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24745403},
+  url       = {https://doi.org/10.5281/zenodo.24745403},
 }
 ```
 

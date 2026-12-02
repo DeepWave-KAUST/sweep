@@ -11,6 +11,7 @@
   <a href="https://sweepx.deepwave.group/solver/"><img alt="Docs" src="https://img.shields.io/badge/docs-online-blue?logo=readthedocs&logoColor=white"></a>
   <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
+  <a href="https://doi.org/10.5281/zenodo.24745403"><img alt="DOI" src="https://zenodo.org/badge/DOI/10.5281/zenodo.24745403.svg"></a>
 </p>
 
 <p align="center">English | <a href="README.zh-CN.md">中文</a></p>
@@ -103,6 +104,8 @@ Swap `Acoustic` for `Elastic`, `AcousticVTI`, `ElasticTTI`, ... — the surround
 
 ## Citing
 
+If you use SWEEP, please cite the paper:
+
 ```bibtex
 @misc{wang2026sweep,
   title  = {{SWEEP} ({S}eismic {W}ave {E}quation {E}xploration {P}latform):
@@ -112,6 +115,19 @@ Swap `Acoustic` for `Elastic`, `AcousticVTI`, `ElasticTTI`, ... — the surround
   eprint = {2604.14189},
   archivePrefix = {arXiv},
   url    = {https://arxiv.org/abs/2604.14189},
+}
+```
+
+To cite the software, use its Zenodo DOI. [10.5281/zenodo.24745403](https://doi.org/10.5281/zenodo.24745403) always resolves to the latest version; each release also has its own DOI, listed on the Zenodo page (0.3.7: [10.5281/zenodo.24745404](https://doi.org/10.5281/zenodo.24745404)). GitHub's "Cite this repository" button gives the same entries from [`CITATION.cff`](CITATION.cff).
+
+```bibtex
+@software{wang2026sweep_software,
+  title     = {{SWEEP} (sweep-solver): {S}eismic {W}ave {E}quation {E}xploration {P}latform},
+  author    = {Wang, Shaowen and Alkhalifah, Tariq},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24745403},
+  url       = {https://doi.org/10.5281/zenodo.24745403},
 }
 ```
 
