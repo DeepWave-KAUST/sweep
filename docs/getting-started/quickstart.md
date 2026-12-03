@@ -157,8 +157,8 @@ obs.pow(2).sum().backward()
       </div>
     </a>
 
-    <a class="sweep-qs__card" href="../../notebooks/anisotropic/10_wavefield_elastic_tti/">
-      <img src="../../figures/gallery/10_wavefield_elastic_tti.png" alt="Anisotropic TTI">
+    <a class="sweep-qs__card" href="../../notebooks/fd-equations/76_fd_elastic_tti/">
+      <img src="../../figures/gallery/76_fd_elastic_tti.png" alt="Anisotropic TTI">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">DOCS</div>
         <div class="sweep-qs__card-name">Anisotropic TTI</div>

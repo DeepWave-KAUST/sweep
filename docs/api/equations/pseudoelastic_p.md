@@ -76,8 +76,8 @@ free surfaces and topography are refused.
 - No S waves: data windows dominated by converted waves (e.g. the vertical
   geophone of ocean-bottom nodes at late times) are not modelled.
 
-[Notebook 62](../../notebooks/wavefields/62_wavefield_pseudoelastic_p.ipynb) shows
-`Elastic` and `PseudoelasticP` snapshots side by side on a three-layer model,
+[PseudoelasticP · P waves only, under the sea](../../notebooks/fd-equations/72_fd_pseudoelastic_p.ipynb)
+shows `Elastic` and `PseudoelasticP` snapshots and node gathers side by side,
 and the acoustic equation against the pure P-mode on a shear-only interface.
 
 Reference: B. Sun and T. Alkhalifah, 2021, Pseudoelastic pure P-mode wave

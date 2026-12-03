@@ -9,6 +9,21 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+- Examples: the Wavefields and Anisotropic notebook groups repeated the
+  per-equation notebooks under FD equations and are folded into them. Ten
+  notebooks are removed (04, 05, 06, 10, 16, 28, 29, 30, 40, 62); what only
+  they showed is now a section of the FD notebook of the same equation: the
+  two attenuation switches and the loss with distance (69 `ViscoAcoustic`),
+  `Qp` and `Qs` one at a time and the constant-Q band (75 `ViscoElastic`),
+  viscosity and the slow wave (77 `Biot`), a shear-only interface
+  (72 `PseudoelasticP`), and the shear artefact with the δ = ε disk around the
+  source (71 `AcousticVTI1st`; the disk has to be about two wavelengths wide,
+  an 8-cell disk does not remove the artefact). The other Wavefields notebooks
+  become "Wavefield topics", joined by elastic TTI in 3-D (27); pure-qP LSRTM
+  (34) moves to Imaging. The notebook counts on the Examples page are
+  corrected.
+
 ## [0.3.7] - 2026-12-02
 
 ### Fixed

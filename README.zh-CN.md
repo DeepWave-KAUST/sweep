@@ -85,7 +85,7 @@ print("vp gradient shape:", tuple(vp_t.grad.shape))
 - **从零开始** —— 用纯 PyTorch 一步步写出声波正演和 FWI,包括手写伴随: [`docs/notebooks/from-scratch/`](docs/notebooks/from-scratch/)
 - **每个 FD 方程一个 notebook**(波场、震源和检波器类型、炮记录): [`docs/notebooks/fd-equations/`](docs/notebooks/fd-equations/)
 - **Marmousi 上的 FWI**(声波 / 弹性 / 多尺度): [`docs/notebooks/fwi/`](docs/notebooks/fwi/)
-- **波场、DAS、各向异性、RTM**: [`wavefields/`](docs/notebooks/wavefields/)、[`anisotropic/`](docs/notebooks/anisotropic/)、[`imaging/`](docs/notebooks/imaging/);示例的每一组在 [`docs/notebooks/`](docs/notebooks/) 下各有一个目录
+- **波场专题和成像**(求解器参数、地形、自由表面、离格点位置;RTM、LSRTM、角道集): [`wavefields/`](docs/notebooks/wavefields/)、[`imaging/`](docs/notebooks/imaging/);示例的每一组在 [`docs/notebooks/`](docs/notebooks/) 下各有一个目录
 - **显存**: 边界存 GPU / 主机 / 磁盘、低精度边界、nvCOMP 无损压缩(`BoundarySaving(compress="bitcomp")`): [`docs/notebooks/07_*`](docs/notebooks/hpc/07_memory_strategies.ipynb)、[`19_*`](docs/notebooks/hpc/19_fwi_boundary_dtype.ipynb)、[`35_*`](docs/notebooks/hpc/35_boundary_ring_compression.ipynb)
 - **AI 编程助手**: `sweep skill install` 安装 [Agent Skill](https://sweepx.deepwave.group/solver/user-guide/agent-skills/)([`skills/sweep-solver/`](skills/sweep-solver/)),让 Claude Code 或 Codex 按真实 API 写 `sweep` 代码;`sweep skill zip` 生成给 Claude.ai 上传的 zip
 - **生产脚本**(多 GPU 炮并行和区域分解、地形演示): 在 [`examples/`](examples/) 目录下
