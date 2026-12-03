@@ -1,7 +1,7 @@
 # Imaging
 
-RTM, custom imaging conditions, the reflection-FWI velocity gradient, and
-angle-domain common-image gathers.
+RTM, custom imaging conditions, the reflection-FWI velocity gradient, Born
+modelling and LSRTM, and angle-domain common-image gathers.
 
 <div class="grid cards" markdown>
 
@@ -57,6 +57,19 @@ angle-domain common-image gathers.
     (elastic RWI) gradient on `impl='eager'`.
 
     [:material-notebook-outline: Open notebook](../../notebooks/imaging/45_lsrtm_elastic.ipynb)
+
+-   ![LSRTM pure-qP VTI / TTI](../../figures/gallery/34_lsrtm_qp_vti_tti.png){ loading=lazy }
+
+    **LSRTM · pure-qP VTI / TTI**
+
+    ---
+
+    `AcousticVTIBorn` / `AcousticTTIBorn`, the Born pair of the pure-qP
+    equations, on a tilted anisotropic bed: TTI Born data imaged by RTM and by
+    least-squares RTM with the isotropic, VTI and TTI operators. Only TTI puts
+    the tilted bed where it is; VTI does worse than ignoring the anisotropy.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/34_lsrtm_qp_vti_tti.ipynb)
 
 -   ![ADCIG](../../figures/gallery/16_adcig.png){ loading=lazy }
 
