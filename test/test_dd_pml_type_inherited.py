@@ -26,10 +26,11 @@ DEV = "cpu"
 def _prop(cls, pml_type=None):
     from sweep.propagator.options import EagerOptions
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     return PropTorch(cls(device=DEV, backend="torch"), impl="eager",
                      eager_options=EagerOptions(use_compile=False),
-                     use_ckpt=False, dev=DEV, shape=(48, 56), abcn=16, dh=10.0,
+                     memory=Full(), dev=DEV, shape=(48, 56), abcn=16, dh=10.0,
                      dt=8e-4, free_surface=False, nt=50, B=1, pml_type=pml_type)
 
 

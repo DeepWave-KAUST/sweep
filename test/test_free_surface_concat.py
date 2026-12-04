@@ -65,6 +65,7 @@ def test_concat_with_cuda_compile():
     """
     from sweep.equations import Elastic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
     from sweep.signal import ricker
 
     nz, nx, nt, dt = 60, 80, 80, 1e-3
@@ -84,7 +85,7 @@ def test_concat_with_cuda_compile():
         abcn=20,
         dh=10.0,
         dt=dt,
-        use_ckpt=False,
+        memory=Full(),
         impl="eager",
         # use_compile=True is the EAGER_DEFAULTS — make it explicit so a
         # future flip of the default doesn't silently neuter this test.

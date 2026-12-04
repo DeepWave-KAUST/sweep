@@ -155,7 +155,7 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
    `x >= nx` or `z < 0` silently lands in the CPML. Convert metres with `round(x / dh)`, or
    pass `x / dh` to a propagator built with `location_interp='hicks'`.
 5. **`impl='c'` ignores `return_wavefield=True`** (returns the record only). Snapshots need
-   `impl='eager'` with `memory=Full()` (or `use_ckpt=False`); eager's default checkpointing raises.
+   `impl='eager'` with `memory=Full()`; eager's default checkpointing raises.
 6. **`impl='c'` needs float32 torch tensors on the propagator's device** (numpy arrays and
    float64 are refused); eager converts. Gradients come back on the model's device.
 7. **Gradient calls still waiting for `backward()` each hold boundary storage on `impl='c'`:**
@@ -195,8 +195,8 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
     device they keep auto on eager. Pass `impl="eager"` explicitly when you pass eager options;
     `cuda_options` likewise needs `impl="c"`.
 17. **Unknown keyword arguments raise `TypeError`** (constructor and call). `dev=` is a deprecated
-    alias of `device=`; `boundary_saving_config={...}` / `MemoryOptions` are deprecated: use
-    `memory=`.
+    alias of `device=`; `use_ckpt=` / `boundary_saving_config={...}` / `MemoryOptions` are
+    deprecated (each warns once): use `memory=`.
 18. **Wavelet / background gradients that `c` does not compute are refused:** on `impl='c'`
     only `Acoustic`, `Acoustic3D`, `AcousticVTI`, `AcousticTTI` and `ViscoAcoustic` return the
     wavelet gradient; the others (Born, VRZ, elastic, DAS, first-order VTI) raise if the wavelet

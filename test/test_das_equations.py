@@ -16,6 +16,7 @@ from sweep.equations import (
 )
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 # Uncompiled: torch.compile rebuilds the step for every new propagator (5-40 s
 # each on a CPU runner) and these grids are a few cells wide; the CPU tests
@@ -161,7 +162,7 @@ def test_das_mu_supports_all_physical_fields_as_source_receiver_with_free_surfac
         dev=device,
         pml_type="cpmls",
         free_surface=True,
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -247,7 +248,7 @@ def test_das_mu3d_supports_all_physical_fields_as_source_receiver_with_free_surf
         dev=device,
         pml_type="cpmls",
         free_surface=True,
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -325,7 +326,7 @@ def test_das_elastic_2d_eager_forward_and_gradient():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -373,7 +374,7 @@ def test_das_elastic_3d_eager_forward_smoke():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -413,7 +414,7 @@ def test_das_final_channels_backward_2d():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -458,7 +459,7 @@ def test_das_elastic_2d_cuda_backward_matches_eager_with_random_adjoint(name, bo
             dt=dt,
             dev=device,
             pml_type="cpmls",
-            use_ckpt=False,
+            memory=Full(),
             backend=backend,
         )
         out = solver(
@@ -557,7 +558,7 @@ def test_das_elastic_3d_cuda_backward_matches_eager_with_encoded_wavelet(name, b
             dt=dt,
             dev=device,
             pml_type="cpmls",
-            use_ckpt=False,
+            memory=Full(),
             backend=backend,
         )
         out = solver(
@@ -610,7 +611,7 @@ def test_das_final_channels_backward_3d():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 

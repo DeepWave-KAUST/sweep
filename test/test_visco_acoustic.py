@@ -100,12 +100,13 @@ def _uncompiled():
 def _build(phase_shift=True, amplitude_damping=True, free_surface=False):
     from sweep.equations import ViscoAcoustic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     eq = ViscoAcoustic(spatial_order=4, backend="torch", device="cpu",
                        phase_shift=phase_shift, amplitude_damping=amplitude_damping)
     prop = PropTorch(eq, shape=(NZ, NX), dh=DH, dt=DT, dev=torch.device("cpu"),
                      source_type=["h1"], receiver_type=["h1"], abcn=ABCN,
-                     impl="eager", use_ckpt=False, free_surface=free_surface,
+                     impl="eager", memory=Full(), free_surface=free_surface,
                      eager_options=_uncompiled())
     return eq, prop
 
@@ -126,11 +127,12 @@ def _run(prop, models=None):
 def _acoustic_run(free_surface=False):
     from sweep.equations import Acoustic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     ea = Acoustic(spatial_order=4, backend="torch", device="cpu")
     pa = PropTorch(ea, shape=(NZ, NX), dh=DH, dt=DT, dev=torch.device("cpu"),
                    source_type=["h1"], receiver_type=["h1"], abcn=ABCN,
-                   impl="eager", use_ckpt=False, free_surface=free_surface,
+                   impl="eager", memory=Full(), free_surface=free_surface,
                    eager_options=_uncompiled())
     return _run(pa, models=[torch.full((NZ, NX), VP)])
 
@@ -154,12 +156,13 @@ def test_compiled_forward_matches_uncompiled(dev):
     from sweep.equations import ViscoAcoustic
     from sweep.propagator.options import EagerOptions
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     def run(use_compile):
         eq = ViscoAcoustic(spatial_order=4, backend="torch", device=dev)
         prop = PropTorch(eq, shape=(NZ, NX), dh=DH, dt=DT, dev=torch.device(dev),
                          source_type=["h1"], receiver_type=["h1"], abcn=ABCN, impl="eager",
-                         use_ckpt=False, eager_options=EagerOptions(use_compile=use_compile))
+                         memory=Full(), eager_options=EagerOptions(use_compile=use_compile))
         return _run(prop, models=[m.to(dev) for m in _models()])
 
     ref, out = run(False), run(True)
@@ -312,12 +315,13 @@ def test_q_gradient_flows_through_each_term(ps, ad):
 def _build_fs(fs, N=None):
     from sweep.equations import ViscoAcoustic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     eq = ViscoAcoustic(spatial_order=4, backend="torch", device="cpu")
     shape = (N, N) if N is not None else (NZ, NX)
     prop = PropTorch(eq, shape=shape, dh=DH, dt=DT, dev=torch.device("cpu"),
                      source_type=["h1"], receiver_type=["h1"], abcn=ABCN,
-                     impl="eager", use_ckpt=False, free_surface=fs,
+                     impl="eager", memory=Full(), free_surface=fs,
                      eager_options=_uncompiled())
     return prop
 
@@ -345,13 +349,14 @@ def test_per_edge_closed_box_mirror_symmetry():
     machine-precision z- and x-mirror symmetric records, damping included."""
     from sweep.equations import ViscoAcoustic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     M, nt = 49, 160
     c = M // 2
     eq = ViscoAcoustic(spatial_order=4, backend="torch", device="cpu")
     prop = PropTorch(eq, shape=(M, M), dh=DH, dt=DT, dev=torch.device("cpu"),
                      source_type=["h1"], receiver_type=["h1"], abcn=0,
-                     impl="eager", use_ckpt=False, eager_options=_uncompiled(),
+                     impl="eager", memory=Full(), eager_options=_uncompiled(),
                      free_surface=["top", "bottom", "left", "right"])
     w = _ricker(nt, DT, F0)
     src = np.array([[c, c]], dtype=np.int64)

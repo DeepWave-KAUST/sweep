@@ -21,6 +21,7 @@ import torch
 
 from sweep import equations as E
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="impl='c' needs CUDA")
 DEV = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
@@ -60,7 +61,7 @@ def _build(cls, shape, nt, free_surface):
     eq = cls(spatial_order=4, device=DEV, backend="torch")
     return PropTorch(eq, backend="torch", impl="c", shape=shape, dev=DEV, dh=10.0,
                      dt=1e-3, nt=nt, abcn=12, free_surface=free_surface, B=1,
-                     use_ckpt=False, boundary_saving_config={"enabled": False})
+                     memory=Full())
 
 
 CASES = [

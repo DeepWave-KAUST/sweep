@@ -23,7 +23,7 @@ except `equation` and `shape`; unknown keywords raise `TypeError`.
 | `free_surface` | `False` | `True`/`"top"`, face list, dict, or per-face tuple; see `boundaries.md` |
 | `topography` | `None` | per-column surface row (int) for the staircase image method; implies a free surface |
 | `memory` | backend default | `Full()`, `BoundarySaving(...)`, `Ckpt(...)`; see `gradients.md` |
-| `use_ckpt` | `None` | legacy switch: `False` = full storage, `True` = checkpointing |
+| `use_ckpt` | `None` | deprecated (warns): `False` = `memory=Full()`, `True` = `memory=Ckpt()` |
 | `B` | `1` | initial batch capacity of `impl='c'` buffers (see section 4) |
 | `allow_growth` | `True` | let `impl='c'` buffers grow with the batch |
 | `nt` | `-1` | taken from the wavelet length |

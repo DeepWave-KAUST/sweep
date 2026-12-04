@@ -38,6 +38,7 @@ import torch
 from sweep.equations import Acoustic
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 # ---------------------------------------------------------------------------
@@ -98,7 +99,7 @@ def _make_prop(topography, *, free_surface=True, topo_method='auto', impl="eager
             free_surface=free_surface,
             topography=None,
             abcn=ABCN, dh=DH, dt=DT,
-            use_ckpt=False, impl=impl, eager_options=UNCOMPILED if impl == "eager" else None,
+            memory=Full(), impl=impl, eager_options=UNCOMPILED if impl == "eager" else None,
         )
     # Topography given — free_surface auto-set by topo_method.
     return PropTorch(
@@ -106,7 +107,7 @@ def _make_prop(topography, *, free_surface=True, topo_method='auto', impl="eager
         topography=topography,
         topo_method=topo_method,
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl=impl, eager_options=UNCOMPILED if impl == "eager" else None,
+        memory=Full(), impl=impl, eager_options=UNCOMPILED if impl == "eager" else None,
     )
 
 

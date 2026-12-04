@@ -19,6 +19,7 @@ import torch
 
 from sweep.equations import Acoustic, DASMu, DASMu3D, Elastic, Elastic3D
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.propagator.options import (
     CUDAOptions, MemoryOptions, BoundaryOptions, CkptOptions,
 )
@@ -184,8 +185,7 @@ def test_top_free_surface_rayleigh_near_vr(eqcls, rtype, rcomp):
     vs = 2500.0 / 1.73
     vR = 0.9194 * vs
     eq = eqcls(spatial_order=SO, device=DEV, backend="torch")
-    p = PropTorch(eq, backend="torch", impl="c", use_ckpt=False,
-                  boundary_saving_config={"enabled": False},
+    p = PropTorch(eq, backend="torch", impl="c", memory=Full(),
                   shape=(n, n), free_surface=["top"], abcn=ABCN, dh=dh, dt=dt,
                   source_type=["sxx", "szz"], receiver_type=rtype)
     vp = np.full((n, n), 2500.0, np.float32)
@@ -236,8 +236,7 @@ def test_top_free_surface_rayleigh_near_vr_3d(eqcls):
     vs = 2500.0 / 1.73
     vR = 0.9194 * vs
     eq = eqcls(spatial_order=SO, device=DEV, backend="torch")
-    p = PropTorch(eq, backend="torch", impl="c", use_ckpt=False,
-                  boundary_saving_config={"enabled": False},
+    p = PropTorch(eq, backend="torch", impl="c", memory=Full(),
                   shape=(nz, ny, nx), free_surface=["top"], abcn=abcn, dh=dh, dt=dt,
                   source_type=["sxx", "syy", "szz"], receiver_type=["vx", "vy", "vz"])
     vp = np.full((nz, ny, nx), 2500.0, np.float32)
@@ -267,7 +266,7 @@ def _plate_prop(fs, refuse=True):
     eq = Elastic(spatial_order=SO, device=DEV, backend="torch")
     if not refuse:
         eq.free_plate_unstable = False       # run the refused layout anyway
-    return PropTorch(eq, backend="torch", impl="c", use_ckpt=False, shape=(41, 41),
+    return PropTorch(eq, backend="torch", impl="c", memory=Full(), shape=(41, 41),
                      free_surface=fs, abcn=24, dh=5.0, dt=5e-4,
                      source_type=["sxx", "szz"], receiver_type=["vz"])
 

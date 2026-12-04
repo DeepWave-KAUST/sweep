@@ -31,12 +31,13 @@ def _record(transpose):
     from sweep.equations import ViscoAcoustic
     from sweep.propagator.options import EagerOptions
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     shape, dh = ((NB, NA), (DCOARSE, DFINE)) if transpose else ((NA, NB), (DFINE, DCOARSE))
     eq = ViscoAcoustic(spatial_order=4, backend="torch", device="cpu")
     prop = PropTorch(eq, shape=shape, dh=dh, dt=DT, dev=torch.device("cpu"),
                      source_type=["h1"], receiver_type=["h1"], abcn=ABCN,
-                     impl="eager", use_ckpt=False,
+                     impl="eager", memory=Full(),
                      eager_options=EagerOptions(use_compile=False))
     # (a, b) = (index along the fine axis, index along the coarse axis)
     src_ab = (NA // 2, NB // 2)

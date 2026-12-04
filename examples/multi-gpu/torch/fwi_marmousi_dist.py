@@ -32,7 +32,7 @@ import tqdm
 
 import configure_marmousi as shared_config
 from sweep.equations import Acoustic
-from sweep.propagator.options import BoundarySaving, EagerOptions
+from sweep.propagator.options import BoundarySaving, Ckpt, EagerOptions, Full
 from sweep.propagator.torch import PropTorch
 from sweep.signal import ricker
 
@@ -114,7 +114,7 @@ def build_solver(shape, dev, cfg):
             backend="torch",
             impl="eager",
             eager_options=EagerOptions(use_compile=cfg["use_compile"]),
-            use_ckpt=cfg["use_ckpt"],
+            memory=Ckpt() if cfg["use_ckpt"] else Full(),
         )
 
     return PropTorch(

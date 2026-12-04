@@ -16,6 +16,7 @@ import torch
 from sweep.equations import Acoustic
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 NZ, NX, NT = 24, 28, 12
 
@@ -28,7 +29,7 @@ def prop():
                      receiver_type=["h1"],
                      # snapshots need the full tape; chunk checkpointing, the
                      # eager default, refuses return_wavefield outright
-                     use_ckpt=False,
+                     memory=Full(),
                      # the buffer is the rollout's, not the step's: a cold
                      # torch.compile of a 12-step run is nearly all its time
                      eager_options=EagerOptions(use_compile=False))

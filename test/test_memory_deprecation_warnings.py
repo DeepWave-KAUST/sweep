@@ -159,6 +159,16 @@ def test_use_ckpt_warns_on_eager_cpu(flag, memory, want):
     assert not silent and new_prop.memory_strategy == want
 
 
+@pytest.mark.parametrize("flag,memory", [(True, Ckpt()), (False, Full())],
+                         ids=["True", "False"])
+def test_use_ckpt_and_memory_give_the_same_eager_gradient(flag, memory):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        g_old = _gradient(_build("eager", "cpu", use_ckpt=flag), "cpu")
+    g_new = _gradient(_build("eager", "cpu", memory=memory), "cpu")
+    assert torch.equal(g_old, g_new)
+
+
 def test_use_ckpt_none_and_no_argument_are_silent():
     _, warned = _deprecations(lambda: _build("eager", "cpu", use_ckpt=None))
     assert not warned

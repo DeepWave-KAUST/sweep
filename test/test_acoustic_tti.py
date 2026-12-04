@@ -19,6 +19,7 @@ import torch
 from sweep.equations import AcousticTTI
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 NZ = NX = 140
@@ -63,7 +64,7 @@ def _wavefront_tilt_deg(theta_rad, nz=NZ, nx=NX):
         eq, shape,
         source_type=["h1"], receiver_type=["h1"],
         abcn=ABCN, dh=DH, dt=DT, nt=NT, device="cpu", impl="eager",
-        use_ckpt=False, eager_options=UNCOMPILED,
+        memory=Full(), eager_options=UNCOMPILED,
     )
     with torch.no_grad():
         _, wf = prop(_wavelet(), src, src, models=models,

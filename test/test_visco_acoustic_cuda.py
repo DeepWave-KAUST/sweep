@@ -22,6 +22,7 @@ import torch
 
 from sweep.equations import ViscoAcoustic
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.propagator.options import (
     CUDAOptions, MemoryOptions, BoundaryOptions, CkptOptions,
 )
@@ -289,8 +290,7 @@ def test_toggles_off_matches_acoustic_c():
     rv = pv(wv, src, rec, models=m)
 
     ea = Acoustic(spatial_order=SO, device=DEV, backend="torch")
-    pa = PropTorch(ea, backend="torch", impl="c", use_ckpt=False,
-                   boundary_saving_config={"enabled": False},
+    pa = PropTorch(ea, backend="torch", impl="c", memory=Full(),
                    shape=(NZ, NX), free_surface=True, abcn=ABCN, dh=DH, dt=DT)
     va = m[0].detach().clone().requires_grad_(True)
     wa = _wav().requires_grad_(True)
