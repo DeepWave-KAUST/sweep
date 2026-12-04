@@ -150,7 +150,7 @@ def test_waiters_on_a_dead_holder_still_take_turns(tmp_path):
     for p in procs:
         p.start()
     for p in procs:
-        p.join(30)
+        p.join(120)                 # spawn (Windows) re-imports this module in each child
     assert all(p.exitcode == 0 for p in procs)
     assert done.value == 6 and most.value == 1, f"{most.value} processes held the lock at once"
     assert not lock.exists() and not (tmp_path / "lock.break").exists()
