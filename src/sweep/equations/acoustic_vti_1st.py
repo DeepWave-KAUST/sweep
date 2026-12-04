@@ -240,6 +240,11 @@ class AcousticVTI1st(FirstOrderEquation):
 
     C_NAME = "acoustic_vti_1st_2d"
 
+    # backward_recursive_ckpt is bound but a stub in the core ("not yet
+    # implemented"): refuse Ckpt(mode='recursive') at construction instead of
+    # at the first backward.
+    C_HAS_RECURSIVE_CKPT = False
+
     # The isotropic image-method free surface is WRONG for an anisotropic
     # medium (see EquationBase.supports_free_surface); fail loud instead.
     supports_free_surface = False
@@ -460,6 +465,11 @@ class AcousticVTI1st3D(FirstOrderEquation):
     """
 
     C_NAME = "acoustic_vti_1st_3d"
+
+    # backward_recursive_ckpt is bound but a stub in the core ("not yet
+    # implemented"): refuse Ckpt(mode='recursive') at construction instead of
+    # at the first backward.
+    C_HAS_RECURSIVE_CKPT = False
 
     # The isotropic image-method free surface is WRONG for an anisotropic
     # medium (see EquationBase.supports_free_surface); fail loud instead.

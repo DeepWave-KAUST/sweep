@@ -44,15 +44,15 @@ def test_unsupported_pml_type_is_refused(cls):
 
 def test_acoustic1st_keeps_spml():
     pytest.importorskip("jax")
-    assert E.Acoustic1st(device="cpu").supported_pml == ["cpmls", "spml"]
+    assert E.Acoustic1st(device="cpu", backend="jax").supported_pml == ["cpmls", "spml"]
 
 
 def test_propjax_refuses_it_too():
-    """Acoustic1st's default backend is jax, and PropJax serves that."""
+    """PropJax serves Acoustic1st on backend='jax'."""
     pytest.importorskip("jax")
     from sweep.propagator.jax import PropJax
     with pytest.raises(ValueError, match="Acoustic1st does not support pml_type='cpmlr'"):
-        PropJax(E.Acoustic1st(device="cpu"), shape=(32, 32), dh=10.0, dt=1e-3, pml_type="cpmlr")
+        PropJax(E.Acoustic1st(device="cpu", backend="jax"), shape=(32, 32), dh=10.0, dt=1e-3, pml_type="cpmlr")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")

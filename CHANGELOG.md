@@ -23,6 +23,16 @@ and this project adheres to
   depth of the call chain in between.
 
 ### Fixed
+- `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,
+  so `Acoustic1st(device=...)` raised `ModuleNotFoundError: No module named
+  'jax'` where jax is not installed. It now defaults to `'torch'` like every
+  other class; pass `backend='jax'` for `PropJax`.
+- `AcousticVTI1st` / `AcousticVTI1st3D` with `impl='c'` and
+  `Ckpt(mode='recursive')`: the compiled recursive-checkpoint backward is not
+  implemented, but the request was accepted and failed with a `RuntimeError`
+  at the first backward, after the whole forward. It is now refused at
+  construction, as for the other classes without one; use
+  `Ckpt(mode='chunk')`.
 - Domain decomposition: every `ModelParallel` built its own sub-groups with
   `dist.new_group`, and torch.distributed keeps a group -- under NCCL a
   communicator whose buffers live outside the torch allocator -- until

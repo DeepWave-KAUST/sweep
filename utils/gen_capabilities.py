@@ -30,12 +30,6 @@ YES, NO, NA = "✅", "❌", "–"
 # not keep (comment on C_HAS_RECURSIVE_CKPT in equations/qP_vti.py, qP_tti.py).
 HAND_C_NO_CKPT = ("AcousticVTI", "AcousticTTI", "AcousticVTIBorn", "AcousticTTIBorn")
 
-# impl='c' Ckpt(mode='recursive') bound but a stub in the core ("not yet
-# implemented", csrc/cuda/equations/acoustic_vti_1st_{2d,3d}/backward.cu); the
-# classes still declare C_HAS_RECURSIVE_CKPT = True, so the first backward
-# raises a RuntimeError instead of the construction refusing.
-HAND_C_NO_RECURSIVE = ("AcousticVTI1st", "AcousticVTI1st3D")
-
 # Domain decomposition of the eager propagator admits by a run-time probe of
 # the step, not by declaration. Exceptions as stated in
 # docs/user-guide/parallel.md ("The eager propagator") and exercised in
@@ -138,8 +132,7 @@ def fd_rows():
     rows = []
     for cls in sorted(by_cls, key=lambda c: canon[c]):
         name = canon[cls]
-        # backend="torch": Acoustic1st defaults to backend='jax'.
-        eq = cls(device=torch.device("cpu"), backend="torch")
+        eq = cls(device=torch.device("cpu"))
         has_c = bool(E.supports_torch_binding(cls))
         layout = eq.cuda_layout if has_c else None
         r = {
@@ -168,7 +161,7 @@ def fd_rows():
                     hook, False, [False] * len(eq.models), boundary_saving=True,
                     boundary_dtype="int8", checkpoint=False),
                 ckpt=ckpt,
-                recursive=ckpt and bool(eq.C_HAS_RECURSIVE_CKPT) and name not in HAND_C_NO_RECURSIVE,
+                recursive=ckpt and bool(eq.C_HAS_RECURSIVE_CKPT),
                 compress=bs and bool(layout.supports_boundary_compress),
                 tail=bs and bool(layout.supports_boundary_tail_steps),
                 wavelet=bool(layout.grads_out_has_wavelet and layout.grads_out_wavelet_written)
@@ -404,7 +397,6 @@ The script cannot read these from the code; they are listed in
 | Entry | Classes | Why |
 | --- | --- | --- |
 | `Ckpt` ❌ on `impl='c'` | {no_ckpt} | the compiled code refuses it when the run starts |
-| `Ckpt(mode='recursive')` ❌ on `impl='c'` | {no_rec} | not implemented in the compiled code |
 | Multi-GPU with `impl='eager'` | {eager_dd} | decided by a check at the first call, see [Domain decomposition](parallel.md#the-eager-propagator) |
 | Born / LSRTM version | all | matched by class name (`X` and `XBorn`) |
 """
@@ -433,8 +425,7 @@ def render() -> str:
         DD, fd_dd(fd),
         SEM, sem_table(sem_rows()),
         ALIASES, fd_aliases(fd),
-        HAND.format(no_ckpt=_code_list(HAND_C_NO_CKPT), no_rec=_code_list(HAND_C_NO_RECURSIVE),
-                    eager_dd=eager_dd),
+        HAND.format(no_ckpt=_code_list(HAND_C_NO_CKPT), eager_dd=eager_dd),
     ]
     return "\n\n".join(p.strip("\n") for p in parts) + "\n"
 

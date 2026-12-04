@@ -44,5 +44,5 @@ def test_hand_tables_name_real_classes():
 
     gen = _generator()
     known = set(E.list_equations(method="fd"))
-    for table in (gen.HAND_C_NO_CKPT, gen.HAND_C_NO_RECURSIVE, gen.HAND_EAGER_DD):
+    for table in (gen.HAND_C_NO_CKPT, gen.HAND_EAGER_DD):
         assert set(table) <= known, set(table) - known

@@ -258,6 +258,5 @@ The script cannot read these from the code; they are listed in
 | Entry | Classes | Why |
 | --- | --- | --- |
 | `Ckpt` ❌ on `impl='c'` | `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`, `AcousticTTIBorn` | the compiled code refuses it when the run starts |
-| `Ckpt(mode='recursive')` ❌ on `impl='c'` | `AcousticVTI1st`, `AcousticVTI1st3D` | not implemented in the compiled code |
 | Multi-GPU with `impl='eager'` | `ViscoAcoustic`, `PseudoelasticP`, `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`, `AcousticTTIBorn` | decided by a check at the first call, see [Domain decomposition](parallel.md#the-eager-propagator) |
 | Born / LSRTM version | all | matched by class name (`X` and `XBorn`) |

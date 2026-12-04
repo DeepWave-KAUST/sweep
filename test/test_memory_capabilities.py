@@ -118,6 +118,24 @@ def test_recursive_ckpt_without_binding_is_refused_at_construction():
                   memory=Ckpt(mode="recursive", count=4))
 
 
+@pytest.mark.parametrize("name,shape", [("AcousticVTI1st", (48, 56)), ("AcousticVTI1st3D", (24, 26, 28))])
+def test_recursive_ckpt_stub_is_refused_at_construction(name, shape):
+    """The first-order VTI pair binds a recursive-ckpt backward that is a stub
+    in the core. Declared as such, the request is refused at construction; it
+    used to run the whole forward and raise a RuntimeError at the backward."""
+    import sweep.equations as eqs
+    from sweep.propagator.torch import PropTorch
+    dev = torch.device("cuda")
+    eq = getattr(eqs, name)(spatial_order=4, device=dev, backend="torch")
+    assert not eq.C_HAS_RECURSIVE_CKPT
+    with pytest.raises(NotImplementedError, match="recursive-checkpoint"):
+        PropTorch(eq, backend="torch", impl="c", shape=shape, dev=dev,
+                  dh=10.0, dt=1e-3, abcn=8, nt=50, B=1,
+                  memory=Ckpt(mode="recursive", count=4))
+    PropTorch(eq, backend="torch", impl="c", shape=shape, dev=dev, dh=10.0, dt=1e-3,
+              abcn=8, nt=50, B=1, memory=Ckpt(mode="chunk", chunks=4))
+
+
 def test_recursive_ckpt_with_binding_still_constructs():
     assert _build("c", Ckpt(mode="recursive", count=4)).memory_strategy == "ckpt"
 
