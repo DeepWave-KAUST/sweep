@@ -41,12 +41,12 @@ HAND_C_NO_RECURSIVE = ("AcousticVTI1st", "AcousticVTI1st3D")
 # docs/user-guide/parallel.md ("The eager propagator") and exercised in
 # test/test_eager_dd.py; every other FD class is admitted.
 HAND_EAGER_DD = {
-    "ViscoAcoustic": (NO, "non-local step (global FFT)"),
-    "PseudoelasticP": (NO, "non-local step (whole-grid projection)"),
-    "AcousticVTI": ("⚠️", "`s_gradient='frozen'` or `'exact'` only"),
-    "AcousticTTI": ("⚠️", "`s_gradient='frozen'` or `'exact'` only"),
-    "AcousticVTIBorn": ("⚠️", "`s_gradient='frozen'` or `'exact'` only"),
-    "AcousticTTIBorn": ("⚠️", "`s_gradient='frozen'` or `'exact'` only"),
+    "ViscoAcoustic": (NO, "each step uses the whole grid"),
+    "PseudoelasticP": (NO, "each step uses the whole grid"),
+    "AcousticVTI": ("⚠️", "set `s_gradient='frozen'` or `'exact'`"),
+    "AcousticTTI": ("⚠️", "set `s_gradient='frozen'` or `'exact'`"),
+    "AcousticVTIBorn": ("⚠️", "set `s_gradient='frozen'` or `'exact'`"),
+    "AcousticTTIBorn": ("⚠️", "set `s_gradient='frozen'` or `'exact'`"),
 }
 
 FAMILIES = (
@@ -100,11 +100,11 @@ def _compiled_dd(eq, layout):
     from sweep.parallel.dd_propagator import check_dd_admission
 
     if not layout.stepped or layout.slots is None:
-        return NO, "drivers not stepped"
+        return NO, "use `impl='eager'`"
     try:
         check_dd_admission(eq, layout, _dd_spec(eq, layout))
     except NotImplementedError:
-        return NO, "stepped, but no phased backward"
+        return NO, "use `impl='eager'`"
     return YES, ""
 
 
@@ -197,7 +197,7 @@ def _name_cell(r):
 
 def _topo_cell(r, impl):
     if r["curvilinear"]:
-        return "curvilinear grid" if impl == "eager" else NO
+        return YES + " (curved grid)" if impl == "eager" else NO
     return _mark(r["topo_eager"] if impl == "eager" else r["topo_c"])
 
 
@@ -209,20 +209,23 @@ def _grads_cell(r):
         return "all" if g == allm else (_code_list(g) + " only" if g else "none")
     cell = say(full)
     if r["bs"] and bs != full:
-        cell += f"; boundary saving: {say(bs)}"
+        cell += f"; with `BoundarySaving()`: {say(bs)}"
     if r["ckpt"] and ck != full:
-        cell += f"; Ckpt: {say(ck)}"
+        cell += f"; with `Ckpt`: {say(ck)}"
     return cell
 
 
 def fd_overview(rows):
-    head = ["Equation", "Dim", "Models", "`impl='c'`", "Free surface", "Topography (eager)",
-            "Topography (`'c'`)", "Per-shot models", "Born pair"]
+    head = ["Equation", "Dim", "Model parameters", "Compiled version (`impl='c'`)", "Free surface",
+            "Topography with `impl='eager'`", "Topography with `impl='c'`",
+            "`BoundarySaving()` with `impl='eager'`", "Different model per shot",
+            "Born / LSRTM version"]
     out = []
     for title, fam in _family_split(rows):
         body = [[_name_cell(r), f"{r['ndim']}D", _code_list(r["models"]), _mark(r["c"]),
                  _mark(r["fs"]), _topo_cell(r, "eager"), _topo_cell(r, "c") if r["c"] else NA,
-                 _mark(r["shot_models"]), f"`{r['born']}`" if r["born"] else NA]
+                 _mark(r["bs_eager"]), _mark(r["shot_models"]),
+                 f"`{r['born']}`" if r["born"] else NA]
                 for r in fam]
         out.append(f"### {title}\n\n" + _table(head, body))
     return "\n\n".join(out)
@@ -230,13 +233,13 @@ def fd_overview(rows):
 
 def fd_memory(rows):
     head = ["Equation", "`Full()`", "`BoundarySaving()`", "`compress=`", "`tail_steps=`",
-            "`Ckpt` chunk", "`Ckpt` recursive", "Wavelet gradient", "Model gradients",
-            "Per-edge free surface"]
+            "`Ckpt(mode='chunk')`", "`Ckpt(mode='recursive')`", "Source wavelet gradient",
+            "Model gradients", "Free surface on side / bottom faces"]
     body = []
     for r in rows:
         if not r["c"]:
             continue
-        bs = (YES + " (no int8)") if r.get("bs_no_int8") else _mark(r["bs"])
+        bs = (YES + " (not with int8 storage)") if r.get("bs_no_int8") else _mark(r["bs"])
         body.append([_name_cell(r), YES, bs, _mark(r["compress"]), _mark(r["tail"]),
                      _mark(r["ckpt"]), _mark(r["recursive"]), _mark(r["wavelet"]),
                      _grads_cell(r), _mark(r["edge_fs_c"])])
@@ -244,8 +247,7 @@ def fd_memory(rows):
 
 
 def fd_dd(rows):
-    head = ["Equation", "Dim", "Compiled tiles (`impl='c'`)", "Eager tiles (`impl='eager'`)",
-            "Eager `BoundarySaving()`"]
+    head = ["Equation", "Dim", "Multi-GPU with `impl='c'`", "Multi-GPU with `impl='eager'`"]
     body = []
     for r in rows:
         if r["c"]:
@@ -254,14 +256,13 @@ def fd_dd(rows):
         else:
             c = NA
         emark, ewhy = HAND_EAGER_DD.get(r["name"], (YES, ""))
-        body.append([_name_cell(r), f"{r['ndim']}D", c, emark + (f" {ewhy}" if ewhy else ""),
-                     _mark(r["bs_eager"])])
+        body.append([_name_cell(r), f"{r['ndim']}D", c, emark + (f" {ewhy}" if ewhy else "")])
     return _table(head, body)
 
 
 def fd_aliases(rows):
     body = [[_name_cell(r), _code_list(r["aliases"])] for r in rows if r["aliases"]]
-    return _table(["Class", "Also exported as"], body)
+    return _table(["Class", "Also available as"], body)
 
 
 # --------------------------------------------------------------------------
@@ -282,7 +283,7 @@ def sem_rows():
             "name": name, "ndim": s["ndim"], "mesh": s["mesh"], "topo": s["topography"],
             "cpml": s["cpml"], "c": in_c,
             "c_cpml": in_c and prop_c.c_route(cls, True) is not None,
-            "bs": YES if bs_any else (YES + " with C-PML") if bs_cpml else NO,
+            "bs": YES if bs_any else (YES + " (needs the absorbing boundary)") if bs_cpml else NO,
             "ckpt": in_c and prop_c.c_checkpoint_supported(cls),
             "dd": cls in DD,
         })
@@ -290,12 +291,13 @@ def sem_rows():
 
 
 def sem_table(rows):
-    head = ["Equation", "Dim", "Mesh", "Topography", "C-PML", "`impl='c'`",
-            "`'c'` `BoundarySaving()`", "`'c'` `Ckpt`", "`SEMModelParallel`"]
+    head = ["Equation", "Dim", "Element", "Topography", "Absorbing boundary (C-PML)",
+            "Compiled version (`impl='c'`)", "`BoundarySaving()` with `impl='c'`",
+            "`Ckpt` with `impl='c'`", "Multi-GPU"]
     body = []
     for r in rows:
-        cpml = {"yes": YES, "split": YES + " split", "NO": NO}[r["cpml"]]
-        c = NO if not r["c"] else YES if (r["c_cpml"] or r["cpml"] == "NO") else YES + " no C-PML"
+        cpml = {"yes": YES, "split": YES, "NO": NO}[r["cpml"]]
+        c = NO if not r["c"] else YES if (r["c_cpml"] or r["cpml"] == "NO") else YES + " (without absorbing boundary)"
         dash = (lambda v: v) if r["c"] else (lambda v: NA)
         body.append([f"`{r['name']}`", f"{r['ndim']}D", r["mesh"], _mark(r["topo"]), cpml, c,
                      dash(r["bs"]), dash(_mark(r["ckpt"])), dash(_mark(r["dd"]))])
@@ -312,94 +314,113 @@ INTRO = """\
      Do not edit by hand: change the script (or the declaration) and re-run
      `python utils/gen_capabilities.py`. -->
 
-Generated from the classes' declarations. ✅ supported · ❌ refused with an
-error · – no compiled kernels.
+What works with what. This page is generated from the code, so it matches what
+the library accepts.
+
+| Symbol | Meaning |
+| --- | --- |
+| ✅ | works |
+| ❌ | not available: you get an error message |
+| ⚠️ | works with the setting shown |
+| – | does not apply (the class has no compiled version) |
+
+`impl='c'` is the compiled backend (fastest, CUDA or CPU); `impl='eager'` is
+the pure-PyTorch backend, which runs every class.
 
 ## Pick by task
 
-| Task | Use | Backend | Gradient memory |
+| I want to do | Equation class | Backend | Gradient memory |
 | --- | --- | --- | --- |
-| 2-D / 3-D acoustic FWI | `Acoustic` / `Acoustic3D` | `'c'` | `BoundarySaving()` (+ `compress=`, `tail_steps=`) |
-| Variable-density acoustic | `AcousticVRZ` / `AcousticVRZ3D` | `'c'` | `BoundarySaving()` |
+| 2-D / 3-D acoustic FWI | `Acoustic` / `Acoustic3D` | `'c'` | `BoundarySaving()` |
+| Acoustic FWI with density | `AcousticVRZ` / `AcousticVRZ3D` | `'c'` | `BoundarySaving()` |
 | Elastic FWI | `Elastic` / `Elastic3D` | `'c'` | `BoundarySaving()` |
-| 3-D on several GPUs | `Acoustic3D`, `AcousticVRZ3D`, `Elastic3D`, `AcousticBorn3D` | `'c'` + `ModelParallel` | `BoundarySaving()` |
-| Any other class on several GPUs | [eager tiles](#multi-gpu) | `'eager'` + `ModelParallel` | `Full()` / `Ckpt` |
+| A 3-D model too large for one GPU | `Acoustic3D`, `AcousticVRZ3D`, `Elastic3D`, `AcousticBorn3D` | `'c'` + `ModelParallel` | `BoundarySaving()` |
+| Any other class on several GPUs | see [Multi-GPU](#multi-gpu) | `'eager'` + `ModelParallel` | `Full()` or `Ckpt` |
 | Attenuation (Q) | `ViscoAcoustic`, `ViscoElastic` | `'c'` | `Ckpt` or `Full()` |
 | Anisotropic acoustic (VTI / TTI) | `AcousticVTI`, `AcousticTTI` | `'c'` | `BoundarySaving()` or `Full()` |
 | Anisotropic elastic | `ElasticTTISG` / `ElasticTTISG3D` | `'c'` | `BoundarySaving()` |
-| LSRTM / Born | `AcousticBorn` / `AcousticBorn3D`, `ElasticBorn`, `AcousticVTIBorn`, `AcousticTTIBorn` | `'c'` | `BoundarySaving()` |
-| Topography, acoustic | `Acoustic` / `Acoustic3D` with `topography=` | `'c'` | `Ckpt` or `Full()` |
-| Topography, elastic | `ElasticCurvilinear` (2-D) or [SEM](#spectral-elements) | `'eager'` / `PropSEM` | – |
-| Free surface + anisotropy | [SEM](#spectral-elements) VTI / TTI classes | `PropSEM` | – |
-| Source-wavelet gradient | `Acoustic`, `Acoustic3D`, `AcousticVTI`, `AcousticTTI`, `ViscoAcoustic` on `'c'`; any class on `'eager'` | – | – |
-| One model per shot | [Per-shot models](#finite-differences) column | – | – |
+| LSRTM / Born modelling | `AcousticBorn` / `AcousticBorn3D`, `ElasticBorn`, `AcousticVTIBorn`, `AcousticTTIBorn` | `'c'` | `BoundarySaving()` |
+| Acoustic with surface topography | `Acoustic` / `Acoustic3D` with `topography=` | `'c'` | `Ckpt` or `Full()` |
+| Elastic with surface topography | `ElasticCurvilinear` (2-D) or [spectral elements](#spectral-elements) | `'eager'` / `PropSEM` | – |
+| Free surface in an anisotropic model | [spectral-element](#spectral-elements) VTI / TTI classes | `PropSEM` | – |
+| Invert for the source wavelet | `Acoustic`, `Acoustic3D`, `AcousticVTI`, `AcousticTTI`, `ViscoAcoustic` on `'c'`; any class on `'eager'` | – | – |
 
 ## Finite differences
 
-`sweep.equations`, driven by `PropTorch`; `impl='eager'` runs every class.
+Classes of `sweep.equations`, used with `PropTorch`.
 
 | Column | Meaning |
 | --- | --- |
-| Free surface | flat `free_surface=True`, either backend |
-| Topography | `topography=`: image-method staircase, or a curvilinear grid |
-| Per-shot models | a model with a leading batch axis (2-D) |
-| Born pair | the class propagating this one's scattered field |
+| Free surface | flat surface at the top, `free_surface=True` |
+| Topography | an uneven surface, `topography=` |
+| `BoundarySaving()` with `impl='eager'` | the least-memory gradient strategy on the PyTorch backend (for `impl='c'` see the next section) |
+| Different model per shot | each shot in a batch has its own model (2-D only) |
+| Born / LSRTM version | the class to use for Born modelling or LSRTM with this equation |
 """
 
 MEMORY = """\
 ## Gradient memory on `impl='c'`
 
-| Column | Meaning |
-| --- | --- |
-| `compress=` | `BoundarySaving(compress=...)`, nvCOMP on the saved ring (CUDA) |
-| `tail_steps=` | `BoundarySaving(tail_steps=...)`, truncated backward |
-| Wavelet gradient | the compiled backward returns `wavelet.grad` |
-| Model gradients | models whose gradient the compiled backward returns |
-| Per-edge free surface | a free surface on a face other than the top |
+How the forward wavefield is kept for the gradient. Each strategy trades
+memory against time.
 
-`topography=` on `impl='c'` needs `Full()` or `Ckpt` (not boundary saving).
-`impl='eager'` returns every gradient under `Full()` and `Ckpt` (chunk).
+| Option | What it does |
+| --- | --- |
+| `Full()` | stores every time step: most memory, no recomputation |
+| `BoundarySaving()` | stores only the boundaries and rebuilds the wavefield backwards: least memory (the default) |
+| `compress=` | also compresses the stored boundaries (CUDA only) |
+| `tail_steps=` | back-propagates through the last N steps only |
+| `Ckpt(mode='chunk')` | stores a snapshot every few steps and recomputes in between |
+| `Ckpt(mode='recursive')` | fewer snapshots, more recomputation |
+| Source wavelet gradient | the gradient with respect to the source wavelet is returned |
+| Model gradients | which model parameters get a gradient |
+
+With `topography=` on `impl='c'`, use `Full()` or `Ckpt`. On `impl='eager'`
+every class returns every gradient with `Full()` and `Ckpt(mode='chunk')`.
 """
 
 DD = """\
 ## Multi-GPU
 
-`ModelParallel(prop, topo)`, see [Domain decomposition](parallel.md).
+One model split over several GPUs with `ModelParallel(prop, topo)`
+([Domain decomposition](parallel.md)). `impl='c'` is faster; `impl='eager'`
+covers more classes.
 
-| | Compiled tiles (`impl='c'`) | Eager tiles (`impl='eager'`) |
+| | with `impl='c'` | with `impl='eager'` |
 | --- | --- | --- |
 | Gradient memory | `BoundarySaving()` | `Full()`, `Ckpt` |
-| Wavelet gradient | ❌ | ✅ |
-| Free surface | top face | top face |
+| Source wavelet gradient | ❌ | ✅ |
+| Free surface | top only | top only |
 | `topography=` | ❌ | ✅ |
 | 3-D | ✅ | ✅ with `cpml_strips=False` |
 """
 
 HAND = """\
-## Hand-maintained entries
+## Entries kept by hand
 
-Not readable from a declaration; kept in `utils/gen_capabilities.py`.
+The script cannot read these from the code; they are listed in
+`utils/gen_capabilities.py`.
 
-| Entry | Classes | Source |
+| Entry | Classes | Why |
 | --- | --- | --- |
-| `Ckpt` ❌ on `impl='c'` | {no_ckpt} | refused by the compiled core at the forward |
-| `Ckpt` recursive ❌ on `impl='c'` | {no_rec} | compiled backward not implemented |
-| Eager tiles | {eager_dd} | run-time probe, see [Domain decomposition](parallel.md#the-eager-propagator) |
-| Born pair | all | matched by class name (`X` ↔ `XBorn`) |
+| `Ckpt` ❌ on `impl='c'` | {no_ckpt} | the compiled code refuses it when the run starts |
+| `Ckpt(mode='recursive')` ❌ on `impl='c'` | {no_rec} | not implemented in the compiled code |
+| Multi-GPU with `impl='eager'` | {eager_dd} | decided by a check at the first call, see [Domain decomposition](parallel.md#the-eager-propagator) |
+| Born / LSRTM version | all | matched by class name (`X` and `XBorn`) |
 """
 
 SEM = """\
 ## Spectral elements
 
-`sweep.sem.equations`, driven by [`PropSEM`](sem.md); `impl='eager'` runs
-every class. Models per class: [Equations](equations.md#sem-family-spectral-elements).
+Classes of `sweep.sem.equations`, used with [`PropSEM`](sem.md). For the model
+parameters of each class see [Equations](equations.md#sem-family-spectral-elements).
 """
 
 ALIASES = """\
-## Aliases
+## Other names for the same class
 
-`AcousticAniso(method=...)` and `DAS(method=...)` are facades returning one of
-the classes above.
+`AcousticAniso(method=...)` and `DAS(method=...)` pick one of the classes above
+for you.
 """
 
 
