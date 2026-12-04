@@ -1,4 +1,5 @@
 import inspect
+import warnings
 
 import numpy as np
 from sweep.parallel.pml import dd_cut_face_mask, dd_cut_pad
@@ -1034,6 +1035,46 @@ class PropBase:
 
     _INIT_ABC_KEYS = frozenset({"fd_pad", "shape", "max_vel", "pml_freq"})
 
+    # Call-time defaults of the absorbing-boundary profiles.  They are fixed
+    # numbers, not derived from the model: the damping amplitude scales with
+    # ``max_vel``, so a model faster than the default is absorbed less than the
+    # profile was designed for.
+    _PML_DEFAULT_MAX_VEL = 4500.0   # m/s
+    _PML_DEFAULT_FREQ = 25.0        # Hz
+    # Warn when the fastest velocity model exceeds the default ``max_vel`` by
+    # this factor (5625 m/s) and the caller did not pass ``max_vel``.
+    _PML_MAX_VEL_WARN_RATIO = 1.25
+
+    def _warn_pml_reference_velocity(self, models, kwargs):
+        """Warn, once per propagator, when the default PML ``max_vel`` is too low.
+
+        ``init_abc`` never sees the models (and its cache lives on the
+        equation), so every impl's ``forward`` calls this with the models it
+        resolved.  Only the first call without an explicit ``max_vel`` reads
+        the models; a model that is slower than the default is not reported
+        (a larger ``max_vel`` only damps more).
+        """
+        if "max_vel" in kwargs or getattr(self, "_pml_reference_checked", False):
+            return
+        self._pml_reference_checked = True
+        if models is None:
+            return
+        fastest = None
+        for spec, model in zip(self.equation.model_specs, models):
+            if spec.unit != "m/s" or model is None:
+                continue
+            value = float(model.max())
+            fastest = value if fastest is None else max(fastest, value)
+        limit = self._PML_MAX_VEL_WARN_RATIO * self._PML_DEFAULT_MAX_VEL
+        if fastest is not None and fastest > limit:
+            warnings.warn(
+                f"The fastest velocity in the model is {fastest:.0f} m/s, more than "
+                f"{self._PML_MAX_VEL_WARN_RATIO:g}x the default PML reference velocity "
+                f"max_vel={self._PML_DEFAULT_MAX_VEL:g} m/s (warning threshold {limit:g} m/s). "
+                "The PML damping scales with max_vel, so the boundary absorbs less than "
+                f"designed; pass max_vel=<model maximum> to forward(), e.g. max_vel={fastest:.0f}.",
+                UserWarning, stacklevel=3)
+
     def _resolve_boundary_buffer(self, requested, topography):
         """Cells of sigma=0 buffer on every PML face; see ``BOUNDARY_BUFFER_REACH``.
 
@@ -1102,8 +1143,8 @@ class PropBase:
             fd_pad,
             self._dt,
             tuple(self._grid_spacing),
-            kwargs.get('max_vel', 4500.0),
-            kwargs.get('pml_freq', 25.0),
+            kwargs.get('max_vel', self._PML_DEFAULT_MAX_VEL),
+            kwargs.get('pml_freq', self._PML_DEFAULT_FREQ),
             shape,
             rank_coord,
         )
@@ -1127,9 +1168,9 @@ class PropBase:
                     fd_pad=list(fd_pad),
                     dt=self._dt,
                     grid_spacing=list(self._grid_spacing),
-                    max_vel=kwargs.get('max_vel', 4500.0),
+                    max_vel=kwargs.get('max_vel', self._PML_DEFAULT_MAX_VEL),
                     dtype=np.float32,
-                    pml_freq=kwargs.get('pml_freq', 25.0),
+                    pml_freq=kwargs.get('pml_freq', self._PML_DEFAULT_FREQ),
                     shape=shape
             )
             self.equation._abc_cache_key = abc_key

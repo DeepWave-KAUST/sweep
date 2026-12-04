@@ -1061,6 +1061,8 @@ class _PropTorchEager(
                 f"snapshot_grid must be 'physical' or 'computational'; got {snapshot_grid!r}")
         if models is not None and not isinstance(models, (list, tuple)):
             models = list(models)
+        self._warn_pml_reference_velocity(
+            models if models is not None else self.parameters(), kwargs)
 
         # Custom-gradient routing: a call that records the gradient of a model
         # with a gradient-mode imaging condition takes the hooked path, whose

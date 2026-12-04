@@ -2312,15 +2312,10 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
 
         models = list(models if models is not None else self.parameters())
         _require_float32_models(models, self.model_names)
+        self._warn_pml_reference_velocity(models, kwargs)
         unpadded_models = models
         models = [EdgePadding.apply(para, padding) for para in models]
         self.models_padded = models
-        # self.equation.b = pad_pml_vals(self.equation.b, pml_padding)
-        
-        # for b, name in zip(self.equation.b, ['az', 'bz', 'azh', 'bzh', 'ay', 'by', 'ayh', 'byh', 'ax', 'bx', 'axh', 'bxh']):
-        # for b, name in zip(self.equation.b, ['az', 'bz', 'dbzdz', 'ax', 'bx', 'dbxdx']):
-        # for b, name in zip(self.equation.b, ['az', 'bz', 'azh', 'bzh', 'ax', 'bx', 'axh', 'bxh']):
-        #     np.save(f'{name}.npy', b.detach().cpu().numpy())
 
         lap_coes, grad_coes = self._build_fd_coefficients(M)
 

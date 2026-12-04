@@ -26,8 +26,9 @@
   </div>
 
   <p>
-    PyTorch is always installed — it is a required dependency. The
-    <code>[jax]</code> extra adds JAX on top, for the JAX backend.
+    PyTorch is always installed — it is a required dependency. For the JAX
+    backend, add the <code>[jax]</code> extra of <code>sweep-solver</code>,
+    the solver package that <code>sweepx</code> installs.
   </p>
 
   <div class="sweep-qs__pair">
@@ -42,7 +43,7 @@
       <div class="sweep-qs__pill-hd">
         <span class="sweep-qs__pill-name">JAX backend</span>
       </div>
-      <code>$ pip install "sweep-solver[jax]"</code>
+      <code>$ pip install sweepx "sweep-solver[jax]"</code>
     </div>
   </div>
 
