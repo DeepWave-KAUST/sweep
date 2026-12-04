@@ -204,6 +204,29 @@ Support matrix:
 See the [per-edge free surface notebook](../notebooks/wavefields/24_wavefield_per_edge_free_surface.ipynb) for
 snapshots of each configuration and a closed-box energy check.
 
+### Model gradients and the PML pad {#pml-pad-gradient}
+
+The models are extended into the PML pad by replicating their edge values, so
+an edge cell of the model also sets the medium of the pad cells next to it.
+The gradient a propagator returns leaves that dependence out: it holds the
+contributions of the physical box only, and what the pad cells collect is
+dropped.  Adding it back would put the sensitivity of the whole PML strip on
+the outermost ring of model cells, an edge artefact that has nothing to do
+with the subsurface.  Every backend and memory strategy follows this rule.
+
+Two consequences, both on the outermost ring of cells of a face that has a
+pad (a free face has none):
+
+- ``torch.autograd.gradcheck``, or any finite-difference check of the
+  gradient, fails for a perturbation on that ring.  This is expected: the
+  difference sees the pad cells change with the edge cell, the gradient does
+  not count them.  Keep test perturbations off the ring.
+- Forward-mode AD ([Jacobian-vector products](#jacobian-vector-products-forward-mode))
+  pads the direction as the model is padded and returns the true derivative of
+  the record, pad included.  For a direction on the ring it is therefore not
+  the transpose of the gradient; for any direction that is zero on the ring
+  the two agree.
+
 ## Implementation-specific options
 
 Every option block lives in `sweep.propagator.options` and is documented in
