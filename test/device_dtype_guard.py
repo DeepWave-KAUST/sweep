@@ -44,7 +44,9 @@ class DeviceFloat64Error(RuntimeError):
 def _where():
     """The innermost frame in sweep's source, else the innermost caller frame
     outside torch and this module."""
-    frames = [f for f in traceback.extract_stack()[:-3]
+    # Filtered by file, not by depth: how many frames sit between the caller
+    # and __torch_dispatch__ depends on the torch version (none in 2.9).
+    frames = [f for f in traceback.extract_stack()
               if os.path.abspath(f.filename) != _HERE and os.sep + "torch" + os.sep not in f.filename]
     for f in reversed(frames):
         if _SWEEP_DIR in f.filename and os.sep + "test" + os.sep not in f.filename:
