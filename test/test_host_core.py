@@ -664,3 +664,64 @@ class TestLossyBoundary3DRestore:
                 assert torch.count_nonzero(g_ref[name]) > 0, f"{case} {name}"
                 for tag, g in runs.items():
                     assert torch.equal(g[case][name], g_ref[name]), f"{case} {name}: {tag} vs 1 thread"
+
+
+# --------------------------------------------------------------------------- #
+# the kernels' 32-bit batch offsets: a call past INT32_MAX cells is refused
+# --------------------------------------------------------------------------- #
+def _extent_devices():
+    return [CPU, pytest.param(torch.device("cuda"), marks=pytest.mark.skipif(
+        not _cuda_core_ready(), reason="no CUDA core at hand (shipped or cached)"))]
+
+
+@pytest.mark.parametrize("device", _extent_devices(), ids=str)
+class TestInt32Extent:
+    """The FD kernels offset a field to its shot with 32-bit ints, so shots x
+    padded cells past INT32_MAX would wrap silently.  The core refuses such a
+    call at its entry -- one-shot entries and stepped runners alike -- and says
+    how many shots fit.  The models are stride-0 ``expand`` views of one cell
+    block: the extent the core sees is real, the memory is not.  Only
+    ``models`` is bound: the refusal comes before the core reads anything else
+    (so there is no "largest extent that fits" case here -- an input that gets
+    past the check has to be a complete one; the suites above are those)."""
+
+    CELLS = 8 * 8 * 8
+    FITS = (2 ** 31 - 1) // CELLS          # 4194303 shots: 2**31 - 512 cells
+
+    @staticmethod
+    def _entry(device, name):
+        from sweep.backend.c import entries
+        lib = loader.core_lib(loader.kind_for_device(device))
+        table = entries._entry_table(lib)
+        index = [n for n, _ in table].index(name)
+        return index, entries._make_entry(lib, index, name, table[index][1])
+
+    def _input(self, device, side, shots, spatial=(8, 8, 8)):
+        from sweep.backend.c import abi
+        p = abi.ForwardInput() if side == "forward" else abi.BackwardInput()
+        block = torch.zeros((1, 1) + (1,) * len(spatial), device=device)
+        p.models = [block.expand(shots, 1, *spatial), block.expand(shots, 1, *spatial)]
+        return p
+
+    @pytest.mark.parametrize("name", ["acoustic3d_forward", "acoustic3d_backward_bs", "acoustic3d_backward_ckpt"])
+    def test_a_call_past_int32_is_refused_with_the_shot_count_that_fits(self, device, name):
+        side = "forward" if name.endswith("forward") else "backward"
+        _, fn = self._entry(device, name)
+        with pytest.raises(RuntimeError, match=rf"{name}: {self.FITS + 1} shots x {self.CELLS} grid cells .* "
+                                               rf"32-bit offsets .* at most {self.FITS} shots per call"):
+            fn(self._input(device, side, self.FITS + 1))
+
+    def test_one_shot_past_int32_points_at_model_parallel(self, device):
+        _, fn = self._entry(device, "acoustic3d_forward")
+        spatial = (1290, 1290, 1291)           # 2148353100 cells, 869453 past INT32_MAX
+        with pytest.raises(RuntimeError, match=rf"one shot spans {1290 * 1290 * 1291} grid cells .* 32-bit offsets .* "
+                                               r"sweep\.parallel\.ModelParallel"):
+            fn(self._input(device, "forward", 1, spatial=spatial))
+
+    @pytest.mark.parametrize("side,name", [("forward", "acoustic3d_forward"), ("backward", "acoustic3d_backward_bs")])
+    def test_a_stepped_runner_is_refused_at_create(self, device, side, name):
+        from sweep.backend.c import runners
+        index, _ = self._entry(device, name)
+        cls = runners.ForwardRunner if side == "forward" else runners.BackwardRunner
+        with pytest.raises(RuntimeError, match=rf"32-bit offsets .* at most {self.FITS} shots per call"):
+            cls(index, self._input(device, side, self.FITS + 1))

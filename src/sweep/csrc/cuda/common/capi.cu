@@ -372,10 +372,17 @@ void dispatch(int entry, const void* in, void* out)
     // Host/disk staging moves bytes between the compute tier and the host; on
     // the host core they are the same tier, so the options are refused up front
     // (a no-op on the CUDA core).
-    if (ENTRY_KINDS[entry] == 0)
-        sweep::refuse_host_staging(*static_cast<const ForwardInputCore*>(in), ENTRY_NAMES[entry]);
-    else
-        sweep::refuse_host_staging(*static_cast<const BackwardInputCore*>(in), ENTRY_NAMES[entry]);
+    // The kernels' 32-bit batch offsets cap shots x padded cells at INT32_MAX;
+    // a larger call is refused here, before any kernel runs.
+    if (ENTRY_KINDS[entry] == 0) {
+        const auto& input = *static_cast<const ForwardInputCore*>(in);
+        sweep::refuse_host_staging(input, ENTRY_NAMES[entry]);
+        sweep::refuse_int32_overflow(input, ENTRY_NAMES[entry]);
+    } else {
+        const auto& input = *static_cast<const BackwardInputCore*>(in);
+        sweep::refuse_host_staging(input, ENTRY_NAMES[entry]);
+        sweep::refuse_int32_overflow(input, ENTRY_NAMES[entry]);
+    }
     switch (entry) {
         case 0: *static_cast<ForwardOutputCore*>(out) = acoustic2d::forward_core(*static_cast<const ForwardInputCore*>(in)); return;
         case 1: *static_cast<BackwardOutputCore*>(out) = acoustic2d::backward_core(*static_cast<const BackwardInputCore*>(in)); return;
@@ -548,6 +555,7 @@ ForwardRunnerCorePtr make_forward_runner(int entry, const void* in)
     SWEEP_CHECK(make != nullptr, "no stepped forward runner for entry ", entry, " (", sweep_entry_name(entry) ? sweep_entry_name(entry) : "?", ")");
     const auto& input = *static_cast<const ForwardInputCore*>(in);
     sweep::refuse_host_staging(input, sweep_entry_name(entry));
+    sweep::refuse_int32_overflow(input, sweep_entry_name(entry));
     return make(input);
 }
 
@@ -557,6 +565,7 @@ BackwardRunnerCorePtr make_backward_runner(int entry, const void* in)
     SWEEP_CHECK(make != nullptr, "no stepped backward runner for entry ", entry, " (", sweep_entry_name(entry) ? sweep_entry_name(entry) : "?", ")");
     const auto& input = *static_cast<const BackwardInputCore*>(in);
     sweep::refuse_host_staging(input, sweep_entry_name(entry));
+    sweep::refuse_int32_overflow(input, sweep_entry_name(entry));
     return make(input);
 }
 
