@@ -281,9 +281,10 @@ python -m sweep.build
 On a machine with no visible GPU (a CI runner, a VM), name the target architecture first:
 `set TORCH_CUDA_ARCH_LIST=8.9`, then `python -m sweep.build --no-gpu-required`.
 
-The build is verified on Windows 10 22H2, under both an English and a Chinese (GBK)
-system locale, with Visual Studio 2022 Build Tools (MSVC 14.44), CUDA 12.8 and
-torch 2.9.1+cu128.
+The build is verified on Windows 10 22H2 under a Chinese (GBK) system locale, with
+Visual Studio 2022 Build Tools (MSVC 14.44), CUDA 12.8 and torch 2.9.1+cu128. Two
+things are Linux-only: `impl='c'` on the CPU (the host core needs g++ or clang++), and
+boundary compression (`BoundarySaving(compress='bitcomp')`).
 
 ## Verification
 
