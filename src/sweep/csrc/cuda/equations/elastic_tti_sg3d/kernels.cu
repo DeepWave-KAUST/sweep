@@ -46,8 +46,13 @@ inline bool fields_3d_bound(const ElasticWavefieldPointer& w)
 
 inline void assume_fields_3d_bound(const ElasticWavefieldPointer& w)
 {
-    if (!fields_3d_bound(w))
+    if (!fields_3d_bound(w)) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        __assume(0);                 // MSVC's spelling
+#else
         __builtin_unreachable();
+#endif
+    }
 }
 
 // ``box`` when the launch provides both facts, else nothing.
