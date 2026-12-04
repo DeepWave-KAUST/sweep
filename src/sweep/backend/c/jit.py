@@ -856,6 +856,23 @@ def _read_text(path: str) -> str | None:
         return None
 
 
+def _remove_file(path: str) -> None:
+    """``os.remove``.  Windows refuses to delete a file another process has
+    open (WinError 32) -- a waiter reading the holder's record, for a few
+    microseconds -- so there the removal is retried for up to two seconds.
+    POSIX deletes an open file; one call, as before."""
+    import time
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.remove(path)
+            return
+        except PermissionError:
+            if not _WIN or time.monotonic() > deadline:
+                raise
+            time.sleep(0.005)
+
+
 class _FileBaton:
     """torch.utils.file_baton.FileBaton, torch-free: an O_EXCL lock file.
     ``try_acquire()`` wins by creating it; a loser ``wait()``s until the
@@ -878,6 +895,10 @@ class _FileBaton:
             self.fd = os.open(self.lock_file_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             return False
+        except PermissionError:
+            if not _WIN:
+                raise
+            return False            # Windows: the file is there, mid-delete or mid-read
         try:
             os.write(self.fd, _holder_record().encode())
             os.fsync(self.fd)       # readable on another NFS client too
@@ -945,7 +966,7 @@ class _FileBaton:
             return False            # not ours to touch (permissions): wait, as before
         try:
             if _read_text(self.lock_file_path) == record:
-                os.remove(self.lock_file_path)
+                _remove_file(self.lock_file_path)
             gone = True             # removed, or a fresh lock took its place
         except FileNotFoundError:
             gone = True
@@ -954,7 +975,7 @@ class _FileBaton:
         finally:
             os.close(fd)
             try:
-                os.remove(breaker)
+                _remove_file(breaker)
             except OSError:
                 pass
         return gone
@@ -964,7 +985,7 @@ class _FileBaton:
             os.close(self.fd)
             self.fd = None
         try:
-            os.remove(self.lock_file_path)
+            _remove_file(self.lock_file_path)
         except FileNotFoundError:
             pass
 
