@@ -264,6 +264,27 @@ python -m sweep.build   # optional: build the CUDA core now, not on the first im
 A clone carries no prebuilt core: the CUDA core is compiled once for your card
 (2–5 min, needs an nvcc of your torch's CUDA major) and cached.
 
+### On Windows
+
+There is no prebuilt core for Windows, so pip installs the source distribution and the
+CUDA core is compiled on your machine, once, as from a clone. That needs:
+
+- **Visual Studio 2022** or its **Build Tools**, with the *Desktop development with C++*
+  workload. sweep locates it itself, so any terminal works — no Developer Command Prompt.
+- A **CUDA Toolkit** of your torch's CUDA major. Its installer sets `CUDA_PATH`, which is
+  how sweep finds `nvcc.exe`.
+
+```bat
+python -m sweep.build
+```
+
+On a machine with no visible GPU (a CI runner, a VM), name the target architecture first:
+`set TORCH_CUDA_ARCH_LIST=8.9`, then `python -m sweep.build --no-gpu-required`.
+
+The build is verified on Windows 10 22H2, under both an English and a Chinese (GBK)
+system locale, with Visual Studio 2022 Build Tools (MSVC 14.44), CUDA 12.8 and
+torch 2.9.1+cu128.
+
 ## Verification
 
 Run a small forward model:

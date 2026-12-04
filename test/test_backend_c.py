@@ -436,8 +436,16 @@ class TestLoader:
         loader, abi, calls = self._fake_loader(monkeypatch, cdll)
         with pytest.raises(OSError, match="cannot open"):
             loader.core_lib()
-        assert calls == [("preload", None)], "no toolkit probe for an unrelated load error"
-        assert len(attempts) == 1
+        from sweep.backend.c import jit
+        if jit._WIN:
+            # Windows' load error names only the DLL asked for, never the
+            # missing dependency, so every failure gets the toolkit's cuFFT and
+            # one more try (test_build_windows.py) -- and still fails here.
+            assert calls == [("preload", None), ("find_cuda_home",), ("preload", "/fake/cuda")]
+            assert len(attempts) == 2
+        else:
+            assert calls == [("preload", None)], "no toolkit probe for an unrelated load error"
+            assert len(attempts) == 1
         assert loader._lib is None, "a failed load leaves nothing cached"
 
     def test_a_refused_core_is_not_cached(self, monkeypatch):
@@ -448,13 +456,13 @@ class TestLoader:
         assert loader._lib is None
 
     def test_concurrent_first_loads_share_one_library(self, monkeypatch):
-        from sweep.backend.c import loader
+        from sweep.backend.c import jit, loader
         _core_or_skip()
         real_cdll = ctypes.CDLL
         loads = []
 
         def counting(path, mode=None, **k):
-            if str(path).endswith("libsweep_core.so"):
+            if str(path).endswith(jit.core_filename()):
                 loads.append(threading.get_ident())
             return real_cdll(path, mode=mode, **k) if mode is not None else real_cdll(path, **k)
 

@@ -137,7 +137,8 @@ def check_archs_for_nvcc(sm: list[str], cuda_major: int) -> None:
 
 def write_core_sidecar(out_dir: Path, archs: list[str], ptx: list[str],
                        cuda_version: str, flags: list[str]) -> Path:
-    so = Path(out_dir) / "libsweep_core.so"
+    from sweep.backend.c import jit
+    so = Path(out_dir) / jit.core_filename()
     h = hashlib.sha256()
     with open(so, "rb") as fh:
         for block in iter(lambda: fh.read(1 << 20), b""):
@@ -154,6 +155,8 @@ def _with_release_link_flags(text: str) -> str:
     layout, see ``CUFFT_RPATH``) and the release link flags on its link rule.
     Patched on the ninja text rather than through a ``_build_core`` parameter:
     the release build is the only caller that wants them."""
+    if sys.platform == "win32":
+        return text          # no rpath on Windows: the loader seats cuFFT itself
     anchor = "  command = $nvcc -shared -o $out $in"
     if text.count(anchor) != 1:
         raise RuntimeError("sweep.backend.c.jit._core_ninja link rule changed; update build.py")
@@ -184,7 +187,7 @@ def build_core(archs: str | None = None, out: Path | None = None,
         cuda_home = jit._find_cuda_home()
         if cuda_home is None:
             raise RuntimeError("no suitable nvcc found; pass --cuda-home or set CUDA_HOME")
-    nvcc = os.path.join(cuda_home, "bin", "nvcc")
+    nvcc = os.path.join(cuda_home, "bin", jit._nvcc_name())
     if not os.path.exists(nvcc):
         raise RuntimeError(f"{nvcc} does not exist")
     ver = jit._nvcc_version(nvcc)
@@ -207,10 +210,11 @@ def build_core(archs: str | None = None, out: Path | None = None,
     inc = inc + [p for p in (os.path.join(cuda_home, "include"),
                              os.path.join(cuda_home, "targets", "x86_64-linux", "include"))
                  if os.path.isdir(p)]
-    flags = jit._CORE_DEFINES + jit._gencode_flags() + jit._CORE_FLAGS
+    flags = (jit._CORE_DEFINES + jit._gencode_flags()
+             + (jit._CORE_FLAGS_WIN if jit._WIN else jit._CORE_FLAGS))
 
     if verbose:
-        print(f"[sweep] building libsweep_core.so ({tag}, nvcc {cuda_version}) for "
+        print(f"[sweep] building {jit.core_filename()} ({tag}, nvcc {cuda_version}) for "
               f"sm {' '.join(sm)}, ptx {' '.join(ptx) or '-'}, in {build_dir} ...",
               file=sys.stderr, flush=True)
     # _build_core looks _core_ninja up on the module, so the link flags ride
@@ -224,8 +228,11 @@ def build_core(archs: str | None = None, out: Path | None = None,
 
     out_dir = Path(out) if out is not None else jit._PKG / "lib" / tag
     out_dir.mkdir(parents=True, exist_ok=True)
-    dst = out_dir / "libsweep_core.so"
+    dst = out_dir / jit.core_filename()
     dst.write_bytes(so.read_bytes())
+    if jit._WIN:
+        # the import library, which the SWEEP_JIT_FULL shim links against
+        (out_dir / "sweep_core.lib").write_bytes(so.with_suffix(".lib").read_bytes())
     sidecar = write_core_sidecar(out_dir, sm, ptx, cuda_version, flags)
     print(f"{dst} ({dst.stat().st_size / 2**20:.1f} MB)")
     print(str(sidecar))

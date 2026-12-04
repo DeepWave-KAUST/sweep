@@ -189,7 +189,10 @@ def _dlopen(kind: str, path: str):
         try:
             return ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
         except OSError as exc:
-            if "libcufft" not in str(exc):
+            # Windows' message names only the DLL asked for ("or one of its
+            # dependencies"), never the missing one, so there any load failure
+            # gets the toolkit's cuFFT seated before giving up.
+            if not jit._WIN and "libcufft" not in str(exc):
                 raise
             jit._preload_cufft(jit._find_cuda_home())
             return ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)

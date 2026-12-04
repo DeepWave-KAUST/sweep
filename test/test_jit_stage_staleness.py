@@ -10,6 +10,7 @@ behaviour that replaced it; no compiler and no GPU are involved.
 """
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -153,6 +154,10 @@ def _stage_in_child(csrc, build, sources, barrier, result):
         print(f"child failed: {type(exc).__name__}: {exc}")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason=(
+    "fork-only: the child inherits the copy counter's monkeypatch; and the "
+    "torchrun multi-rank start it models is not a Windows case -- "
+    "torch.distributed has no NCCL there"))
 def test_two_processes_stage_the_tree_once_between_them(tmp_path, monkeypatch):
     """torchrun starts one process per GPU and they import together.
 

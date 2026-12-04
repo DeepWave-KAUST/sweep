@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -110,7 +111,7 @@ def _sidecar(abi=ABI, cuda="12.8", archs=("70", "80"), ptx=("80",), payload=b"")
 def _ship(where: Path, sidecar: dict | None) -> Path:
     """A fake core (bytes, never dlopen'd) plus its sidecar in ``where``."""
     where.mkdir(parents=True, exist_ok=True)
-    so = where / "libsweep_core.so"
+    so = where / jit.core_filename()
     so.write_bytes(b"\x7fELF not a real core")
     if sidecar is not None:
         (where / "core.json").write_text(json.dumps(sidecar))
@@ -242,7 +243,7 @@ class TestSweepCoreOverride:
         monkeypatch.setenv("SWEEP_CORE", str(odd))
         path, reason = jit._shipped_core()
         assert path is None
-        assert reason == "SWEEP_CORE must point at a file named libsweep_core.so"
+        assert reason == f"SWEEP_CORE must point at a file named {jit.core_filename()}"
 
     def test_env_path_is_resolved(self, pkg, monkeypatch, tmp_path):
         """The shim's rpath is the core's directory; a symlink that is later
@@ -250,7 +251,7 @@ class TestSweepCoreOverride:
         real = _ship(tmp_path / "real", _sidecar())
         link_dir = tmp_path / "link"
         link_dir.mkdir()
-        link = link_dir / "libsweep_core.so"
+        link = link_dir / jit.core_filename()
         link.symlink_to(real)
         (link_dir / "core.json").write_text(json.dumps(_sidecar(abi=ABI + 1)))   # must be ignored
         monkeypatch.setenv("SWEEP_CORE", str(link))
@@ -517,8 +518,8 @@ class TestPipCudaLayouts:
         def nvcc(drawer: str, version: tuple[int, int]) -> Path:
             home = root / drawer
             (home / "bin").mkdir(parents=True, exist_ok=True)
-            (home / "bin" / "nvcc").write_text("#!/bin/sh\n")
-            versions[str(home / "bin" / "nvcc")] = version
+            (home / "bin" / jit._nvcc_name()).write_text("#!/bin/sh\n")
+            versions[str(home / "bin" / jit._nvcc_name())] = version
             return home
         return root, nvcc
 
@@ -555,7 +556,7 @@ class TestPipCudaLayouts:
         _torch_cuda(monkeypatch, "12.8")
         assert jit._find_cuda_home() is None
         monkeypatch.setattr(jit, "_cuda_home_cache", False)
-        (cu13 / "bin" / "nvcc").unlink()
+        (cu13 / "bin" / jit._nvcc_name()).unlink()
         nvcc("cuda_nvcc", (12, 9))
         _torch_cuda(monkeypatch, "13.0")
         assert jit._find_cuda_home() is None
@@ -629,6 +630,7 @@ class TestPipCudaLayouts:
     def test_cufft_soname_trails_the_cuda_major_by_one(self, major, soname):
         assert jit._cufft_soname(major) == soname
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX soname spelling; Windows links the versionless cufft.lib (test_build_windows.py)")
     def test_cufft_link_flag_takes_the_toolkits_major(self, site):
         """A mixed install has both cuFFT runtimes; the link line names the
         one of the nvcc doing the build, never the shortest name around."""
@@ -641,6 +643,7 @@ class TestPipCudaLayouts:
         assert jit._cufft_link_flag(str(cu13)) == "-l:libcufft.so.12"
         assert jit._cufft_link_flag(str(cu12)) == "-l:libcufft.so.11"
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX soname spelling; Windows links the versionless cufft.lib (test_build_windows.py)")
     def test_cufft_link_flag_falls_back_to_torchs_major_then_any(self, site, monkeypatch):
         root, _ = site
         (root / "cu13" / "lib").mkdir(parents=True)
@@ -655,18 +658,20 @@ class TestPipCudaLayouts:
     def test_preload_cufft_loads_the_soname_of_torchs_major(self, site, monkeypatch):
         import ctypes
         root, _ = site
-        for drawer, so in (("cufft", "libcufft.so.11"), ("cu13", "libcufft.so.12")):
-            (root / drawer / "lib").mkdir(parents=True, exist_ok=True)
-            (root / drawer / "lib" / so).write_bytes(b"")
+        # Windows: the same major-1 rule, as DLLs under bin/ (jit._cufft_dll)
+        sub, name = ("bin", "cufft64_{}.dll") if jit._WIN else ("lib", "libcufft.so.{}")
+        for drawer, n in (("cufft", 11), ("cu13", 12)):
+            (root / drawer / sub).mkdir(parents=True, exist_ok=True)
+            (root / drawer / sub / name.format(n)).write_bytes(b"")
         loaded = []
         monkeypatch.setattr(ctypes, "CDLL", lambda path, mode=None: loaded.append(path))
         _torch_cuda(monkeypatch, "13.0")
         jit._preload_cufft(None)
-        assert loaded == [str(root / "cu13" / "lib" / "libcufft.so.12")]
+        assert loaded == [str(root / "cu13" / sub / name.format(12))]
         loaded.clear()
         _torch_cuda(monkeypatch, "12.8")
         jit._preload_cufft(None)
-        assert loaded == [str(root / "cufft" / "lib" / "libcufft.so.11")]
+        assert loaded == [str(root / "cufft" / sub / name.format(11))]
 
 
 class TestCudaThirteenArchFloor:
@@ -743,7 +748,7 @@ class TestBlackwellNeedsNvcc128:
     def _nvcc(monkeypatch, version) -> None:
         monkeypatch.setattr(jit, "_find_cuda_home", lambda: "/opt/cuda-x")
         monkeypatch.setattr(jit, "_nvcc_version",
-                            lambda p: version if str(p) == "/opt/cuda-x/bin/nvcc" else None)
+                            lambda p: version if str(p) == os.path.join("/opt/cuda-x", "bin", jit._nvcc_name()) else None)
 
     def test_an_nvcc_before_12_8_is_refused_by_name(self, blackwell, monkeypatch):
         self._nvcc(monkeypatch, (12, 6))
@@ -814,7 +819,7 @@ class TestCoreSidecar:
     def test_schema(self, tmp_path):
         from sweep import build
         payload = b"\x7fELF the shipped core"
-        (tmp_path / "libsweep_core.so").write_bytes(payload)
+        (tmp_path / jit.core_filename()).write_bytes(payload)
 
         out = build.write_core_sidecar(tmp_path, self.ARCHS, ["90"], "12.9", self.FLAGS)
 
@@ -896,6 +901,7 @@ class TestLoadWithAShippedCore:
         shipped core instead of building one."""
         so, calls, sentinel, shim = wired
         monkeypatch.setenv("SWEEP_JIT_FULL", "1")
+        monkeypatch.setattr(jit, "_msvc_env", lambda: None)   # no vcvars run from a unit test
         assert jit.load(compile_only=True) is sentinel
         assert len(calls) == 1
         kw = calls[0]
@@ -903,9 +909,13 @@ class TestLoadWithAShippedCore:
         assert sorted(kw["sources"]) == sorted(shim)
         core_dir = str(so.parent)
         ld = kw["extra_ldflags"]
-        assert f"-L{core_dir}" in ld
-        assert "-lsweep_core" in ld
-        assert f"-Wl,-rpath,{core_dir}" in ld
+        if jit._WIN:                       # link.exe spelling, the import library, no rpath
+            assert f"/LIBPATH:{core_dir}" in ld
+            assert "sweep_core.lib" in ld
+        else:
+            assert f"-L{core_dir}" in ld
+            assert "-lsweep_core" in ld
+            assert f"-Wl,-rpath,{core_dir}" in ld
 
 
 class TestPrecompileLoadsTheCore:
@@ -1043,6 +1053,8 @@ class TestCachedLocalCore:
         monkeypatch.setattr(jit, "_CSRC", csrc)
         monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "7.0")
         monkeypatch.setattr(jit, "_find_cuda_home", lambda: None)
+        # no vswhere/vcvars from a unit test; its subprocess fakes expect ninja only
+        monkeypatch.setattr(jit, "_msvc_env", lambda: None)
         monkeypatch.setenv("PATH", os.environ.get("PATH", ""))      # the build branch prepends
 
         def no_build(*_a, **_k):
@@ -1052,7 +1064,7 @@ class TestCachedLocalCore:
         build_dir = jit._build_dir()
         core_dir = build_dir / "core"
         core_dir.mkdir(parents=True)
-        so = core_dir / "libsweep_core.so"
+        so = core_dir / jit.core_filename()
         so.write_bytes(b"\x7fELF not a real core")
         (core_dir / "sources.sha256").write_text(jit._source_stamp() + "\n")
         return so.resolve(), build_dir, csrc
@@ -1113,7 +1125,7 @@ class TestCachedLocalCore:
 
         def fake_build(build_dir_, sources, inc, cuda_home, verbose):
             calls.append((sources, cuda_home))
-            return build_dir_ / "core" / "libsweep_core.so"
+            return build_dir_ / "core" / jit.core_filename()
         monkeypatch.setattr(jit, "_build_core", fake_build)
         assert jit.core_path().resolve() == so
         assert len(calls) == 1 and calls[0][1] == str(tmp_path / "cuda")
@@ -1139,7 +1151,7 @@ class TestCachedLocalCore:
 
         def fake_ninja(cmd, **kw):
             assert list(cmd[-3:-1]) == ["ninja", "-C"], cmd
-            (core_dir / "libsweep_core.so").write_bytes(b"\x7fELF built")
+            (core_dir / jit.core_filename()).write_bytes(b"\x7fELF built")
             return subprocess.CompletedProcess(cmd, 0, "", "")
         monkeypatch.setattr(subprocess, "run", fake_ninja)
         monkeypatch.setattr(jit, "_ensure_ninja_on_path", lambda: None)
@@ -1147,7 +1159,7 @@ class TestCachedLocalCore:
 
         out = _REAL_BUILD_CORE(build_dir, [str(csrc / "cuda/common/k.cu")], [str(csrc)],
                                str(tmp_path / "cuda"), verbose=False)
-        assert out == core_dir / "libsweep_core.so"
+        assert out == core_dir / jit.core_filename()
         assert (core_dir / "sources.sha256").read_text().strip() == jit._source_stamp()
         assert jit._local_core_current(build_dir)
 
