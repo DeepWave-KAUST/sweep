@@ -179,7 +179,7 @@ class EagerOptions:
     # graphs and where torch finds the CUDA toolkit), off elsewhere, 3-D
     # included; True / False force them.
     # A step whose C++ wrapper does not build compiles without it.  See
-    # docs/user-guide/propagators.md.
+    # docs/user-guide/eager-tuning.md.
     compile_cpp_wrapper: bool | None = EAGER_DEFAULTS.compile_cpp_wrapper
     compile_combo_kernels: bool | None = EAGER_DEFAULTS.compile_combo_kernels
 
@@ -570,7 +570,7 @@ class BoundarySaving(BoundaryOptions):
     and PropJax it does too, except on the outermost ``M`` to ``M + 1`` cells
     next to an absorbing face (``M = spatial_order // 2``); pass
     ``boundary_buffer=M + 1`` to the propagator to remove that error.  See
-    "Boundary saving next to the PML" in the propagators guide.
+    "Boundary saving next to the PML" in docs/user-guide/memory.md.
     """
     strategy: ClassVar[str] = "boundary"
 

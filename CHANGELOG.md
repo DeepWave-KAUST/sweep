@@ -967,7 +967,7 @@ and this project adheres to
   them on or off, and raise where they cannot take effect. A step whose C++
   wrapper does not build compiles without it, with one warning, instead of
   running uncompiled; PropSEM refuses both options. See
-  [Inductor options of the eager step](docs/user-guide/propagators.md#inductor-options).
+  [Inductor options of the eager step](docs/user-guide/eager-tuning.md#inductor-options).
 - **`impl=None` on a GPU runs the velocity-stress and Biot SEM classes on the CUDA
   kernels** (`ElasticVSSEM2DDeformed` and its VTI, TTI and visco-elastic variants, the
   3-D velocity-stress classes, the Biot classes), with `Ckpt(chunks=64)` as their default
@@ -1002,7 +1002,7 @@ and this project adheres to
   step's backward into more full-grid kernels (a 160³ acoustic gradient took
   2.95 instead of 2.62 ms a step on an RTX 6000 Ada). Records are the same
   bit for bit either way. See
-  [Several time steps per compiled call](docs/user-guide/propagators.md#steps-per-call).
+  [Several time steps per compiled call](docs/user-guide/eager-tuning.md#steps-per-call).
 - **Eager boundary saving takes `steps_per_call` steps a call too.** A call of
   `k` steps (`_BoundarySaveSteps`) stores the `k` steps' boundary rings
   together; its backward reconstructs the `k` inputs backwards in time and

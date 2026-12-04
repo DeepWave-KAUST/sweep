@@ -163,7 +163,7 @@ class PropBase:
                 ``boundary_buffer=M + 1`` moves it onto buffer cells, whose
                 gradient is cropped, at the cost of moving the PML ramp out
                 by ``M + 1`` cells.  See "Boundary saving next to the PML" in
-                the propagators guide.
+                docs/user-guide/memory.md.
         """
         
         self.equation = equation

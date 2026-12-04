@@ -102,6 +102,9 @@ nav:
               - Capability matrix: user-guide/capabilities.md
           - Backends: user-guide/backends.md
       - Advanced:
+          - Memory-saving features: user-guide/memory.md
+          - Derivative products: user-guide/derivatives.md
+          - Tuning the eager step: user-guide/eager-tuning.md
           - Spectral elements (SEM): user-guide/sem.md
           - Domain decomposition: user-guide/parallel.md
       - Data and tools:
@@ -117,6 +120,7 @@ nav:
       - Building the CUDA core: dev/building.md
       - The host (CPU) core: dev/host_core.md
       - Release cores: dev/release_cores.md
+      - Environment toggles and consistency testing: dev/environment_and_tests.md
   - Examples:
       - Overview: examples/index.md
       - Notebooks:
