@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
     const int X0 = solver.phys_x0() + blockIdx.x * BX;
     const int Z0 = solver.phys_z0() + blockIdx.y * BZ;
     const int ix = X0 + tx, iz = Z0 + tz;
-    const long off = (long)b * nx * nz;
+    const int64_t off = (int64_t)b * nx * nz;
     const float* __restrict__ p = p_all + off;
     const float* __restrict__ lam = lam_all + off;
     const float* __restrict__ vp = vp_all + off;
@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
     // p tile with its 2M halo; a clamped cell is never the tap of a live cell
     for (int i = tid; i < PH * PW; i += BX * BZ) {
         const int r = i / PW, c = i % PW;
-        sP[r][c] = p[(long)cl(Z0 - R + r, nz) * nx + cl(X0 - R + c, nx)];
+        sP[r][c] = p[(int64_t)cl(Z0 - R + r, nz) * nx + cl(X0 - R + c, nx)];
     }
     if constexpr (RECON) {
         for (int s = tid; s < src.nsrc; s += BX * BZ) {
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
         if (live(jx, jz)) {
             const float d = GradientGPU<Order, 2, X>::eval(&sP[0][0], 1, 0, PW, c - M + R, 0, r + R,
                                                            grad_ctx.dx, grad_ctx.dy, grad_ctx.dz);
-            const long j = (long)jz * nx + jx;
+            const int64_t j = (int64_t)jz * nx + jx;
             const float lam_j = lam[j], v_j = vp[j];
             const float lam_v = lam_j * v_j;
             cx = lam_v * d;
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
         if (live(jx, jz)) {
             const float d = GradientGPU<Order, 2, Z>::eval(&sP[0][0], 1, 0, PW, c + R, 0, r - M + R,
                                                            grad_ctx.dx, grad_ctx.dy, grad_ctx.dz);
-            const long j = (long)jz * nx + jx;
+            const int64_t j = (int64_t)jz * nx + jx;
             const float lam_j = lam[j], v_j = vp[j];
             const float lam_v = lam_j * v_j;
             cz = lam_v * d;
@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
     __syncthreads();
     if (ix >= solver.phys_x1() || iz >= solver.phys_z1()) return;
 
-    const long idx = (long)iz * nx + ix;
+    const int64_t idx = (int64_t)iz * nx + ix;
     const float* vp_b = vp;
     const float* inv_z_b = invz_all + off;
     const float pc = sP[tz + R][tx + R];
@@ -177,13 +177,13 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
                 for (int k = 0; k < ns; ++k) {
                     const int s = sSrc[k], base = (b * src.nsrc + s) * 2;
                     if (src.loc[base] == ix && src.loc[base + 1] == iz)
-                        un += src.amp[((long)b * src.nsrc + s) * solver.nt + src.it];
+                        un += src.amp[((int64_t)b * src.nsrc + s) * solver.nt + src.it];
                 }
             } else {
                 for (int s = 0; s < src.nsrc; ++s) {
                     const int base = (b * src.nsrc + s) * 2;
                     if (src.loc[base] == ix && src.loc[base + 1] == iz)
-                        un += src.amp[((long)b * src.nsrc + s) * solver.nt + src.it];
+                        un += src.amp[((int64_t)b * src.nsrc + s) * solver.nt + src.it];
                 }
             }
             un_b[idx] = un;

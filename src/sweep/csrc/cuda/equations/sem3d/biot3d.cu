@@ -19,11 +19,11 @@ namespace sem3d {
 
 namespace {
 
-struct Group { int k, n, coff, noff; long eoff; };
+struct Group { int k, n, coff, noff; int64_t eoff; };
 
 struct Biot3dCommon {
     int E, ng, ngll, m, nrec, nt, npts;
-    long Em;
+    int64_t Em;
     float dt, decay, gain;
     bool cp, vmode, visc;
     std::vector<Group> groups;
@@ -33,9 +33,9 @@ struct Biot3dCommon {
     const float *lam_d, *mu, *alpha, *b;
     const int *perm, *node_order; const float *wr, *share, *dragE, *dragP;
     const float *ax, *bx, *ay, *by, *az, *bz, *a_n;
-    const long *ifc_idx; const float *ifc_w, *ifc_nx, *ifc_ny, *ifc_nz;
+    const int64_t *ifc_idx; const float *ifc_w, *ifc_nx, *ifc_ny, *ifc_nz;
     const float *pv[3], *pp, *pq[3], *wav;
-    const long *rec_G, *rec_Ge; const float* rec_W;
+    const int64_t *rec_G, *rec_Ge; const float* rec_W;
 };
 
 template <class In>
@@ -43,7 +43,7 @@ Biot3dCommon biot3d_common(const In& in)
 {
     Biot3dCommon c{};
     c.E = in.n_elements; c.ng = in.n_global; c.ngll = in.ngll;
-    c.m = c.ngll * c.ngll * c.ngll; c.Em = static_cast<long>(c.E) * c.m;
+    c.m = c.ngll * c.ngll * c.ngll; c.Em = static_cast<int64_t>(c.E) * c.m;
     c.nrec = in.n_rec; c.nt = in.nt;
     c.dt = static_cast<float>(in.dt);
     c.decay = static_cast<float>(in.decay); c.gain = static_cast<float>(in.gain);
@@ -53,13 +53,13 @@ Biot3dCommon biot3d_common(const In& in)
     c.npts = static_cast<int>(in.ifc_idx.numel());
     const int gk[4] = {in.g0_k, in.g1_k, in.g2_k, in.g3_k};
     const int gn[4] = {in.g0_n, in.g1_n, in.g2_n, in.g3_n};
-    int coff = 0, noff = 0; long eoff = 0;
+    int coff = 0, noff = 0; int64_t eoff = 0;
     for (int g = 0; g < 4; ++g) {
         if (gk[g] <= 0 || gn[g] <= 0) continue;
         SWEEP_CHECK(gk[g] <= 8, "sem3d Biot: a node has at most 8 flux copies");
         c.groups.push_back({gk[g], gn[g], coff, noff, eoff});
         coff += gk[g] * gn[g]; noff += gn[g];
-        eoff += static_cast<long>(gn[g]) * gk[g] * gk[g];
+        eoff += static_cast<int64_t>(gn[g]) * gk[g] * gk[g];
     }
     SWEEP_CHECK(coff == c.Em && noff == c.ng, "sem3d Biot: the flux groups must cover every "
                 "element node (", coff, " of ", c.Em, ") and every node (", noff, " of ", c.ng, ")");
@@ -126,7 +126,7 @@ void biot3d_forward(const Sem3dBiotForwardInputCore& in) {
     cudaStream_t stream = sweep::current_stream();
     const Biot3dCommon c = biot3d_common(in);
     const int E = c.E, ng = c.ng, ngll = c.ngll, m = c.m, nrec = c.nrec, nt = c.nt;
-    const long Em = c.Em;
+    const int64_t Em = c.Em;
     const float dt = c.dt;
     const float* const* I = c.I;
     float* vx = in.vx.data_ptr<float>();
@@ -242,7 +242,7 @@ void biot3d_backward(const Sem3dBiotBackwardInputCore& in) {
     cudaStream_t stream = sweep::current_stream();
     const Biot3dCommon c = biot3d_common(in);
     const int E = c.E, ng = c.ng, ngll = c.ngll, m = c.m, nrec = c.nrec, nt = c.nt;
-    const long Em = c.Em;
+    const int64_t Em = c.Em;
     const float dt = c.dt;
     const float* const* I = c.I;
     const float* gseis = nrec > 0 ? in.grad_seis.data_ptr<float>() : nullptr;

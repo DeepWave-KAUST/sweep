@@ -46,7 +46,7 @@ template<int Order> struct SmemRow {          // value_at(off) over a strided sm
     __device__ __forceinline__ float operator()(int off) const { return base[off * stride]; }
 };
 struct GlobalZ {                               // value_at(off) along z through L1/L2
-    const float* base; long sz;
+    const float* base; int64_t sz;
     __device__ __forceinline__ float operator()(int off) const { return __ldg(base + off * sz); }
 };
 template<int N> struct RegQ {                  // value_at(off) over a register queue centred at C
@@ -96,8 +96,8 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
     const bool cxl = solver.cut_x_lo(), cxh = solver.cut_x_hi();
     const bool cyl = solver.cut_y_lo(), cyh = solver.cut_y_hi();
 
-    const long sy = nx, sz = (long)nx * ny, sp = sz * nz;
-    const long off = (long)b * sp;
+    const int64_t sy = nx, sz = (int64_t)nx * ny, sp = sz * nz;
+    const int64_t off = (int64_t)b * sp;
     const float* __restrict__ p = p_all + off;
     const float* __restrict__ lam = lam_all + off;
     const float* __restrict__ vp = vp_all + off;
@@ -105,15 +105,15 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
     const float* __restrict__ iz_ = invz_all + off;
     const float* __restrict__ dpx = deepx_all ? deepx_all + off : nullptr;
     const float* __restrict__ dpy = deepy_all ? deepy_all + off : nullptr;
-    auto ldp = [&](int x, int y, long zo) -> float {     // p with the deep halo
-        if (x >= 0 && x < nx && y >= 0 && y < ny) return p[(long)y * sy + x + zo];
+    auto ldp = [&](int x, int y, int64_t zo) -> float {     // p with the deep halo
+        if (x >= 0 && x < nx && y >= 0 && y < ny) return p[(int64_t)y * sy + x + zo];
         if (dpx != nullptr && y >= 0 && y < ny) {
-            if (x < 0 && x >= -M && cxl) return dpx[(long)y * sy + (x + M) + zo];
-            if (x >= nx && x < nx + M && cxh) return dpx[(long)y * sy + (x - M) + zo];
+            if (x < 0 && x >= -M && cxl) return dpx[(int64_t)y * sy + (x + M) + zo];
+            if (x >= nx && x < nx + M && cxh) return dpx[(int64_t)y * sy + (x - M) + zo];
         }
         if (dpy != nullptr && x >= 0 && x < nx) {
-            if (y < 0 && y >= -M && cyl) return dpy[(long)(y + M) * sy + x + zo];
-            if (y >= ny && y < ny + M && cyh) return dpy[(long)(y - M) * sy + x + zo];
+            if (y < 0 && y >= -M && cyl) return dpy[(int64_t)(y + M) * sy + x + zo];
+            if (y >= ny && y < ny + M && cyh) return dpy[(int64_t)(y - M) * sy + x + zo];
         }
         return 0.f;                                      // never reaches a live tap
     };
@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
     auto live_x = [&](int j) { return j >= 0 && j < nx && (j >= M || cxl) && (j < nx - M || cxh); };
     auto live_y = [&](int j) { return j >= 0 && j < ny && (j >= M || cyl) && (j < ny - M || cyh); };
     auto live_z = [&](int j) { return j >= M && j < nz - M; };
-    const long col = (long)cl(iy, ny) * sy + cl(ix, nx);
+    const int64_t col = (int64_t)cl(iy, ny) * sy + cl(ix, nx);
     const float dt2 = solver.dt * solver.dt;
     const float* gc = grad_ctx.coeff;
     const float hx = grad_ctx.dx, hy = grad_ctx.dy, hz = grad_ctx.dz;
@@ -145,7 +145,7 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
     for (int k = 0; k < NQ; ++k) qp[k] = qv[k] = qi[k] = 0.f;
     if constexpr (!ZL1) {
         #pragma unroll
-        for (int k = 1; k < 2 * M + 1; ++k) qp[k] = p[col + (long)cl(zs - 2 * M - 1 + k, nz) * sz];
+        for (int k = 1; k < 2 * M + 1; ++k) qp[k] = p[col + (int64_t)cl(zs - 2 * M - 1 + k, nz) * sz];
     }
     #pragma unroll
     for (int k = 0; k < 2 * M + 1; ++k) { qc[k] = qe[k] = 0.f; }
@@ -160,12 +160,12 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
 
     for (int L = zs - M; L < ze + M; ++L) {
         const int Lc = cl(L, nz);
-        const long zo = (long)Lc * sz;
+        const int64_t zo = (int64_t)Lc * sz;
         // ---- loads: lead p, centre model at L ------------------------------
         const float lamL = lam[col + zo], vL = vp[col + zo], zL = zz[col + zo], iL = iz_[col + zo];
         float pcen;                                   // p(L)
         if constexpr (!ZL1) {
-            const float pl = p[col + (long)cl(L + M, nz) * sz];
+            const float pl = p[col + (int64_t)cl(L + M, nz) * sz];
             #pragma unroll
             for (int k = 0; k < 2 * M; ++k) qp[k] = qp[k + 1];
             qp[2 * M] = pl;                           // qp = p(L-M .. L+M)
@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
         float dzp = 0.f, czL = 0.f, ezL = 0.f;
         if (L >= M && L < nz - M) {
             if constexpr (!ZL1) dzp = centered_gradient_stencil<Order>(RegQ<NQ>{qp, M}, M, gc, hz);
-            else dzp = centered_gradient_stencil<Order>(GlobalZ{p + col + (long)L * sz, sz}, M, gc, hz);
+            else dzp = centered_gradient_stencil<Order>(GlobalZ{p + col + (int64_t)L * sz, sz}, M, gc, hz);
             if (live_x(ix) && live_y(iy)) { czL = aL * dzp; ezL = bL * dzp; }
         }
         #pragma unroll
@@ -224,7 +224,7 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
                 int yo, xo;
                 if (i < 2 * M * TY) { int r = i / (2 * M), c = i % (2 * M); yo = r; xo = c < M ? c - M : BX + (c - M); }
                 else { int j = i - 2 * M * TY; int r = j / BX, c = j % BX; yo = r < M ? r - M : TY + (r - M); xo = c; }
-                long g = (long)cl(Y0 + yo, ny) * sy + cl(X0 + xo, nx) + zo;
+                int64_t g = (int64_t)cl(Y0 + yo, ny) * sy + cl(X0 + xo, nx) + zo;
                 float l_ = lam[g], v_ = vp[g], z_ = zz[g];
                 float a_ = l_ * v_;
                 sA[yo + M][xo + M] = a_; sB[yo + M][xo + M] = (a_ * v_) * z_;
@@ -274,8 +274,8 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
         // ---- output plane k = L - M ----------------------------------------
         const int k = L - M;
         if (k >= zs && k < ze && act) {
-            const long gk = off + (long)k * sz + col;
-            const long ck = col + (long)k * sz;
+            const int64_t gk = off + (int64_t)k * sz + col;
+            const int64_t ck = col + (int64_t)k * sz;
             float pk, dpdz, dvz, diz, v, inv_z0, lk;
             if constexpr (!ZL1) {
                 pk = qp[0]; dpdz = qd[0]; v = qv[M]; inv_z0 = qi[M]; lk = ql[0];
@@ -385,33 +385,33 @@ __global__ void vrz3d_grad_pack_deep(const float* __restrict__ p_all, float* __r
 {
     constexpr int M = Order / 2;
     const int nx = s.nx, ny = s.ny, nz = s.nz;
-    const long sy = nx, sz = (long)nx * ny, sp = sz * nz;
+    const int64_t sy = nx, sz = (int64_t)nx * ny, sp = sz * nz;
     const int b = blockIdx.z;
-    const float* p = p_all + (long)b * sp;
+    const float* p = p_all + (int64_t)b * sp;
     // x faces: index space (side, j, y, z) flattened over threads
-    const long nfx = 2L * M * ny * nz, nfy = 2L * M * nx * nz;
-    for (long t = blockIdx.x * (long)blockDim.x + threadIdx.x; t < nfx + nfy; t += (long)gridDim.x * blockDim.x) {
+    const int64_t nfx = 2L * M * ny * nz, nfy = 2L * M * nx * nz;
+    for (int64_t t = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; t < nfx + nfy; t += (int64_t)gridDim.x * blockDim.x) {
         if (t < nfx) {
-            const int side = (int)(t / ((long)M * ny * nz));
-            long r = t % ((long)M * ny * nz);
+            const int side = (int)(t / ((int64_t)M * ny * nz));
+            int64_t r = t % ((int64_t)M * ny * nz);
             const int j = (int)(r % M); r /= M;
             const int y = (int)(r % ny); const int zi = (int)(r / ny);
             if (side == 0 ? !s.cut_x_lo() : !s.cut_x_hi()) continue;
             const int src = side == 0 ? 2 * M + j : nx - 3 * M + j;
             const int dst = side == 0 ? M + j : nx - 2 * M + j;
-            const long base = (long)zi * sz + (long)y * sy;
-            dx_all[(long)b * sp + base + dst] = p[base + src];
+            const int64_t base = (int64_t)zi * sz + (int64_t)y * sy;
+            dx_all[(int64_t)b * sp + base + dst] = p[base + src];
         } else {
-            long t2 = t - nfx;
-            const int side = (int)(t2 / ((long)M * nx * nz));
-            long r = t2 % ((long)M * nx * nz);
+            int64_t t2 = t - nfx;
+            const int side = (int)(t2 / ((int64_t)M * nx * nz));
+            int64_t r = t2 % ((int64_t)M * nx * nz);
             const int x = (int)(r % nx); r /= nx;
             const int j = (int)(r % M); const int zi = (int)(r / M);
             if (side == 0 ? !s.cut_y_lo() : !s.cut_y_hi()) continue;
             const int src = side == 0 ? 2 * M + j : ny - 3 * M + j;
             const int dst = side == 0 ? M + j : ny - 2 * M + j;
-            const long base = (long)zi * sz + x;
-            dy_all[(long)b * sp + base + (long)dst * sy] = p[base + (long)src * sy];
+            const int64_t base = (int64_t)zi * sz + x;
+            dy_all[(int64_t)b * sp + base + (int64_t)dst * sy] = p[base + (int64_t)src * sy];
         }
     }
 }
@@ -434,7 +434,7 @@ bool launch_acoustic_vrz3d_grad_tiled(
     if ((ctx.cut_x_lo() || ctx.cut_x_hi()) && deep_x == nullptr) return false;
     if ((ctx.cut_y_lo() || ctx.cut_y_hi()) && deep_y == nullptr) return false;
     // z-chunk: 64 planes, or 32 when the grid would be under ~4 waves
-    const long tiles = (long)((ctx.phys_x1() - ctx.phys_x0() + 31) / 32)
+    const int64_t tiles = (int64_t)((ctx.phys_x1() - ctx.phys_x0() + 31) / 32)
                      * ((ctx.phys_y1() - ctx.phys_y0() + 7) / 8) * ctx.B;
     const int wz = ctx.phys_z1() - ctx.phys_z0();
     const int zc = (tiles * ((wz + 63) / 64) >= 2000) ? 64 : 32;
@@ -457,8 +457,8 @@ bool launch_acoustic_vrz3d_grad_pack(int order, const float* p, float* deep_x, f
     SWEEP_CHECK((!(ctx.cut_x_lo() || ctx.cut_x_hi()) || ctx.nx >= 4 * M) &&
                 (!(ctx.cut_y_lo() || ctx.cut_y_hi()) || ctx.ny >= 4 * M),
                 "tiled VRZ3D gradient: a cut tile must be at least 4M cells wide on its cut axis");
-    const long n = 2L * M * ((long)ctx.ny * ctx.nz + (long)ctx.nx * ctx.nz);
-    dim3 block(256), grid((unsigned)std::min<long>((n + 255) / 256, 4096), 1, ctx.B);
+    const int64_t n = 2L * M * ((int64_t)ctx.ny * ctx.nz + (int64_t)ctx.nx * ctx.nz);
+    dim3 block(256), grid((unsigned)std::min<int64_t>((n + 255) / 256, 4096), 1, ctx.B);
     switch (order) {
         case 2: SWEEP_LAUNCH((vrz3d_grad_pack_deep<2>), grid, block, p, deep_x, deep_y, ctx); break;
         case 4: SWEEP_LAUNCH((vrz3d_grad_pack_deep<4>), grid, block, p, deep_x, deep_y, ctx); break;

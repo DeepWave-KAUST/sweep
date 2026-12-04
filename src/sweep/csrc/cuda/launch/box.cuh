@@ -123,18 +123,18 @@ inline SlabSet slab_set(const Box& outer, const Box& inner)
 // 1-D blocks of 256 over the set's cells x B; launch only a non-empty set.
 inline LaunchConfig slab_set_launch(const SlabSet& s, int B)
 {
-    return {dim3(256), dim3((unsigned)(((long)s.start[s.n] * B + 255) / 256))};
+    return {dim3(256), dim3((unsigned)(((int64_t)s.start[s.n] * B + 255) / 256))};
 }
 
 // This thread's cell of a slab-set launch; false past the last shot.  The slab
 // is picked by unrolled compares, so the set stays in the parameter bank.
 __device__ __forceinline__ bool slab_cell(const SlabSet& s, int B, int& ix, int& iy, int& iz, int& b)
 {
-    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t t = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int per = s.start[s.n];
     b = (int)(t / per);
     if (b >= B) return false;
-    int r = (int)(t - (long)b * per);
+    int r = (int)(t - (int64_t)b * per);
     Box q = s.slab[0];
     int base = 0;
     #pragma unroll

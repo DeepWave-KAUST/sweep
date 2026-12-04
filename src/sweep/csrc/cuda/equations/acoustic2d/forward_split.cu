@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(256) a2d_fwd_ring(
         float bx_ = cpml.bx[ix];
         float dbxdx_ = cpml.dbxdx[ix];
         float dudx = gradient<2, Order, X>(f.u_now, ix, 0, iz, grad_ctx);
-        long xi = solver.aux_rd_x2(iz, ix);
+        int64_t xi = solver.aux_rd_x2(iz, ix);
         float daipxix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, (int)xi, grad_ctx.sx, halo, grad_ctx.coeff, grad_ctx.dx);
         float tmpx = ((1.0f+bx_)*lap_x + dbxdx_*dudx) + daipxix_dx;
         w_sum += (1.0f+bx_) * tmpx + ax_ * f.zetax[xi];
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(256) a2d_fwd_ring(
         float bz_ = cpml.bz[iz];
         float dbzdz_ = cpml.dbzdz[iz];
         float dudz = gradient<2, Order, Z>(f.u_now, ix, 0, iz, grad_ctx);
-        long zi = solver.aux_rd_z2(iz, ix);
+        int64_t zi = solver.aux_rd_z2(iz, ix);
         float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, (int)zi, grad_ctx.sz, halo, grad_ctx.coeff, grad_ctx.dz);
         float tmpz = ((1.0f+bz_)*lap_z + dbzdz_*dudz) + daipsiz_dz;
         w_sum += (1.0f+bz_) * tmpz + az_ * f.zetaz[zi];

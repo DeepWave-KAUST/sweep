@@ -46,19 +46,19 @@ struct AProductSlabAccessor {
     const float* __restrict__ a;
     const float* __restrict__ psi;
     int a_pos;
-    long pre;    // index contribution of the non-differencing axes
-    long step;   // slab stride along the differencing axis
+    int64_t pre;    // index contribution of the non-differencing axes
+    int64_t step;   // slab stride along the differencing axis
     SolverContext::AuxSlab slab;
     __device__ __forceinline__
     float operator()(int offset) const {
-        return a[a_pos + offset] * psi[pre + (long)slab.rd(a_pos + offset) * step];
+        return a[a_pos + offset] * psi[pre + (int64_t)slab.rd(a_pos + offset) * step];
     }
 };
 
 template<int Order>
 __device__ __forceinline__
 float fused_d_aPsi_slab(const float* __restrict__ a, const float* __restrict__ psi,
-                        int a_pos, long pre, long step,
+                        int a_pos, int64_t pre, int64_t step,
                         const SolverContext::AuxSlab& slab,
                         int M, const float* __restrict__ coeff, float h)
 {
@@ -243,7 +243,7 @@ __global__ void acoustic2nd(
         // (zero-weight reads, value irrelevant) and stored() skips the
         // stores, whose written value is exactly the +/-0 they clobbered
         // with.  Single-domain: every cx cell is stored, bit-identical.
-        long xi = solver.aux_rd_x2(iz, ix);
+        int64_t xi = solver.aux_rd_x2(iz, ix);
         float daipxix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, (int)xi, grad_ctx.sx, halo, grad_ctx.coeff, grad_ctx.dx);
         float tmpx = ((1.0f+bx_)*lap_x + dbxdx_*dudx) + daipxix_dx;
         w_sum += (1.0f+bx_) * tmpx + ax_ * f.zetax[xi];
@@ -263,7 +263,7 @@ __global__ void acoustic2nd(
         float dudz = gradient<2, Order, Z>(f.u_now, ix, 0, iz, grad_ctx);
         // See the cx branch: rd() + stored() gate (z cuts do not exist in
         // 2-D DD v1, but the invariant is per-axis, not per-configuration).
-        long zi = solver.aux_rd_z2(iz, ix);
+        int64_t zi = solver.aux_rd_z2(iz, ix);
         float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, (int)zi, grad_ctx.sz, halo, grad_ctx.coeff, grad_ctx.dz);
         float tmpz = ((1.0f+bz_)*lap_z + dbzdz_*dudz) + daipsiz_dz;
         w_sum += (1.0f+bz_) * tmpz + az_ * f.zetaz[zi];

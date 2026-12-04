@@ -194,9 +194,9 @@ void elastic_velocity_3d_cell(
     // Memory variables live in per-axis slabs: reads go through rd() (out of
     // the band every coefficient is exactly zero), updated values are carried
     // in registers, stores are gated by stored().  Float ops unchanged.
-    long xi = solver.aux_rd_x3(iz, iy, ix);
-    long yi = solver.aux_rd_y3(iz, iy, ix);
-    long zi = solver.aux_rd_z3(iz, iy, ix);
+    int64_t xi = solver.aux_rd_x3(iz, iy, ix);
+    int64_t yi = solver.aux_rd_y3(iz, iy, ix);
+    int64_t zi = solver.aux_rd_z3(iz, iy, ix);
     bool st_x = solver.aux_x.stored(ix);
     bool st_y = solver.aux_y.stored(iy);
     bool st_z = solver.aux_z.stored(iz);
@@ -406,9 +406,9 @@ void elastic_stress_3d_cell(
     float bxh = cpml.bxh[ix];
 
     // Slab-resident memory variables: see elastic_velocity_kernel_3d.
-    long xi = solver.aux_rd_x3(iz, iy, ix);
-    long yi = solver.aux_rd_y3(iz, iy, ix);
-    long zi = solver.aux_rd_z3(iz, iy, ix);
+    int64_t xi = solver.aux_rd_x3(iz, iy, ix);
+    int64_t yi = solver.aux_rd_y3(iz, iy, ix);
+    int64_t zi = solver.aux_rd_z3(iz, iy, ix);
     bool st_x = solver.aux_x.stored(ix);
     bool st_y = solver.aux_y.stored(iy);
     bool st_z = solver.aux_z.stored(iz);
@@ -1053,9 +1053,9 @@ void elastic_velocity_adjoint_prepare_3d_cell(
     // Slab-resident memory variables: unweighted reads go through rd() but
     // feed only a*/b*-weighted terms (zero outside the band); stores are
     // gated by stored() and grouped per axis.
-    long xi = solver.aux_rd_x3(iz, iy, ix);
-    long yi = solver.aux_rd_y3(iz, iy, ix);
-    long zi = solver.aux_rd_z3(iz, iy, ix);
+    int64_t xi = solver.aux_rd_x3(iz, iy, ix);
+    int64_t yi = solver.aux_rd_y3(iz, iy, ix);
+    int64_t zi = solver.aux_rd_z3(iz, iy, ix);
 
     float tmp_sxxx = f.m_sxxx[xi] + bar_dsxx_dx;
     float tmp_sxyy = f.m_sxyy[yi] + bar_dsxy_dy;
@@ -1572,9 +1572,9 @@ void elastic_stress_adjoint_prepare_3d_cell(
     float bxh = cpml.bxh[ix];
 
     // Slab-resident memory variables: see elastic_velocity_adjoint_prepare_3d.
-    long xi = solver.aux_rd_x3(iz, iy, ix);
-    long yi = solver.aux_rd_y3(iz, iy, ix);
-    long zi = solver.aux_rd_z3(iz, iy, ix);
+    int64_t xi = solver.aux_rd_x3(iz, iy, ix);
+    int64_t yi = solver.aux_rd_y3(iz, iy, ix);
+    int64_t zi = solver.aux_rd_z3(iz, iy, ix);
 
     float tmp_vxx = f.m_vxx[xi] + bar_dvx_dx;
     float tmp_vxy = f.m_vxy[yi] + bar_dvx_dy;

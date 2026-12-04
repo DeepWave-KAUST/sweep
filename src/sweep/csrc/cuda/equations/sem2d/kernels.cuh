@@ -75,18 +75,18 @@ __global__ void sem2d_acoustic_newmark(
 
 // ---- Dirichlet (acoustic free surface): pin chi = 0 on the listed nodes -------
 __global__ void sem2d_dirichlet_fill(
-    float* __restrict__ chi_next, const long* __restrict__ didx, int k);
+    float* __restrict__ chi_next, const int64_t* __restrict__ didx, int k);
 
 // shot-batched variant (gridDim.y = B): the base form has ~20 single-shot
 // call sites across the drivers, so the batched acoustic C-PML reverse march
 // gets its own rather than a signature change.
 __global__ void sem2d_dirichlet_fill_b(
-    float* __restrict__ f, const long* __restrict__ didx, int k, int ng);
+    float* __restrict__ f, const int64_t* __restrict__ didx, int k, int ng);
 
 // ---- receiver record: seis[r,n] = sum_m field[rec_G[r,m]] * rec_W[r,m] --------
 __global__ void sem2d_record(
     const float* __restrict__ field,
-    const long*  __restrict__ rec_G,
+    const int64_t*  __restrict__ rec_G,
     const float* __restrict__ rec_W,
     float* __restrict__ seis,
     int n, int nt, int n_rec, int mgll, int ng);
@@ -112,14 +112,14 @@ __global__ void sem2d_scale2_b(const float* __restrict__ a,
 
 // adjoint source: adj[node] += grad_syn[r, tcol] * rec_W[r,j]  (R^T of the record)
 __global__ void sem2d_adjoint_source(
-    const float* __restrict__ grad_syn, const long* __restrict__ rec_G,
+    const float* __restrict__ grad_syn, const int64_t* __restrict__ rec_G,
     const float* __restrict__ rec_W, float* __restrict__ adj,
     int tcol, int nt, int n_rec, int mgll);
 
 // batched adjoint source (see the _b note above): grad_syn is (B, nrec, nt),
 // the adjoint field advances by ng per shot; receivers are per-mesh.
 __global__ void sem2d_adjoint_source_b(
-    const float* __restrict__ grad_syn, const long* __restrict__ rec_G,
+    const float* __restrict__ grad_syn, const int64_t* __restrict__ rec_G,
     const float* __restrict__ rec_W, float* __restrict__ adj,
     int tcol, int nt, int n_rec, int mgll, int ng);
 
@@ -310,7 +310,7 @@ __global__ void sem2d_dirichlet_fill5(
     float* __restrict__ f3, float* __restrict__ f4,
     float* __restrict__ s0, float* __restrict__ s1, float* __restrict__ s2,
     float* __restrict__ s3, float* __restrict__ s4,   // may be null
-    const long* __restrict__ didx, int k, int ng);
+    const int64_t* __restrict__ didx, int k, int ng);
 
 // backward combine with the gB rotation folded in (gB_out = -gA).
 __global__ void sem2d_acoustic_cpml_combine_f(
@@ -360,7 +360,7 @@ struct SemBandHist {
 // rings (a single band amax) and nbe for the ELEMENT rings, which carry one
 // amax per band element -- see sem2d_band_amax_elem for why.
 static inline SemBandHist sem_hist(const Buf& t, const Buf& sc,
-                                   int kind, int slot, long nt, int B = 1,
+                                   int kind, int slot, int64_t nt, int B = 1,
                                    int row = 1) {
     SemBandHist h;
     if (t.numel() == 0) return h;
@@ -372,12 +372,12 @@ static inline SemBandHist sem_hist(const Buf& t, const Buf& sc,
     return h;
 }
 
-void sem2d_band_save(const float* field, const long* band_idx,
-                     SemBandHist h, long step, int nband,
+void sem2d_band_save(const float* field, const int64_t* band_idx,
+                     SemBandHist h, int64_t step, int nband,
                      int tpb, cudaStream_t stream,
                      int B = 1, int ng = 0);
 
-void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
+void sem2d_band_load(SemBandHist h, int64_t step, const int64_t* band_idx,
                      float* field, int nband, int tpb,
                      cudaStream_t stream, int B = 1, int ng = 0);
 
@@ -390,10 +390,10 @@ void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
 // EMPTY support is a legitimate answer: in rim mode the rim carries no b at
 // all, so six of the seven rings vanish. Without band_split every field keeps
 // the union index, which is what every driver did before.
-struct SemBandIdx { const long* idx = nullptr; int n = 0; };
+struct SemBandIdx { const int64_t* idx = nullptr; int n = 0; };
 
 static inline SemBandIdx sem_band_idx(bool split, const Buf& own,
-                                      const long* union_idx, int union_n) {
+                                      const int64_t* union_idx, int union_n) {
     SemBandIdx b;
     if (!split) { b.idx = union_idx; b.n = union_n; return b; }
     b.n = static_cast<int>(own.numel());
@@ -416,14 +416,14 @@ __global__ void sem2d_elastic_adj_carry(
     float* __restrict__ y_x, float* __restrict__ y_z, int n);
 
 void sem2d_band_save_elem(const float* field,
-                          const long* elem_idx, SemBandHist h,
-                          long step, int nbe, int m, long Em,
+                          const int64_t* elem_idx, SemBandHist h,
+                          int64_t step, int nbe, int m, int64_t Em,
                           int tpb, cudaStream_t stream,
                           int B = 1);
 
-void sem2d_band_load_elem(SemBandHist h, long step,
-                          const long* elem_idx, float* field,
-                          int nbe, int m, long Em, int tpb,
+void sem2d_band_load_elem(SemBandHist h, int64_t step,
+                          const int64_t* elem_idx, float* field,
+                          int nbe, int m, int64_t Em, int tpb,
                           cudaStream_t stream, int B = 1);
 
 // step_cpml algebra (per global node): w_sum + psi/zeta updates.
@@ -594,7 +594,7 @@ __global__ void sem2d_elastic_cpml_element(
     float* __restrict__ save_sd_xx, float* __restrict__ save_sd_zx,
     float* __restrict__ save_sd_xz, float* __restrict__ save_sd_zz,
     float* __restrict__ save_apx, float* __restrict__ save_apz,
-    long save_off, int ngll, int E, int ng);
+    int64_t save_off, int ngll, int E, int ng);
 
 // ================== elastic C-PML backward kernels (P3e) ====================
 // Reverse iteration n (forward iteration n produced pinned u^{n+1}):
@@ -648,7 +648,7 @@ __global__ void sem2d_elastic_cpml_gradM(
 // S^ac_i = scatter( w * (nx*u_x[g] + nz*u_z[g]) )   (into the fluid residual)
 __global__ void sem2d_ifc_ac(
     const float* __restrict__ ux, const float* __restrict__ uz,
-    const long* __restrict__ gidx, const float* __restrict__ w,
+    const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz,
     float* __restrict__ s_ac, int n_pts, int ng);
 
@@ -656,7 +656,7 @@ __global__ void sem2d_ifc_ac(
 // the solid force fields (exact discrete transpose of sem2d_ifc_ac).
 __global__ void sem2d_ifc_el(
     const float* __restrict__ chi_dd,
-    const long* __restrict__ gidx, const float* __restrict__ w,
+    const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz,
     float* __restrict__ f_x, float* __restrict__ f_z, int n_pts, int ng);
 
@@ -693,21 +693,21 @@ __global__ void sem2d_illum_rec(
 __global__ void sem2d_ifc_pml_ac(
     const float* __restrict__ ux, const float* __restrict__ uz,
     const float* __restrict__ ux_prev, const float* __restrict__ uz_prev,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ mem, float* __restrict__ s_ac, float* __restrict__ tape,
     int n_p, int ng);
 
 __global__ void sem2d_ifc_pml_el(
     const float* __restrict__ chi_dd, const float* __restrict__ chi,
     const float* __restrict__ chi_prev,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ mem, float* __restrict__ f_x, float* __restrict__ f_z,
     float* __restrict__ tape, int n_p, int ng);
 
 // out0[g] += tape[slot0], out1[g] += tape[slot1] (out1 may be null): the
 // forward's point loads back into a recomputed s_ac or solid force
 __global__ void sem2d_ifc_pml_tape_add(
-    const float* __restrict__ tape, const long* __restrict__ gidx,
+    const float* __restrict__ tape, const int64_t* __restrict__ gidx,
     float* __restrict__ out0, int slot0, float* __restrict__ out1, int slot1,
     int n_p, int ng);
 
@@ -719,14 +719,14 @@ __global__ void sem2d_ifc_pml_tape_add(
 // chi^(k-1) adjoint in scr[1], for sem2d_ifc_pml_scr_add.
 __global__ void sem2d_ifc_pml_el_T(
     const float* __restrict__ y_x, const float* __restrict__ y_z,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ lmem, float* __restrict__ lchidd, float* __restrict__ scr,
     int n_p, int ng);
 
 // lchi_G[g] += scr[0]: the chi^k adjoint of the solid load, before the fluid
 // combine (and, on DD, before lchi_G's exchange)
 __global__ void sem2d_ifc_pml_scr_add(
-    const float* __restrict__ scr, const long* __restrict__ gidx,
+    const float* __restrict__ scr, const int64_t* __restrict__ gidx,
     float* __restrict__ lchi_G, int n_p, int ng);
 
 // Adjoint of sem2d_ifc_pml_ac: lambda_s_ac = invM o lchidd (chi_dd = ... +
@@ -734,7 +734,7 @@ __global__ void sem2d_ifc_pml_scr_add(
 // to sc_now, the u^(k-1) one to sc_prev (the scatter carried to step k-1).
 __global__ void sem2d_ifc_pml_ac_T(
     const float* __restrict__ lchidd, const float* __restrict__ inv_M,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ lmem,
     float* __restrict__ sc_now_x, float* __restrict__ sc_now_z,
     float* __restrict__ sc_prev_x, float* __restrict__ sc_prev_z, int n_p, int ng);

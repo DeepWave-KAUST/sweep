@@ -182,7 +182,7 @@ struct DriverL : elastic2d::Driver {
         float* qzz = nullptr;
         float* qxz = nullptr;
         float* qzx = nullptr;
-        long nv = 0;   // B * nz * nx: one velocity component of a u_allt frame
+        int64_t nv = 0;   // B * nz * nx: one velocity component of a u_allt frame
     };
 
     template <class P>
@@ -204,7 +204,7 @@ struct DriverL : elastic2d::Driver {
         s.nx = d.nx;
         s.nz = d.nz;
         s.B = d.B;
-        s.nv = static_cast<long>(d.B) * d.nz * d.nx;
+        s.nv = static_cast<int64_t>(d.B) * d.nz * d.nx;
 
         SWEEP_CHECK(p.eq_aux.size() == 1 && p.eq_aux[0].defined() && !p.eq_aux[0].is_cuda() &&
                     p.eq_aux[0].dtype() == BoundaryDtype::FP32 && p.eq_aux[0].is_contiguous() &&
@@ -343,7 +343,7 @@ struct DriverL : elastic2d::Driver {
     static VelPtrs vel_ptrs_from_u_forward(const BackwardInputCore& p, int it,
                                            const Buf& zero_velocity)
     {
-        const long nv = static_cast<long>(zero_velocity.numel());   // B * nz * nx
+        const int64_t nv = static_cast<int64_t>(zero_velocity.numel());   // B * nz * nx
         const float* now = p.u_forward.select(0, it).data_ptr<float>();
         VelPtrs v;
         v.vx_now = now;

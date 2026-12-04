@@ -51,7 +51,7 @@ __global__ void biot2d_force(
 
 // K4 (points): a fluid's pressure on the solid, f += w p n (FluidSolidInterface.apply_el).
 __global__ void biot2d_ifc_el(
-    const float* __restrict__ p, const long* __restrict__ gidx, const float* __restrict__ w,
+    const float* __restrict__ p, const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz, float* __restrict__ f,
     int n_pts, int ng);
 
@@ -63,7 +63,7 @@ using biot2d_flux_fn = void (*)(float*, float*, float*, const float*, const floa
     const float*, const float*, const float*, const float*, const float*, const int*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, float, int, float, float*, float*, float*, int, int,
-    long, int);
+    int64_t, int);
 extern biot2d_flux_fn const biot2d_flux_by_flag[2];
 
 // K6: grad v (slots vx_x vz_z vx_z vz_x) stretched by its memories, the frame's
@@ -93,7 +93,7 @@ __global__ void biot2d_div_q(
     const float* __restrict__ Ixx, const float* __restrict__ Ixz,
     const float* __restrict__ Iex, const float* __restrict__ Iez,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    float* __restrict__ divq, float* __restrict__ Pq, int ngll, int E, long n_global);
+    float* __restrict__ divq, float* __restrict__ Pq, int ngll, int E, int64_t n_global);
 
 // K8: the C-PML on div q by direction, per node: psi_j = a psi_j + b Pq_j, and
 // div q += Pq_x + Pq_z + psi_x + psi_z. a_n (4, ng): a_x b_x a_z b_z.
@@ -104,7 +104,7 @@ __global__ void biot2d_cpml_q(
 // K9 (points): minus the solid's normal velocity on the fluid, div q -= w v.n
 // (FluidSolidInterface.apply_ac).
 __global__ void biot2d_ifc_ac(
-    const float* __restrict__ vx, const float* __restrict__ vz, const long* __restrict__ gidx,
+    const float* __restrict__ vx, const float* __restrict__ vz, const int64_t* __restrict__ gidx,
     const float* __restrict__ w, const float* __restrict__ nx, const float* __restrict__ nz,
     float* __restrict__ divq, int n_pts);
 
@@ -122,7 +122,7 @@ __global__ void biot2d_stress2(
     const float* __restrict__ alpha, const float* __restrict__ dp,
     const float* __restrict__ b_xx, const float* __restrict__ b_xz,
     const float* __restrict__ b_zz, float decay, float gain, int viscous,
-    float* __restrict__ save_q, const int* __restrict__ ibool, long Em);
+    float* __restrict__ save_q, const int* __restrict__ ibool, int64_t Em);
 
 // ============================== transposes ===================================
 
@@ -144,7 +144,7 @@ __global__ void biot2d_stress_T(
     float* __restrict__ gPt, float* __restrict__ gMt,             // GSLS frame (nsls > 0)
     float* __restrict__ lgv, float* __restrict__ ldp,
     float* __restrict__ gLd, float* __restrict__ gMu, float* __restrict__ gAl,
-    float* __restrict__ gBxx, float* __restrict__ gBxz, float* __restrict__ gBzz, long Em);
+    float* __restrict__ gBxx, float* __restrict__ gBxz, float* __restrict__ gBzz, int64_t Em);
 
 // K10^T: ldp (the adjoint of p' through p' = p1 + dp, plus the alpha term) pinned,
 // the rhs adjoint into ldivq (rhs = div q - A(w alpha div v) - the interface), and
@@ -156,7 +156,7 @@ __global__ void biot2d_pressure_T(
 
 // K9^T (points): v' takes minus the interface's transpose of the rhs adjoint.
 __global__ void biot2d_ifc_ac_T(
-    const float* __restrict__ ldivq, const long* __restrict__ gidx, const float* __restrict__ w,
+    const float* __restrict__ ldivq, const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz,
     float* __restrict__ lvx, float* __restrict__ lvz, int n_pts);
 
@@ -189,7 +189,7 @@ __global__ void biot2d_div_q_T(
     const float* __restrict__ Ixx, const float* __restrict__ Ixz,
     const float* __restrict__ Iex, const float* __restrict__ Iez,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // K5^T: per node, from lv (the adjoint of v') and lq at its copies (of q'): the
 // adjoints of f (lf) and of the frozen forces' element terms (lg, at the copies),
@@ -199,13 +199,13 @@ using biot2d_flux_T_fn = void (*)(const float*, const float*, float*, const floa
     const float*, const float*, const float*, const float*, const float*, const int*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, float, int, float, float*, float*, float*, float*,
-    float*, float*, float*, float*, float*, int, int, int, long, int);
+    float*, float*, float*, float*, float*, int, int, int, int64_t, int);
 extern biot2d_flux_T_fn const biot2d_flux_T_by_flag[2];
 
 // K5^T (element part): g = w (r - gp) qmask: lr += w qmask lg, lgp = -w qmask lg.
 __global__ void biot2d_g_T(
     const float* __restrict__ lg, float* __restrict__ lr, float* __restrict__ lgp,
-    const float* __restrict__ wJ, const float* __restrict__ qmask, int m, long Em);
+    const float* __restrict__ wJ, const float* __restrict__ qmask, int m, int64_t Em);
 
 // K4^T: lR = -lf; the momentum load's wavelet gradient ("load"; one atomic per block).
 __global__ void biot2d_force_T(
@@ -215,7 +215,7 @@ __global__ void biot2d_force_T(
 
 // K4^T (points): p1 takes the interface's transpose of lf: lp += w n . lf.
 __global__ void biot2d_ifc_el_T(
-    const float* __restrict__ lf, const long* __restrict__ gidx, const float* __restrict__ w,
+    const float* __restrict__ lf, const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz, float* __restrict__ lp,
     int n_pts, int ng);
 

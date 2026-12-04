@@ -203,7 +203,7 @@ __global__ void accumulate_adcig_2d(
     if (ix >= nx || iz >= nz)
         return;
 
-    long spatial_size = (long)nx * nz;
+    int64_t spatial_size = (int64_t)nx * nz;
     int row = iz * nx;
 
     const float* u_forward_b  = u_forward  + b * spatial_size;
@@ -216,7 +216,7 @@ __global__ void accumulate_adcig_2d(
             continue;
         float prod = u_forward_b[row + xs] * u_backward_b[row + xr];
         int lbin = l + max_lag;
-        adcig[((long)lbin * B + b) * spatial_size + row + ix] += prod;
+        adcig[((int64_t)lbin * B + b) * spatial_size + row + ix] += prod;
     }
 }
 
@@ -348,11 +348,11 @@ __global__ void acoustic2d_air_clear_kernel(
     // implicit zero (the FD kernel never writes them), so only clear the
     // stored part.  Full-domain (legacy) tensors report stored() everywhere.
     if (solver.aux_x.stored(ix)) {
-        long xi = solver.aux_idx_x2(iz, ix);
+        int64_t xi = solver.aux_idx_x2(iz, ix);
         f.psix[xi] = 0.f; f.zetax[xi] = 0.f;
     }
     if (solver.aux_z.stored(iz)) {
-        long zi = solver.aux_idx_z2(iz, ix);
+        int64_t zi = solver.aux_idx_z2(iz, ix);
         f.psiz[zi] = 0.f; f.zetaz[zi] = 0.f;
     }
     if (u_this) u_this[b * spatial_size + idx] = 0.f;

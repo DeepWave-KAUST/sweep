@@ -358,7 +358,7 @@ struct SolverContext {
     // must consult these ONLY behind their per-axis PML gates.
     struct AuxSlab {
         int lo = 0, hi = 0, n = 0;   // side widths + full axis length
-        long bnumel = 0;             // per-batch numel of one field of this axis
+        int64_t bnumel = 0;             // per-batch numel of one field of this axis
         __host__ __device__ inline int tot() const { return lo + hi; }
         __host__ __device__ inline bool full() const { return tot() >= n; }
         // Is axis index i backed by storage?
@@ -411,55 +411,55 @@ struct SolverContext {
     // (pass -1 for an axis the equation has no aux for / 2-D y).  Returns
     // false when a length matches neither the full axis nor the formula slab
     // (caller should raise).  Also fills per-batch numels.
-    inline bool init_aux_slabs(long len_z, long len_y, long len_x) {
-        const long lens[3] = {len_z, len_y, len_x};
+    inline bool init_aux_slabs(int64_t len_z, int64_t len_y, int64_t len_x) {
+        const int64_t lens[3] = {len_z, len_y, len_x};
         AuxSlab* out[3] = {&aux_z, &aux_y, &aux_x};
         for (int axis = 0; axis < 3; ++axis) {
             if (lens[axis] < 0) { *out[axis] = aux_identity(axis); continue; }
             AuxSlab s = aux_slab_formula(axis);
-            if (lens[axis] == (long)s.n) s = aux_identity(axis);
-            else if (lens[axis] != (long)s.tot()) return false;
+            if (lens[axis] == (int64_t)s.n) s = aux_identity(axis);
+            else if (lens[axis] != (int64_t)s.tot()) return false;
             *out[axis] = s;
         }
-        long nyy = ndim == 3 ? ny : 1;
-        aux_z.bnumel = (long)aux_z.tot() * nyy * nx;
-        aux_y.bnumel = (long)nz * aux_y.tot() * nx;
-        aux_x.bnumel = (long)nz * nyy * aux_x.tot();
+        int64_t nyy = ndim == 3 ? ny : 1;
+        aux_z.bnumel = (int64_t)aux_z.tot() * nyy * nx;
+        aux_y.bnumel = (int64_t)nz * aux_y.tot() * nx;
+        aux_x.bnumel = (int64_t)nz * nyy * aux_x.tot();
         return true;
     }
 
     // rd() variants for ungated reads (see AuxSlab::rd).
-    __host__ __device__ inline long aux_rd_x2(int iz, int ix) const {
-        return (long)iz * aux_x.tot() + aux_x.rd(ix);
+    __host__ __device__ inline int64_t aux_rd_x2(int iz, int ix) const {
+        return (int64_t)iz * aux_x.tot() + aux_x.rd(ix);
     }
-    __host__ __device__ inline long aux_rd_z2(int iz, int ix) const {
-        return (long)aux_z.rd(iz) * nx + ix;
+    __host__ __device__ inline int64_t aux_rd_z2(int iz, int ix) const {
+        return (int64_t)aux_z.rd(iz) * nx + ix;
     }
-    __host__ __device__ inline long aux_rd_x3(int iz, int iy, int ix) const {
-        return ((long)iz * ny + iy) * aux_x.tot() + aux_x.rd(ix);
+    __host__ __device__ inline int64_t aux_rd_x3(int iz, int iy, int ix) const {
+        return ((int64_t)iz * ny + iy) * aux_x.tot() + aux_x.rd(ix);
     }
-    __host__ __device__ inline long aux_rd_y3(int iz, int iy, int ix) const {
-        return ((long)iz * aux_y.tot() + aux_y.rd(iy)) * nx + ix;
+    __host__ __device__ inline int64_t aux_rd_y3(int iz, int iy, int ix) const {
+        return ((int64_t)iz * aux_y.tot() + aux_y.rd(iy)) * nx + ix;
     }
-    __host__ __device__ inline long aux_rd_z3(int iz, int iy, int ix) const {
-        return ((long)aux_z.rd(iz) * ny + iy) * nx + ix;
+    __host__ __device__ inline int64_t aux_rd_z3(int iz, int iy, int ix) const {
+        return ((int64_t)aux_z.rd(iz) * ny + iy) * nx + ix;
     }
 
     // Linear index of (iz[,iy],ix) inside an axis family's slab tensor.
-    __host__ __device__ inline long aux_idx_x2(int iz, int ix) const {
-        return (long)iz * aux_x.tot() + aux_x.map(ix);
+    __host__ __device__ inline int64_t aux_idx_x2(int iz, int ix) const {
+        return (int64_t)iz * aux_x.tot() + aux_x.map(ix);
     }
-    __host__ __device__ inline long aux_idx_z2(int iz, int ix) const {
-        return (long)aux_z.map(iz) * nx + ix;
+    __host__ __device__ inline int64_t aux_idx_z2(int iz, int ix) const {
+        return (int64_t)aux_z.map(iz) * nx + ix;
     }
-    __host__ __device__ inline long aux_idx_x3(int iz, int iy, int ix) const {
-        return ((long)iz * ny + iy) * aux_x.tot() + aux_x.map(ix);
+    __host__ __device__ inline int64_t aux_idx_x3(int iz, int iy, int ix) const {
+        return ((int64_t)iz * ny + iy) * aux_x.tot() + aux_x.map(ix);
     }
-    __host__ __device__ inline long aux_idx_y3(int iz, int iy, int ix) const {
-        return ((long)iz * aux_y.tot() + aux_y.map(iy)) * nx + ix;
+    __host__ __device__ inline int64_t aux_idx_y3(int iz, int iy, int ix) const {
+        return ((int64_t)iz * aux_y.tot() + aux_y.map(iy)) * nx + ix;
     }
-    __host__ __device__ inline long aux_idx_z3(int iz, int iy, int ix) const {
-        return ((long)aux_z.map(iz) * ny + iy) * nx + ix;
+    __host__ __device__ inline int64_t aux_idx_z3(int iz, int iy, int ix) const {
+        return ((int64_t)aux_z.map(iz) * ny + iy) * nx + ix;
     }
 
     // ---- Sole constructor ------------------------------------------------

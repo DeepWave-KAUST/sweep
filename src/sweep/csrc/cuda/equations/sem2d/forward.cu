@@ -41,10 +41,10 @@ void acoustic_forward(const SemForwardInputCore& in) {
     const float* iez = in.iez.data_ptr<float>();
     const float* inv_M   = in.inv_M.data_ptr<float>();
     const float* mask_e  = in.mask_e.data_ptr<float>();
-    const long*  didx    = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  didx    = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
     const float* pattern = in.src_pattern.data_ptr<float>();
     const float* wavelet = in.wavelet.data_ptr<float>();
-    const long*  rec_G   = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G   = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W   = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* seis          = nrec > 0 ? in.seis.data_ptr<float>() : nullptr;
 
@@ -111,7 +111,7 @@ void elastic_forward(const SemElasticForwardInputCore& in) {
     const float* pat_x = in.pat_x.data_ptr<float>();
     const float* pat_z = in.pat_z.data_ptr<float>();
     const float* wavelet = in.wavelet.data_ptr<float>();
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* seis_x = nrec > 0 ? in.seis_x.data_ptr<float>() : nullptr;
     float* seis_z = nrec > 0 ? in.seis_z.data_ptr<float>() : nullptr;
@@ -206,8 +206,8 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
     const float* dbzdz = in.dbz_dz.data_ptr<float>();
     const float* pattern = in.src_pattern.data_ptr<float>();
     const float* wavelet = in.wavelet.data_ptr<float>();
-    const long*  didx = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  didx = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* seis = nrec > 0 ? in.seis.data_ptr<float>() : nullptr;
 
@@ -241,7 +241,7 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
     float* save_ws = wsave ? in.save_w_sum.data_ptr<float>() : nullptr;
     const bool bs = in.bs != 0;
     const int nband = bs ? static_cast<int>(in.band_idx.numel()) : 0;
-    const long* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
     const int bkind = bs ? in.band_kind : SEM_BAND_F32;
     const bool bsplit = bs && in.band_split != 0;
     const SemBandIdx bi_x = sem_band_idx(bsplit, in.band_idx_x, band_g, nband);
@@ -428,7 +428,7 @@ void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n)
         // property the single-domain path relies on).
         const int nband = static_cast<int>(in.band_idx.numel());
         if (nband > 0) {
-            const long* bg = in.band_idx.data_ptr<int64_t>();
+            const int64_t* bg = in.band_idx.data_ptr<int64_t>();
             const int bkind = in.band_kind;
             sem2d_band_save(in.chi_next.data_ptr<float>(), bg,
                             sem_hist(in.band_chi, in.band_scale, bkind, 0, nt),
@@ -498,8 +498,8 @@ void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
     const float* pat_x = in.pat_x.data_ptr<float>();
     const float* pat_z = in.pat_z.data_ptr<float>();
     const float* wavelet = in.wavelet.data_ptr<float>();
-    const long*  pin_idx = kpin > 0 ? in.outer_edge_idx.data_ptr<int64_t>() : nullptr;
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  pin_idx = kpin > 0 ? in.outer_edge_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* seis_x = nrec > 0 ? in.seis_x.data_ptr<float>() : nullptr;
     float* seis_z = nrec > 0 ? in.seis_z.data_ptr<float>() : nullptr;
@@ -540,8 +540,8 @@ void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
                         : (bs ? in.ap_scr_z.data_ptr<float>() : nullptr);
     const int nbn = bs ? static_cast<int>(in.band_node_idx.numel()) : 0;
     const int nbe = bs ? static_cast<int>(in.band_elem_idx.numel()) : 0;
-    const long* bnode = bs ? in.band_node_idx.data_ptr<int64_t>() : nullptr;
-    const long* belem = bs ? in.band_elem_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t* bnode = bs ? in.band_node_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t* belem = bs ? in.band_elem_idx.data_ptr<int64_t>() : nullptr;
 
     const size_t shmem = static_cast<size_t>(8 * m) * sizeof(float);
     const int TPB = 256;
@@ -551,7 +551,7 @@ void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
     // batch-wide spans: every field/memory buffer is (B, ng) / (B, E*m*2)
     const size_t ngB = static_cast<size_t>(B) * ng;
     const size_t ngb = ngB * sizeof(float);
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const dim3 gE(E, B), gN(nb, B), gR(rb, B), gP(pb, B);
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
@@ -564,7 +564,7 @@ void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
             r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz, r_displ_x, r_displ_z,
             inv_dt, Acc_x, Acc_z,
             sd_xx, sd_zx, sd_xz, sd_zz, s_apx, s_apz,
-            bs ? 0L : static_cast<long>(n) * B * Em, ngll, E, ng);
+            bs ? 0L : static_cast<int64_t>(n) * B * Em, ngll, E, ng);
         SWEEP_LAUNCH_ON(sem2d_elastic_newmark, gN, TPB, 0, stream,
             ux, uz, ux_prev, uz_prev, Acc_x, Acc_z, pat_x, pat_z, inv_M, wavelet,
             n, dt2, ux_next, uz_next, ng, wst);
@@ -775,7 +775,7 @@ void fluid_solid_dd_mid(const SemFluidSolidForwardInputCore& in, int64_t n) {
         in.r_displ_x.data_ptr<float>(), in.r_displ_z.data_ptr<float>(),
         inv_dt, in.Acc_x.data_ptr<float>(), in.Acc_z.data_ptr<float>(),
         sd_xx, sd_zx, sd_xz, sd_zz, s_apx, s_apz,
-        save ? static_cast<long>(n) * E * m : 0L, ngll, E, ng);
+        save ? static_cast<int64_t>(n) * E * m : 0L, ngll, E, ng);
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -820,7 +820,7 @@ void fluid_solid_dd_step(const SemFluidSolidForwardInputCore& in, int64_t n) {
     }
     if (nrec > 0) {
         const int rb = (nrec + TPB - 1) / TPB;
-        const long* rg = in.rec_G.data_ptr<int64_t>();
+        const int64_t* rg = in.rec_G.data_ptr<int64_t>();
         const float* rw = in.rec_W.data_ptr<float>();
         SWEEP_LAUNCH_ON(sem2d_record, rb, TPB, 0, stream, in.chi_next.data_ptr<float>(),
             rg, rw, in.seis_chi.data_ptr<float>(), static_cast<int>(n), nt, nrec, m, ng);
@@ -860,7 +860,7 @@ void fluid_solid_dd_step(const SemFluidSolidForwardInputCore& in, int64_t n) {
         const int bk = in.band_kind;
         const int nband = static_cast<int>(in.band_idx.numel());
         if (nband > 0) {
-            const long* bg = in.band_idx.data_ptr<int64_t>();
+            const int64_t* bg = in.band_idx.data_ptr<int64_t>();
             float* f[5] = {in.chi_next.data_ptr<float>(),
                            in.psi_x_n.data_ptr<float>(),
                            in.psi_z_n.data_ptr<float>(),
@@ -877,7 +877,7 @@ void fluid_solid_dd_step(const SemFluidSolidForwardInputCore& in, int64_t n) {
         const int nbn = static_cast<int>(in.band_node_idx.numel());
         const int nbe = static_cast<int>(in.band_elem_idx.numel());
         if (nbn > 0) {                    // solid node rings, slots 5..6
-            const long* bnode = in.band_node_idx.data_ptr<int64_t>();
+            const int64_t* bnode = in.band_node_idx.data_ptr<int64_t>();
             sem2d_band_save(in.ux_next.data_ptr<float>(), bnode,
                             sem_hist(in.band_ux, in.band_scale, bk, 5, nt),
                             n, nbn, TPB, stream);
@@ -886,8 +886,8 @@ void fluid_solid_dd_step(const SemFluidSolidForwardInputCore& in, int64_t n) {
                             n, nbn, TPB, stream);
         }
         if (nbe > 0) {                    // solid ELEMENT rings, own table
-            const long* belem = in.band_elem_idx.data_ptr<int64_t>();
-            const long Em = static_cast<long>(E) * m;
+            const int64_t* belem = in.band_elem_idx.data_ptr<int64_t>();
+            const int64_t Em = static_cast<int64_t>(E) * m;
             const float* src[6] = {in.sd_scr_xx.data_ptr<float>(),
                                    in.sd_scr_zx.data_ptr<float>(),
                                    in.sd_scr_xz.data_ptr<float>(),
@@ -999,7 +999,7 @@ void elastic_cpml_dd_asm(const SemElasticCpmlForwardInputCore& in, int64_t n) {
         // fixed 0 offset would pile every step into slot 0 and the backward,
         // which reads slot n, would image garbage (bs uses a per-step
         // scratch, hence 0 there).
-        save ? static_cast<long>(n) * E * m : 0L, ngll, E, ng);
+        save ? static_cast<int64_t>(n) * E * m : 0L, ngll, E, ng);
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1054,8 +1054,8 @@ void elastic_cpml_dd_step(const SemElasticCpmlForwardInputCore& in, int64_t n) {
         // outside it -- the interior reverse march recomputes them exactly)
         const int nbn = static_cast<int>(in.band_node_idx.numel());
         const int nbe = static_cast<int>(in.band_elem_idx.numel());
-        const long* bnode = in.band_node_idx.data_ptr<int64_t>();
-        const long* belem = in.band_elem_idx.data_ptr<int64_t>();
+        const int64_t* bnode = in.band_node_idx.data_ptr<int64_t>();
+        const int64_t* belem = in.band_elem_idx.data_ptr<int64_t>();
         const int bnb = (nbn + TPB - 1) / TPB;
         const int beb = (nbe * m + TPB - 1) / TPB;
         const size_t no = static_cast<size_t>(n) * nbn;
@@ -1144,21 +1144,21 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     const float* az = cp ? in.a_z.data_ptr<float>() : nullptr;
     const float* bz = cp ? in.b_z.data_ptr<float>() : nullptr;
     const float* dbzdz = cp ? in.dbz_dz.data_ptr<float>() : nullptr;
-    const long*  didx = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  didx = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
     const float* el_lam = in.el_lam.data_ptr<float>();
     const float* el_mu = in.el_mu.data_ptr<float>();
     const float* el_l2m = in.el_lam2mu.data_ptr<float>();
     const float* el_iM = in.el_inv_M.data_ptr<float>();
     const float* el_me = in.el_mask_e.data_ptr<float>();
     const float* el_wrJ = cp ? in.el_w_rho_J.data_ptr<float>() : nullptr;
-    const long*  pin_idx = kpin > 0 ? in.outer_edge_idx.data_ptr<int64_t>() : nullptr;
-    const long*  ifc_g = nifc > 0 ? in.ifc_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  pin_idx = kpin > 0 ? in.outer_edge_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  ifc_g = nifc > 0 ? in.ifc_idx.data_ptr<int64_t>() : nullptr;
     const float* ifc_w = nifc > 0 ? in.ifc_w.data_ptr<float>() : nullptr;
     const float* ifc_nx = nifc > 0 ? in.ifc_nx.data_ptr<float>() : nullptr;
     const float* ifc_nz = nifc > 0 ? in.ifc_nz.data_ptr<float>() : nullptr;
     // the band points' stretching of both loads (empty: none in a band)
     const int npp = static_cast<int>(in.ifc_pml_g.numel());
-    const long*  pml_g = npp > 0 ? in.ifc_pml_g.data_ptr<int64_t>() : nullptr;
+    const int64_t*  pml_g = npp > 0 ? in.ifc_pml_g.data_ptr<int64_t>() : nullptr;
     const float* pml_cf = npp > 0 ? in.ifc_pml_cf.data_ptr<float>() : nullptr;
     float* pml_mem = npp > 0 ? in.ifc_pml_mem.data_ptr<float>() : nullptr;
     float* pml_tape = (npp > 0 && in.ifc_pml_tape.numel())
@@ -1167,7 +1167,7 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     const float* pat_x = in.pat_x.data_ptr<float>();
     const float* pat_z = in.pat_z.data_ptr<float>();
     const float* wav = in.wavelet.data_ptr<float>();
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* seis_chi = nrec > 0 ? in.seis_chi.data_ptr<float>() : nullptr;
     float* seis_x = nrec > 0 ? in.seis_x.data_ptr<float>() : nullptr;
@@ -1243,7 +1243,7 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
                  : (bs ? in.ap_scr_z.data_ptr<float>() : nullptr);
     // bs rings: acoustic node band (fp32 handles) + elastic node/element bands
     const int nband = bs ? static_cast<int>(in.band_idx.numel()) : 0;
-    const long* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
     const int bkind = in.band_kind;
     const SemBandHist h_chi = bs ? sem_hist(in.band_chi, in.band_scale, bkind, 0, nt, B) : SemBandHist();
     const SemBandHist h_px = bs ? sem_hist(in.band_psi_x, in.band_scale, bkind, 1, nt, B) : SemBandHist();
@@ -1252,8 +1252,8 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     const SemBandHist h_zz = bs ? sem_hist(in.band_zeta_z, in.band_scale, bkind, 4, nt, B) : SemBandHist();
     const int nbn = bs ? static_cast<int>(in.band_node_idx.numel()) : 0;
     const int nbe = bs ? static_cast<int>(in.band_elem_idx.numel()) : 0;
-    const long* bnode = bs ? in.band_node_idx.data_ptr<int64_t>() : nullptr;
-    const long* belem = bs ? in.band_elem_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t* bnode = bs ? in.band_node_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t* belem = bs ? in.band_elem_idx.data_ptr<int64_t>() : nullptr;
     const int Kck = bs ? in.ckpt_every : 0;
     const int nck = Kck > 0 ? static_cast<int>(in.ck_chi.size(0)) : 0;
 
@@ -1269,7 +1269,7 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     // memsets/copies below cover the whole batch in one call
     const size_t ngB = static_cast<size_t>(B) * ng;
     const size_t ngb = ngB * sizeof(float);
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const dim3 gE(E, B), gN(nb, B), gR(rb, B), gD(db, B), gP(pb, B), gI(ib, B);
     const dim3 gPP(npp > 0 ? (npp + TPB - 1) / TPB : 0, B);
     double* fs_illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
@@ -1327,7 +1327,7 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
                 r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz, r_displ_x, r_displ_z,
                 inv_dt, Acc_x, Acc_z,
                 sd_xx, sd_zx, sd_xz, sd_zz, s_apx, s_apz,
-                save ? static_cast<long>(n) * B * Em : 0L, ngll, E, ng);
+                save ? static_cast<int64_t>(n) * B * Em : 0L, ngll, E, ng);
         else
             SWEEP_LAUNCH_ON(sem2d_elastic_stiffness, E, m, sh_el, stream,
                 ux, uz, ibool, D, el_lam, el_mu, el_l2m, wJ, ixx, ixz, iex, iez,

@@ -9,7 +9,7 @@ __global__ void sem3d_acoustic_stiffness(
     const float* __restrict__ w_jx, const float* __restrict__ w_jy,
     const float* __restrict__ w_jz,
     float* __restrict__ K,              // (batch, n_global)
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -128,7 +128,7 @@ __global__ void sem3d_acoustic_cpml_grads(
     float* __restrict__ gx, float* __restrict__ gy, float* __restrict__ gz,
     float* __restrict__ kx, float* __restrict__ ky, float* __restrict__ kz,
     float* __restrict__ mx, float* __restrict__ my, float* __restrict__ mz,
-    int ngll, int E, long n_global, SemSlabs sl,
+    int ngll, int E, int64_t n_global, SemSlabs sl,
     const int* __restrict__ elem_slab)
 {
     const int e = blockIdx.x;
@@ -384,7 +384,7 @@ __global__ void sem3d_acoustic_cpml_grads_T(
     float ihx, float ihy, float ihz,
     float* __restrict__ lu,
     float* __restrict__ lapx, float* __restrict__ lapy, float* __restrict__ lapz,
-    int ngll, int E, long n_global, const int* __restrict__ elem_slab,
+    int ngll, int E, int64_t n_global, const int* __restrict__ elem_slab,
     SemSlabs sl)
 {
     const int e = blockIdx.x;
@@ -517,7 +517,7 @@ __global__ void sem3d_acoustic_stiffness_deformed(
     const float* __restrict__ ixx, const float* __restrict__ ixy, const float* __restrict__ ixz,
     const float* __restrict__ iex, const float* __restrict__ iey, const float* __restrict__ iez,
     const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
-    float* __restrict__ K, int ngll, int E, long n_global)
+    float* __restrict__ K, int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -577,7 +577,7 @@ __global__ void sem3d_acoustic_cpml_grads_deformed(
     float* __restrict__ gx, float* __restrict__ gy, float* __restrict__ gz,
     float* __restrict__ kx, float* __restrict__ ky, float* __restrict__ kz,
     float* __restrict__ mx, float* __restrict__ my, float* __restrict__ mz,
-    int ngll, int E, long n_global, SemSlabs sl,
+    int ngll, int E, int64_t n_global, SemSlabs sl,
     const int* __restrict__ elem_slab)
 {
     const int e = blockIdx.x;
@@ -708,7 +708,7 @@ __global__ void sem3d_acoustic_cpml_grads_T_deformed(
     float col_ixx, float col_iey,
     float* __restrict__ lu,
     float* __restrict__ lapx, float* __restrict__ lapy, float* __restrict__ lapz,
-    int ngll, int E, long n_global, const int* __restrict__ elem_slab,
+    int ngll, int E, int64_t n_global, const int* __restrict__ elem_slab,
     SemSlabs sl)
 {
     const int e = blockIdx.x;
@@ -831,7 +831,7 @@ __global__ void sem3d_elastic_stiffness(
     float Gxx, float Gyy, float Gzz, float Gxy, float Gxz, float Gyz,
     const float* __restrict__ jac,           // (E, m) |J| (may be uniform)
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -892,7 +892,7 @@ __global__ void sem3d_elastic_imaging(
     const float* __restrict__ w3, const float* __restrict__ jac,
     float Gxx, float Gyy, float Gzz, float Gxy, float Gxz, float Gyz,
     float* __restrict__ gL2m, float* __restrict__ gLam, float* __restrict__ gMu,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -954,7 +954,7 @@ __global__ void sem3d_elastic_stiffness_deformed(
     const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
     float col_ixx, float col_iey,
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1041,7 +1041,7 @@ __global__ void sem3d_elastic_imaging_deformed(
     const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
     float col_ixx, float col_iey,
     float* __restrict__ gL2m, float* __restrict__ gLam, float* __restrict__ gMu,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1106,7 +1106,7 @@ __global__ void sem3d_vs_sigma_div(
     const int* __restrict__ ibool, const float* __restrict__ D,
     float* __restrict__ Rx, float* __restrict__ Ry, float* __restrict__ Rz,
     float* __restrict__ P,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1114,7 +1114,7 @@ __global__ void sem3d_vs_sigma_div(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
     // block-uniform: the barriers below stay legal
     const bool layer = a_x && __syncthreads_or(
@@ -1218,7 +1218,7 @@ __host__ __device__ __forceinline__ constexpr int vs3d_kij(int I, int J) {
 
 template <int NC>
 __device__ __forceinline__ void vs3d_stress_increment(
-    float* __restrict__ sig, long Em, int off, const float gv[9], float dt,
+    float* __restrict__ sig, int64_t Em, int off, const float gv[9], float dt,
     const float* __restrict__ lam, const float* __restrict__ mu,
     const float* __restrict__ lam2mu, const float* __restrict__ cij)
 {
@@ -1271,7 +1271,7 @@ __device__ __forceinline__ void vs3d_stress_increment(
 // grad_lam2mu for NC = 0, gC (NC, E*m) for the stiffnesses otherwise.
 template <int NC>
 __device__ __forceinline__ void vs3d_stress_adjoint(
-    const float* __restrict__ lsig, const float* __restrict__ gv, long Em, int off,
+    const float* __restrict__ lsig, const float* __restrict__ gv, int64_t Em, int off,
     float dt, const float* __restrict__ lam, const float* __restrict__ mu,
     const float* __restrict__ lam2mu, const float* __restrict__ cij,
     float* __restrict__ gLam, float* __restrict__ gMu, float* __restrict__ gL2m,
@@ -1349,7 +1349,7 @@ __device__ __forceinline__ void vs3d_stress_adjoint(
 // stress takes dt/2 sum_l (r+ + r). rmem (6 nsls, E*m) is mechanism-major in
 // sig's component order; w = (a_0 .. a_{L-1}, c_0 .. c_{L-1}).
 __device__ __forceinline__ void vs3d_gsls_step(
-    float* __restrict__ sig, float* __restrict__ rmem, long Em, int off,
+    float* __restrict__ sig, float* __restrict__ rmem, int64_t Em, int off,
     const float gv[9], float dt, int nsls, const float* __restrict__ ptau,
     const float* __restrict__ mtau, const float* __restrict__ w)
 {
@@ -1363,7 +1363,7 @@ __device__ __forceinline__ void vs3d_gsls_step(
                             tp - 2.f * ts * (gv[0] + gv[1]), ts * exy, ts * exz, ts * eyz};
         #pragma unroll
         for (int k = 0; k < 6; ++k) {
-            float* r = rmem + static_cast<long>(6 * l + k) * Em + off;
+            float* r = rmem + static_cast<int64_t>(6 * l + k) * Em + off;
             const float r0 = *r, rn = a * r0 - c * F[k];
             sums[k] += rn + r0;
             *r = rn;
@@ -1379,7 +1379,7 @@ __device__ __forceinline__ void vs3d_gsls_step(
 // mu_l = -c_l lam_l adds to lg (the stretched gradients' adjoint) and images ptau /
 // mtau against this step's saved stretched gradients gvs (the save_gv slice).
 __device__ __forceinline__ void vs3d_gsls_adjoint(
-    const float* __restrict__ lsig, float* __restrict__ lrmem, long Em, int off,
+    const float* __restrict__ lsig, float* __restrict__ lrmem, int64_t Em, int off,
     const float* __restrict__ gvs, float dt, int nsls, const float* __restrict__ ptau,
     const float* __restrict__ mtau, const float* __restrict__ w,
     float* __restrict__ gPt, float* __restrict__ gMt, float lg[9])
@@ -1398,7 +1398,7 @@ __device__ __forceinline__ void vs3d_gsls_adjoint(
         float mu[6];
         #pragma unroll
         for (int k = 0; k < 6; ++k) {
-            float* lr = lrmem + static_cast<long>(6 * l + k) * Em + off;
+            float* lr = lrmem + static_cast<int64_t>(6 * l + k) * Em + off;
             const float lam = *lr + h * ls[k];
             *lr = a * lam + h * ls[k];
             mu[k] = -c * lam;
@@ -1433,7 +1433,7 @@ __global__ void sem3d_vs_stress_update(
     const int* __restrict__ ibool, const float* __restrict__ D,
     float ihx, float ihy, float ihz, float dt,
     float* __restrict__ save_gv,             // (9, E*m) slice for this step; may be null
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1441,7 +1441,7 @@ __global__ void sem3d_vs_stress_update(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
 
     extern __shared__ float sh[];
@@ -1505,7 +1505,7 @@ __global__ void sem3d_vs_stress_update_T(
     float* __restrict__ lvx, float* __restrict__ lvy, float* __restrict__ lvz,
     float* __restrict__ gLam, float* __restrict__ gMu, float* __restrict__ gL2m,
     float* __restrict__ gC,           // (NC, E*m) when NC > 0
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1513,7 +1513,7 @@ __global__ void sem3d_vs_stress_update_T(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
 
     float lg[9];
@@ -1623,7 +1623,7 @@ __global__ void sem3d_vs_sigma_div_T(
     const float* __restrict__ wHx, const float* __restrict__ wHy,
     const float* __restrict__ wHz,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1631,7 +1631,7 @@ __global__ void sem3d_vs_sigma_div_T(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
     const bool layer = a_x && __syncthreads_or(
         a_x[off] != 0.f || a_y[off] != 0.f || a_z[off] != 0.f ||
@@ -1702,7 +1702,7 @@ __global__ void sem3d_vs_sigma_div_deformed(
     const int* __restrict__ ibool, const float* __restrict__ D,
     float* __restrict__ Rx, float* __restrict__ Ry, float* __restrict__ Rz,
     float* __restrict__ P,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1710,7 +1710,7 @@ __global__ void sem3d_vs_sigma_div_deformed(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
     // block-uniform: the barriers below stay legal
     const bool layer = a_x && __syncthreads_or(
@@ -1791,7 +1791,7 @@ __global__ void sem3d_vs_stress_update_deformed(
     const float* __restrict__ Igz,
     const int* __restrict__ ibool, const float* __restrict__ D, float dt,
     float* __restrict__ save_gv,             // (9, E*m) slice for this step; may be null
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1799,7 +1799,7 @@ __global__ void sem3d_vs_stress_update_deformed(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
 
     extern __shared__ float sh[];
@@ -1870,7 +1870,7 @@ __global__ void sem3d_vs_stress_update_T_deformed(
     float* __restrict__ lvx, float* __restrict__ lvy, float* __restrict__ lvz,
     float* __restrict__ gLam, float* __restrict__ gMu, float* __restrict__ gL2m,
     float* __restrict__ gC,           // (NC, E*m) when NC > 0
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1878,7 +1878,7 @@ __global__ void sem3d_vs_stress_update_T_deformed(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
 
     float lg[9];
@@ -1949,7 +1949,7 @@ __global__ void sem3d_vs_sigma_div_T_deformed(
     const float* __restrict__ Igx, const float* __restrict__ Igy,
     const float* __restrict__ Igz,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1957,7 +1957,7 @@ __global__ void sem3d_vs_sigma_div_T_deformed(
     if (tid >= m) return;
     const int kx_i = tid % ngll, ky_i = (tid / ngll) % ngll, kz_i = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const size_t bo = static_cast<size_t>(blockIdx.y) * n_global;
     const bool layer = a_x && __syncthreads_or(
         a_x[off] != 0.f || a_y[off] != 0.f || a_z[off] != 0.f ||

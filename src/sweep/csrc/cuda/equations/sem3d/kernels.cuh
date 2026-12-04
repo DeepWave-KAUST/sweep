@@ -45,7 +45,7 @@ __global__ void sem3d_acoustic_stiffness(
     const float* __restrict__ w_jx, const float* __restrict__ w_jy,
     const float* __restrict__ w_jz,
     float* __restrict__ K,              // (batch, n_global)
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // grad_c2[i] -= dt2 * a_m[i] * inv_M[i] * K0u[i]: the c^2 gradient of the
 // node-wise c^2 the driver applies to K0 u (forward line k, adjoint a_m).
@@ -163,7 +163,7 @@ static inline void sem3d_zero_g9(const In& in, bool slab, cudaStream_t stream,
 using sem3d_acoustic_cpml_grads_fn = void (*)(const float*, const float*, const float*,
     const float*, const int*, const float*, const float*, const float*, const float*,
     const float*, float, float, float, float*, float*, float*, float*, float*, float*,
-    float*, float*, float*, int, int, long, SemSlabs, const int*);
+    float*, float*, float*, int, int, int64_t, SemSlabs, const int*);
 extern sem3d_acoustic_cpml_grads_fn const sem3d_acoustic_cpml_grads_by_flag[2];
 
 // fused step algebra + Newmark (node kernel):
@@ -251,7 +251,7 @@ extern sem3d_acoustic_cpml_step_T_fn const sem3d_acoustic_cpml_step_T_by_flags[4
 using sem3d_acoustic_cpml_grads_T_fn = void (*)(const float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const int*, const float*, const float*, const float*, const float*,
-    const float*, float, float, float, float*, float*, float*, float*, int, int, long,
+    const float*, float, float, float, float*, float*, float*, float*, int, int, int64_t,
     const int*, SemSlabs);
 extern sem3d_acoustic_cpml_grads_T_fn const sem3d_acoustic_cpml_grads_T_by_flag[2];
 
@@ -285,7 +285,7 @@ __global__ void sem3d_acoustic_stiffness_deformed(
     const float* __restrict__ ixx, const float* __restrict__ ixy, const float* __restrict__ ixz,
     const float* __restrict__ iex, const float* __restrict__ iey, const float* __restrict__ iez,
     const float* __restrict__ igx, const float* __restrict__ igy, const float* __restrict__ igz,
-    float* __restrict__ K, int ngll, int E, long n_global);
+    float* __restrict__ K, int ngll, int E, int64_t n_global);
 
 // deformed CPML forward 9-field grads: direct g_d = w_J P_d(u); weak
 // k_d = P_d^T(w_J P_d(u)) = sum_m G_m^T(I[m,d] w_J P_d(u)); apsi
@@ -300,7 +300,7 @@ using sem3d_acoustic_cpml_grads_deformed_fn = void (*)(const float*, const float
     const float*, const float*, const int*, const float*, const float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, float, float, float*, float*, float*, float*, float*,
-    float*, float*, float*, float*, int, int, long, SemSlabs, const int*);
+    float*, float*, float*, float*, int, int, int64_t, SemSlabs, const int*);
 extern sem3d_acoustic_cpml_grads_deformed_fn const sem3d_acoustic_cpml_grads_deformed_by_flags[4];
 
 // deformed CPML grads transpose. lp_d = w_J gb_d + w_J P_d(gbk_d); lu =
@@ -310,7 +310,7 @@ using sem3d_acoustic_cpml_grads_T_deformed_fn = void (*)(const float*, const flo
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const int*, const float*, const float*, const float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
-    const float*, float, float, float*, float*, float*, float*, int, int, long,
+    const float*, float, float, float*, float*, float*, float*, int, int, int64_t,
     const int*, SemSlabs);
 extern sem3d_acoustic_cpml_grads_T_deformed_fn const sem3d_acoustic_cpml_grads_T_deformed_by_flags[4];
 
@@ -327,7 +327,7 @@ __global__ void sem3d_elastic_stiffness(
     float Gxx, float Gyy, float Gzz, float Gxy, float Gxz, float Gyz,
     const float* __restrict__ jac,           // (E, m) |J| (may be uniform)
     float* __restrict__ Kx, float* __restrict__ Ky, float* __restrict__ Kz,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // imaging: grads of lam/mu/lam2mu from the bilinear-form derivative with the
 // saved forward field u and y = -dt2 invM o adjoint. Shared 6m.
@@ -340,7 +340,7 @@ __global__ void sem3d_elastic_imaging(
     const float* __restrict__ w3, const float* __restrict__ jac,
     float Gxx, float Gyy, float Gzz, float Gxy, float Gxz, float Gyz,
     float* __restrict__ gL2m, float* __restrict__ gLam, float* __restrict__ gMu,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // ============ 3-D elastic DEFORMED-metric kernels (Hex27 topography) =========
 // Metric-general analogue of sem3d_elastic_stiffness/_imaging: full per-node
@@ -359,7 +359,7 @@ using sem3d_elastic_stiffness_deformed_fn = void (*)(const float*, const float*,
     const float*, const int*, const float*, const float*, const float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, const float*, const float*, float, float, float*,
-    float*, float*, int, int, long);
+    float*, float*, int, int, int64_t);
 extern sem3d_elastic_stiffness_deformed_fn const sem3d_elastic_stiffness_deformed_by_flag[2];
 
 // deformed elastic imaging: grads of lam/mu/lam2mu from the bilinear form with
@@ -369,7 +369,7 @@ using sem3d_elastic_imaging_deformed_fn = void (*)(const float*, const float*,
     const float*, const float*, const float*, const float*, const int*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, const float*, const float*, float, float, float*,
-    float*, float*, int, int, long);
+    float*, float*, int, int, int64_t);
 extern sem3d_elastic_imaging_deformed_fn const sem3d_elastic_imaging_deformed_by_flag[2];
 
 // ============ 3-D velocity-stress elastic kernels (P8, VS + CPML) ===========
@@ -397,7 +397,7 @@ __global__ void sem3d_vs_sigma_div(
     const int* __restrict__ ibool, const float* __restrict__ D,
     float* __restrict__ Rx, float* __restrict__ Ry, float* __restrict__ Rz,
     float* __restrict__ P,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // C: the C-PML on the divergence by direction, per node: psi_j = a psi_j + b P_j
 // (the slot's axis), and R_i += the three slots of P + psi. a_n (6, n_global):
@@ -430,7 +430,7 @@ using sem3d_vs_stress_update_fn = void (*)(const float*, const float*, const flo
     float*, float*, const float*, const float*, const float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     int, const float*, const float*, const float*, float*, const int*, const float*,
-    float, float, float, float, float*, int, int, long);
+    float, float, float, float, float*, int, int, int64_t);
 extern sem3d_vs_stress_update_fn const sem3d_vs_stress_update_by_nc[3];
 
 // ---- P8 backward kernels (transposes of the three forward kernels) ---------
@@ -444,7 +444,7 @@ using sem3d_vs_stress_update_T_fn = void (*)(const float*, const float*, float*,
     const float*, const float*, const float*, const float*, int, const float*,
     const float*, const float*, float*, float*, float*, const int*, const float*, float,
     float, float, float, float*, float*, float*, float*, float*, float*, float*, int,
-    int, long);
+    int, int64_t);
 extern sem3d_vs_stress_update_T_fn const sem3d_vs_stress_update_T_by_nc[3];
 
 // K4 = vel_update^T (nodal): grad_inv_M via the update identity, lR = -dt invM lv
@@ -482,7 +482,7 @@ __global__ void sem3d_vs_sigma_div_T(
     const float* __restrict__ wHx, const float* __restrict__ wHy,
     const float* __restrict__ wHz,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 
 // ---- P8 on Hex27 (ElasticVSSEM3DDeformed): the four element kernels with the
@@ -507,7 +507,7 @@ __global__ void sem3d_vs_sigma_div_deformed(
     const int* __restrict__ ibool, const float* __restrict__ D,
     float* __restrict__ Rx, float* __restrict__ Ry, float* __restrict__ Rz,
     float* __restrict__ P,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // The deformed sem3d_vs_stress_update: the reference derivatives of the new v,
 // the physical gradients dv_c/dx_j = sum_a r_ca I_aj, then the flat kernel's
@@ -518,7 +518,7 @@ using sem3d_vs_stress_update_deformed_fn = void (*)(const float*, const float*,
     const float*, int, const float*, const float*, const float*, float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, const int*, const float*, float, float*, int, int,
-    long);
+    int64_t);
 extern sem3d_vs_stress_update_deformed_fn const sem3d_vs_stress_update_deformed_by_nc[3];
 
 // The deformed sem3d_vs_stress_update_T: the flat kernel's adjoint of the
@@ -530,7 +530,7 @@ using sem3d_vs_stress_update_T_deformed_fn = void (*)(const float*, const float*
     const float*, const float*, const float*, float*, float*, float*, const float*,
     const float*, const float*, const float*, const float*, const float*, const float*,
     const float*, const float*, const int*, const float*, float, float*, float*, float*,
-    float*, float*, float*, float*, int, int, long);
+    float*, float*, float*, float*, int, int, int64_t);
 extern sem3d_vs_stress_update_T_deformed_fn const sem3d_vs_stress_update_T_deformed_by_nc[3];
 
 // The deformed sem3d_vs_sigma_div_T: lsig_ij += w_J sum_a I_aj (D_a lR_i), or with
@@ -549,6 +549,6 @@ __global__ void sem3d_vs_sigma_div_T_deformed(
     const float* __restrict__ Igx, const float* __restrict__ Igy,
     const float* __restrict__ Igz,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 } // namespace sem3d

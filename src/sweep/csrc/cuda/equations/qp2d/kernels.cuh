@@ -295,7 +295,7 @@ __global__ void qp_forward(AcousticWavefieldPointer wf, Models mdl,
 
     const int sp = ctx.nx * ctx.nz;
     const int idx = iz * ctx.nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     auto f = wf.offset(b, sp);
 
     const Cell c = cell<Order, TILT>(f.u_now, f.psix, f.psiz, f.zetax, f.zetaz, cpml, ix, iz, ctx);
@@ -343,7 +343,7 @@ __global__ void qp_reverse(AcousticWavefieldPointer wf, Models mdl,
 
     const int sp = ctx.nx * ctx.nz;
     const int idx = iz * ctx.nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     auto f = wf.offset(b, sp);
 
     const Cell c = cell<Order, TILT>(f.u_now, f.psix, f.psiz, f.zetax, f.zetaz, cpml, ix, iz, ctx);
@@ -400,7 +400,7 @@ __global__ void qp_adjoint_prep(AcousticWavefieldPointer adj, State st, Models m
     const int nx = ctx.nx;
     const int sp = nx * ctx.nz;
     const int idx = iz * nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     auto f = adj.offset(b, sp);
     const float dt2 = ctx.dt * ctx.dt;
 
@@ -497,7 +497,7 @@ __global__ void qp_adjoint_prep(AcousticWavefieldPointer adj, State st, Models m
 #pragma unroll
         for (int k = 1; k <= (Order > 0 ? MS : 16); ++k) {
             if (Order <= 0 && k > M) break;
-            const long ip = mo + idx + k * nx, im = mo + idx - k * nx;
+            const int64_t ip = mo + idx + k * nx, im = mo + idx - k * nx;
             const float vp_p = mdl.vp[ip], vp_m = mdl.vp[im];
             const float gEp = (vp_p * vp_p) * dt2 * f.u_now[idx + k * nx]
                             * (2.f * mdl.eps[ip] * sinf(2.f * mdl.th[ip]));
@@ -542,7 +542,7 @@ __global__ void qp_adjoint_apply(AcousticWavefieldPointer adj, Scratch scr,
     const int nx = ctx.nx;
     const int sp = nx * ctx.nz;
     const int idx = iz * nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     auto f = adj.offset(b, sp);
     const float* __restrict__ TX = scr.tx + mo;
     const float* __restrict__ TZ = scr.tz + mo;
@@ -597,7 +597,7 @@ __global__ void qp_born_forward(AcousticWavefieldPointer bg, AcousticWavefieldPo
 
     const int sp = ctx.nx * ctx.nz;
     const int idx = iz * ctx.nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     auto fb = bg.offset(b, sp);
     auto fs = sc.offset(b, sp);
 
@@ -650,7 +650,7 @@ __global__ void qp_born_reverse(AcousticWavefieldPointer bg, AcousticWavefieldPo
 
     const int sp = ctx.nx * ctx.nz;
     const int idx = iz * ctx.nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     auto fb = bg.offset(b, sp);
     auto fs = sc.offset(b, sp);
 
@@ -687,7 +687,7 @@ __global__ void qp_born_image(AcousticWavefieldPointer adj, State bgst, const fl
 
     const int sp = ctx.nx * ctx.nz;
     const int idx = iz * ctx.nx + ix;
-    const long mo = (long)b * sp;
+    const int64_t mo = (int64_t)b * sp;
     const float lam = adj.u_now[mo + idx];
     float r0;
     if (rhs0_hist != nullptr) {

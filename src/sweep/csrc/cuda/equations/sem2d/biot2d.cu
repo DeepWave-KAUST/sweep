@@ -22,7 +22,7 @@ namespace {
 
 struct Biot2dCommon {
     int E, ng, ngll, m, nrec, nt, kmax, npts, nd;
-    long Em;
+    int64_t Em;
     float dt, decay, gain;
     bool cp, tensor, vmode, visc;
     const int* ibool; const float* D;
@@ -32,10 +32,10 @@ struct Biot2dCommon {
     const int* slot_elem; const float *wr, *share, *dragE, *dragP;
     const float *bxx, *bxz, *bzz;
     const float *ax, *bx, *az, *bz, *a_n;
-    const long *ifc_idx; const float *ifc_w, *ifc_nx, *ifc_nz;
+    const int64_t *ifc_idx; const float *ifc_w, *ifc_nx, *ifc_nz;
     const float *pvx, *pvz, *pp, *pqx, *pqz, *wav;
     int nsls; const float *ptau, *mtau, *gsls_w;
-    const long *rec_G, *rec_Ge; const float* rec_W;
+    const int64_t *rec_G, *rec_Ge; const float* rec_W;
 };
 
 template <class In>
@@ -43,7 +43,7 @@ Biot2dCommon biot2d_common(const In& in)
 {
     Biot2dCommon c{};
     c.E = in.n_elements; c.ng = in.n_global; c.ngll = in.ngll;
-    c.m = c.ngll * c.ngll; c.Em = static_cast<long>(c.E) * c.m;
+    c.m = c.ngll * c.ngll; c.Em = static_cast<int64_t>(c.E) * c.m;
     c.nrec = in.n_rec; c.nt = in.nt; c.kmax = in.kmax;
     c.dt = static_cast<float>(in.dt);
     c.decay = static_cast<float>(in.decay); c.gain = static_cast<float>(in.gain);
@@ -110,7 +110,7 @@ void biot2d_forward(const Sem2dBiotForwardInputCore& in) {
     cudaStream_t stream = sweep::current_stream();
     const Biot2dCommon c = biot2d_common(in);
     const int E = c.E, ng = c.ng, ngll = c.ngll, m = c.m, nrec = c.nrec, nt = c.nt;
-    const long Em = c.Em;
+    const int64_t Em = c.Em;
     const float dt = c.dt;
     float* vx = in.vx.data_ptr<float>();
     float* vz = in.vz.data_ptr<float>();
@@ -224,7 +224,7 @@ void biot2d_backward(const Sem2dBiotBackwardInputCore& in) {
     cudaStream_t stream = sweep::current_stream();
     const Biot2dCommon c = biot2d_common(in);
     const int E = c.E, ng = c.ng, ngll = c.ngll, m = c.m, nrec = c.nrec, nt = c.nt;
-    const long Em = c.Em;
+    const int64_t Em = c.Em;
     const float dt = c.dt;
     const int kmax = c.kmax;
     const float* gseis = nrec > 0 ? in.grad_seis.data_ptr<float>() : nullptr;

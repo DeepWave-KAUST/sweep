@@ -370,7 +370,7 @@ struct Driver {
         qp2d::State st{nullptr, nullptr, nullptr, nullptr, nullptr};
         Grads gr{nullptr, nullptr, nullptr, nullptr};
         if (state_row != nullptr) {
-            const long n = (long)s.B * s.nx * s.nz;
+            const int64_t n = (int64_t)s.B * s.nx * s.nz;
             st = qp2d::State{state_row, state_row + n, state_row + 2 * n,
                              state_row + 3 * n, state_row + 4 * n};
             if (grad_out != nullptr) gr = ws.grads;

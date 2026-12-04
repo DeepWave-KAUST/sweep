@@ -72,21 +72,21 @@ struct ViscoElastic2dGrad {
 };
 
 // Surface strip: [z-low row (nx) | z-high row (nx) | x-low col (nz) | x-high col (nz)].
-__host__ __device__ __forceinline__ long visco_elastic2d_strip_len(int nx, int nz)
+__host__ __device__ __forceinline__ int64_t visco_elastic2d_strip_len(int nx, int nz)
 {
     return 2L * nx + 2L * nz;
 }
 
-__device__ __forceinline__ long visco_elastic2d_strip_z(const SolverContext& solver, int ix, int iz)
+__device__ __forceinline__ int64_t visco_elastic2d_strip_z(const SolverContext& solver, int ix, int iz)
 {
     const int face = (solver.fsLo(0) && iz == solver.phys_z0()) ? 0 : 1;
-    return (long)face * solver.nx + ix;
+    return (int64_t)face * solver.nx + ix;
 }
 
-__device__ __forceinline__ long visco_elastic2d_strip_x(const SolverContext& solver, int ix, int iz)
+__device__ __forceinline__ int64_t visco_elastic2d_strip_x(const SolverContext& solver, int ix, int iz)
 {
     const int face = (solver.fsLo(2) && ix == elastic_x_left_surface_col(solver)) ? 0 : 1;
-    return 2L * solver.nx + (long)face * solver.nz + iz;
+    return 2L * solver.nx + (int64_t)face * solver.nz + iz;
 }
 
 // CPML band of the staggered velocity-derivative memories (as the elastic
@@ -128,7 +128,7 @@ void visco_elastic2d_stress_cell(
 
     int spatial_size = solver.nx * solver.nz;
     int idx = iz * solver.nx + ix;
-    const long off = (long)b * spatial_size + idx;
+    const int64_t off = (int64_t)b * spatial_size + idx;
 
     auto f = wf.offset(b, spatial_size);
 
@@ -139,8 +139,8 @@ void visco_elastic2d_stress_cell(
 
     if (!interior_path<Path> && visco_elastic2d_in_cpml(solver, ix, iz, halo)) {
         // Slab-resident CPML memories: exactly elastic_stress_kernel's update.
-        long xi = solver.aux_rd_x2(iz, ix);
-        long zi = solver.aux_rd_z2(iz, ix);
+        int64_t xi = solver.aux_rd_x2(iz, ix);
+        int64_t zi = solver.aux_rd_z2(iz, ix);
         bool st_x = solver.aux_x.stored(ix);
         bool st_z = solver.aux_z.stored(iz);
 
@@ -190,7 +190,7 @@ void visco_elastic2d_stress_cell(
         }
         const float den   = l2m - 0.5f * sum_cp;
         const float cross = 0.5f * sum_cross;
-        const long sbase = (long)b * visco_elastic2d_strip_len(solver.nx, solver.nz);
+        const int64_t sbase = (int64_t)b * visco_elastic2d_strip_len(solver.nx, solver.nz);
         if (is_z_fs) {                       // szz = 0: solve dvz/dz
             float hist = 0.f;
             #pragma unroll
@@ -247,7 +247,7 @@ void visco_elastic2d_stress_cell(
     f.sxz[idx] = sxz;
 
     if (optional_output<Path>(u_this)) {
-        const long comp_stride = (long)solver.B * spatial_size;
+        const int64_t comp_stride = (int64_t)solver.B * spatial_size;
         u_this[off] = f.vx[idx];
         u_this[comp_stride + off] = f.vz[idx];
     }
@@ -326,7 +326,7 @@ void visco_elastic2d_stress_adjoint_prepare_cell(
 
     int spatial_size = solver.nx * solver.nz;
     int idx = iz * solver.nx + ix;
-    const long off = (long)b * spatial_size + idx;
+    const int64_t off = (int64_t)b * spatial_size + idx;
 
     auto f = wf.offset(b, spatial_size);
 
@@ -424,8 +424,8 @@ void visco_elastic2d_stress_adjoint_prepare_cell(
             ix >= solver.phys_x0() && ix < solver.phys_x1() &&
             iz >= solver.phys_z0() && iz < solver.phys_z1();
     if (image) {
-        const float* fvx_b = g.fvx + (long)b * spatial_size;
-        const float* fvz_b = g.fvz + (long)b * spatial_size;
+        const float* fvx_b = g.fvx + (int64_t)b * spatial_size;
+        const float* fvz_b = g.fvz + (int64_t)b * spatial_size;
         const float fvx_x = elastic_fs_sgradient_x_2d<Order, DIFF_BACKWARD, Path>(fvx_b, ix, iz, grad_ctx, solver, true, true);
         const float fvz_z = elastic_top_fs_sgradient_z_2d<Order, DIFF_BACKWARD, Path>(fvz_b, ix, iz, grad_ctx, solver, true, true);
         const float fvx_z = elastic_top_fs_sgradient_z_2d<Order, DIFF_FORWARD, Path> (fvx_b, ix, iz, grad_ctx, solver, false);
@@ -434,7 +434,7 @@ void visco_elastic2d_stress_adjoint_prepare_cell(
         const float exx_raw = fvx_x;
         const float exz = fvx_z + fvz_x;
         float exx_f = exx_raw, ezz_f = fvz_z, ezz_in_x = fvz_z;
-        const long sbase = (long)b * visco_elastic2d_strip_len(solver.nx, solver.nz);
+        const int64_t sbase = (int64_t)b * visco_elastic2d_strip_len(solver.nx, solver.nz);
         if (is_z_fs) { ezz_f = g.fs_strain[sbase + visco_elastic2d_strip_z(solver, ix, iz)]; ezz_in_x = ezz_f; }
         if (is_x_fs) { exx_f = g.fs_strain[sbase + visco_elastic2d_strip_x(solver, ix, iz)]; }
         const float theta = exx_f + ezz_f;
@@ -482,8 +482,8 @@ void visco_elastic2d_stress_adjoint_prepare_cell(
             g.g_M[l][off] -= G_M[l];
         }
 
-        const float* fvx_next_b = g.fvx_next + (long)b * spatial_size;
-        const float* fvz_next_b = g.fvz_next + (long)b * spatial_size;
+        const float* fvx_next_b = g.fvx_next + (int64_t)b * spatial_size;
+        const float* fvz_next_b = g.fvz_next + (int64_t)b * spatial_size;
         g.g_rho[off] += (f.vx[idx] * (fvx_b[idx] - fvx_next_b[idx]) +
                          f.vz[idx] * (fvz_b[idx] - fvz_next_b[idx])) / g.rho[off];
     }
@@ -498,10 +498,10 @@ void visco_elastic2d_stress_adjoint_prepare_cell(
     }
 
     // Transpose of the CPML accumulation (elastic_stress_adjoint_prepare).
-    float* qxx_b = qxx + (long)b * spatial_size;
-    float* qzz_b = qzz + (long)b * spatial_size;
-    float* qxz_b = qxz + (long)b * spatial_size;
-    float* qzx_b = qzx + (long)b * spatial_size;
+    float* qxx_b = qxx + (int64_t)b * spatial_size;
+    float* qzz_b = qzz + (int64_t)b * spatial_size;
+    float* qxz_b = qxz + (int64_t)b * spatial_size;
+    float* qzx_b = qzx + (int64_t)b * spatial_size;
     if (interior_path<Path> || !visco_elastic2d_in_cpml(solver, ix, iz, halo)) {
         qxx_b[idx] = bxx;
         qzz_b[idx] = bzz;
@@ -509,8 +509,8 @@ void visco_elastic2d_stress_adjoint_prepare_cell(
         qzx_b[idx] = bxz;
         return;
     }
-    long xi = solver.aux_rd_x2(iz, ix);
-    long zi = solver.aux_rd_z2(iz, ix);
+    int64_t xi = solver.aux_rd_x2(iz, ix);
+    int64_t zi = solver.aux_rd_z2(iz, ix);
     const float tmp_vxx = f.m_vxx[xi] + bxx;
     const float tmp_vzz = f.m_vzz[zi] + bzz;
     const float tmp_vxz = f.m_vxz[zi] + bxz;

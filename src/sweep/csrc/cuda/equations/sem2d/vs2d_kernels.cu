@@ -11,7 +11,7 @@ namespace sem2d {
 // classes' sums.
 template <int NC>
 __device__ __forceinline__ void vs2d_stress_increment(
-    float* __restrict__ sig, long Em, int off, const float gv[4], float dt,
+    float* __restrict__ sig, int64_t Em, int off, const float gv[4], float dt,
     const float* __restrict__ lam, const float* __restrict__ mu,
     const float* __restrict__ lam2mu, const float* __restrict__ cij)
 {
@@ -42,7 +42,7 @@ __device__ __forceinline__ void vs2d_stress_increment(
 // saved stretched gradients gvs (the save_gv slice).
 template <int NC>
 __device__ __forceinline__ void vs2d_stress_adjoint(
-    const float* __restrict__ lsig, const float* __restrict__ gvs, long Em, int off,
+    const float* __restrict__ lsig, const float* __restrict__ gvs, int64_t Em, int off,
     float dt, const float* __restrict__ lam, const float* __restrict__ mu,
     const float* __restrict__ lam2mu, const float* __restrict__ cij,
     float* __restrict__ gLam, float* __restrict__ gMu, float* __restrict__ gL2m,
@@ -99,7 +99,7 @@ __global__ void sem2d_vs_sigma_div(
     const float* __restrict__ Iex, const float* __restrict__ Iez,
     const int* __restrict__ ibool, const float* __restrict__ D,
     float* __restrict__ Rx, float* __restrict__ Rz, float* __restrict__ P,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -107,7 +107,7 @@ __global__ void sem2d_vs_sigma_div(
     if (tid >= m) return;
     const int kx = tid % ngll, kz = tid / ngll;
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     // block-uniform: the barriers below stay legal
     const bool layer = a_x && __syncthreads_or(
         a_x[off] != 0.f || a_z[off] != 0.f || b_x[off] != 0.f || b_z[off] != 0.f);
@@ -217,7 +217,7 @@ __global__ void sem2d_vs_stress_update(
     if (tid >= m) return;
     const int kx = tid % ngll, kz = tid / ngll;
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
 
     extern __shared__ float sh[];
     float* s_vx = sh; float* s_vz = sh + m;
@@ -285,7 +285,7 @@ __global__ void sem2d_vs_stress_update_T(
     if (tid >= m) return;
     const int kx = tid % ngll, kz = tid / ngll;
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
 
     float lg[4];
     vs2d_stress_adjoint<NC>(lsig, save_gv, Em, off, dt, lam, mu, lam2mu, cij,
@@ -378,7 +378,7 @@ __global__ void sem2d_vs_sigma_div_T(
     const float* __restrict__ Ixx, const float* __restrict__ Ixz,
     const float* __restrict__ Iex, const float* __restrict__ Iez,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -386,7 +386,7 @@ __global__ void sem2d_vs_sigma_div_T(
     if (tid >= m) return;
     const int kx = tid % ngll, kz = tid / ngll;
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const bool layer = a_x && __syncthreads_or(
         a_x[off] != 0.f || a_z[off] != 0.f || b_x[off] != 0.f || b_z[off] != 0.f);
 

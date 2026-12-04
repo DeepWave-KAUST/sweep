@@ -44,7 +44,7 @@ using fdtd::Box;
 struct RowBox : Box { int ali = -1; };
 
 __device__ __forceinline__ bool box_index(const RowBox& r, int B, int& ix, int& iy, int& iz, int& b,
-                                          int nx = 0, int ny = 0, long spatial = 0)
+                                          int nx = 0, int ny = 0, int64_t spatial = 0)
 {
     const int nbz = r.zhi - r.zlo;
     iy = r.ylo + blockIdx.y * blockDim.y + threadIdx.y;
@@ -53,7 +53,7 @@ __device__ __forceinline__ bool box_index(const RowBox& r, int B, int& ix, int& 
     iz = r.zlo + izg % nbz;
     int x0 = r.xlo;
     if (r.ali >= 0) {
-        const long row = (long)b * spatial + ((long)iz * ny + iy) * nx;   // element offset of (b, iz, iy, 0)
+        const int64_t row = (int64_t)b * spatial + ((int64_t)iz * ny + iy) * nx;   // element offset of (b, iz, iy, 0)
         x0 -= (int)((r.ali + row + r.xlo) & 31);
     }
     ix = x0 + blockIdx.x * blockDim.x + threadIdx.x;
@@ -124,7 +124,7 @@ __global__ void a3d_fwd_interior(
     LaplaceParam lap_ctx, SolverContext solver, RowBox box)
 {
     int ix, iy, iz, b;
-    if (!box_index(box, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (long)solver.nx * solver.ny * solver.nz)) return;
+    if (!box_index(box, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (int64_t)solver.nx * solver.ny * solver.nz)) return;
     a3d_fwd_interior_cell<Order>(A3dCell{ix, iy, iz, b}, wf, u_this, vp, lap_ctx, solver);
 }
 
@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
     AcousticCPMLPointer cpml, SolverContext solver, RowBox reg)
 {
     int ix, iy, iz, b;
-    if (!box_index(reg, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (long)solver.nx * solver.ny * solver.nz)) return;
+    if (!box_index(reg, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (int64_t)solver.nx * solver.ny * solver.nz)) return;
     int stride_y = solver.nx;
     int stride_z = solver.nx * solver.ny;
     int spatial_size = solver.nx * solver.ny * solver.nz;
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
 
     if (in_pml_x) {
         float dudx = gradient<3, Order, X>(f.u_now, ix, iy, iz, grad_ctx);
-        long xi = solver.aux_rd_x3(iz, iy, ix);
+        int64_t xi = solver.aux_rd_x3(iz, iy, ix);
         float dpsixdx = gradient_at<Order>(f.psix, (int)xi, grad_ctx.sx,
                                            grad_ctx.M, grad_ctx.coeff, grad_ctx.dx);
         float ax_ = cpml.ax[ix];
@@ -191,7 +191,7 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
 
     if (in_pml_y) {
         float dudy = gradient<3, Order, Y>(f.u_now, ix, iy, iz, grad_ctx);
-        long yi = solver.aux_rd_y3(iz, iy, ix);
+        int64_t yi = solver.aux_rd_y3(iz, iy, ix);
         float dpsiydy = gradient_at<Order>(f.psiy, (int)yi, grad_ctx.sy,
                                            grad_ctx.M, grad_ctx.coeff, grad_ctx.dy);
         float ay_ = cpml.ay[iy];
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
 
     if (in_pml_z) {
         float dudz = gradient<3, Order, Z>(f.u_now, ix, iy, iz, grad_ctx);
-        long zi = solver.aux_rd_z3(iz, iy, ix);
+        int64_t zi = solver.aux_rd_z3(iz, iy, ix);
         float dpsizdz = gradient_at<Order>(f.psiz, (int)zi, grad_ctx.sz,
                                            grad_ctx.M, grad_ctx.coeff, grad_ctx.dz);
         float az_ = cpml.az[iz];
@@ -322,7 +322,7 @@ __global__ void a3d_nopml_box(
     const float* __restrict__ adj, float* __restrict__ grad, int save_width, RowBox box)
 {
     int ix, iy, iz, b;
-    if (!box_index(box, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (long)solver.nx * solver.ny * solver.nz)) return;
+    if (!box_index(box, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (int64_t)solver.nx * solver.ny * solver.nz)) return;
     a3d_nopml_box_cell<Order>(A3dCell{ix, iy, iz, b}, wf, u_this, vp, lap_ctx, solver, adj, grad,
                               save_width);
 }
@@ -344,14 +344,14 @@ __global__ void a3d_nopml_box(
 // not branched on: as a branch it stays a PHI inside the row loop, ix is not
 // affine in gx to the vectoriser and the stencil loads become gathers (the
 // row does not vectorise).
-inline A3dCell row_box_cell_at(const RowBox& r, int nx, int ny, long spatial, int gx, int gy, int gz)
+inline A3dCell row_box_cell_at(const RowBox& r, int nx, int ny, int64_t spatial, int gx, int gy, int gz)
 {
     const int nbz = r.zhi - r.zlo;
     A3dCell c;
     c.iy = r.ylo + gy;
     c.b = gz / nbz;
     c.iz = r.zlo + gz % nbz;
-    const long row = (long)c.b * spatial + ((long)c.iz * ny + c.iy) * nx;   // element offset of (b, iz, iy, 0)
+    const int64_t row = (int64_t)c.b * spatial + ((int64_t)c.iz * ny + c.iy) * nx;   // element offset of (b, iz, iy, 0)
     const int shift = (int)((r.ali + row + r.xlo) & 31) & -(int)(r.ali >= 0);   // 0 when ali < 0
     c.ix = r.xlo - shift + gx;
     return c;
@@ -378,7 +378,7 @@ inline auto row_box_rows(const RowBox& r, CellBox3 in, const SolverContext& solv
                     std::max(first_solid[iy - in.y0], solver.topo_rows[iy * solver.nx + ix]);
     }
     const int nx = solver.nx, ny = solver.ny, nb = solver.B;
-    const long spatial = (long)solver.nx * solver.ny * solver.nz;
+    const int64_t spatial = (int64_t)solver.nx * solver.ny * solver.nz;
     return [r, in, none, nx, ny, nb, spatial, first_solid = std::move(first_solid)](int gy, int gz) {
         if (none)
             return sweep::host::RowSpan{};
@@ -403,7 +403,7 @@ struct A3dFwdInteriorRows {
     {
         auto call = [&](auto&&... a) { a3d_fwd_interior<Order>(a...); };
         const int nx = solver.nx, ny = solver.ny;
-        const long spatial = (long)solver.nx * solver.ny * solver.nz;
+        const int64_t spatial = (int64_t)solver.nx * solver.ny * solver.nz;
         const auto span = row_box_rows(
             box, CellBox3{box.xlo, box.xhi, box.ylo, box.yhi, box.zlo, box.zhi}, solver, true);
         sweep::host::with_optional(u_this, [&](auto path) {
@@ -441,7 +441,7 @@ struct A3dNopmlBoxRows {
             solver.cut_z_lo() ? solver.phys_z0() : solver.phys_z0() + save_width,
             solver.cut_z_hi() ? solver.phys_z1() : solver.phys_z1() - save_width};
         const int nx = solver.nx, ny = solver.ny;
-        const long spatial = (long)solver.nx * solver.ny * solver.nz;
+        const int64_t spatial = (int64_t)solver.nx * solver.ny * solver.nz;
         const auto span = row_box_rows(box, grad != nullptr ? all.intersect(image) : all, solver, false);
         sweep::host::with_optionals(
             [&](auto path) {

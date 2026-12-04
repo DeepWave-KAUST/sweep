@@ -302,7 +302,7 @@ struct BornDriver {
     {
         qp2d::State sc{nullptr, nullptr, nullptr, nullptr, nullptr};
         const int slot = sweep_order_slot(s.order);
-        const long n = (long)s.B * s.nx * s.nz;
+        const int64_t n = (int64_t)s.B * s.nx * s.nz;
         if (state_row != nullptr) {
             sc = qp2d::State{state_row, state_row + n, state_row + 2 * n, state_row + 3 * n, state_row + 4 * n};
             if (grad_out != nullptr) {

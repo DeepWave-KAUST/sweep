@@ -27,7 +27,7 @@ struct Vs2dCommon {
     const float *wJ, *Ixx, *Ixz, *Iex, *Iez, *inv_M;
     const float *ax, *bx, *az, *bz, *a_n;
     const float *px, *pz, *ptau, *mtau, *gsls_w;
-    const long* rec_G; const float* rec_W;
+    const int64_t* rec_G; const float* rec_W;
 };
 
 template <class In>
@@ -99,7 +99,7 @@ void elastic_vs2d_forward(const Sem2dVsForwardInputCore& in) {
     float* s_vx = save ? in.save_vx.data_ptr<float>() : nullptr;
     float* s_vz = save ? in.save_vz.data_ptr<float>() : nullptr;
     float* s_gv = save ? in.save_gv.data_ptr<float>() : nullptr;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
 
     const size_t sh4 = static_cast<size_t>(4 * m) * sizeof(float);
     const size_t sh2 = static_cast<size_t>(2 * m) * sizeof(float);
@@ -172,7 +172,7 @@ void elastic_vs2d_backward(const Sem2dVsBackwardInputCore& in) {
     float* gMt = c.nsls ? in.grad_mtau.data_ptr<float>() : nullptr;
     float* gM = in.grad_inv_M.data_ptr<float>();
     float* gW = in.grad_wavelet.data_ptr<float>();
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
 
     const size_t sh4 = static_cast<size_t>(4 * m) * sizeof(float);
     const int TPB = 256;

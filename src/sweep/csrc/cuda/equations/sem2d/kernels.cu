@@ -76,7 +76,7 @@ __global__ void sem2d_acoustic_newmark(
 }
 
 __global__ void sem2d_dirichlet_fill(
-    float* __restrict__ chi_next, const long* __restrict__ didx, int k)
+    float* __restrict__ chi_next, const int64_t* __restrict__ didx, int k)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= k) return;
@@ -84,7 +84,7 @@ __global__ void sem2d_dirichlet_fill(
 }
 
 __global__ void sem2d_dirichlet_fill_b(
-    float* __restrict__ f, const long* __restrict__ didx, int k, int ng)
+    float* __restrict__ f, const int64_t* __restrict__ didx, int k, int ng)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= k) return;
@@ -93,7 +93,7 @@ __global__ void sem2d_dirichlet_fill_b(
 
 __global__ void sem2d_record(
     const float* __restrict__ field,
-    const long*  __restrict__ rec_G,
+    const int64_t*  __restrict__ rec_G,
     const float* __restrict__ rec_W,
     float* __restrict__ seis,
     int n, int nt, int n_rec, int mgll, int ng)
@@ -128,7 +128,7 @@ __global__ void sem2d_scale2_b(const float* __restrict__ a,
 }
 
 __global__ void sem2d_adjoint_source(
-    const float* __restrict__ grad_syn, const long* __restrict__ rec_G,
+    const float* __restrict__ grad_syn, const int64_t* __restrict__ rec_G,
     const float* __restrict__ rec_W, float* __restrict__ adj,
     int tcol, int nt, int n_rec, int mgll) {
     const int rj = blockIdx.x * blockDim.x + threadIdx.x;
@@ -138,7 +138,7 @@ __global__ void sem2d_adjoint_source(
 }
 
 __global__ void sem2d_adjoint_source_b(
-    const float* __restrict__ grad_syn, const long* __restrict__ rec_G,
+    const float* __restrict__ grad_syn, const int64_t* __restrict__ rec_G,
     const float* __restrict__ rec_W, float* __restrict__ adj,
     int tcol, int nt, int n_rec, int mgll, int ng) {
     const int rj = blockIdx.x * blockDim.x + threadIdx.x;
@@ -607,12 +607,12 @@ __global__ void sem2d_dirichlet_fill5(
     float* __restrict__ f3, float* __restrict__ f4,
     float* __restrict__ s0, float* __restrict__ s1, float* __restrict__ s2,
     float* __restrict__ s3, float* __restrict__ s4,   // may be null
-    const long* __restrict__ didx, int k, int ng) {
+    const int64_t* __restrict__ didx, int k, int ng) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= k) return;
     // shot batch: gridDim.y = B; the dirichlet node set is per-mesh.
     const size_t o = static_cast<size_t>(blockIdx.y) * ng;
-    const long i = didx[j] + o;
+    const int64_t i = didx[j] + o;
     f0[i] = 0.f; f1[i] = 0.f; f2[i] = 0.f; f3[i] = 0.f; f4[i] = 0.f;
     if (s0) s0[i] = 0.f;
     if (s1) { s1[i] = 0.f; s2[i] = 0.f; s3[i] = 0.f; s4[i] = 0.f; }
@@ -664,7 +664,7 @@ __global__ void sem2d_acoustic_cpml_combine_f(
 // history row by nband (a (nt, B, nband) layout whose step base the host
 // helper computes). A 1-D launch (ng unused, blockIdx.y == 0) is unchanged.
 __global__ void sem2d_band_gather(
-    const float* __restrict__ field, const long* __restrict__ band_idx,
+    const float* __restrict__ field, const int64_t* __restrict__ band_idx,
     float* __restrict__ out, int nband, int ng) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     field += static_cast<size_t>(blockIdx.y) * ng;
@@ -673,7 +673,7 @@ __global__ void sem2d_band_gather(
 }
 
 __global__ void sem2d_band_scatter(
-    const float* __restrict__ vals, const long* __restrict__ band_idx,
+    const float* __restrict__ vals, const int64_t* __restrict__ band_idx,
     float* __restrict__ field, int nband, int ng) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     vals += static_cast<size_t>(blockIdx.y) * nband;
@@ -704,7 +704,7 @@ __device__ __forceinline__ float sem2d_block_max(float v) {
 // the band nodes -> scale[shot]. The int8 scale is PER SHOT -- one shot's
 // amplitude must not set another's quantisation step.
 __global__ void sem2d_band_amax(
-    const float* __restrict__ field, const long* __restrict__ band_idx,
+    const float* __restrict__ field, const int64_t* __restrict__ band_idx,
     float* __restrict__ scale, int nband, int ng) {
     field += static_cast<size_t>(blockIdx.y) * ng;
     scale += blockIdx.y;
@@ -734,7 +734,7 @@ __device__ __forceinline__ float sem_band_get(signed char v) {
 
 template <typename T>
 __global__ void sem2d_band_gather_q(
-    const float* __restrict__ field, const long* __restrict__ band_idx,
+    const float* __restrict__ field, const int64_t* __restrict__ band_idx,
     T* __restrict__ out, const float* __restrict__ scale, int nband, int ng) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     field += static_cast<size_t>(blockIdx.y) * ng;
@@ -747,7 +747,7 @@ __global__ void sem2d_band_gather_q(
 
 template <typename T>
 __global__ void sem2d_band_scatter_q(
-    const T* __restrict__ vals, const long* __restrict__ band_idx,
+    const T* __restrict__ vals, const int64_t* __restrict__ band_idx,
     float* __restrict__ field, const float* __restrict__ scale, int nband,
     int ng) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -759,8 +759,8 @@ __global__ void sem2d_band_scatter_q(
     field[band_idx[j]] = scale ? v * ((*scale + 1e-30f) / 127.0f) : v;
 }
 
-void sem2d_band_save(const float* field, const long* band_idx,
-                     SemBandHist h, long step, int nband,
+void sem2d_band_save(const float* field, const int64_t* band_idx,
+                     SemBandHist h, int64_t step, int nband,
                      int tpb, cudaStream_t stream,
                      int B, int ng) {
     if (!h.data || nband <= 0) return;
@@ -788,7 +788,7 @@ void sem2d_band_save(const float* field, const long* band_idx,
     }
 }
 
-void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
+void sem2d_band_load(SemBandHist h, int64_t step, const int64_t* band_idx,
                      float* field, int nband, int tpb,
                      cudaStream_t stream, int B, int ng) {
     if (!h.data || nband <= 0) return;
@@ -835,8 +835,8 @@ __global__ void sem2d_elastic_adj_carry(
 // derivatives, aPML brackets) are stored as m contiguous floats per element, so
 // the band copy moves whole element blocks rather than single nodes.
 __global__ void sem2d_band_gather_elem(
-    const float* __restrict__ field, const long* __restrict__ elem_idx,
-    float* __restrict__ out, int nbe, int m, long Em) {
+    const float* __restrict__ field, const int64_t* __restrict__ elem_idx,
+    float* __restrict__ out, int nbe, int m, int64_t Em) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     field += static_cast<size_t>(blockIdx.y) * Em;
     out += static_cast<size_t>(blockIdx.y) * nbe * m;
@@ -847,8 +847,8 @@ __global__ void sem2d_band_gather_elem(
 }
 
 __global__ void sem2d_band_scatter_elem(
-    const float* __restrict__ vals, const long* __restrict__ elem_idx,
-    float* __restrict__ field, int nbe, int m, long Em) {
+    const float* __restrict__ vals, const int64_t* __restrict__ elem_idx,
+    float* __restrict__ field, int nbe, int m, int64_t Em) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     vals += static_cast<size_t>(blockIdx.y) * nbe * m;
     field += static_cast<size_t>(blockIdx.y) * Em;
@@ -876,13 +876,13 @@ __global__ void sem2d_band_scatter_elem(
 // has the same u rings and shows none of it, so that reading is a plausible
 // mechanism, not an established one.
 __global__ void sem2d_band_amax_elem(
-    const float* __restrict__ field, const long* __restrict__ elem_idx,
-    float* __restrict__ scale, int nbe, int m, long Em) {
+    const float* __restrict__ field, const int64_t* __restrict__ elem_idx,
+    float* __restrict__ scale, int nbe, int m, int64_t Em) {
     const int e = blockIdx.x;
     if (e >= nbe) return;
     field += static_cast<size_t>(blockIdx.y) * Em;
     scale += static_cast<size_t>(blockIdx.y) * nbe;
-    const long base = elem_idx[e] * m;
+    const int64_t base = elem_idx[e] * m;
     float v = 0.0f;
     for (int j = threadIdx.x; j < m; j += blockDim.x)
         v = fmaxf(v, fabsf(field[base + j]));
@@ -892,9 +892,9 @@ __global__ void sem2d_band_amax_elem(
 
 template <typename T>
 __global__ void sem2d_band_gather_elem_q(
-    const float* __restrict__ field, const long* __restrict__ elem_idx,
+    const float* __restrict__ field, const int64_t* __restrict__ elem_idx,
     T* __restrict__ out, const float* __restrict__ scale, int nbe, int m,
-    long Em) {
+    int64_t Em) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     field += static_cast<size_t>(blockIdx.y) * Em;
     out += static_cast<size_t>(blockIdx.y) * nbe * m;
@@ -907,9 +907,9 @@ __global__ void sem2d_band_gather_elem_q(
 
 template <typename T>
 __global__ void sem2d_band_scatter_elem_q(
-    const T* __restrict__ vals, const long* __restrict__ elem_idx,
+    const T* __restrict__ vals, const int64_t* __restrict__ elem_idx,
     float* __restrict__ field, const float* __restrict__ scale, int nbe,
-    int m, long Em) {
+    int m, int64_t Em) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     vals += static_cast<size_t>(blockIdx.y) * nbe * m;
     field += static_cast<size_t>(blockIdx.y) * Em;
@@ -922,8 +922,8 @@ __global__ void sem2d_band_scatter_elem_q(
 }
 
 void sem2d_band_save_elem(const float* field,
-                          const long* elem_idx, SemBandHist h,
-                          long step, int nbe, int m, long Em,
+                          const int64_t* elem_idx, SemBandHist h,
+                          int64_t step, int nbe, int m, int64_t Em,
                           int tpb, cudaStream_t stream,
                           int B) {
     if (!h.data || nbe <= 0) return;
@@ -953,9 +953,9 @@ void sem2d_band_save_elem(const float* field,
     }
 }
 
-void sem2d_band_load_elem(SemBandHist h, long step,
-                          const long* elem_idx, float* field,
-                          int nbe, int m, long Em, int tpb,
+void sem2d_band_load_elem(SemBandHist h, int64_t step,
+                          const int64_t* elem_idx, float* field,
+                          int nbe, int m, int64_t Em, int tpb,
                           cudaStream_t stream, int B) {
     if (!h.data || nbe <= 0) return;
     const int n = nbe * m;
@@ -1231,7 +1231,7 @@ __global__ void sem2d_elastic_cpml_element(
     float* __restrict__ save_sd_xx, float* __restrict__ save_sd_zx,
     float* __restrict__ save_sd_xz, float* __restrict__ save_sd_zz,
     float* __restrict__ save_apx, float* __restrict__ save_apz,
-    long save_off, int ngll, int E, int ng)
+    int64_t save_off, int ngll, int E, int ng)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -1618,7 +1618,7 @@ __global__ void sem2d_elastic_cpml_gradM(
 
 __global__ void sem2d_ifc_ac(
     const float* __restrict__ ux, const float* __restrict__ uz,
-    const long* __restrict__ gidx, const float* __restrict__ w,
+    const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz,
     float* __restrict__ s_ac, int n_pts, int ng)
 {
@@ -1626,13 +1626,13 @@ __global__ void sem2d_ifc_ac(
     { const size_t fo = static_cast<size_t>(blockIdx.y) * ng;
       ux += fo; uz += fo; s_ac += fo; }
     if (j >= n_pts) return;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     atomicAdd(&s_ac[g], w[j] * (nx[j] * ux[g] + nz[j] * uz[g]));
 }
 
 __global__ void sem2d_ifc_el(
     const float* __restrict__ chi_dd,
-    const long* __restrict__ gidx, const float* __restrict__ w,
+    const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ nz,
     float* __restrict__ f_x, float* __restrict__ f_z, int n_pts, int ng)
 {
@@ -1640,7 +1640,7 @@ __global__ void sem2d_ifc_el(
     { const size_t fo = static_cast<size_t>(blockIdx.y) * ng;
       chi_dd += fo; f_x += fo; f_z += fo; }
     if (j >= n_pts) return;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float pw = -w[j] * chi_dd[g];
     atomicAdd(&f_x[g], pw * nx[j]);
     atomicAdd(&f_z[g], pw * nz[j]);
@@ -1672,7 +1672,7 @@ __global__ void sem2d_illum_rec(
 __global__ void sem2d_ifc_pml_ac(
     const float* __restrict__ ux, const float* __restrict__ uz,
     const float* __restrict__ ux_prev, const float* __restrict__ uz_prev,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ mem, float* __restrict__ s_ac, float* __restrict__ tape,
     int n_p, int ng)
 {
@@ -1684,7 +1684,7 @@ __global__ void sem2d_ifc_pml_ac(
     const size_t pj = static_cast<size_t>(b) * n_p + j;
     float* m = mem + pj * 4;
     const float* c = cf + static_cast<size_t>(j) * IFC_PML_K;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float qx = c[17] * m[2] + c[18] * ux[g] + c[19] * ux_prev[g];
     const float qz = c[21] * m[3] + c[22] * uz[g] + c[23] * uz_prev[g];
     m[2] = qx; m[3] = qz;
@@ -1696,7 +1696,7 @@ __global__ void sem2d_ifc_pml_ac(
 __global__ void sem2d_ifc_pml_el(
     const float* __restrict__ chi_dd, const float* __restrict__ chi,
     const float* __restrict__ chi_prev,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ mem, float* __restrict__ f_x, float* __restrict__ f_z,
     float* __restrict__ tape, int n_p, int ng)
 {
@@ -1708,7 +1708,7 @@ __global__ void sem2d_ifc_pml_el(
     const size_t pj = static_cast<size_t>(b) * n_p + j;
     float* m = mem + pj * 4;
     const float* c = cf + static_cast<size_t>(j) * IFC_PML_K;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float dd = chi_dd[g], ch = chi[g], cp = chi_prev[g];
     const float rx = c[6] * m[0] + c[7] * ch + c[8] * cp;
     const float rz = c[13] * m[1] + c[14] * ch + c[15] * cp;
@@ -1722,7 +1722,7 @@ __global__ void sem2d_ifc_pml_el(
 }
 
 __global__ void sem2d_ifc_pml_tape_add(
-    const float* __restrict__ tape, const long* __restrict__ gidx,
+    const float* __restrict__ tape, const int64_t* __restrict__ gidx,
     float* __restrict__ out0, int slot0, float* __restrict__ out1, int slot1,
     int n_p, int ng)
 {
@@ -1731,14 +1731,14 @@ __global__ void sem2d_ifc_pml_tape_add(
     if (j >= n_p) return;
     const size_t pj = static_cast<size_t>(b) * n_p + j;
     const size_t fo = static_cast<size_t>(b) * ng;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     atomicAdd(&out0[fo + g], tape[pj * 3 + slot0]);
     if (out1) atomicAdd(&out1[fo + g], tape[pj * 3 + slot1]);
 }
 
 __global__ void sem2d_ifc_pml_el_T(
     const float* __restrict__ y_x, const float* __restrict__ y_z,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ lmem, float* __restrict__ lchidd, float* __restrict__ scr,
     int n_p, int ng)
 {
@@ -1751,7 +1751,7 @@ __global__ void sem2d_ifc_pml_el_T(
     float* L = lmem + pj * 4;
     float* sc = scr + pj * 2;
     const float* c = cf + static_cast<size_t>(j) * IFC_PML_K;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float lpz = -c[0] * y_x[g], lpx = -c[1] * y_z[g];
     const float Lx = -c[5] * lpx + c[6] * L[0];
     const float Lz = -c[12] * lpz + c[13] * L[1];
@@ -1764,7 +1764,7 @@ __global__ void sem2d_ifc_pml_el_T(
 }
 
 __global__ void sem2d_ifc_pml_scr_add(
-    const float* __restrict__ scr, const long* __restrict__ gidx,
+    const float* __restrict__ scr, const int64_t* __restrict__ gidx,
     float* __restrict__ lchi_G, int n_p, int ng)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1776,7 +1776,7 @@ __global__ void sem2d_ifc_pml_scr_add(
 
 __global__ void sem2d_ifc_pml_ac_T(
     const float* __restrict__ lchidd, const float* __restrict__ inv_M,
-    const long* __restrict__ gidx, const float* __restrict__ cf,
+    const int64_t* __restrict__ gidx, const float* __restrict__ cf,
     float* __restrict__ lmem,
     float* __restrict__ sc_now_x, float* __restrict__ sc_now_z,
     float* __restrict__ sc_prev_x, float* __restrict__ sc_prev_z, int n_p, int ng)
@@ -1789,7 +1789,7 @@ __global__ void sem2d_ifc_pml_ac_T(
     const size_t pj = static_cast<size_t>(b) * n_p + j;
     float* L = lmem + pj * 4;
     const float* c = cf + static_cast<size_t>(j) * IFC_PML_K;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float ls = inv_M[g] * lchidd[g];
     const float Qx = -c[0] * c[16] * ls + c[17] * L[2];
     const float Qz = -c[1] * c[20] * ls + c[21] * L[3];
