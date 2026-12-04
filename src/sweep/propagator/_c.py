@@ -16,7 +16,7 @@ except ImportError:      # torch < 2.0: no Dynamo, nothing to keep out of a trac
         return fn
 from sweep.memory.torch import Allocator
 from sweep.memory.shape import Layout
-from sweep.core.arguments import validate_memory_strategy
+from sweep.core.arguments import validate_memory_strategy, warn_deprecated_spelling
 from sweep.propagator._call_params import CompiledCallParams
 from sweep.propagator._second_order import (HESSIAN_ALTERNATIVES, refuse_create_graph,
                                             refuse_forward_ad, substitute_for)
@@ -908,6 +908,16 @@ class Wrapper(torch.autograd.Function):
         # ``None``s this replaces had to be kept in lockstep with the signature
         # by hand, and stayed correct only because autograd checks the length.
         return (None, wavelet_grad, *model_grads)
+
+# Legacy per-call keyword -> the BoundarySaving field that replaces it.
+_LEGACY_CALL_BOUNDARY_KEYS = {
+    "transfer_interval": "transfer_interval",
+    "boundary_on_cpu": "storage",
+    "use_pinned_memory": "pinned_memory",
+    "boundary_ring_buffers": "ring_buffers",
+    "boundary_disk_async_read": "disk_async_read",
+}
+
 
 class _CompiledPropagator(PropBase, torch.nn.Module):
 
@@ -2165,6 +2175,11 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         rtm() carried byte-identical copies of this block.)
         """
         legacy_override = {}
+        for old_key, new_key in _LEGACY_CALL_BOUNDARY_KEYS.items():
+            if old_key in kwargs:
+                warn_deprecated_spelling(
+                    f"the {old_key}= keyword of forward()",
+                    f"memory=BoundarySaving({new_key}=...) on the propagator")
         if "transfer_interval" in kwargs:
             legacy_override["transfer_interval"] = kwargs.pop("transfer_interval")
         if "boundary_on_cpu" in kwargs:

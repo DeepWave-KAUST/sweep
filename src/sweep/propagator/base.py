@@ -107,10 +107,11 @@ class PropBase:
             dev (str, optional): Deprecated alias for ``device``. Defaults to None.
             device (str | torch.device, optional): The device to run the simulation on.
                 When None, the equation's device is used. Preferred over ``dev``.
-            use_ckpt (bool | None, optional): Legacy request for / exclusion of
-                the checkpointing mode.  The gradient-memory mode is a
+            use_ckpt (bool | None, optional): Deprecated request for /
+                exclusion of the checkpointing mode (``PropTorch`` and
+                ``PropJax`` warn on it).  The gradient-memory mode is a
                 three-way choice (full / boundary / ckpt) resolved by
-                ``options.resolve_memory_strategy``; prefer
+                ``options.resolve_memory_strategy``; pass
                 ``memory=Full()`` / ``BoundarySaving(...)`` / ``Ckpt(...)``.
                 None (default) picks
                 the backend default: 'boundary' for impl='c', 'ckpt' for

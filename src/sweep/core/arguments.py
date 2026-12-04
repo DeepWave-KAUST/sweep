@@ -16,6 +16,7 @@ handling; what the grid then does with it is geometry.
 """
 from __future__ import annotations
 
+import sys
 import warnings
 from collections.abc import Sequence
 
@@ -264,8 +265,19 @@ def validate_memory_strategy(use_checkpoint, use_boundary_saving,
 _WARNED_SPELLINGS = set()
 
 
-def warn_deprecated_spelling(what: str, instead: str, *, stacklevel: int = 3):
+def _is_library_frame(frame) -> bool:
+    name = frame.f_globals.get("__name__", "")
+    return name == "sweep" or name.startswith(("sweep.", "torch."))
+
+
+def warn_deprecated_spelling(what: str, instead: str, *, stacklevel: int | None = None):
     """Warn once per process per spelling.
+
+    The warning is attributed to the caller's own line: with ``stacklevel=None``
+    (the default) the stack is walked up past this package and past
+    ``torch.nn.Module.__call__``, so the depth of the internal call chain --
+    which differs between ``prop(...)`` and ``prop.forward(...)``, and between
+    a propagator built directly and one built by a wrapper -- does not matter.
 
     Once-per-spelling rather than once-per-call because the alternative is a
     line of noise per propagator construction, and a warning that scrolls is a
@@ -276,6 +288,12 @@ def warn_deprecated_spelling(what: str, instead: str, *, stacklevel: int = 3):
     if what in _WARNED_SPELLINGS:
         return
     _WARNED_SPELLINGS.add(what)
+    if stacklevel is None:
+        stacklevel = 2
+        frame = sys._getframe(1)
+        while frame is not None and _is_library_frame(frame):
+            frame = frame.f_back
+            stacklevel += 1
     warnings.warn(
         f"{what} is deprecated; use {instead} instead. "
         "The old spelling still works and is still read.",

@@ -511,7 +511,7 @@ def resolve_memory_strategy(impl, memory=None, use_ckpt=None, boundary_saving_co
         raise ValueError(
             "Conflicting gradient-memory mode requests: " + detail +
             ". The mode is a three-way choice (full/boundary/ckpt); pass "
-            "exactly one via memory=MemoryOptions(strategy=...).")
+            "exactly one via memory=Full() / BoundarySaving(...) / Ckpt(...).")
 
     if requests:
         strategy = next(iter(requests.values()))
@@ -521,7 +521,7 @@ def resolve_memory_strategy(impl, memory=None, use_ckpt=None, boundary_saving_co
             raise ValueError(
                 f"Gradient-memory mode {strategy!r} was requested by {src} but "
                 f"excluded by another knob; pass exactly one mode via "
-                "memory=MemoryOptions(strategy=...).")
+                "memory=Full() / BoundarySaving(...) / Ckpt(...).")
         return strategy
 
     if exclude:
