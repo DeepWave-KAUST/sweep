@@ -27,6 +27,7 @@ from matplotlib.colors import TwoSlopeNorm
 
 from sweep.equations import Acoustic, AcousticCurvilinear
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 
@@ -73,7 +74,7 @@ def run_staircase(topo, vp_np, src_x_phys, src_z_phys, rec_x, rec_z_phys, device
     eq = Acoustic(spatial_order=SO, device=device, backend="torch")
     prop = PropTorch(
         eq, shape=(NZ, NX), free_surface=True, topography=topo,
-        abcn=ABCN, dh=DH, dt=DT, use_ckpt=False, impl="eager",
+        abcn=ABCN, dh=DH, dt=DT, memory=Full(), impl="eager",
         eager_options={"use_compile": False},
     )
     sources = torch.from_numpy(np.array([[src_x_phys, src_z_phys]], dtype=np.int64)).to(device)
@@ -97,7 +98,7 @@ def run_curvilinear(topo, vp_np, src_x_phys, src_z_phys, rec_x, rec_z_phys, devi
     eq = AcousticCurvilinear(spatial_order=SO, device=device, backend="torch")
     prop = PropTorch(
         eq, shape=(NZ, NX), free_surface=True, topography=topo,
-        abcn=ABCN, dh=DH, dt=DT, use_ckpt=False, impl="eager",
+        abcn=ABCN, dh=DH, dt=DT, memory=Full(), impl="eager",
         eager_options={"use_compile": False},
     )
     sources = torch.from_numpy(

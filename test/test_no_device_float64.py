@@ -19,6 +19,7 @@ from device_dtype_guard import DeviceFloat64Error, NoDeviceFloat64
 from sweep.equations import get_equation, list_equations
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 
 # --------------------------------------------------------------------------- #
@@ -103,7 +104,7 @@ def test_equation_runs_without_device_float64(name):
         eq = cls(4, device=GPU, backend="torch")
         shape = (20, 24) if eq.ndim == 2 else (10, 11, 12)
         prop = PropTorch(eq, impl="eager", shape=shape, dh=10.0, dt=DT, nt=NT, abcn=6, dev=GPU,
-                         use_ckpt=False, eager_options=EagerOptions(use_compile=False))
+                         memory=Full(), eager_options=EagerOptions(use_compile=False))
         models = [m.to(GPU).requires_grad_(True) for m in _models(name, cls, shape)]
         if eq.ndim == 2:
             src = np.array([[shape[1] // 2, 4]])

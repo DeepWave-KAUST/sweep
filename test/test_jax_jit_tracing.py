@@ -35,6 +35,7 @@ if (_SRC / "sweep").exists() and str(_SRC) not in sys.path:
 
 from sweep.equations import Acoustic  # noqa: E402
 from sweep.propagator.jax import PropJax  # noqa: E402
+from sweep.propagator.options import Full
 from sweep.utils.jax import edge_pad  # noqa: E402
 
 
@@ -77,7 +78,7 @@ def _setup():
     rx = np.arange(2, nx - 2, 6, dtype=np.int32)
     rec = np.stack([rx, np.full(rx.size, 2, np.int32)], -1)[None]
     prop = PropJax(Acoustic(4, "cpu", "jax"), (nz, nx),
-                   dh=10.0, dt=0.0015, abcn=30, use_ckpt=False)
+                   dh=10.0, dt=0.0015, abcn=30, memory=Full())
     prop.set_parameters([vp])
     return prop, jnp.asarray(vp), w, src, rec
 

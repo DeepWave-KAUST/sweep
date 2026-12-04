@@ -20,6 +20,7 @@ from sweep.equations import AcousticVTI1st, AcousticVTI1st3D, Acoustic1st
 from sweep.equations._anisotropy_utils import smooth_delta_to_epsilon_disk
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 # ---------------------------------------------------------------------------
@@ -159,7 +160,7 @@ def test_variable_density():
         eq, shape,
         source_type=["sH", "sV"], receiver_type=["vz"],
         abcn=ABCN, dh=DH, dt=DT, nt=NT * 2, device="cpu", impl="eager", eager_options=UNCOMPILED,
-        use_ckpt=False,
+        memory=Full(),
     )
     t = np.arange(NT * 2, dtype=np.float32) * DT - 0.05
     wavelet = torch.tensor((1e3 * ricker(t, f=DOM_FREQ)).astype(np.float32))[None, :]
@@ -224,7 +225,7 @@ def test_3d_vs_2d_parity():
     prop2 = PropTorch(eq2, shape2d,
                       source_type=["sH", "sV"], receiver_type=["vz"],
                       abcn=5, dh=DH, dt=DT, nt=NT, device="cpu", impl="eager", eager_options=UNCOMPILED,
-                      use_ckpt=False)
+                      memory=Full())
     models2 = _models_2d(shape2d, eps=0.15, delta=0.05)
     with torch.no_grad():
         _, wf2 = prop2(_wavelet(), src2, src2, models=models2,
@@ -236,7 +237,7 @@ def test_3d_vs_2d_parity():
     prop3 = PropTorch(eq3, shape3d,
                       source_type=["sH", "sV"], receiver_type=["vz"],
                       abcn=5, dh=DH, dt=DT, nt=NT, device="cpu", impl="eager", eager_options=UNCOMPILED,
-                      use_ckpt=False)
+                      memory=Full())
     models3 = [torch.full(shape3d, 1500.0, dtype=torch.float32),
                torch.full(shape3d, 0.15, dtype=torch.float32),
                torch.full(shape3d, 0.05, dtype=torch.float32),
@@ -284,7 +285,7 @@ def _run_snapshot(delta_field, nz, nx):
     prop = PropTorch(eq, shape,
                      source_type=["sH", "sV"], receiver_type=["vz"],
                      abcn=ABCN, dh=DH, dt=DT, nt=nt_snap, device="cpu", impl="eager",
-                     eager_options=UNCOMPILED, use_ckpt=False)
+                     eager_options=UNCOMPILED, memory=Full())
     t = np.arange(nt_snap, dtype=np.float32) * DT - 0.05
     wav = torch.tensor((1e3 * ricker(t, f=DOM_FREQ)).astype(np.float32))[None, :]
     with torch.no_grad():
@@ -384,7 +385,7 @@ def test_cuda_forward_matches_eager():
             eq, shape,
             source_type=["sH", "sV"], receiver_type=["vz"],
             abcn=abcn, dh=dh, dt=dt, nt=nt,
-            device="cuda", impl=impl, use_ckpt=False,
+            device="cuda", impl=impl, memory=Full(),
         )
         with torch.no_grad():
             return prop(wavelet, src, rec, models=_models("cuda")).detach().cpu()
@@ -484,7 +485,7 @@ def test_cuda_backward_matches_eager():
     prop_t = PropTorch(eq_t, shape,
                        source_type=["sH", "sV"], receiver_type=["vz"],
                        abcn=abcn, dh=dh, dt=dt, nt=nt, device="cuda",
-                       impl="eager", use_ckpt=False)
+                       impl="eager", memory=Full())
     with torch.no_grad():
         target = prop_t(wavelet, src, rec, models=_models(vp_true, rho_true, False)).detach()
 
@@ -493,7 +494,7 @@ def test_cuda_backward_matches_eager():
         prop = PropTorch(eq, shape,
                          source_type=["sH", "sV"], receiver_type=["vz"],
                          abcn=abcn, dh=dh, dt=dt, nt=nt, device="cuda",
-                         impl=impl, use_ckpt=False)
+                         impl=impl, memory=Full())
         models = _models(vp_init, rho_init, req_grad=True)
         rec_syn = prop(wavelet, src, rec, models=models)
         loss = ((rec_syn - target) ** 2).mean()
@@ -595,7 +596,7 @@ def test_cuda_backward_bs_matches_full():
     prop_t = PropTorch(eq_t, shape,
                        source_type=["sH", "sV"], receiver_type=["vz"],
                        abcn=abcn, dh=dh, dt=dt, nt=nt, device="cuda",
-                       impl="eager", use_ckpt=False)
+                       impl="eager", memory=Full())
     with torch.no_grad():
         target = prop_t(wavelet, src, rec, models=_make_models(vp_true, rho_true, False)).detach()
 
@@ -710,7 +711,7 @@ def test_cuda_backward_ckpt_matches_full():
     prop_t = PropTorch(eq_t, shape,
                        source_type=["sH", "sV"], receiver_type=["vz"],
                        abcn=abcn, dh=dh, dt=dt, nt=nt, device="cuda",
-                       impl="eager", use_ckpt=False)
+                       impl="eager", memory=Full())
     with torch.no_grad():
         target = prop_t(wavelet, src, rec, models=_make_models(vp_true, rho_true, False)).detach()
 
@@ -765,13 +766,14 @@ def test_jax_backend_parity():
     # and returns the record in PropTorch's (B, nt, nrec, nfield) layout.
     import jax.numpy as jnp
     from sweep.propagator.jax import PropJax
+    from sweep.propagator.options import Full
 
     eq_jax = AcousticVTI1st(spatial_order=4, device="cpu", backend="jax")
     src = _src(*shape).numpy()
     prop_jax = PropJax(
         eq_jax, shape,
         source_type=["sH", "sV"], receiver_type=["vz"],
-        abcn=ABCN, dh=DH, dt=DT, nt=NT, device="cpu", use_ckpt=False,
+        abcn=ABCN, dh=DH, dt=DT, nt=NT, device="cpu", memory=Full(),
     )
     rec_jax = prop_jax(_wavelet().numpy(), src, src,
                        models=[jnp.asarray(m.numpy()) for m in models])
@@ -867,7 +869,7 @@ def test_cuda_forward_3d_matches_eager():
             eq, cfg["shape"],
             source_type=["sH", "sV"], receiver_type=["vz"],
             abcn=cfg["abcn"], dh=cfg["dh"], dt=cfg["dt"], nt=cfg["nt"],
-            device="cuda", impl=impl, use_ckpt=False,
+            device="cuda", impl=impl, memory=Full(),
         )
         with torch.no_grad():
             return prop(cfg["wavelet"], cfg["src"], cfg["rec"],
@@ -950,7 +952,7 @@ def test_cuda_backward_3d_matches_eager():
         eq_t, cfg["shape"],
         source_type=["sH", "sV"], receiver_type=["vz"],
         abcn=cfg["abcn"], dh=cfg["dh"], dt=cfg["dt"], nt=cfg["nt"],
-        device="cuda", impl="eager", use_ckpt=False,
+        device="cuda", impl="eager", memory=Full(),
     )
     with torch.no_grad():
         target = prop_t(cfg["wavelet"], cfg["src"], cfg["rec"],
@@ -963,7 +965,7 @@ def test_cuda_backward_3d_matches_eager():
             eq, cfg["shape"],
             source_type=["sH", "sV"], receiver_type=["vz"],
             abcn=cfg["abcn"], dh=cfg["dh"], dt=cfg["dt"], nt=cfg["nt"],
-            device="cuda", impl=impl, use_ckpt=False,
+            device="cuda", impl=impl, memory=Full(),
         )
         _, init_models = _canonical_3d_models_with_anomaly(cfg, req_grad=True)
         rec_syn = prop(cfg["wavelet"], cfg["src"], cfg["rec"], models=init_models)
@@ -1009,7 +1011,7 @@ def test_cuda_backward_3d_bs_matches_full():
         eq_t, cfg["shape"],
         source_type=["sH", "sV"], receiver_type=["vz"],
         abcn=cfg["abcn"], dh=cfg["dh"], dt=cfg["dt"], nt=cfg["nt"],
-        device="cuda", impl="eager", use_ckpt=False,
+        device="cuda", impl="eager", memory=Full(),
     )
     with torch.no_grad():
         target = prop_t(cfg["wavelet"], cfg["src"], cfg["rec"],
@@ -1074,7 +1076,7 @@ def test_cuda_backward_3d_ckpt_matches_full():
         eq_t, cfg["shape"],
         source_type=["sH", "sV"], receiver_type=["vz"],
         abcn=cfg["abcn"], dh=cfg["dh"], dt=cfg["dt"], nt=cfg["nt"],
-        device="cuda", impl="eager", use_ckpt=False,
+        device="cuda", impl="eager", memory=Full(),
     )
     with torch.no_grad():
         target = prop_t(cfg["wavelet"], cfg["src"], cfg["rec"],

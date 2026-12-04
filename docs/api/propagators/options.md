@@ -8,8 +8,9 @@ fields; `PropJax` accepts none of these blocks (it takes `memory=` and
 picked once via `memory=Full()` / `memory=BoundarySaving(...)` /
 `memory=Ckpt(...)`, on `PropTorch` and `PropJax` alike, and resolved
 identically for every backend by `resolve_memory_strategy`.  The older
-`MemoryOptions(strategy=...)` and `boundary_saving_config={...}` spellings
-still work and emit a `DeprecationWarning`.
+`MemoryOptions(strategy=...)`, `use_ckpt=` and `boundary_saving_config={...}`
+spellings still work and emit a `DeprecationWarning` (see
+[Deprecated](#deprecated)).
 
 ## Memory strategies (every impl)
 
@@ -49,9 +50,20 @@ is equivalent on `impl='c'`.
 
 ## Deprecated
 
-`MemoryOptions(strategy=..., boundary=..., ckpt=...)` is the old spelling of
-`memory=`. It still works, is read exactly as before, and emits a
-`DeprecationWarning`; use `Full()` / `BoundarySaving(...)` / `Ckpt(...)`.
+The spellings below still work and are read exactly as before. Each emits a
+`DeprecationWarning` (once per process per spelling) that names the current
+one.
+
+| Deprecated | Use instead |
+|---|---|
+| `memory=MemoryOptions(strategy=..., boundary=..., ckpt=...)` | `memory=Full()` / `BoundarySaving(...)` / `Ckpt(...)` |
+| `memory={'strategy': 'boundary', 'boundary': {...}}` (nested dict) | `memory={'kind': 'boundary', ...}` (flat dict) |
+| `use_ckpt=True` | `memory=Ckpt(...)` |
+| `use_ckpt=False` | `memory=Full()`, or `memory=BoundarySaving(...)` where it was paired with `boundary_saving_config` |
+| `boundary_saving_config={...}` on the constructor | `memory=BoundarySaving(...)` (`{'enabled': False}`: `memory=Full()`) |
+| constructor keywords `transfer_interval=`, `boundary_on_cpu=`, `use_pinned_memory=`, `boundary_disk_async_read=` | `memory=BoundarySaving(transfer_interval=..., storage='cpu', pinned_memory=..., disk_async_read=...)` |
+| `forward()` keywords `transfer_interval=`, `boundary_on_cpu=`, `use_pinned_memory=`, `boundary_ring_buffers=`, `boundary_disk_async_read=` | the same `BoundarySaving` fields on the propagator (`ring_buffers=` for `boundary_ring_buffers=`) |
+| `import geophyai` | `import sweep` |
 
 ::: sweep.propagator.options.MemoryOptions
 

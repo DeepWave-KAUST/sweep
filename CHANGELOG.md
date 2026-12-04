@@ -9,6 +9,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Deprecated
+- The remaining old spellings of the gradient-memory mode now emit a
+  `DeprecationWarning` that names the current one: `use_ckpt=` on `PropTorch`
+  and `PropJax` (`memory=Ckpt(...)` for `True`, `memory=Full()` for `False`),
+  the `forward()` keywords `transfer_interval=`, `boundary_on_cpu=`,
+  `use_pinned_memory=`, `boundary_ring_buffers=` and
+  `boundary_disk_async_read=` (the `BoundarySaving(...)` fields on the
+  propagator), and `import geophyai` (`import sweep`). They keep working
+  unchanged, like the spellings that already warned (`MemoryOptions`,
+  `boundary_saving_config={...}`, the loose constructor keywords). Each warning
+  fires once per process and is attributed to the calling line, whatever the
+  depth of the call chain in between.
+
 ### Fixed
 - Domain decomposition: every `ModelParallel` built its own sub-groups with
   `dist.new_group`, and torch.distributed keeps a group -- under NCCL a

@@ -27,6 +27,7 @@ import torch
 
 from sweep.equations import Acoustic, AcousticCurvilinear
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 
@@ -64,7 +65,7 @@ def _make_prop(topography, equation_cls=AcousticCurvilinear, *, free_surface=Tru
         free_surface=free_surface,
         topography=topography,
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl="eager",
+        memory=Full(), impl="eager",
         eager_options={"use_compile": False},
     )
 

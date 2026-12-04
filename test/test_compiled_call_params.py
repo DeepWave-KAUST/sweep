@@ -28,14 +28,14 @@ def _run_once(capture: list):
     """One compiled forward+backward, capturing what reached ``Wrapper.apply``."""
     from sweep.equations.acoustic import Acoustic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
     from sweep.propagator import _c as c_mod
 
     dev = torch.device("cuda")
     eq = Acoustic(spatial_order=4, device=dev, backend="torch")
     prop = PropTorch(eq, backend="torch", impl="c", shape=(NZ, NX), dev=dev,
                      dh=10.0, dt=0.001, source_type=["p"], receiver_type=["p"],
-                     abcn=10, nt=NT, B=1, allow_growth=True, use_ckpt=False,
-                     boundary_saving_config={"enabled": False})
+                     abcn=10, nt=NT, B=1, allow_growth=True, memory=Full())
 
     orig_apply = c_mod.Wrapper.apply
 

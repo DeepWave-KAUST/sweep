@@ -28,6 +28,7 @@ import torch
 
 from sweep.equations import ViscoAcoustic
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 NZ, NX, ABCN, SO = 48, 56, 30, 4
 DH, DT, NT, F0 = 10.0, 1e-3, 300, 15.0
@@ -58,7 +59,7 @@ def prop():
     eq = ViscoAcoustic(spatial_order=SO, backend="torch", device=DEVICE)
     return PropTorch(eq, shape=(NZ, NX), dh=DH, dt=DT, dev=torch.device(DEVICE),
                      source_type=["h1"], receiver_type=["h1"], abcn=ABCN,
-                     impl="eager", use_ckpt=False)
+                     impl="eager", memory=Full())
 
 
 W = wav()

@@ -44,7 +44,7 @@ import gradient_cases as gc  # noqa: E402
 import backend_gradient_matrix as bgm  # noqa: E402
 
 from sweep.backend.c import hostcore, loader  # noqa: E402
-from sweep.propagator.options import BoundarySaving, Ckpt, CUDAOptions, CkptOptions, EagerOptions, MemoryOptions  # noqa: E402
+from sweep.propagator.options import BoundarySaving, Ckpt, CUDAOptions, CkptOptions, EagerOptions, Full, MemoryOptions  # noqa: E402
 from sweep.propagator.torch import PropTorch  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -455,8 +455,7 @@ class TestCpuDevicePolicy:
         monkeypatch.setattr(hostcore, "HOST_UNPORTED_NAMES", hostcore.HOST_UNPORTED_NAMES + ("visco_acoustic2d",))
         eq = ViscoAcoustic(spatial_order=CFG.spatial_order, device=CPU, backend="torch")
         with pytest.warns(UserWarning, match="not built into the host \\(CPU\\) core"):
-            solver = PropTorch(eq, backend="torch", impl="c", use_ckpt=False,
-                               boundary_saving_config={"enabled": False},
+            solver = PropTorch(eq, backend="torch", impl="c", memory=Full(),
                                shape=ACOUSTIC.shape, abcn=CFG.abcn, dh=10.0, dt=CFG.dt, dev=CPU,
                                pml_type="cpmlr", nt=CFG.nt, B=1)
         assert solver.impl == "eager"

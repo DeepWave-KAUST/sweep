@@ -34,6 +34,7 @@ from sweep.equations import (
     compute_vector_reflectivity,
 )
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -74,7 +75,7 @@ def _make_evr_prop(receiver_type=None):
     return PropTorch(
         eq, shape=(NZ, NX),
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl="eager",
+        memory=Full(), impl="eager",
         eager_options={"use_compile": False},
         receiver_type=receiver_type,
     )
@@ -85,7 +86,7 @@ def _make_elastic_prop(receiver_type=None):
     return PropTorch(
         eq, shape=(NZ, NX),
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl="eager",
+        memory=Full(), impl="eager",
         eager_options={"use_compile": False},
         receiver_type=receiver_type,
     )

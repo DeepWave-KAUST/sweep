@@ -17,6 +17,7 @@ from sweep.equations import Acoustic, Acoustic3D, Elastic, Elastic3D, get_equati
 from sweep.equations._cpml import StripLayout
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 NT, DT, ABCN = 24, 1e-3, 6
 CASES = {
@@ -133,7 +134,7 @@ def test_strips_give_the_full_grid_numbers_2d(name):
     runs = []
     for strips in (True, False):
         prop = PropTorch(eq_cls(4, device="cpu", backend="torch"), impl="eager", shape=shape, dh=10.0, dt=dt,
-                         nt=nt, abcn=6, dev="cpu", use_ckpt=False,
+                         nt=nt, abcn=6, dev="cpu", memory=Full(),
                          eager_options=EagerOptions(use_compile=False, cpml_strips=strips, store_last_wavefield=True))
         assert (_layout(prop) is not None) == strips
         ms = [m.clone().requires_grad_(True) for m in models]

@@ -36,6 +36,7 @@ import tqdm
 import configure_marmousi as shared_config
 from sweep.equations import Acoustic
 from sweep.propagator.jax import PropJax
+from sweep.propagator.options import Ckpt, Full
 from sweep.signal import ricker
 
 
@@ -60,7 +61,7 @@ def build_solver(shape, cfg):
         receiver_type=["h1"],
         abcn=cfg["abcn"],
         free_surface=cfg["free_surface"],
-        use_ckpt=cfg["use_ckpt"],
+        memory=Ckpt() if cfg["use_ckpt"] else Full(),
     )
 
 

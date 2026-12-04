@@ -20,9 +20,10 @@ def _prop():
     from sweep.equations import Acoustic
     from sweep.propagator.options import EagerOptions
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     return PropTorch(Acoustic(device=DEV, backend="torch"), impl="eager",
-                     eager_options=EagerOptions(use_compile=False), use_ckpt=False,
+                     eager_options=EagerOptions(use_compile=False), memory=Full(),
                      dev=DEV, shape=(48, 56), abcn=16, dh=10.0, dt=8e-4,
                      free_surface=False, nt=50, B=1)
 
