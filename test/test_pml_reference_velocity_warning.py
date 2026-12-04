@@ -38,11 +38,12 @@ def _build(impl, equation=Acoustic, source_type=("p",), receiver_type=("p",)):
                          **extra)
 
 
-def _run(prop, *values, **kwargs):
+def _run(prop, *values, requires_grad=False, **kwargs):
     wavelet = torch.zeros(20, device=DEV)
     src = np.array([[[24, 28]]], dtype=np.int64)
     rec = np.array([[[10, 28]]], dtype=np.int64)
-    models = [torch.full(SHAPE, float(v), device=DEV) for v in values]
+    models = [torch.full(SHAPE, float(v), device=DEV, requires_grad=requires_grad)
+              for v in values]
     return prop(wavelet, src, rec, models=models, **kwargs)
 
 
@@ -94,3 +95,17 @@ def test_only_velocity_models_are_read():
         warnings.simplefilter("always")
         _run(prop, 3000.0, 1500.0, 7000.0)
     assert not _pml_warnings(record)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("vmax", [3000.0, 6500.0])
+def test_reading_a_model_that_requires_grad_adds_no_warning(impl, vmax):
+    """The check reads the model's maximum as a Python float. On a model that
+    requires grad (every inversion) that conversion makes PyTorch warn unless
+    the tensor is detached first. PyTorch issues that warning once per process,
+    so only the first case to run can see it."""
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        _run(_build(impl), vmax, requires_grad=True)
+    assert not [w for w in record if "requires_grad=True to a scalar" in str(w.message)]
+    assert len(_pml_warnings(record)) == (1 if vmax > LIMIT else 0)

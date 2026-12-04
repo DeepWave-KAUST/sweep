@@ -1063,7 +1063,7 @@ class PropBase:
         for spec, model in zip(self.equation.model_specs, models):
             if spec.unit != "m/s" or model is None:
                 continue
-            value = float(model.max())
+            value = float(model.detach().max())
             fastest = value if fastest is None else max(fastest, value)
         limit = self._PML_MAX_VEL_WARN_RATIO * self._PML_DEFAULT_MAX_VEL
         if fastest is not None and fastest > limit:
