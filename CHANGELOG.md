@@ -9,6 +9,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- Domain decomposition: every `ModelParallel` built its own sub-groups with
+  `dist.new_group`, and torch.distributed keeps a group -- under NCCL a
+  communicator whose buffers live outside the torch allocator -- until
+  `destroy_process_group`, so deleting the instance (with `gc.collect()` and
+  `torch.cuda.empty_cache()`) freed none of it. A script that builds one
+  `ModelParallel` per iteration lost one communicator per build until the card
+  ran out of memory: 76 MiB per build for a 2x2 mesh on four A100 PCIe cards
+  (NVLink pairs), 868 MiB for a 1x2 mesh on an NVLink pair, more where NCCL
+  opens more channels. `ModelParallel` now takes its groups from the new
+  `sweep.parallel.mesh.shared_mesh`, which builds them once per grid and
+  process; records and gradients are bit-identical.
+
 ### Changed
 - Examples: the Wavefields and Anisotropic notebook groups repeated the
   per-equation notebooks under FD equations and are folded into them. Ten

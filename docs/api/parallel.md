@@ -43,6 +43,8 @@ without reimplementing the arithmetic.
 
 ::: sweep.parallel.mesh.ModelParallelMesh
 
+::: sweep.parallel.mesh.shared_mesh
+
 ::: sweep.parallel._topology.balanced_grid
 
 ::: sweep.parallel.routing.partition_global_coords
