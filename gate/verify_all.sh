@@ -6,9 +6,10 @@
 #
 #   * it compares C against C, so it cannot see a defect the full and
 #     boundary-saving paths SHARE  -> the eager leg of the gradient matrix;
-#   * its ALL_SOLVERS omits elastic_vr2d, elastic_tti_sg3d, elastic_tti_2nd2d
-#     and visco_acoustic2d, and no tier ever sets compute_illumination
-#                                  -> evr_ab.py, the visco suite, the pin test.
+#   * its ALL_SOLVERS omits elastic_vr2d, and no tier ever sets
+#     compute_illumination          -> evr_ab.py, the pin test.
+#     (elastic_tti_sg3d, elastic_tti_2nd2d and visco2d are in ALL_SOLVERS now;
+#     the visco and VTI-1st suites below still run as independent checks.)
 #
 # Usage:  . gate/env.sh && gate/verify_all.sh [--quick]
 #   --quick  skips gate tier B (165 configs, the long pole) and the full matrix.
@@ -57,7 +58,7 @@ else
         --expect gate/expected_matrix_failures.txt
 fi
 
-echo "=== 4. the equations the gate does not run ==="
+echo "=== 4. equation suites the gate once missed (kept as independent checks) ==="
 run visco_cuda env OMP_NUM_THREADS=8 "$PY" -m pytest -q -p no:cacheprovider test/test_visco_acoustic_cuda.py
 run vti1st_adjoint env OMP_NUM_THREADS=8 "$PY" -m pytest -q -p no:cacheprovider test/test_acoustic_vti_1st_c_adjoint.py
 
@@ -104,10 +105,10 @@ echo "  * DD on more than the visible GPU count -- step 5 skips what it cannot"
 echo "    run, and says so; the full py/px/shot-group sweep is a 4-GPU job"
 echo "  * elastic staged boundary under DD -- needs 2 GPUs; see"
 echo "    test/dd_elastic_staged_check.py"
-echo "  * the source-wavelet gradient of acoustic_vti_1st_2d/3d -- impl='c'"
-echo "    returns None; declared in KNOWN_MISSING_GRADIENTS"
-echo "  * receiver_illumination's missing it==0 term on the boundary-saving path"
-echo "    -- pinned by test_illumination_pin.py, not fixed"
+echo "  * the gradients impl='c' refuses (NotImplementedError): the source-wavelet"
+echo "    gradient of elastic, DAS, acoustic_vti_1st, VRZ and Born, and Born's RWI"
+echo "    vp gradient under checkpointing -- the matrix skips them as declared"
+echo "    gaps; see KNOWN_REFUSED_GRADIENTS in test/gradient_cases.py"
 echo
 [ $rc_total -eq 0 ] && echo "VERIFY-ALL: ok" || echo "VERIFY-ALL: SOMETHING FAILED"
 exit $rc_total
