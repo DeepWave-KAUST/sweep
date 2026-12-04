@@ -2312,6 +2312,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
 
         models = list(models if models is not None else self.parameters())
         _require_float32_models(models, self.model_names)
+        self._warn_pml_reference_velocity(models, kwargs)
         unpadded_models = models
         models = [EdgePadding.apply(para, padding) for para in models]
         self.models_padded = models
