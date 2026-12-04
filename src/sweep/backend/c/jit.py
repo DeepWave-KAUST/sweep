@@ -339,7 +339,7 @@ def _shim_abi() -> int | None:
     except Exception:
         pass
     try:
-        text = (_CSRC / "core" / "capi.h").read_text()
+        text = (_CSRC / "core" / "capi.h").read_text(encoding="utf-8")
         m = re.search(r"^\s*#define\s+SWEEP_CORE_ABI_VERSION\s+(\d+)", text, re.M)
         return int(m.group(1)) if m else None
     except Exception:
@@ -760,9 +760,38 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def _proc_stat_win(pid: int) -> tuple[str, str] | None:
+    """:func:`_proc_stat` for Windows: ``("R" | "X", creation time)`` from the
+    process handle.  ``("X", "")`` when the PID names no process; None when it
+    cannot be asked (another user's process: alive as far as this one can tell)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenProcess(0x1000, False, pid)             # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ("X", "") if ctypes.get_last_error() == 87 else None   # ERROR_INVALID_PARAMETER
+    try:
+        code = wintypes.DWORD()
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)) \
+                or not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+            return None
+        start = (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+        return ("R" if code.value == 259 else "X", str(start))        # 259: STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
 def _proc_stat(pid: int) -> tuple[str, str] | None:
     """(state, start time in clock ticks since boot) of a process, from
     /proc/<pid>/stat; None where that cannot be read (no /proc, or gone)."""
+    if _WIN:
+        return _proc_stat_win(pid)
     try:
         with open(f"/proc/{pid}/stat", "rb") as fh:
             text = fh.read().decode(errors="replace")
@@ -805,6 +834,10 @@ def _holder_gone(record: str) -> bool:
         return False
     if pid <= 0 or machine != _machine():
         return False
+    if _WIN:
+        # os.kill(pid, 0) is no probe on Windows (signal 0 is CTRL_C_EVENT).
+        st = _proc_stat(pid)
+        return st is not None and (st[0] == "X" or bool(rest and st[1] != rest[0]))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

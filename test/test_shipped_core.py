@@ -609,9 +609,9 @@ class TestPipCudaLayouts:
         assert jit._pip_cuda_runtime_headers() is False       # cu13's headers do not count for cu12
         cu12 = nvcc("cuda_nvcc", (12, 9))
         cu13 = nvcc("cu13", (13, 0))
-        line = jit._core_ninja(tmp_path, [], [], str(cu12))
+        line = jit._core_ninja(tmp_path, [], [], str(cu12)).replace("\\", "/")
         assert "nvidia/cu13/lib" not in line and "nvidia/cufft/lib" in line
-        line = jit._core_ninja(tmp_path, [], [], str(cu13))
+        line = jit._core_ninja(tmp_path, [], [], str(cu13)).replace("\\", "/")
         assert "nvidia/cu13/lib" in line
 
     def test_cu12_layout_headers_span_two_wheels(self, site):

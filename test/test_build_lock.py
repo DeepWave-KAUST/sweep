@@ -18,6 +18,9 @@ import pytest
 from sweep.backend.c import hostcore, jit
 
 linux_proc = pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs /proc")
+# Windows has no SIGKILL; there os.kill(..., SIGTERM) is TerminateProcess, which
+# gives the process as little chance to clean up.
+KILL = "SIGKILL" if hasattr(signal, "SIGKILL") else "SIGTERM"
 
 
 def _bounded(fn, seconds, *args):
@@ -63,9 +66,9 @@ def test_a_holder_killed_mid_build_does_not_block_the_next(tmp_path):
               "jit = importlib.util.module_from_spec(spec)\n"
               "spec.loader.exec_module(jit)\n"
               "assert jit._FileBaton(sys.argv[2]).try_acquire()\n"
-              "os.kill(os.getpid(), signal.SIGKILL)\n")
+              f"os.kill(os.getpid(), signal.{KILL})\n")
     r = subprocess.run([sys.executable, "-c", holder, jit.__file__, str(lock)], timeout=60)
-    assert r.returncode == -signal.SIGKILL and lock.exists()
+    assert r.returncode in (-getattr(signal, KILL), int(getattr(signal, KILL))) and lock.exists()
 
     baton = jit._FileBaton(str(lock))
     _bounded(baton.wait, 10)
@@ -99,7 +102,6 @@ def test_a_holder_whose_pid_is_free_is_gone():
     assert jit._holder_gone(f"{_dead_pid()} {jit._machine()} 1\n")
 
 
-@linux_proc
 def test_a_holder_whose_pid_was_reused_is_gone():
     """The PID is alive but names another process: its start time differs."""
     start = jit._proc_stat(os.getpid())[1]
@@ -140,7 +142,7 @@ def test_waiters_on_a_dead_holder_still_take_turns(tmp_path):
     """Removing the dead holder's lock lets one waiter in at a time: a waiter
     never removes the fresh lock another took meanwhile."""
     import multiprocessing as mp
-    ctx = mp.get_context("fork")
+    ctx = mp.get_context("fork" if "fork" in mp.get_all_start_methods() else "spawn")
     lock = _stale_lock(tmp_path / "lock")
     inside, most, done = ctx.Value("i", 0), ctx.Value("i", 0), ctx.Value("i", 0)
     procs = [ctx.Process(target=_take_turns, args=(str(lock), inside, most, done), daemon=True)
@@ -192,6 +194,7 @@ def test_the_build_stops_when_its_holder_dies(tmp_path):
         p.wait()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a directory's mode does not stop deletes on Windows")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores the mode")
 def test_a_dead_holders_lock_that_cannot_be_removed_is_waited_on(tmp_path):
     """A shared drawer this user may not write: the waiter waits, as before,
@@ -242,14 +245,16 @@ def test_the_cuda_core_builds_after_a_dead_holder(tmp_path, monkeypatch):
 
     def ninja(cmd, **kw):
         built.append(cmd)
-        (build / "core" / "libsweep_core.so").write_bytes(b"")
+        (build / "core" / jit.core_filename()).write_bytes(b"")
         return subprocess.CompletedProcess(cmd, 0, "", "")
     monkeypatch.setattr(subprocess, "run", ninja)
+    monkeypatch.setattr(jit, "_msvc_env", lambda: None)
     so = _bounded(jit._build_core, 30, build, [], [], "/no/cuda", False)
-    assert so == build / "core" / "libsweep_core.so" and len(built) == 1
+    assert so == build / "core" / jit.core_filename() and len(built) == 1
     assert jit._local_core_current(build)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the host core is built by g++ / clang++ only")
 def test_the_host_core_builds_after_a_dead_holder(tmp_path, monkeypatch):
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "ext"))
     monkeypatch.setattr(hostcore, "find_host_cxx", lambda: "/usr/bin/g++")
