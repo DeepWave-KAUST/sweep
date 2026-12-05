@@ -81,6 +81,11 @@ class ElasticBorn(FirstOrderEquation):
     R553-R567, [10.1190/geo2017-0722.1](https://doi.org/10.1190/geo2017-0722.1).
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="born", parameterization=None, ndim=2)
+
     MODEL_SPECS = Elastic.MODEL_SPECS + (
         ModelSpec("dvp", aliases=("vp_perturbation",), description="P-wave velocity perturbation.", unit="m/s"),
         ModelSpec("dvs", aliases=("vs_perturbation",), description="S-wave velocity perturbation.", unit="m/s"),

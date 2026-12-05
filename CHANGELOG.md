@@ -42,6 +42,18 @@ and this project adheres to
   `boundary_saving_config={...}`, the loose constructor keywords). Each warning
   fires once per process and is attributed to the calling line, whatever the
   depth of the call chain in between.
+- Finite differences: `sweep.equations.find(...)`, `select(...)`,
+  `describe()`, `summary(cls)` and `traits(cls)`, the counterparts of the SEM
+  ones over the 33 registered classes. The conditions are `physics`,
+  `symmetry`, `attenuation`, `formulation`, `grid` (`"node"`, `"sg"`, `"rsg"`,
+  `"curvilinear"`), `purpose` (`"forward"`, `"born"`, `"das"`),
+  `parameterization`, `ndim`, and `c`, `free_surface`, `topography` for what a
+  class supports. `select(physics="elastic", symmetry="tti", ndim=3)` is
+  `ElasticTTISG3D`; in 2-D the three TTI discretisations raise
+  `AmbiguousEquation` until `formulation=` or `grid=` is stated.
+- CLI: `sweep find key=value ...` lists the classes of both families that meet
+  the conditions (`sweep find physics=elastic symmetry=tti ndim=3`);
+  `--family fd|sem` searches one.
 
 ### Fixed
 - `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,

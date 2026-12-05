@@ -47,6 +47,11 @@ class AcousticCurvilinear(SecondOrderEquation):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="curvilinear", purpose="forward", parameterization=None, ndim=2)
+
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",),
                   description="Acoustic P-wave velocity model.", unit="m/s"),

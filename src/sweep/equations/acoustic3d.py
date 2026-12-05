@@ -58,6 +58,11 @@ class Acoustic3D(SecondOrderEquation):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="node", purpose="forward", parameterization=None, ndim=3)
+
     C_NAME = "acoustic3d"
     supports_image_topography = True
     supports_image_topography_c = True

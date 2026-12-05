@@ -150,6 +150,11 @@ class AcousticBorn3D(SecondOrderEquation):
     (see :class:`AcousticBorn`), computed only when ``vp`` requires grad.
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="node", purpose="born", parameterization=None, ndim=3)
+
     C_NAME = "acoustic_born3d"
 
     MODEL_SPECS = (

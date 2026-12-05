@@ -888,6 +888,11 @@ class DASZhao(FirstOrderEquation):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="stress-strain-rate",
+                  grid="sg", purpose="das", parameterization=None, ndim=2)
+
     C_NAME = "das2d"
 
     MODEL_SPECS = (
@@ -1012,6 +1017,11 @@ class DASZhao3D(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="stress-strain-rate",
+                  grid="sg", purpose="das", parameterization=None, ndim=3)
 
     C_NAME = "das3d"
 
@@ -1172,6 +1182,11 @@ class DASMu(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="das", parameterization=None, ndim=2)
 
     C_NAME = "das_mu2d"
 
@@ -1338,6 +1353,11 @@ class DASMu3D(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="das", parameterization=None, ndim=3)
 
     C_NAME = "das_mu3d"
 

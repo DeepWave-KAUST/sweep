@@ -20,6 +20,9 @@ from __future__ import annotations
 import importlib
 import pkgutil
 
+from ..._equation_select import (AmbiguousEquation, Catalogue, NoEquation,  # noqa: F401
+                                merged_traits)
+
 _EQUATIONS: dict[str, type] = {}
 _MODULE_OF: dict[str, str] = {}
 
@@ -74,23 +77,7 @@ def traits(cls) -> dict:
     ``symmetry="vti"`` over ``ElasticTTISEM3D``). A missing required trait or a
     value outside :data:`TRAIT_VALUES` raises.
     """
-    merged = {k: None for k in _OPTIONAL_TRAITS}
-    for base in reversed(cls.__mro__):
-        merged.update(vars(base).get("traits", {}))
-    unknown = sorted(set(merged) - set(TRAIT_VALUES))
-    if unknown:
-        raise ValueError(
-            f"{cls.__name__}.traits has unknown key(s) {unknown}; the traits "
-            f"are {sorted(TRAIT_VALUES)}")
-    missing = sorted(set(TRAIT_VALUES) - set(merged))
-    if missing:
-        raise ValueError(f"{cls.__name__} declares no {missing} in its traits")
-    for key, value in merged.items():
-        if value not in TRAIT_VALUES[key]:
-            raise ValueError(
-                f"{cls.__name__}.traits[{key!r}] = {value!r}; it is one of "
-                f"{TRAIT_VALUES[key]}")
-    return {key: merged[key] for key in TRAIT_VALUES}
+    return merged_traits(cls, TRAIT_VALUES, _OPTIONAL_TRAITS)
 
 
 def summary(cls) -> dict:
@@ -168,13 +155,6 @@ def describe() -> str:
     return _table(__all__)
 
 
-class _Found(list):
-    """The classes :func:`find` returns; ``print`` gives their :func:`describe` rows."""
-
-    def __str__(self):
-        return _table([cls.__name__ for cls in self])
-
-
 def find(**conditions) -> list:
     """The equation classes that meet every condition, as a list.
 
@@ -196,55 +176,7 @@ def find(**conditions) -> list:
     It only lists; the choice among several rows (displacement or
     velocity-stress, flat or curved) changes the numbers and is the caller's.
     """
-    from ..fields import MESH_NDIM
-
-    allowed = {
-        **TRAIT_VALUES,
-        "ndim": (2, 3),
-        "mesh": ("flat", "curved") + tuple(sorted(MESH_NDIM)),
-        "topography": (True, False),
-        "cpml": (True, False),
-    }
-    unknown = sorted(set(conditions) - set(allowed))
-    if unknown:
-        raise TypeError(
-            f"find() got unknown condition(s) {unknown}; it takes "
-            f"{list(allowed)}")
-    for key, value in conditions.items():
-        # bool is an int: ndim=True must not pass as 1, nor cpml=1 as True
-        if not any(value is v or (type(value) is type(v) and value == v)
-                   for v in allowed[key]):
-            raise ValueError(
-                f"find({key}={value!r}): {key} is one of {allowed[key]}")
-
-    def meets(info, key, value):
-        if key == "mesh" and value in ("flat", "curved"):
-            return (info["mesh"] in _FLAT_MESH) == (value == "flat")
-        if key == "cpml":
-            return (info["cpml"] != "NO") == value
-        return info[key] == value
-
-    found = _Found()
-    for name in __all__:
-        info = summary(_EQUATIONS[name])
-        if all(meets(info, k, v) for k, v in conditions.items()):
-            found.append(_EQUATIONS[name])
-    return found
-
-
-class NoEquation(LookupError):
-    """:func:`select` found no class that meets the conditions."""
-
-
-class AmbiguousEquation(LookupError):
-    """:func:`select` found several classes and will not pick among them."""
-
-
-def _spell(conditions, defaulted=()) -> str:
-    # the permeability nobody asked about is noise outside the Biot classes
-    return ", ".join(f"{k}={v!r}" + (" (default)" if k in defaulted else "")
-                     for k, v in conditions.items()
-                     if not (k == "permeability" and v is None and k in defaulted))
+    return _catalogue.find(**conditions)
 
 
 def select(*, physics, ndim=None, shape=None, **conditions) -> type:
@@ -272,69 +204,27 @@ def select(*, physics, ndim=None, shape=None, **conditions) -> type:
     configuration that must keep running names the class, which is what this
     returns (``select(...).__name__``).
     """
-    from ..fields import MESH_NDIM
+    return _catalogue.select(physics=physics, ndim=ndim, shape=shape,
+                             **conditions)
 
-    if shape is not None:
-        n = len(tuple(shape))
-        if ndim is not None and ndim != n:
-            raise ValueError(f"select(ndim={ndim!r}, shape={tuple(shape)!r}): "
-                             f"the shape is {n}-D")
-        ndim = n
-    if ndim is None:
-        raise TypeError("select() needs the dimension: ndim=2 or 3, or shape=")
-    takes = ("symmetry", "attenuation", "permeability", "formulation", "mesh",
-             "topography", "cpml")
-    unknown = sorted(set(conditions) - set(takes))
-    if unknown:
-        raise TypeError(
-            f"select() got unknown condition(s) {unknown}; it takes "
-            f"{['physics', 'ndim', 'shape', *takes]}")
-    for key in ("topography", "cpml"):
-        if key in conditions and conditions[key] is not True:
-            raise ValueError(
-                f"select({key}={conditions[key]!r}): {key}=True requires a "
-                f"class that takes one; leave it out otherwise (mesh='flat' "
-                f"asks for the flat mesh)")
-    defaults = {"symmetry": "iso", "attenuation": None,
-                "permeability": "isotropic" if physics == "poroelastic" else None}
-    defaulted = [k for k in defaults if k not in conditions]
-    asked = {"physics": physics, "ndim": ndim, **defaults, **conditions}
-    found = find(**asked)          # validates every value
-    call = f"select({_spell(asked, defaulted)})"
-    if len(found) == 1:
-        return found[0]
-    if found:
-        rows = [summary(c) for c in found]
-        differ = [k for k in ("formulation", "mesh", "topography", "cpml")
-                  if len({r[k] for r in rows}) > 1]
-        free = [k for k in differ if k in ("formulation", "mesh")
-                and k not in conditions]
-        need = [k + "=True" for k in differ if k in ("topography", "cpml")
-                and k not in conditions]
-        raise AmbiguousEquation(
-            f"{call} leaves {len(found)} classes, which differ in "
-            f"{', '.join(differ)}:\n{found}\n"
-            f"These are different discretisations and do not give the same "
-            f"numbers; state {' or '.join(k + '=' for k in free) or 'the class'}"
-            + (f" (or require {' / '.join(need)})" if need else "") + ".")
-    # nothing: which single condition, taken away, leaves classes?
-    hints = []
-    for key in asked:
-        if key in ("physics", "ndim"):
-            continue
-        rest = find(**{k: v for k, v in asked.items() if k != key})
-        if rest:
-            was = f"{key}={asked[key]!r}" + (" (default)" if key in defaulted else "")
-            hints.append(f"  without {was}: " + ", ".join(
-                f"{c.__name__} ({key}={_condition_value(c, key)!r})" for c in rest))
-    if hints:
-        tail = "\n" + "\n".join(hints)
-    elif find(physics=physics):
-        tail = (f" No single condition is in the way; "
-                f"print(find(physics={physics!r})) lists what there is.")
-    else:
-        tail = f" There is no {physics!r} class."
-    raise NoEquation(f"{call} matches no class.{tail}")
+
+def _allowed():
+    from ..fields import MESH_NDIM
+    return {
+        **TRAIT_VALUES,
+        "ndim": (2, 3),
+        "mesh": ("flat", "curved") + tuple(sorted(MESH_NDIM)),
+        "topography": (True, False),
+        "cpml": (True, False),
+    }
+
+
+def _meets(info, key, value):
+    if key == "mesh" and value in ("flat", "curved"):
+        return (info["mesh"] in _FLAT_MESH) == (value == "flat")
+    if key == "cpml":
+        return (info["cpml"] != "NO") == value
+    return info[key] == value
 
 
 def _condition_value(cls, key):
@@ -362,3 +252,16 @@ def named(classes) -> str:
     return ", ".join(
         f"{c.__name__} ({summary(c)['formulation']}, {summary(c)['mesh']})"
         for c in classes)
+
+
+_catalogue = Catalogue(
+    classes=lambda: {name: _EQUATIONS[name] for name in __all__},
+    info=summary, allowed=_allowed, table=_table, meets=_meets,
+    value_of=_condition_value,
+    defaults=lambda physics: {
+        "symmetry": "iso", "attenuation": None,
+        "permeability": "isotropic" if physics == "poroelastic" else None},
+    implementation=("formulation", "mesh"),
+    capabilities=("topography", "cpml"),
+    capability_note=" (mesh='flat' asks for the flat mesh)",
+)

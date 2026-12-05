@@ -51,6 +51,10 @@ class PseudoelasticP(Elastic):
     equation*, Geophysics 86(6), T469-T485,
     [10.1190/geo2021-0084.1](https://doi.org/10.1190/geo2021-0084.1).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="pseudoelastic")
     C_NAME = None                                 # eager only
     supports_per_edge_free_surface = False        # top-only mirror in the projection
     supports_image_topography = False

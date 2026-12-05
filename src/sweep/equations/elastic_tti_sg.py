@@ -187,6 +187,10 @@ class ElasticTTISG(ElasticTTI):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(grid="sg")
+
     C_NAME = "elastic_tti_sg2d"
     C_HAS_RECURSIVE_CKPT = False
 

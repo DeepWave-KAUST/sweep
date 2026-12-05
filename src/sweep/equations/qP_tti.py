@@ -152,6 +152,11 @@ class AcousticTTI(SecondOrderEquation):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="tti", attenuation=None, formulation="pure-qp",
+                  grid="node", purpose="forward", parameterization=None, ndim=2)
+
     # The isotropic image-method free surface is WRONG for an anisotropic
     # medium (see EquationBase.supports_free_surface); fail loud instead.
     supports_free_surface = False

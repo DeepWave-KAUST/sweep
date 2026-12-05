@@ -202,6 +202,11 @@ class AcousticVTIBorn(_QPBorn):
     approximation of the wavenumber-domain eq. 14, see the module docstring).
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="pure-qp",
+                  grid="node", purpose="born", parameterization=None, ndim=2)
+
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Background VTI reference velocity.", unit="m/s"),
         ModelSpec("epsilon", description="Thomsen epsilon parameter."),
@@ -227,6 +232,11 @@ class AcousticTTIBorn(_QPBorn):
 
     As :class:`AcousticVTIBorn`, with the tilt ``theta`` (radians).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="tti", attenuation=None, formulation="pure-qp",
+                  grid="node", purpose="born", parameterization=None, ndim=2)
 
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Background TTI reference velocity.", unit="m/s"),

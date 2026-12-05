@@ -402,3 +402,28 @@ Author-named aliases also exist for the raw classes: `AcousticVTILiang`,
 `AcousticVTIDuveneck3D`.  Use `sweep show <ClassName>`
 from the CLI to inspect any of them; the [CLI page](../../user-guide/cli.md)
 has a full output example.
+
+## Finding a class
+
+`find` and `select` look a finite-difference class up by what it solves; see
+[Equations](../../user-guide/equations.md#finding-a-class-by-what-it-solves).
+
+::: sweep.equations.describe
+    options:
+      heading_level: 3
+
+::: sweep.equations.find
+    options:
+      heading_level: 3
+
+::: sweep.equations.select
+    options:
+      heading_level: 3
+
+::: sweep.equations.summary
+    options:
+      heading_level: 3
+
+::: sweep.equations.traits
+    options:
+      heading_level: 3

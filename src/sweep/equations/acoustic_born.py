@@ -143,6 +143,11 @@ class AcousticBorn(SecondOrderEquation):
     path at the old cost.
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="node", purpose="born", parameterization=None, ndim=2)
+
     C_NAME = "acoustic_born2d"
 
     MODEL_SPECS = (

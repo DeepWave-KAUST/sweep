@@ -9,6 +9,7 @@ The task-running / FWI / LSRTM YAML driver is in `sweepx`:
 """
 
 import argparse
+import sys
 import difflib
 import inspect
 
@@ -239,6 +240,56 @@ def _show_sem_equation(class_name, cls):
     return 0
 
 
+def _parse_condition(text):
+    """``key=value`` of ``sweep find``: ``none``, ``true``, ``false`` and
+    integers are read as such, anything else is the string."""
+    key, sep, value = text.partition("=")
+    if not sep or not key:
+        raise ValueError(f"{text!r} is not key=value")
+    low = value.lower()
+    if low in ("none", "true", "false"):
+        return key, {"none": None, "true": True, "false": False}[low]
+    return key, int(value) if value.lstrip("-").isdigit() else value
+
+
+def find_equations(conditions, family=None):
+    """``sweep find``: the classes of each family that meet the conditions.
+
+    A family that has no such condition (``grid`` is the finite-difference
+    one, ``mesh`` the spectral-element one) or no such value (``physics=sh``)
+    is reported as not searched, with the reason; a query no family can run
+    fails.
+    """
+    import sweep.equations as fd
+
+    try:
+        asked = dict(_parse_condition(c) for c in conditions)
+    except ValueError as err:
+        print(f"sweep find: {err}", file=sys.stderr)
+        return 2
+    families = [("fd", "Finite difference (sweep.equations, run with PropTorch)",
+                 lambda: fd.find)]
+    families.append(("sem", "Spectral element (sweep.sem.equations, run with PropSEM)",
+                     lambda: __import__("sweep.sem.equations",
+                                        fromlist=["find"]).find))
+    searched = 0
+    for key, title, get in families:
+        if family not in (None, key):
+            continue
+        print(f"{title}:\n")
+        try:
+            found = get()(**asked)
+        except (TypeError, ValueError) as err:
+            # a condition or a value this family does not have
+            print(f"  not searched: {err}\n")
+            continue
+        searched += 1
+        print(str(found) if found else "  none")
+        print()
+    # a query no family could run is a mistake in the query
+    return 0 if searched else 2
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='sweep',
@@ -249,6 +300,14 @@ def main(argv=None):
 
     list_parser = subparsers.add_parser('list', help='List components')
     show_parser = subparsers.add_parser('show', help='Show details for a wave equation class')
+    find_parser = subparsers.add_parser(
+        'find', help='Find equation classes by what they solve',
+        description='List the equation classes that meet conditions on the columns '
+                    'printed, e.g. `sweep find physics=elastic symmetry=tti ndim=3`. '
+                    'Values: none, true, false, integers, else text.')
+    find_parser.add_argument('conditions', nargs='*', metavar='key=value')
+    find_parser.add_argument('--family', choices=['fd', 'sem'],
+                             help='search one family only (default: both)')
     datasets_parser = subparsers.add_parser(
         'datasets', help='Benchmark velocity models (list/info/download/where)')
 
@@ -266,6 +325,8 @@ def main(argv=None):
         return 0
     if args.command == 'show':
         return list_wavefields(args.component)
+    if args.command == 'find':
+        return find_equations(args.conditions, args.family)
     if args.command == 'datasets':
         from sweep.datasets.cli import main as datasets_main
         return datasets_main(args.args)

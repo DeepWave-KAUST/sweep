@@ -238,6 +238,11 @@ class AcousticVTI1st(FirstOrderEquation):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
+
     C_NAME = "acoustic_vti_1st_2d"
 
     # backward_recursive_ckpt is bound but a stub in the core ("not yet
@@ -463,6 +468,11 @@ class AcousticVTI1st3D(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=3)
 
     C_NAME = "acoustic_vti_1st_3d"
 

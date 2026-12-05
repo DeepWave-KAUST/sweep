@@ -148,6 +148,58 @@ print(sorted(equation_classes().keys()))
 print(torch_binding_supported_equations())
 ```
 
+### Finding a class by what it solves
+
+The class names carry implementation detail (`ElasticTTISG` is the standard
+staggered grid, `ElasticTTI` the rotated one; `Elastic3D` and `AcousticVTI1st3D`
+are the 3-D classes of different naming schemes). `find` lists the
+finite-difference classes that meet conditions, and `select` returns the class
+when exactly one does:
+
+```python
+import sweep.equations as eq
+
+print(eq.describe())                      # every class, one row each
+
+eq.find(physics="elastic", symmetry="tti", ndim=2)
+# [ElasticTTI, ElasticTTI2nd, ElasticTTISG]
+
+Eq = eq.select(physics="elastic", symmetry="tti", ndim=3)   # ElasticTTISG3D
+solver = PropTorch(Eq(spatial_order=8, device=dev), shape=shape, dh=dh, dt=dt)
+```
+
+The conditions are the columns of `describe()`: `physics` (`"acoustic"`,
+`"elastic"`, `"pseudoelastic"`, `"poroelastic"`), `symmetry` (`"iso"`, `"vti"`,
+`"tti"`), `attenuation` (`None`, `"constant-q"`, `"gsls"`), `formulation`,
+`grid` (`"node"`, `"sg"`, `"rsg"`, `"curvilinear"`), `purpose` (`"forward"`,
+`"born"`, `"das"`), `parameterization` (`None`, `"impedance"`,
+`"reflectivity"`), `ndim`, and `c`, `free_surface`, `topography` for what the
+class supports. `find` assumes nothing about a condition left out. `select`
+needs `physics` and the dimension (`ndim=` or `shape=`) and takes the plain
+problem for the rest (`symmetry="iso"`, `attenuation=None`,
+`purpose="forward"`, `parameterization=None`), but it has no default for
+`formulation` and `grid`: where several classes remain they are different
+discretisations whose numbers differ, and it raises `AmbiguousEquation` with
+the candidates rather than pick one.
+
+```text
+>>> eq.select(physics="elastic", symmetry="tti", ndim=2, c=True)
+AmbiguousEquation: select(physics='elastic', ndim=2, symmetry='tti', attenuation=None
+(default), purpose='forward' (default), c=True) leaves 2 classes, which differ in
+formulation, grid:
+  equation       physics  sym atten  formulation      grid  ...  models
+  ElasticTTI2nd  elastic  tti -      displacement     node       vh, vs, rho, epsilon, eta, theta
+  ElasticTTISG   elastic  tti -      velocity-stress  sg         vp0, vs0, rho, epsilon, delta, gamma, theta, phi
+These are different discretisations and do not give the same numbers; state
+formulation= or grid=.
+```
+
+Conditions no class meets raise `NoEquation`, which names the conditions whose
+removal leaves some. The spectral-element package has the same two functions
+over its own classes (below), and `sweep find physics=elastic symmetry=tti
+ndim=3` searches both from the shell (see [CLI](cli.md#sweep-find)). The
+`AcousticAniso` and `DAS` entry points are unchanged.
+
 Five SEM classes additionally run **multi-GPU model decomposition** on
 `impl='c'` (x strips; the 3-D cut is a YZ plane) — `AcousticPotentialSEM2D`,
 `ElasticSEM2DDeformed`, `AcousticElasticSEM2D`, `AcousticSEM3D` and
