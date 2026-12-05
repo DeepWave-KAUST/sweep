@@ -486,6 +486,271 @@ def _require_float32_models(models, names):
                 "float64 too: its fourth positional argument is endpoint.)")
 
 
+def _bind_backward_accumulators(params, ctx, cp):
+    """Bind what the compiled backward accumulates into besides the gradients
+    -- illumination, the ADCIG cube, RWI term III -- zeroed per call. Returns
+    whether term III was asked for."""
+    # Compute source/receiver illumination only if the caller requested it
+    # (solver.compute_illumination=True allocates a real, non-empty buffer in
+    # forward).  It is a ~1/3-of-backward extra grid pass; vp grad unaffected.
+    def _wants_illum(b):
+        return isinstance(b, torch.Tensor) and b.numel() > 0
+    params.compute_illumination = (
+        _wants_illum(cp.source_illumination_buffer)
+        or _wants_illum(cp.receiver_illumination_buffer)
+    )
+    # The illumination accumulators the driver adds into (source, receiver),
+    # zeroed per backward call, handed over as illum_out for the drivers that
+    # declare cuda_layout.illum_nvar; a driver that binds nothing allocates
+    # its own only when illumination was asked for.
+    if params.compute_illumination and cp.illum_nvar > 0:
+        like = ctx.models[0]
+        params.illum_out = [torch.zeros(like.shape, device=like.device) for _ in range(cp.illum_nvar)]
+    # Space-lag ADCIG: a real, non-empty buffer allocated in forward is the
+    # ON signal (mirrors illumination).  ``adcig_max_lag`` sizes the lag axis.
+    params.compute_adcig = _wants_illum(cp.adcig_buffer)
+    params.adcig_max_lag = int(cp.adcig_max_lag)
+    if params.compute_adcig and not ctx.use_boundary_saving:
+        raise RuntimeError(
+            "compute_adcig=True currently requires boundary-saving mode. The "
+            "full/checkpoint forward stores vp^2*Lap(u) for the vp gradient, "
+            "not the raw pressure the space-lag ADCIG imaging condition needs. "
+            "Enable boundary saving with memory=BoundarySaving()."
+        )
+    # The cube the driver accumulates into, Python-owned like the
+    # illumination pair: (nlag, N, C, nz, nx[, ny]) over the padded model,
+    # zeroed per backward call, handed over as adcig_out and read back
+    # from there for the model-shaped fit below.
+    if params.compute_adcig:
+        like = ctx.models[0]
+        params.adcig_out = torch.zeros((2 * params.adcig_max_lag + 1, *like.shape),
+                                       dtype=like.dtype, device=like.device)
+    # RWI term III, split out of grad_vp (full / bs only: the checkpoint modes
+    # carry no vp gradient for LSRTM).  Unbound unless asked for.
+    split_iii = (cp.rwi_split_iii and not ctx.use_checkpoint
+                 and os.environ.get(SPLIT_III_ENV, "") == "1")
+    if split_iii:
+        like = ctx.models[0]
+        params.grad_split_iii_out = torch.zeros(like.shape, dtype=like.dtype, device=like.device)
+    return split_iii
+
+
+def _bind_backward_inputs(params, ctx, cp, adjoint_source, adjoint_sources_loc,
+                          source_field_indices, receiver_field_indices, lap_coes, grad_coes):
+    """Bind what every memory mode's backward reads: the adjoint source, the
+    models, the adjoint state and the call's constants."""
+    abcn = cp.abcn
+    M  = cp.M
+    nt = ctx.nt
+    dt = ctx.dt
+    fs_faces = cp.fs_faces
+    cut_face_mask = cp.cut_face_mask
+    params.transfer_interval = cp.transfer_interval
+    params.boundary_ring_buffers = cp.boundary_ring_buffers
+    params.boundary_tail_steps = cp.boundary_tail_steps
+    params.checkpoint_interval = cp.checkpoint_interval
+    params.checkpoint_count = cp.checkpoint_count
+    params.adjoint_wavefields = [a.zero_() for a in cp.adjoint_wavefields]
+    params.adjoint_workspace = list(cp.adjoint_workspace)
+    params.models = [m.contiguous() for m in ctx.models]
+    params.derived_models = _derived_model_buffers(cp.derived_model_nvar_backward, params.models[0])
+    params.grads_out = _gradient_buffers(cp.grads_out_has_wavelet, ctx.forward_source,
+                                         params.models)
+    params.eq_aux = [t.contiguous() for t in cp.eq_aux]
+    # ``adjoint_source`` arrives in the canonical (B, nt, nrec, nfield)
+    # layout that ``forward`` returned; permute it back to the raw CUDA
+    # layout the C++ adjoint-source kernels expect.
+    cuda_record_ndim = getattr(ctx, "cuda_record_ndim", None)
+    if cp.drop_air_receivers and cp.has_topo_param:
+        adjoint_source = _drop_air_receivers(adjoint_source, adjoint_sources_loc,
+                                             cp.topo_rows_param)
+    if cuda_record_ndim is None:
+        params.adjoint_source = adjoint_source.contiguous()
+    else:
+        params.adjoint_source = _canonical_to_cuda_record(
+            adjoint_source, cuda_record_ndim
+        )
+    params.lap_coes = lap_coes.contiguous()
+    params.grad_coes = grad_coes.contiguous()
+    params.M = M
+    params.abcn = abcn
+    params.adjoint_sources_loc = adjoint_sources_loc.contiguous()
+    params.source_field_indices = source_field_indices.contiguous()
+    params.receiver_field_indices = receiver_field_indices.contiguous()
+    params.pml_vals = [p.contiguous() for p in cp.pml_vals]
+    params.nt = nt
+    params.dt = dt
+    params.spacing = ctx.spacing
+    params.free_surface = cp.free_surface
+    params.fs_faces = fs_faces
+    params.cut_face_mask = cut_face_mask   # see the forward path
+    # Topography plumbing (image method) — mirrors forward path.
+    # ``ctx`` carries the runtime row tensor saved at forward time;
+    # ``self`` doesn't exist here (Wrapper.backward is a staticmethod).
+    topo_rows_rt = cp.topo_rows_param
+    has_topo     = bool(cp.has_topo_param)
+    if has_topo and topo_rows_rt is not None:
+        params.topo_rows = topo_rows_rt.to(torch.int32).contiguous()
+        params.has_topo = True
+    else:
+        params.topo_rows = torch.empty(
+            0, dtype=torch.int32, device=adjoint_source.device,
+        )
+        params.has_topo = False
+    params.boundary_on_cpu = cp.boundary_on_cpu
+    params.boundary_on_disk = cp.boundary_on_disk
+    params.boundary_disk_async_read = cp.boundary_disk_async_read
+    params.use_pinned_memory = cp.use_pinned_memory
+    params.checkpoint_on_cpu = cp.checkpoint_on_cpu
+
+
+def _run_compiled_backward(params, ctx, cp, u_allt, last, forward_sources_loc,
+                           checkpoint_steps, checkpoint_tensors):
+    """Bind the forward state of this call's memory mode and run its backward
+    entry (checkpointing beats boundary saving beats the full history)."""
+    if ctx.use_checkpoint:
+        params.checkpoints = list(checkpoint_tensors)
+        params.checkpoint_replay = list(cp.checkpoint_replay)
+        params.checkpoint_steps = checkpoint_steps.contiguous()
+        params.forward_source = ctx.forward_source.contiguous()
+        params.forward_sources_loc = forward_sources_loc.contiguous()
+        # the replay state sets (set 0 = replay / segment start state, the
+        # rest = the bisection's scratch states), one backward call's lifetime
+        params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
+                                                           params.models[0].device)
+        if ctx.use_recursive_checkpoint:
+            cp.backward_recursive_ckpt_func(params)
+        else:
+            cp.backward_ckpt_func(params)
+    elif not ctx.use_boundary_saving:
+        params.u_forward = u_allt.contiguous()
+        params.forward_source = ctx.forward_source.contiguous()
+        params.forward_sources_loc = forward_sources_loc.contiguous()
+        cp.backward_func(params)
+    else:
+        params.boundary_cpu = (list(cp.boundary_cpu)
+                               if (cp.boundary_on_cpu or cp.boundary_compress) else [])
+        params.boundary_gpu = list(cp.boundary_gpu) if ctx.use_boundary_saving else []
+        # The same staging the forward quantized through: dequantize_step
+        # refills it in full before every restore, so it carries nothing
+        # across and needs no zeroing here either.
+        params.boundary_staging = list(cp.boundary_staging) if ctx.use_boundary_saving else []
+        params.boundary_compress = list(cp.boundary_compress)
+        params.boundary_disk_files = list(cp.boundary_disk_files) if cp.boundary_on_disk else []
+        params.u_last_two = last.contiguous()
+        # on the models' device: with cpu/disk boundary staging ``last`` may
+        # live on the host, and the reconstruction is stepped on the GPU
+        params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
+                                                           params.models[0].device)
+        # only a driver whose boundary-saving backward re-runs the forward
+        # (cuda_layout.bs_backward_replays_forward: DASZhao3D) gets a replay
+        # history, for this call's lifetime; () for every reconstructing one
+        params.checkpoint_replay = _forward_state_buffers(cp.bs_replay_shapes,
+                                                          params.models[0].device)
+        params.forward_source = ctx.forward_source.contiguous()
+        params.forward_sources_loc = forward_sources_loc.contiguous()
+        cp.backward_bs_func(params)
+
+
+def _collect_illumination(params, cp):
+    """Crop the illumination pair the backward accumulated to the model and
+    copy it into the buffers the caller reads back."""
+    if params.illum_out:
+        source_illumination, receiver_illumination = params.illum_out[0], params.illum_out[1]
+        source_buffer = cp.source_illumination_buffer
+        receiver_buffer = cp.receiver_illumination_buffer
+
+        def fit_illumination_to_model(illumination, target):
+            while illumination.dim() > target.dim():
+                illumination = illumination.sum(dim=0)
+
+            slices = [slice(None)] * illumination.dim()
+            pad = cp.illumination_padding
+            pad_pairs = min(len(pad) // 2, illumination.dim(), target.dim())
+            for i in range(pad_pairs):
+                left = int(pad[2 * i])
+                right = int(pad[2 * i + 1])
+                dim = -(i + 1)
+                end = -right if right > 0 else None
+                slices[dim] = slice(left, end)
+
+            illumination = illumination[tuple(slices)]
+            if illumination.shape != target.shape:
+                trim = []
+                for size, target_size in zip(illumination.shape, target.shape):
+                    trim.append(slice(0, target_size))
+                illumination = illumination[tuple(trim)]
+            return illumination
+
+        try:
+            if (
+                isinstance(source_buffer, torch.Tensor)
+                and isinstance(source_illumination, torch.Tensor)
+            ):
+                source_buffer.copy_(fit_illumination_to_model(source_illumination, source_buffer))
+        except RuntimeError as e:
+            # The buffer stays all-zeros -- do not let that read as "no
+            # illumination" without a trace.
+            warnings.warn(f"source illumination left as zeros: crop-to-model failed ({e})")
+        try:
+            if (
+                isinstance(receiver_buffer, torch.Tensor)
+                and isinstance(receiver_illumination, torch.Tensor)
+            ):
+                receiver_buffer.copy_(fit_illumination_to_model(receiver_illumination, receiver_buffer))
+        except RuntimeError as e:
+            warnings.warn(f"receiver illumination left as zeros: crop-to-model failed ({e})")
+
+
+def _collect_adcig(params, cp):
+    """Sum the ADCIG cube over the batch, crop it to the model and copy it
+    into the buffer the caller reads back as ``solver.adcig``."""
+    # Space-lag ADCIG cube (``adcig_out``): (nlag, N, C, nz, nx[, ny]) on
+    # the runtime-padded grid.  Sum over the batch (N, C) — keeping the
+    # leading lag axis — then crop the PML/halo padding, and copy into the
+    # model-shaped buffer the user reads back as ``solver.adcig``.
+    adcig_buffer = cp.adcig_buffer
+    if params.compute_adcig:
+        adcig_returned = params.adcig_out
+        if isinstance(adcig_returned, torch.Tensor) and adcig_returned.numel() > 0:
+            def fit_adcig_to_model(adcig, target):
+                # collapse batch dims (dim 1 == N, then C); keep lag at dim 0
+                while adcig.dim() > target.dim():
+                    adcig = adcig.sum(dim=1)
+                slices = [slice(None)] * adcig.dim()
+                pad = cp.illumination_padding
+                # never crop the leading lag axis (dim 0)
+                pad_pairs = min(len(pad) // 2, adcig.dim() - 1)
+                for i in range(pad_pairs):
+                    left = int(pad[2 * i])
+                    right = int(pad[2 * i + 1])
+                    end = -right if right > 0 else None
+                    slices[-(i + 1)] = slice(left, end)
+                adcig = adcig[tuple(slices)]
+                if adcig.shape != target.shape:
+                    adcig = adcig[tuple(slice(0, s) for s in target.shape)]
+                return adcig
+            try:
+                adcig_buffer.copy_(fit_adcig_to_model(adcig_returned, adcig_buffer))
+            except RuntimeError as e:
+                warnings.warn(f"ADCIG cube left as zeros: crop-to-model failed ({e})")
+
+
+def _store_grad_split_iii(params, cp):
+    """Keep RWI term III of this backward for ``last_grad_split_iii()``."""
+    global _LAST_GRAD_SPLIT_III
+    # Undo exactly what autograd undoes for vp.grad: _model_to_cuda_batch
+    # broadcast the shared model as m[None, None].repeat(B, ...), whose
+    # adjoint sums the shots and drops the channel axis; EdgePadding's
+    # adjoint then crops.  (LSRTM has no per-shot model form --
+    # supports_batched_models is off -- so the shared form is the only one.)
+    iii = params.grad_split_iii_out
+    assert iii.dim() == len(cp.illumination_padding) // 2 + 2 and iii.shape[1] == 1, \
+        f"grad_split_iii_out has an unexpected layout {tuple(iii.shape)}"
+    _LAST_GRAD_SPLIT_III = _crop_like_edge_padding(
+        iii.sum(dim=0)[0], cp.illumination_padding).detach().clone()
+
+
 class Wrapper(torch.autograd.Function):
 
     @staticmethod
@@ -727,257 +992,28 @@ class Wrapper(torch.autograd.Function):
         # `[p.contiguous() for p in p.pml_vals]` would work by accident.
         cp = ctx.cp
 
-        abcn = cp.abcn
-        M  = cp.M
-        nt = ctx.nt
-        dt = ctx.dt
-        fs_faces = cp.fs_faces
-        cut_face_mask = cp.cut_face_mask
-
         _C = _get_C()
         params = _C.BackwardInput()
-        # common
-        params.transfer_interval = cp.transfer_interval
-        params.boundary_ring_buffers = cp.boundary_ring_buffers
-        params.boundary_tail_steps = cp.boundary_tail_steps
-        params.checkpoint_interval = cp.checkpoint_interval
-        params.checkpoint_count = cp.checkpoint_count
-        # Compute source/receiver illumination only if the caller requested it
-        # (solver.compute_illumination=True allocates a real, non-empty buffer in
-        # forward).  It is a ~1/3-of-backward extra grid pass; vp grad unaffected.
-        def _wants_illum(b):
-            return isinstance(b, torch.Tensor) and b.numel() > 0
-        params.compute_illumination = (
-            _wants_illum(cp.source_illumination_buffer)
-            or _wants_illum(cp.receiver_illumination_buffer)
-        )
-        # The illumination accumulators the driver adds into (source, receiver),
-        # zeroed per backward call, handed over as illum_out for the drivers that
-        # declare cuda_layout.illum_nvar; a driver that binds nothing allocates
-        # its own only when illumination was asked for.
-        if params.compute_illumination and cp.illum_nvar > 0:
-            like = ctx.models[0]
-            params.illum_out = [torch.zeros(like.shape, device=like.device) for _ in range(cp.illum_nvar)]
-        # Space-lag ADCIG: a real, non-empty buffer allocated in forward is the
-        # ON signal (mirrors illumination).  ``adcig_max_lag`` sizes the lag axis.
-        params.compute_adcig = _wants_illum(cp.adcig_buffer)
-        params.adcig_max_lag = int(cp.adcig_max_lag)
-        if params.compute_adcig and not ctx.use_boundary_saving:
-            raise RuntimeError(
-                "compute_adcig=True currently requires boundary-saving mode. The "
-                "full/checkpoint forward stores vp^2*Lap(u) for the vp gradient, "
-                "not the raw pressure the space-lag ADCIG imaging condition needs. "
-                "Enable boundary saving with memory=BoundarySaving()."
-            )
-        # The cube the driver accumulates into, Python-owned like the
-        # illumination pair: (nlag, N, C, nz, nx[, ny]) over the padded model,
-        # zeroed per backward call, handed over as adcig_out and read back
-        # from there for the model-shaped fit below.
-        if params.compute_adcig:
-            like = ctx.models[0]
-            params.adcig_out = torch.zeros((2 * params.adcig_max_lag + 1, *like.shape),
-                                           dtype=like.dtype, device=like.device)
-        # RWI term III, split out of grad_vp (full / bs only: the checkpoint modes
-        # carry no vp gradient for LSRTM).  Unbound unless asked for.
-        split_iii = (cp.rwi_split_iii and not ctx.use_checkpoint
-                     and os.environ.get(SPLIT_III_ENV, "") == "1")
-        if split_iii:
-            like = ctx.models[0]
-            params.grad_split_iii_out = torch.zeros(like.shape, dtype=like.dtype, device=like.device)
-        params.adjoint_wavefields = [a.zero_() for a in cp.adjoint_wavefields]
-        params.adjoint_workspace = list(cp.adjoint_workspace)
-        params.models = [m.contiguous() for m in ctx.models]
-        params.derived_models = _derived_model_buffers(cp.derived_model_nvar_backward, params.models[0])
-        params.grads_out = _gradient_buffers(cp.grads_out_has_wavelet, ctx.forward_source,
-                                             params.models)
-        params.eq_aux = [t.contiguous() for t in cp.eq_aux]
-        # ``adjoint_source`` arrives in the canonical (B, nt, nrec, nfield)
-        # layout that ``forward`` returned; permute it back to the raw CUDA
-        # layout the C++ adjoint-source kernels expect.
-        cuda_record_ndim = getattr(ctx, "cuda_record_ndim", None)
-        if cp.drop_air_receivers and cp.has_topo_param:
-            adjoint_source = _drop_air_receivers(adjoint_source, adjoint_sources_loc,
-                                                 cp.topo_rows_param)
-        if cuda_record_ndim is None:
-            params.adjoint_source = adjoint_source.contiguous()
-        else:
-            params.adjoint_source = _canonical_to_cuda_record(
-                adjoint_source, cuda_record_ndim
-            )
-        params.lap_coes = lap_coes.contiguous()
-        params.grad_coes = grad_coes.contiguous()
-        params.M = M
-        params.abcn = abcn
-        params.adjoint_sources_loc = adjoint_sources_loc.contiguous()
-        params.source_field_indices = source_field_indices.contiguous()
-        params.receiver_field_indices = receiver_field_indices.contiguous()
-        params.pml_vals = [p.contiguous() for p in cp.pml_vals]
-        params.nt = nt
-        params.dt = dt
-        params.spacing = ctx.spacing
-        params.free_surface = cp.free_surface
-        params.fs_faces = fs_faces
-        params.cut_face_mask = cut_face_mask   # see the forward path
-        # Topography plumbing (image method) — mirrors forward path.
-        # ``ctx`` carries the runtime row tensor saved at forward time;
-        # ``self`` doesn't exist here (Wrapper.backward is a staticmethod).
-        topo_rows_rt = cp.topo_rows_param
-        has_topo     = bool(cp.has_topo_param)
-        if has_topo and topo_rows_rt is not None:
-            params.topo_rows = topo_rows_rt.to(torch.int32).contiguous()
-            params.has_topo = True
-        else:
-            params.topo_rows = torch.empty(
-                0, dtype=torch.int32, device=adjoint_source.device,
-            )
-            params.has_topo = False
-        params.boundary_on_cpu = cp.boundary_on_cpu
-        params.boundary_on_disk = cp.boundary_on_disk
-        params.boundary_disk_async_read = cp.boundary_disk_async_read
-        params.use_pinned_memory = cp.use_pinned_memory
-        params.checkpoint_on_cpu = cp.checkpoint_on_cpu
-
-        if ctx.use_checkpoint:
-            params.checkpoints = list(checkpoint_tensors)
-            params.checkpoint_replay = list(cp.checkpoint_replay)
-            params.checkpoint_steps = checkpoint_steps.contiguous()
-            params.forward_source = ctx.forward_source.contiguous()
-            params.forward_sources_loc = forward_sources_loc.contiguous()
-            # the replay state sets (set 0 = replay / segment start state, the
-            # rest = the bisection's scratch states), one backward call's lifetime
-            params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
-                                                               params.models[0].device)
-            if ctx.use_recursive_checkpoint:
-                cp.backward_recursive_ckpt_func(params)
-            else:
-                cp.backward_ckpt_func(params)
-        elif not ctx.use_boundary_saving:
-            params.u_forward = u_allt.contiguous()
-            params.forward_source = ctx.forward_source.contiguous()
-            params.forward_sources_loc = forward_sources_loc.contiguous()
-            cp.backward_func(params)
-        else:
-            params.boundary_cpu = (list(cp.boundary_cpu)
-                                   if (cp.boundary_on_cpu or cp.boundary_compress) else [])
-            params.boundary_gpu = list(cp.boundary_gpu) if ctx.use_boundary_saving else []
-            # The same staging the forward quantized through: dequantize_step
-            # refills it in full before every restore, so it carries nothing
-            # across and needs no zeroing here either.
-            params.boundary_staging = list(cp.boundary_staging) if ctx.use_boundary_saving else []
-            params.boundary_compress = list(cp.boundary_compress)
-            params.boundary_disk_files = list(cp.boundary_disk_files) if cp.boundary_on_disk else []
-            params.u_last_two = last.contiguous()
-            # on the models' device: with cpu/disk boundary staging ``last`` may
-            # live on the host, and the reconstruction is stepped on the GPU
-            params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
-                                                               params.models[0].device)
-            # only a driver whose boundary-saving backward re-runs the forward
-            # (cuda_layout.bs_backward_replays_forward: DASZhao3D) gets a replay
-            # history, for this call's lifetime; () for every reconstructing one
-            params.checkpoint_replay = _forward_state_buffers(cp.bs_replay_shapes,
-                                                              params.models[0].device)
-            params.forward_source = ctx.forward_source.contiguous()
-            params.forward_sources_loc = forward_sources_loc.contiguous()
-            cp.backward_bs_func(params)
+        split_iii = _bind_backward_accumulators(params, ctx, cp)
+        _bind_backward_inputs(params, ctx, cp, adjoint_source, adjoint_sources_loc,
+                              source_field_indices, receiver_field_indices, lap_coes, grad_coes)
+        _run_compiled_backward(params, ctx, cp, u_allt, last, forward_sources_loc,
+                               checkpoint_steps, checkpoint_tensors)
 
         # The backward entries return nothing: the core accumulated into the
         # tensors bound above -- the gradients in ``grads_out``, the
         # illumination pair in ``illum_out`` (bound only when illumination was
         # asked for) and the ADCIG cube in ``adcig_out``.
-        if params.illum_out:
-            source_illumination, receiver_illumination = params.illum_out[0], params.illum_out[1]
-            source_buffer = cp.source_illumination_buffer
-            receiver_buffer = cp.receiver_illumination_buffer
-
-            def fit_illumination_to_model(illumination, target):
-                while illumination.dim() > target.dim():
-                    illumination = illumination.sum(dim=0)
-
-                slices = [slice(None)] * illumination.dim()
-                pad = cp.illumination_padding
-                pad_pairs = min(len(pad) // 2, illumination.dim(), target.dim())
-                for i in range(pad_pairs):
-                    left = int(pad[2 * i])
-                    right = int(pad[2 * i + 1])
-                    dim = -(i + 1)
-                    end = -right if right > 0 else None
-                    slices[dim] = slice(left, end)
-
-                illumination = illumination[tuple(slices)]
-                if illumination.shape != target.shape:
-                    trim = []
-                    for size, target_size in zip(illumination.shape, target.shape):
-                        trim.append(slice(0, target_size))
-                    illumination = illumination[tuple(trim)]
-                return illumination
-
-            try:
-                if (
-                    isinstance(source_buffer, torch.Tensor)
-                    and isinstance(source_illumination, torch.Tensor)
-                ):
-                    source_buffer.copy_(fit_illumination_to_model(source_illumination, source_buffer))
-            except RuntimeError as e:
-                # The buffer stays all-zeros -- do not let that read as "no
-                # illumination" without a trace.
-                warnings.warn(f"source illumination left as zeros: crop-to-model failed ({e})")
-            try:
-                if (
-                    isinstance(receiver_buffer, torch.Tensor)
-                    and isinstance(receiver_illumination, torch.Tensor)
-                ):
-                    receiver_buffer.copy_(fit_illumination_to_model(receiver_illumination, receiver_buffer))
-            except RuntimeError as e:
-                warnings.warn(f"receiver illumination left as zeros: crop-to-model failed ({e})")
-
-        # Space-lag ADCIG cube (``adcig_out``): (nlag, N, C, nz, nx[, ny]) on
-        # the runtime-padded grid.  Sum over the batch (N, C) — keeping the
-        # leading lag axis — then crop the PML/halo padding, and copy into the
-        # model-shaped buffer the user reads back as ``solver.adcig``.
-        adcig_buffer = cp.adcig_buffer
-        if params.compute_adcig:
-            adcig_returned = params.adcig_out
-            if isinstance(adcig_returned, torch.Tensor) and adcig_returned.numel() > 0:
-                def fit_adcig_to_model(adcig, target):
-                    # collapse batch dims (dim 1 == N, then C); keep lag at dim 0
-                    while adcig.dim() > target.dim():
-                        adcig = adcig.sum(dim=1)
-                    slices = [slice(None)] * adcig.dim()
-                    pad = cp.illumination_padding
-                    # never crop the leading lag axis (dim 0)
-                    pad_pairs = min(len(pad) // 2, adcig.dim() - 1)
-                    for i in range(pad_pairs):
-                        left = int(pad[2 * i])
-                        right = int(pad[2 * i + 1])
-                        end = -right if right > 0 else None
-                        slices[-(i + 1)] = slice(left, end)
-                    adcig = adcig[tuple(slices)]
-                    if adcig.shape != target.shape:
-                        adcig = adcig[tuple(slice(0, s) for s in target.shape)]
-                    return adcig
-                try:
-                    adcig_buffer.copy_(fit_adcig_to_model(adcig_returned, adcig_buffer))
-                except RuntimeError as e:
-                    warnings.warn(f"ADCIG cube left as zeros: crop-to-model failed ({e})")
+        _collect_illumination(params, cp)
+        _collect_adcig(params, cp)
+        if split_iii:
+            _store_grad_split_iii(params, cp)
 
         # grads_out is [grad_wavelet?, *model_grads]; the prefix is declared
         # (cuda_layout.grads_out_has_wavelet), the same rule _gradient_buffers
         # bound it by.  A driver that declares the slot but never writes it
         # (acoustic_vrz*, grads_out_wavelet_written=False) leaves the wavelet
         # gradient None, as before; forward() refused a wavelet that asked for it.
-        if split_iii:
-            global _LAST_GRAD_SPLIT_III
-            # Undo exactly what autograd undoes for vp.grad: _model_to_cuda_batch
-            # broadcast the shared model as m[None, None].repeat(B, ...), whose
-            # adjoint sums the shots and drops the channel axis; EdgePadding's
-            # adjoint then crops.  (LSRTM has no per-shot model form --
-            # supports_batched_models is off -- so the shared form is the only one.)
-            iii = params.grad_split_iii_out
-            assert iii.dim() == len(cp.illumination_padding) // 2 + 2 and iii.shape[1] == 1, \
-                f"grad_split_iii_out has an unexpected layout {tuple(iii.shape)}"
-            _LAST_GRAD_SPLIT_III = _crop_like_edge_padding(
-                iii.sum(dim=0)[0], cp.illumination_padding).detach().clone()
-
         returned_grads = list(params.grads_out)
         wavelet_grad = None
         model_grads = returned_grads
