@@ -99,6 +99,7 @@ nav:
           - Equations:
               - Overview: user-guide/equations.md
               - Pure-qP VTI / TTI: user-guide/qp_born.md
+              - Capability matrix: user-guide/capabilities.md
           - Backends: user-guide/backends.md
       - Advanced:
           - Spectral elements (SEM): user-guide/sem.md

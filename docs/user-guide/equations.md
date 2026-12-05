@@ -13,6 +13,10 @@ Equations are grouped by physics family. The `impl="c"` column reflects whether
 compiled CUDA kernels exist in the shipped core; the eager path (`impl="eager"`)
 is supported for every class.
 
+Which gradient-memory strategies, surface conditions and multi-GPU modes each
+class supports is in the [capability matrix](capabilities.md), generated from
+the classes' declarations.
+
 ### Acoustic family
 
 | Equation | Models | Dim | Notes | `impl="c"` |
