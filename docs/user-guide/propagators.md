@@ -9,6 +9,19 @@ are:
 
 ## `backend` vs `impl`
 
+```python
+from sweep.propagator.torch import PropTorch
+
+solver_eager = PropTorch(..., backend="torch", impl="eager")
+solver_c     = PropTorch(..., backend="torch", impl="c")
+```
+
+```python
+from sweep.propagator.jax import PropJax
+
+solver_jax   = PropJax(..., backend="jax")
+```
+
 `PropTorch` takes two related but distinct knobs:
 
 - `backend` — the **array / autograd framework** carrying tensors and gradients
@@ -29,27 +42,15 @@ The two axes are orthogonal:
 | `torch` | `c` (explicit) | CPU | The same compiled code as the [host core](../dev/host_core.md), when one is at hand |
 | `jax` | — | CPU or CUDA | JAX implementation via `PropJax` |
 
-`"cuda"` is **not** a backend or `impl` value — it is a device choice driven by
-the tensors you pass in. The compiled path follows that device: CUDA tensors
-run the CUDA core; CPU tensors run the host core when `impl="c"` is spelled out
-and a host core is at hand (otherwise a warning and eager). A CPU propagator
-with `impl=None` resolves to `impl="eager"`. Models on mixed devices are
-refused with a clear error.
+The device is not part of either knob:
 
-A minimal invocation for each path:
-
-```python
-from sweep.propagator.torch import PropTorch
-
-solver_eager = PropTorch(..., backend="torch", impl="eager")
-solver_c     = PropTorch(..., backend="torch", impl="c")
-```
-
-```python
-from sweep.propagator.jax import PropJax
-
-solver_jax   = PropJax(..., backend="jax")
-```
+- `"cuda"` is **not** a backend or `impl` value — it is a device choice driven
+  by the tensors you pass in. The compiled path follows that device.
+- CUDA tensors run the CUDA core.
+- CPU tensors run the host core when `impl="c"` is spelled out and a host core
+  is at hand (otherwise a warning and eager).
+- A CPU propagator with `impl=None` resolves to `impl="eager"`.
+- Models on mixed devices are refused with a clear error.
 
 ## Geometry conventions
 
@@ -83,36 +84,40 @@ rec = np.stack([np.arange(20, 180) + 0.5, np.full(160, 3.3)], -1)[None]
 d = prop(wavelet, src, rec, models=[vp])
 ```
 
-Each off-grid point is spread over the grid points around it, one weight per
-point: a source becomes several point sources carrying the weighted wavelet, and
-a receiver records the weighted sum of its grid points. Both backends
-(`impl='c'` and `'eager'`) and every memory strategy run it, and the gradients
-with respect to the wavelet and the models follow the weights.
-
 | `location_interp` | Points per axis | |
 |---|---|---|
 | `None` (default) | 1 | whole grid indices only |
 | `'linear'` | 2 | bilinear / trilinear |
 | `'hicks'` | `2 * hicks_halfwidth` (default 8) | Kaiser-windowed sinc (Hicks, 2002) |
 
-On a homogeneous 2-D model with 24 receivers at random fractional positions
-(8th order, `dh = 10 m`, `v = 2000 m/s`), the median misfit to the analytic
-Green's function was:
+Each off-grid point is spread over the grid points around it, one weight per
+point: a source becomes several point sources carrying the weighted wavelet, and
+a receiver records the weighted sum of its grid points. Both backends
+(`impl='c'` and `'eager'`) and every memory strategy run it, and the gradients
+with respect to the wavelet and the models follow the weights.
 
-| Peak frequency | All on the grid | Rounded to the grid | `'linear'` | `'hicks'` |
-|---|---|---|---|---|
-| 15 Hz | 0.8 % | 14 % | 4.5 % | 1.0 % |
-| 25 Hz | 2.9 % | 23 % | 12 % | 2.8 % |
+Limits:
 
-The weights of a point must stay inside the grid. Near a free surface, or near
-`topography`, a `'hicks'` point needs `hicks_halfwidth - 1` rows between it and
-the surface; closer points raise, and `'linear'` or a smaller `hicks_halfwidth`
-places them. `location_interp` is applied by `PropTorch.forward`; it is not
-supported by `PropJax`, curvilinear grids or domain decomposition.
+- The weights of a point must stay inside the grid. Near a free surface, or
+  near `topography`, a `'hicks'` point needs `hicks_halfwidth - 1` rows between
+  it and the surface; closer points raise, and `'linear'` or a smaller
+  `hicks_halfwidth` places them.
+- `location_interp` is applied by `PropTorch.forward`; it is not supported by
+  `PropJax`, curvilinear grids or domain decomposition.
 
 Notebook [86](../notebooks/wavefields/86_wavefield_off_grid_locations.ipynb)
 slides a source by quarter cells, compares the two weightings and places a
 streamer given in metres under a free surface.
+
+??? note "Measured: accuracy against the analytic Green's function"
+    On a homogeneous 2-D model with 24 receivers at random fractional positions
+    (8th order, `dh = 10 m`, `v = 2000 m/s`), the median misfit to the analytic
+    Green's function was:
+
+    | Peak frequency | All on the grid | Rounded to the grid | `'linear'` | `'hicks'` |
+    |---|---|---|---|---|
+    | 15 Hz | 0.8 % | 14 % | 4.5 % | 1.0 % |
+    | 25 Hz | 2.9 % | 23 % | 12 % | 2.8 % |
 
 ## Boundaries: free surface and PML
 
@@ -133,46 +138,21 @@ PropTorch(eq, ..., free_surface=(True, False,
 PropTorch(eq, ..., free_surface=(1, 1, 1, 1))         # same form with ints = closed box
 ```
 
-Face names (also the order of the canonical tuple): 2-D
-``top, bottom, left, right``; 3-D ``top, bottom, front, back, left, right``
-— ``top`` is the z-min face, matching the ``(nz, nx)`` depth-first array
-layout. An unknown name raises ``ValueError`` listing the valid names.
+The arguments:
 
-Each free face replaces its PML pad with the image-method boundary
-condition; the remaining faces stay absorbing. ``abcn`` takes a scalar or a
-canonical tuple of per-face PML widths (no face names or dict). Per-face
-widths are eager-only -- ``impl='c'`` raises ``NotImplementedError`` for them
--- and, like per-edge free surfaces, 2-D ``Acoustic`` / ``Elastic`` /
-``ViscoAcoustic`` only.
-
-A solid refuses one family of layouts: a PML that runs between two faces of
-the other axis that have no PML, one of them free -- ``["top", "bottom"]``,
-``["top", "left", "right"]`` and the like, or a free face opposite an ``abcn``
-0 face.  ``Elastic``, ``ElasticBorn`` and ``ViscoElastic`` raise ``ValueError``
-for it.  The solid between those faces is a plate, and a PML amplifies its
-backward-propagating Lamb modes instead of absorbing them (Loh et al. 2009,
-*Phys. Rev. E* 79, 065601): such a run grows without bound after a few
-seconds, and a thicker or retuned PML only changes how fast.  Keep one face of
-the pair absorbing, or free all four faces (a closed box has no PML).  Fluids
-have no backward modes, so ``Acoustic`` and ``ViscoAcoustic`` accept every
-layout.
-
-``boundary_buffer=`` (default ``None``) puts that many sigma=0 cells between
-the physical box and the PML ramp on every absorbing face.  Boundary saving
-stores a shell ``M + 1`` cells wide, which is all the reverse time step needs;
-an equation whose gradient stencil reaches further -- ``AcousticVRZ`` and
-``AcousticVRZ3D`` take a divergence of a gradient, reach ``2M`` -- would image
-cells the shell never restored.  Such an equation declares
-``BOUNDARY_BUFFER_REACH`` and ``None`` gives it ``REACH * M + 1`` buffer cells
-under every memory strategy and backend, so full, checkpointing and boundary
-saving solve the same grid; the buffer is cropped with the pad, so shapes and
-coordinates do not change.  Equations with pointwise imaging get no buffer.
-An explicit value is honoured, but boundary saving refuses one below the
-equation's need.  A non-zero buffer cannot be combined with ``topography=``
-yet (``NotImplementedError``).  On the eager and JAX backends an explicit
-``boundary_buffer=M + 1`` also removes the error boundary saving leaves on the
-outermost cells next to the PML; see
-[Boundary saving next to the PML](memory.md#bs-near-pml).
+- **Face names** (also the order of the canonical tuple): 2-D
+  ``top, bottom, left, right``; 3-D ``top, bottom, front, back, left, right``
+  — ``top`` is the z-min face, matching the ``(nz, nx)`` depth-first array
+  layout. An unknown name raises ``ValueError`` listing the valid names.
+- **``free_surface``**: each free face replaces its PML pad with the
+  image-method boundary condition; the remaining faces stay absorbing.
+- **``abcn``** takes a scalar or a canonical tuple of per-face PML widths (no
+  face names or dict). Per-face widths are eager-only -- ``impl='c'`` raises
+  ``NotImplementedError`` for them -- and, like per-edge free surfaces, 2-D
+  ``Acoustic`` / ``Elastic`` / ``ViscoAcoustic`` only.
+- **``boundary_buffer=``** (default ``None``) puts sigma=0 cells between the
+  physical box and the PML ramp on every absorbing face. ``None`` gives each
+  equation what it needs; see the details below before setting it.
 
 Support matrix:
 
@@ -200,9 +180,43 @@ Support matrix:
 - **``DASZhao`` / ``DASElastic`` (2-D and 3-D)** raise ``NotImplementedError``
   for any free surface: their step has no free-surface condition.  For DAS
   under a free surface use ``DASMu`` / ``DASMu3D``.
+- **Solids between two faces without PML** — ``Elastic``, ``ElasticBorn`` and
+  ``ViscoElastic`` raise ``ValueError`` for some layouts; see the details
+  below.
 
 See the [per-edge free surface notebook](../notebooks/wavefields/24_wavefield_per_edge_free_surface.ipynb) for
 snapshots of each configuration and a closed-box energy check.
+
+??? note "Details: the free-surface layouts a solid refuses"
+    A solid refuses one family of layouts: a PML that runs between two faces of
+    the other axis that have no PML, one of them free -- ``["top", "bottom"]``,
+    ``["top", "left", "right"]`` and the like, or a free face opposite an ``abcn``
+    0 face.  ``Elastic``, ``ElasticBorn`` and ``ViscoElastic`` raise ``ValueError``
+    for it.  The solid between those faces is a plate, and a PML amplifies its
+    backward-propagating Lamb modes instead of absorbing them (Loh et al. 2009,
+    *Phys. Rev. E* 79, 065601): such a run grows without bound after a few
+    seconds, and a thicker or retuned PML only changes how fast.  Keep one face of
+    the pair absorbing, or free all four faces (a closed box has no PML).  Fluids
+    have no backward modes, so ``Acoustic`` and ``ViscoAcoustic`` accept every
+    layout.
+
+??? note "Details: `boundary_buffer`"
+    ``boundary_buffer=`` (default ``None``) puts that many sigma=0 cells between
+    the physical box and the PML ramp on every absorbing face.  Boundary saving
+    stores a shell ``M + 1`` cells wide, which is all the reverse time step needs;
+    an equation whose gradient stencil reaches further -- ``AcousticVRZ`` and
+    ``AcousticVRZ3D`` take a divergence of a gradient, reach ``2M`` -- would image
+    cells the shell never restored.  Such an equation declares
+    ``BOUNDARY_BUFFER_REACH`` and ``None`` gives it ``REACH * M + 1`` buffer cells
+    under every memory strategy and backend, so full, checkpointing and boundary
+    saving solve the same grid; the buffer is cropped with the pad, so shapes and
+    coordinates do not change.  Equations with pointwise imaging get no buffer.
+    An explicit value is honoured, but boundary saving refuses one below the
+    equation's need.  A non-zero buffer cannot be combined with ``topography=``
+    yet (``NotImplementedError``).  On the eager and JAX backends an explicit
+    ``boundary_buffer=M + 1`` also removes the error boundary saving leaves on the
+    outermost cells next to the PML; see
+    [Boundary saving next to the PML](memory.md#bs-near-pml).
 
 ### Model gradients and the PML pad {#pml-pad-gradient}
 
@@ -221,13 +235,23 @@ pad (a free face has none):
   gradient, fails for a perturbation on that ring.  This is expected: the
   difference sees the pad cells change with the edge cell, the gradient does
   not count them.  Keep test perturbations off the ring.
-- Forward-mode AD ([Jacobian-vector products](#jacobian-vector-products-forward-mode))
+- Forward-mode AD ([Jacobian-vector products](derivatives.md#jacobian-vector-products-forward-mode))
   pads the direction as the model is padded and returns the true derivative of
   the record, pad included.  For a direction on the ring it is therefore not
   the transpose of the gradient; for any direction that is zero on the ring
   the two agree.
 
 ## Implementation-specific options
+
+Pass each block through the matching kwarg. The memory strategy (`Full`,
+`BoundarySaving`, `Ckpt`) always goes through `PropTorch`'s own `memory=`,
+whichever `impl` runs:
+
+```python
+PropTorch(..., eager_options=EagerOptions(...))  # impl="eager"
+PropTorch(..., cuda_options=CUDAOptions(...))    # impl="c"
+PropTorch(..., memory=BoundarySaving(...))       # either impl
+```
 
 Every option block lives in `sweep.propagator.options` and is documented in
 detail on the [Propagator Options](../api/propagators/options.md) page. A
@@ -241,20 +265,11 @@ quick reference:
 | `BoundarySaving` | as `memory=` | Boundary saving with GPU / CPU / disk storage |
 | `Ckpt` | as `memory=` | Chunk- or recursive-mode checkpointing |
 
-`MemoryOptions(strategy=..., boundary=..., ckpt=...)` is the older way to say
-the same three things and is deprecated; `BoundarySaving` and `Ckpt` subclass
-the `BoundaryOptions` / `CkptOptions` it wrapped, so every field, default and
-validation rule is the one you already knew.
-
-Pass each block through the matching kwarg. The memory strategy (`Full`,
-`BoundarySaving`, `Ckpt`) always goes through `PropTorch`'s own `memory=`,
-whichever `impl` runs:
-
-```python
-PropTorch(..., eager_options=EagerOptions(...))  # impl="eager"
-PropTorch(..., cuda_options=CUDAOptions(...))    # impl="c"
-PropTorch(..., memory=BoundarySaving(...))       # either impl
-```
+??? note "Legacy spelling: `MemoryOptions`"
+    `MemoryOptions(strategy=..., boundary=..., ckpt=...)` is the older way to say
+    the same three things and is deprecated; `BoundarySaving` and `Ckpt` subclass
+    the `BoundaryOptions` / `CkptOptions` it wrapped, so every field, default and
+    validation rule is the one you already knew.
 
 ## A full Option composition example
 
@@ -280,11 +295,14 @@ solver = PropTorch(
 )
 ```
 
-Swap in `memory=BoundarySaving(storage="disk", disk_async_read=True)` for the
-disk fallback, `memory=Ckpt(mode="chunk", chunks=100)` for chunk-mode
-checkpointing, or `memory=Full()` to keep the whole forward wavefield. The
-strategy IS the object, so there is no separate `strategy=` string to keep in
-step with it.
+To change the memory strategy, swap the `memory=` object. The strategy IS the
+object, so there is no separate `strategy=` string to keep in step with it.
+
+| For | Pass |
+| --- | --- |
+| the disk fallback | `memory=BoundarySaving(storage="disk", disk_async_read=True)` |
+| chunk-mode checkpointing | `memory=Ckpt(mode="chunk", chunks=100)` |
+| keeping the whole forward wavefield | `memory=Full()` |
 
 The validation rules are enforced in the dataclass `__post_init__` methods, so
 incompatible combinations (e.g. `disk_async_read=True` with `storage="cpu"`)
