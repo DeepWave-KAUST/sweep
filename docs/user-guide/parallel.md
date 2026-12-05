@@ -283,7 +283,7 @@ The stepped `impl="c"` tiles; the eager propagator's are in the section above.
   gradient from a single-domain `PropTorch` run.
 - Boundary storage and dtype: see the table below.
 - `BoundarySaving.tail_steps`: Acoustic 2-D/3-D (see
-  [Propagators](propagators.md#boundary-tail-truncation-boundarysavingtail_steps));
+  [Memory-saving features](memory.md#boundary-tail-truncation-boundarysavingtail_steps));
   it composes with cpu staging.
 - RTM: take the image through the gradient path (notebook
   [08](../notebooks/imaging/08_rtm_acoustic_marmousi.ipynb) shows how); there is no

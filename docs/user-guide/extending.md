@@ -178,7 +178,7 @@ Add Part 2 on top of Part 1 when any of the following is true:
 - you need disk-backed boundary storage (`BoundarySaving(storage="disk")`) or
   boundary tail truncation (`BoundarySaving(tail_steps=...)`), which only the
   C path implements — see
-  [memory-saving features](propagators.md#memory-saving-features)
+  [memory-saving features](memory.md)
 - you need recursive checkpointing, `Ckpt(mode="recursive")` (the eager
   backend checkpoints in chunks only)
 - you want hand-written CUDA kernels for the forward / adjoint inner loop
@@ -454,7 +454,7 @@ outside this guide.
   — runnable walkthrough for Part 1 (builds and runs `MyScalar` end-to-end).
 - [Equations](equations.md) — user-facing summary of every shipped equation.
 - [Propagators](propagators.md) — how `PropTorch` / `PropJax` consume the
-  equation interface; details of the memory-saving features that motivate
+  equation interface; details of the [memory-saving features](memory.md) that motivate
   Part 2.
 - [Backends](backends.md) — `impl="eager"` vs `impl="c"` choice.
 - [`Acoustic` source](https://github.com/DeepWave-KAUST/sweep/blob/dev/src/sweep/equations/acoustic.py)

@@ -5,6 +5,9 @@ The PyTorch propagator wrapper that drives any `WaveEquation` from
 compiled `impl='c'` propagator, both `PropBase` subclasses) and forwards the
 shared keyword arguments to it — those are the ones the user mostly tunes.
 
+For a short entry per argument, with defaults and examples, see
+[PropTorch arguments](../../user-guide/proptorch-arguments.md).
+
 ::: sweep.propagator.torch.PropTorch
 
 ## Shared keywords (`PropBase`)
