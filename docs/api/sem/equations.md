@@ -532,6 +532,10 @@ module of `sweep.sem.equations` is one.
     options:
       heading_level: 3
 
+::: sweep.sem.equations.select
+    options:
+      heading_level: 3
+
 ::: sweep.sem.equations.traits
     options:
       heading_level: 3

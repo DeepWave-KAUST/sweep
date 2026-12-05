@@ -247,3 +247,127 @@ def test_traits_refuses_a_class_that_states_none_or_a_wrong_one():
 
     with pytest.raises(ValueError, match="unknown key"):
         EQ.traits(Typo)
+
+
+# --------------------------------------------------------------------------- #
+# select(): one class or an error, never a pick
+# --------------------------------------------------------------------------- #
+def test_select_returns_the_class_when_the_conditions_leave_one():
+    assert EQ.select(physics="elastic", symmetry="tti", ndim=3,
+                     topography=True, cpml=True) is S.ElasticTTISEM3DDeformed
+    # the dimension from the model's shape
+    assert EQ.select(physics="elastic", shape=(9, 9, 9), cpml=True,
+                     mesh="curved") is S.ElasticVSSEM3DDeformed
+    assert EQ.select(physics="elastic", ndim=3, formulation="displacement",
+                     mesh="flat") is S.ElasticSEM3D
+    assert EQ.select(physics="fluid-solid", ndim=2) is S.AcousticElasticSEM2D
+    assert EQ.select(physics="sh", ndim=2) is S.ElasticSHSEM2DDeformed
+
+
+def test_select_defaults_describe_the_medium_only():
+    """Isotropic, lossless, an isotropic permeability: the plain medium. Without
+    them ``physics="elastic"`` would never be one class."""
+    assert EQ.select(physics="poroelastic", ndim=2) is S.BiotVSSEM2DDeformed
+    assert EQ.select(physics="poroelastic", ndim=2,
+                     permeability="anisotropic") is S.BiotAnisoPermSEM2DDeformed
+    assert EQ.select(physics="poroelastic", ndim=2,
+                     attenuation="gsls") is S.ViscoBiotVSSEM2DDeformed
+    assert EQ.select(physics="elastic", ndim=2, attenuation="specfem"
+                     ) is S.ViscoElasticSEM2DDeformed
+    assert EQ.select(physics="elastic", ndim=2, symmetry="vti"
+                     ) is S.ElasticVTISEM2DDeformed
+
+
+@pytest.mark.parametrize("conditions, differ, names", [
+    # the two 3-D elastic forms on a topography: only one has a C-PML, and
+    # select must not let "has a C-PML" decide the formulation by itself
+    (dict(physics="elastic", ndim=3, topography=True), "formulation, cpml",
+     ["ElasticSEM3DDeformed", "ElasticVSSEM3DDeformed"]),
+    # flat or curved without a topography
+    (dict(physics="acoustic", ndim=3), "mesh, topography",
+     ["AcousticSEM3D", "AcousticSEM3DDeformed"]),
+    (dict(physics="elastic", ndim=2, cpml=True), "formulation",
+     ["ElasticSEM2DDeformed", "ElasticVSSEM2DDeformed"]),
+])
+def test_select_refuses_to_pick_among_discretisations(conditions, differ, names):
+    with pytest.raises(EQ.AmbiguousEquation) as err:
+        EQ.select(**conditions)
+    text = str(err.value)
+    assert f"which differ in {differ}:" in text
+    for name in names:
+        assert name in text
+    assert "do not give the same numbers" in text
+
+
+def test_select_says_which_condition_leaves_nothing():
+    with pytest.raises(EQ.NoEquation) as err:
+        EQ.select(physics="elastic", symmetry="tti", ndim=3,
+                  formulation="displacement")
+    text = str(err.value)
+    assert "without formulation='displacement': ElasticTTISEM3D " in text
+    assert "without symmetry='tti': ElasticSEM3D " in text
+    # what the caller did not write is spelled as a default
+    assert "symmetry='tti', attenuation=None (default), formulation=" in text
+    with pytest.raises(EQ.NoEquation, match="without mesh='quad4': ElasticVSSEM3D "):
+        EQ.select(physics="elastic", ndim=3, formulation="velocity-stress",
+                  mesh="quad4")
+    with pytest.raises(EQ.NoEquation, match="No single condition"):
+        EQ.select(physics="sh", ndim=3)
+
+
+def test_select_refuses_what_it_would_have_to_guess_or_ignore():
+    with pytest.raises(TypeError, match="needs the dimension"):
+        EQ.select(physics="elastic")
+    with pytest.raises(TypeError, match=r"unknown condition\(s\) \['grid'\]"):
+        EQ.select(physics="elastic", ndim=3, grid="sg")
+    with pytest.raises(ValueError, match="the shape is 2-D"):
+        EQ.select(physics="elastic", ndim=3, shape=(9, 9))
+    # False is not "I have none": that would drop the curved classes
+    with pytest.raises(ValueError, match="leave it out otherwise"):
+        EQ.select(physics="elastic", ndim=3, cpml=False)
+    with pytest.raises(ValueError, match="physics is one of"):
+        EQ.select(physics="Elastic", ndim=3)
+
+
+def test_select_and_find_stay_out_of_the_star_export():
+    """``from sweep.sem import *`` exports the equation classes only."""
+    for name in ("find", "select", "traits", "alternatives", "named"):
+        assert name not in EQ.__all__
+
+
+# --------------------------------------------------------------------------- #
+# PropSEM's refusals name the classes that would do
+# --------------------------------------------------------------------------- #
+def _refusal(equation, **kwargs):
+    with pytest.raises((ValueError, NotImplementedError)) as err:
+        S.PropSEM(equation, dh=10.0, dt=1e-3, device="cpu", **kwargs)
+    return str(err.value)
+
+
+def test_propsem_refusing_an_abcn_names_the_classes_with_a_cpml():
+    text = _refusal(S.ElasticSEM3D, shape=(9, 9, 9), abcn=8)
+    assert "takes no `cpml` argument" in text
+    assert ("ElasticVSSEM3D (velocity-stress, hex8), "
+            "ElasticVSSEM3DDeformed (velocity-stress, hex27)") in text
+    assert "does not give the same numbers" in text
+    text = _refusal(S.ElasticSEM2D, shape=(9, 9), abcn=8)
+    assert "ElasticSEM2DDeformed (displacement, quad9)" in text
+
+
+def test_propsem_refusing_a_topography_names_the_curved_class():
+    import torch
+    text = _refusal(S.ElasticVSSEM3D, shape=(9, 9, 9), abcn=0,
+                    topography=torch.zeros(9, 9))
+    assert text.endswith("That is: ElasticVSSEM3DDeformed (velocity-stress, hex27).")
+    # the anisotropic class's curved form, not the isotropic one's
+    text = _refusal(S.ElasticTTISEM3D, shape=(9, 9, 9), abcn=0,
+                    topography=torch.zeros(9, 9))
+    assert text.endswith("That is: ElasticTTISEM3DDeformed (velocity-stress, hex27).")
+
+
+def test_propsem_refusing_a_shape_names_the_other_dimension():
+    text = _refusal(S.ElasticSEM3D, shape=(9, 9), abcn=0)
+    assert "shape (9, 9) is 2-D. Its 2-D counterparts: ElasticSEM2D (" in text
+    # no 3-D SH class: the message stays as it was
+    assert _refusal(S.ElasticSHSEM2DDeformed, shape=(9, 9, 9), abcn=0
+                    ).endswith("is 3-D.")

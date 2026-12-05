@@ -230,3 +230,135 @@ def find(**conditions) -> list:
         if all(meets(info, k, v) for k, v in conditions.items()):
             found.append(_EQUATIONS[name])
     return found
+
+
+class NoEquation(LookupError):
+    """:func:`select` found no class that meets the conditions."""
+
+
+class AmbiguousEquation(LookupError):
+    """:func:`select` found several classes and will not pick among them."""
+
+
+def _spell(conditions, defaulted=()) -> str:
+    # the permeability nobody asked about is noise outside the Biot classes
+    return ", ".join(f"{k}={v!r}" + (" (default)" if k in defaulted else "")
+                     for k, v in conditions.items()
+                     if not (k == "permeability" and v is None and k in defaulted))
+
+
+def select(*, physics, ndim=None, shape=None, **conditions) -> type:
+    """THE equation class that meets the conditions; raises unless it is one.
+
+    ``physics`` and the dimension (``ndim``, or the model's ``shape``) are
+    required. What describes the medium has the plain medium as its default:
+    ``symmetry="iso"``, ``attenuation=None`` and, for
+    ``physics="poroelastic"``, ``permeability="isotropic"``. What picks an
+    implementation -- ``formulation`` and ``mesh`` (``"flat"``, ``"curved"`` or
+    a family) -- has NO default: left out, it does not filter. ``topography=True``
+    and ``cpml=True`` require a class that takes a topography or an absorbing
+    layer; leave them out otherwise. The values are :func:`find`'s.
+
+    >>> import sweep.sem.equations as eq
+    >>> eq.select(physics="elastic", symmetry="tti", ndim=3, topography=True)
+    <class 'sweep.sem.equations.elastic_tti_vs3d.ElasticTTISEM3DDeformed'>
+
+    Several classes left raise :class:`AmbiguousEquation`, which lists them and
+    the columns they differ in: they are different discretisations (the
+    displacement and the velocity-stress forms, a flat and a curved mesh) whose
+    numbers differ, so the choice is stated, never defaulted. None left raises
+    :class:`NoEquation`, which names the conditions whose removal leaves some.
+    A class added later can make a call that had one answer ambiguous; a
+    configuration that must keep running names the class, which is what this
+    returns (``select(...).__name__``).
+    """
+    from ..fields import MESH_NDIM
+
+    if shape is not None:
+        n = len(tuple(shape))
+        if ndim is not None and ndim != n:
+            raise ValueError(f"select(ndim={ndim!r}, shape={tuple(shape)!r}): "
+                             f"the shape is {n}-D")
+        ndim = n
+    if ndim is None:
+        raise TypeError("select() needs the dimension: ndim=2 or 3, or shape=")
+    takes = ("symmetry", "attenuation", "permeability", "formulation", "mesh",
+             "topography", "cpml")
+    unknown = sorted(set(conditions) - set(takes))
+    if unknown:
+        raise TypeError(
+            f"select() got unknown condition(s) {unknown}; it takes "
+            f"{['physics', 'ndim', 'shape', *takes]}")
+    for key in ("topography", "cpml"):
+        if key in conditions and conditions[key] is not True:
+            raise ValueError(
+                f"select({key}={conditions[key]!r}): {key}=True requires a "
+                f"class that takes one; leave it out otherwise (mesh='flat' "
+                f"asks for the flat mesh)")
+    defaults = {"symmetry": "iso", "attenuation": None,
+                "permeability": "isotropic" if physics == "poroelastic" else None}
+    defaulted = [k for k in defaults if k not in conditions]
+    asked = {"physics": physics, "ndim": ndim, **defaults, **conditions}
+    found = find(**asked)          # validates every value
+    call = f"select({_spell(asked, defaulted)})"
+    if len(found) == 1:
+        return found[0]
+    if found:
+        rows = [summary(c) for c in found]
+        differ = [k for k in ("formulation", "mesh", "topography", "cpml")
+                  if len({r[k] for r in rows}) > 1]
+        free = [k for k in differ if k in ("formulation", "mesh")
+                and k not in conditions]
+        need = [k + "=True" for k in differ if k in ("topography", "cpml")
+                and k not in conditions]
+        raise AmbiguousEquation(
+            f"{call} leaves {len(found)} classes, which differ in "
+            f"{', '.join(differ)}:\n{found}\n"
+            f"These are different discretisations and do not give the same "
+            f"numbers; state {' or '.join(k + '=' for k in free) or 'the class'}"
+            + (f" (or require {' / '.join(need)})" if need else "") + ".")
+    # nothing: which single condition, taken away, leaves classes?
+    hints = []
+    for key in asked:
+        if key in ("physics", "ndim"):
+            continue
+        rest = find(**{k: v for k, v in asked.items() if k != key})
+        if rest:
+            was = f"{key}={asked[key]!r}" + (" (default)" if key in defaulted else "")
+            hints.append(f"  without {was}: " + ", ".join(
+                f"{c.__name__} ({key}={_condition_value(c, key)!r})" for c in rest))
+    if hints:
+        tail = "\n" + "\n".join(hints)
+    elif find(physics=physics):
+        tail = (f" No single condition is in the way; "
+                f"print(find(physics={physics!r})) lists what there is.")
+    else:
+        tail = f" There is no {physics!r} class."
+    raise NoEquation(f"{call} matches no class.{tail}")
+
+
+def _condition_value(cls, key):
+    """What ``cls`` has for the :func:`find` condition ``key``."""
+    info = summary(cls)
+    if key == "cpml":
+        return info["cpml"] != "NO"
+    return info[key]
+
+
+def alternatives(cls, **changes) -> list:
+    """The classes of ``cls``'s physics, symmetry, attenuation, permeability
+    and dimension that meet ``changes`` (:func:`find` conditions), ``cls``
+    excluded -- what an error about ``cls`` can point to. The formulation is
+    not held: an alternative may be another discretisation, which
+    :func:`named` says."""
+    info = summary(cls)
+    keep = {k: info[k] for k in ("physics", "symmetry", "attenuation",
+                                 "permeability", "ndim")}
+    return [c for c in find(**{**keep, **changes}) if c is not cls]
+
+
+def named(classes) -> str:
+    """``"A (formulation, mesh), B (...)"`` for an error message."""
+    return ", ".join(
+        f"{c.__name__} ({summary(c)['formulation']}, {summary(c)['mesh']})"
+        for c in classes)

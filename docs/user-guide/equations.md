@@ -186,10 +186,40 @@ print(eq.find(physics="elastic", symmetry="iso", attenuation=None, ndim=3, topog
 #   ElasticVSSEM3DDeformed  elastic  iso -      velocity-stress  hex27  3   yes   yes
 ```
 
-A condition left out does not filter, and `find` only lists: where several
-classes remain, as in the second call, they are different discretisations
-(here only the velocity–stress one takes an absorbing layer) and the choice is
-yours. An unknown condition or value raises.
+A condition left out does not filter, and `find` only lists. An unknown
+condition or value raises.
+
+`select` takes the same conditions and returns the class, to hand to
+`PropSEM`, when they leave exactly one:
+
+```python
+Eq = eq.select(physics="elastic", symmetry="tti", shape=shape, topography=True)
+# ElasticTTISEM3DDeformed
+solver = PropSEM(Eq, shape=shape, dh=dh, dt=dt, topography=topo, abcn=40)
+```
+
+`physics` and the dimension (`ndim=` or `shape=`) are required. What describes
+the medium defaults to the plain one (`symmetry="iso"`, `attenuation=None`).
+What picks an implementation, `formulation` and `mesh`, has no default: where
+several classes remain they are different discretisations whose numbers
+differ, and `select` raises `AmbiguousEquation` with the candidates rather
+than pick one:
+
+```text
+AmbiguousEquation: select(physics='elastic', ndim=3, symmetry='iso' (default),
+attenuation=None (default), topography=True) leaves 2 classes, which differ in
+formulation, cpml:
+  equation                physics  sym atten  formulation      mesh   D  topo  cpml ...
+  ElasticSEM3DDeformed    elastic  iso -      displacement     hex27  3   yes    NO
+  ElasticVSSEM3DDeformed  elastic  iso -      velocity-stress  hex27  3   yes   yes
+These are different discretisations and do not give the same numbers; state
+formulation= (or require cpml=True).
+```
+
+Conditions that no class meets raise `NoEquation`, which names the conditions
+whose removal leaves some. A class added in a later release can make a call
+that had one answer ambiguous, so a configuration that must keep running
+records the class name (`Eq.__name__`).
 
 ## Acoustic
 

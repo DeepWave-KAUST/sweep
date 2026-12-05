@@ -21,6 +21,14 @@ and this project adheres to
   four as new entries and columns. `find` only lists: a condition left out
   does not filter, and an unknown condition or value raises. No existing class
   or call changes.
+- SEM: `sweep.sem.equations.select(physics=..., ndim=... | shape=..., ...)`
+  returns the one class that meets `find`'s conditions, to pass to `PropSEM`.
+  The medium defaults to the plain one (`symmetry="iso"`, `attenuation=None`);
+  `formulation` and `mesh` have no default. Several classes left raise
+  `AmbiguousEquation` with the candidates and the columns they differ in (the
+  displacement and velocity-stress forms, a flat and a curved mesh: their
+  numbers differ, so none is picked); none left raises `NoEquation` with the
+  conditions whose removal leaves some.
 
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a
@@ -59,6 +67,12 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- `PropSEM`: three refusals now name the classes that would do. An `abcn` for
+  a class without a C-PML lists the classes of the same medium that take one
+  (for `ElasticSEM3D`: `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed`, and that
+  they are another formulation); a `topography` on a flat-mesh class names its
+  curved-mesh class; a `shape` of the other dimension lists the counterparts.
+  The messages keep their previous text and add to it.
 - Examples: the Wavefields and Anisotropic notebook groups repeated the
   per-equation notebooks under FD equations and are folded into them. Ten
   notebooks are removed (04, 05, 06, 10, 16, 28, 29, 30, 40, 62); what only
