@@ -54,6 +54,10 @@ and this project adheres to
 - CLI: `sweep find key=value ...` lists the classes of both families that meet
   the conditions (`sweep find physics=elastic symmetry=tti ndim=3`);
   `--family fd|sem` searches one.
+- CLI: `sweep select key=value ...` names the one class the conditions leave
+  in each family, with its import and its models, or prints the candidates
+  and what to state where there is not exactly one (exit 0 / 1; 2 for a query
+  no family can run).
 
 ### Fixed
 - `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,

@@ -261,6 +261,38 @@ Spectral element (sweep.sem.equations, run with PropSEM):
 no condition it prints every class, the tables of `sweep.equations.describe()`
 and `sweep.sem.equations.describe()`.
 
+## `sweep select`
+
+Takes the same `key=value` conditions and answers with the one class they
+leave in each family, the import that gets it and the models it takes.
+`physics=` and `ndim=` are required; the rest of the medium defaults to the
+plain one (isotropic, no attenuation), and nothing is assumed about the
+formulation, the grid or the mesh:
+
+```bash
+sweep select physics=elastic symmetry=tti ndim=3 topography=true
+```
+
+```text
+Finite difference:
+
+  select(physics='elastic', ndim=3, symmetry='tti', ..., topography=True) matches no class.
+    without topography=True: ElasticTTISG3D (topography=False)
+
+Spectral element:
+
+  ElasticTTISEM3DDeformed
+    from sweep.sem import ElasticTTISEM3DDeformed
+    models: ['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']
+    run with PropSEM; details: sweep show ElasticTTISEM3DDeformed
+```
+
+Where several classes remain it prints them with the columns they differ in
+and what to state, as `select` does in Python; it does not pick. It exits 0
+when a family gives a class, 1 when none does, and 2 for a query no family can
+run (no `physics=` or `ndim=`, an unknown condition). `--family fd` or
+`--family sem` asks one family.
+
 ## Python-side equivalents
 
 The CLI is a thin wrapper around the introspection helpers in

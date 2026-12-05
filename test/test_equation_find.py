@@ -189,3 +189,44 @@ def test_cli_find_fails_on_a_query_nothing_can_run(capsys):
     assert main(["find", "nosuch=1"]) == 2
     assert main(["find", "--family", "sem", "grid=sg"]) == 2
     capsys.readouterr()
+
+
+# --------------------------------------------------------------------------- #
+# sweep select
+# --------------------------------------------------------------------------- #
+def test_cli_select_names_the_class_and_how_to_get_it(capsys):
+    from sweep.cli import main
+    assert main(["select", "physics=elastic", "symmetry=tti", "ndim=3",
+                 "topography=true"]) == 0
+    out = capsys.readouterr().out
+    # the SEM has one; the FD family says what is in its way
+    assert "from sweep.sem import ElasticTTISEM3DDeformed" in out
+    assert "run with PropSEM; details: sweep show ElasticTTISEM3DDeformed" in out
+    assert "without topography=True: ElasticTTISG3D" in out
+    # the registered name, not the class's own (Elastic3D is a class Elastic)
+    assert main(["select", "--family", "fd", "physics=elastic", "ndim=3"]) == 0
+    out = capsys.readouterr().out
+    assert "from sweep.equations import Elastic3D" in out
+    assert "models: ['vp', 'vs', 'rho']" in out
+
+
+def test_cli_select_prints_the_candidates_and_exits_1_when_not_one(capsys):
+    from sweep.cli import main
+    assert main(["select", "--family", "sem", "physics=elastic", "ndim=3",
+                 "topography=true"]) == 1
+    out = capsys.readouterr().out
+    assert "leaves 2 classes, which differ in formulation, cpml" in out
+    assert "ElasticSEM3DDeformed" in out and "ElasticVSSEM3DDeformed" in out
+    assert main(["select", "--family", "fd", "physics=elastic", "ndim=3",
+                 "purpose=born"]) == 1
+    assert "matches no class" in capsys.readouterr().out
+
+
+def test_cli_select_fails_on_a_query_nothing_can_run(capsys):
+    from sweep.cli import main
+    assert main(["select", "physics=elastic"]) == 2          # no dimension
+    assert "needs the dimension" in capsys.readouterr().out
+    assert main(["select", "ndim=3"]) == 2                   # no physics
+    assert main(["select", "--family", "fd", "physics=sh", "ndim=2"]) == 2
+    assert main(["select", "bogus"]) == 2
+    capsys.readouterr()

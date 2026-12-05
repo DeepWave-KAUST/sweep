@@ -1,4 +1,5 @@
-"""sweep CLI — engine introspection (`list equations`, `show <Eq>`), the
+"""sweep CLI — engine introspection (`list equations`, `show <Eq>`,
+`find` / `select` an equation by what it solves), the
 benchmark datasets and the Agent Skill installer (`skill install`).
 
 Both solver families answer: the finite-difference equations of
@@ -290,6 +291,64 @@ def find_equations(conditions, family=None):
     return 0 if searched else 2
 
 
+def select_equation(conditions, family=None):
+    """``sweep select``: the one class of each family the conditions leave,
+    with the import that gets it and the models it takes -- or why there is
+    not exactly one (the candidates, or the condition in the way).
+
+    Exit 0 when a family gives a class, 1 when none does, 2 for a query no
+    family can run.
+    """
+    import sweep.equations as fd
+    from sweep._equation_select import AmbiguousEquation, NoEquation
+
+    try:
+        asked = dict(_parse_condition(c) for c in conditions)
+    except ValueError as err:
+        print(f"sweep select: {err}", file=sys.stderr)
+        return 2
+
+    def fd_select():
+        cls = fd.select(**asked)
+        name = fd._find._CANONICAL[cls]
+        return (name, f"from sweep.equations import {name}",
+                fd.summary(cls)["models"], "PropTorch")
+
+    def sem_select():
+        import sweep.sem.equations as sem
+        from sweep.sem.prop_base import propsem_models
+        cls = sem.select(**asked)
+        return (cls.__name__, f"from sweep.sem import {cls.__name__}",
+                propsem_models(cls), "PropSEM")
+
+    families = [("fd", "Finite difference", fd_select),
+                ("sem", "Spectral element", sem_select)]
+    searched = selected = 0
+    for key, title, pick in families:
+        if family not in (None, key):
+            continue
+        print(f"{title}:\n")
+        try:
+            name, how, models, prop = pick()
+        except (AmbiguousEquation, NoEquation) as err:
+            searched += 1
+            print("  " + str(err).replace("\n", "\n  ") + "\n")
+            continue
+        except (TypeError, ValueError) as err:
+            # a condition or a value this family does not have
+            print(f"  not searched: {err}\n")
+            continue
+        searched += 1
+        selected += 1
+        print(f"  {name}")
+        print(f"    {how}")
+        print(f"    models: {models}")
+        print(f"    run with {prop}; details: sweep show {name}\n")
+    if not searched:
+        return 2
+    return 0 if selected else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='sweep',
@@ -308,6 +367,15 @@ def main(argv=None):
     find_parser.add_argument('conditions', nargs='*', metavar='key=value')
     find_parser.add_argument('--family', choices=['fd', 'sem'],
                              help='search one family only (default: both)')
+    select_parser = subparsers.add_parser(
+        'select', help='Name the one equation class that meets conditions',
+        description='Like `sweep find`, but answers with the single class the '
+                    'conditions leave in each family (physics= and ndim= are '
+                    'required), or says why there is not exactly one. e.g. '
+                    '`sweep select physics=elastic symmetry=tti ndim=3 topography=true`.')
+    select_parser.add_argument('conditions', nargs='*', metavar='key=value')
+    select_parser.add_argument('--family', choices=['fd', 'sem'],
+                               help='ask one family only (default: both)')
     datasets_parser = subparsers.add_parser(
         'datasets', help='Benchmark velocity models (list/info/download/where)')
 
@@ -327,6 +395,8 @@ def main(argv=None):
         return list_wavefields(args.component)
     if args.command == 'find':
         return find_equations(args.conditions, args.family)
+    if args.command == 'select':
+        return select_equation(args.conditions, args.family)
     if args.command == 'datasets':
         from sweep.datasets.cli import main as datasets_main
         return datasets_main(args.args)
