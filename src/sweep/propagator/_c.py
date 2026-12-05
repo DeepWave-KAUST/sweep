@@ -372,18 +372,51 @@ class _BoundaryStore:
 
 
 @dataclass
+class _BoundaryCall:
+    """The boundary-saving configuration one ``forward()`` call resolved
+    (``_CompiledPropagator._resolve_boundary_call``): the propagator's
+    ``boundary_saving_config`` with the call's overrides applied."""
+    # What was asked for; a call without a backward still saves nothing
+    # (``_CallPlan.use_boundary_saving``).
+    enabled: bool
+    storage: str                # 'gpu' / 'cpu' / 'disk'
+    transfer_interval: int
+    ring_buffers: int
+    pinned_memory: bool
+    disk_dir: object
+    disk_async_read: bool
+    compress: object            # None when not compressing
+    compress_budget: float
+    # As given (None = fp32); resolved and validated where the buffers are
+    # allocated (_resolve_boundary_dtype).
+    storage_dtype: object
+    tail_steps: int             # 0 = the whole record
+    # Boundary steps the store holds: nt, or the tail when truncating.
+    nt_saved: int
+
+    @property
+    def on_cpu(self):
+        return self.storage in {"cpu", "disk"}
+
+    @property
+    def on_disk(self):
+        return self.storage == "disk"
+
+    @property
+    def staged(self):
+        # Every storage saves through the GPU ring when compressing.
+        return self.on_cpu or self.compress is not None
+
+
+@dataclass
 class _CallPlan:
     """What one ``forward()`` call decided before it sized any buffer
     (``_CompiledPropagator._resolve_call_plan``)."""
     batch_size: int
-    # The resolved boundary-saving configuration of this call.
-    boundary_cfg: dict
-    boundary_tail_steps: int
-    # Boundary steps the store holds: nt, or the tail when truncating.
-    nt_saved: int
+    boundary: _BoundaryCall
     requires_backward: bool
     # The gradient-memory mode, each flag already off when no backward runs
-    # (``boundary_cfg["enabled"]`` still says what was asked for).
+    # (``boundary.enabled`` still says what was asked for).
     use_boundary_saving: bool
     use_checkpoint: bool
     use_recursive_checkpoint: bool
@@ -1323,13 +1356,22 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             scale_shapes.append(tuple(outer) + (n_blocks,))
         return tuple(scale_shapes)
 
-    def _ensure_boundary_buffers(self, boundary_storage, transfer_interval, use_pinned_memory, disk_dir=None, ring_buffers=1, boundary_dtype=None, nt_saved=None,
-                                 compress=None, compress_budget=BOUNDARY_DEFAULTS.compress_budget):
+    def _ensure_boundary_buffers(self, boundary):
+        """Make the persistent boundary store match ``boundary`` (a
+        ``_BoundaryCall``) at the propagator's batch capacity; a no-op when
+        the cache key is unchanged."""
+        boundary_storage = boundary.storage
+        transfer_interval = boundary.transfer_interval
+        ring_buffers = boundary.ring_buffers
+        disk_dir = boundary.disk_dir
+        compress = boundary.compress
+        compress_budget = boundary.compress_budget
         # nt_saved < self.nt when boundary tail truncation is active: buffers
         # only hold the last nt_saved steps (the C++ side indexes them in
         # shifted saved-step coordinates).
-        staging_pinned = use_pinned_memory or boundary_storage == "disk"
-        boundary_dtype = _resolve_boundary_dtype(boundary_dtype)
+        nt_saved = boundary.nt_saved
+        staging_pinned = boundary.pinned_memory or boundary_storage == "disk"
+        boundary_dtype = _resolve_boundary_dtype(boundary.storage_dtype)
         # All storage locations (gpu/cpu/disk) support every storage_dtype
         # (fp32/fp16/bf16/int8).  Staged int8 uses a uint8 main + FP32 per-block
         # scale ring (and, for disk, parallel uint8 + scale files); see the
@@ -1343,7 +1385,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             and self._boundary_cache_ring_buffers == ring_buffers
             and self._boundary_cache_pinned == staging_pinned
             and self._boundary_cache_disk_dir == disk_dir
-            and self._boundary_cache_nt == (self.nt if nt_saved is None else nt_saved)
+            and self._boundary_cache_nt == nt_saved
             and getattr(self, '_boundary_cache_dtype', None) == boundary_dtype
             and getattr(self, '_boundary_cache_compress', None) == (compress, float(compress_budget))
             # the saved field count can change per call (AcousticBorn: 2 when vp
@@ -1352,9 +1394,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         ):
             return
 
-        store = self._allocate_boundary_store(
-            self.B, boundary_storage, transfer_interval, use_pinned_memory, disk_dir,
-            ring_buffers, boundary_dtype, nt_saved, compress, compress_budget)
+        store = self._allocate_boundary_store(self.B, boundary)
         self._remove_boundary_disk_cache()
         self.boundary_cpu_allocator = store.cpu_allocator
         self.boundary_gpu_allocator = store.gpu_allocator
@@ -1375,24 +1415,28 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         self._boundary_cache_ring_buffers = ring_buffers
         self._boundary_cache_pinned = staging_pinned
         self._boundary_cache_disk_dir = disk_dir
-        self._boundary_cache_nt = self.nt if nt_saved is None else nt_saved
+        self._boundary_cache_nt = nt_saved
         self._boundary_cache_batch = self.B
 
-    def _allocate_boundary_store(self, batch, boundary_storage, transfer_interval, use_pinned_memory,
-                                 disk_dir, ring_buffers, boundary_dtype, nt_saved,
-                                 compress=None, compress_budget=BOUNDARY_DEFAULTS.compress_budget):
-        """Allocate one boundary-saving store at ``batch`` without touching the
-        propagator: the persistent one (``_ensure_boundary_buffers``) and the
-        private one a forward takes while the persistent store is leased to a
-        pending backward (``forward``) come out of this same code."""
-        boundary_on_cpu = boundary_storage in {"cpu", "disk"}
-        compress = compress or None
+    def _allocate_boundary_store(self, batch, boundary):
+        """Allocate one boundary-saving store at ``batch`` for ``boundary`` (a
+        ``_BoundaryCall``) without touching the propagator: the persistent one
+        (``_ensure_boundary_buffers``) and the private one a forward takes
+        while the persistent store is leased to a pending backward
+        (``_allocate_call_buffers``) come out of this same code."""
+        boundary_storage = boundary.storage
+        transfer_interval = boundary.transfer_interval
+        ring_buffers = boundary.ring_buffers
+        disk_dir = boundary.disk_dir
+        compress = boundary.compress
+        compress_budget = boundary.compress_budget
+        boundary_on_cpu = boundary.on_cpu
         # Compressing stages every storage through the ring: 'gpu' keeps the
         # packed chunks in a device arena instead of the full-nt buffer.
-        staged = boundary_on_cpu or compress is not None
-        staging_pinned = use_pinned_memory or boundary_storage == "disk"
+        staged = boundary.staged
+        staging_pinned = boundary.pinned_memory or boundary_storage == "disk"
         staging_interval = transfer_interval * ring_buffers
-        boundary_dtype = _resolve_boundary_dtype(boundary_dtype)
+        boundary_dtype = _resolve_boundary_dtype(boundary.storage_dtype)
         cuda_layout = self._cuda_layout()
         # A frame shell (cuda_layout.boundary_frame) also covers the whole
         # absorbing pad: abcn more cells across and abcn more tangentially.
@@ -1407,7 +1451,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         layout = Layout(
             self.shape_cuda,
             cuda_layout.resolved_boundary_save_nvar(),
-            self.nt if nt_saved is None else nt_saved,
+            boundary.nt_saved,
             self.abcn,
             self.equation.so // 2,
             batch,
@@ -2304,7 +2348,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             wavelet, sources, receivers
         )
 
-        boundary_cfg, boundary_tail_steps, nt_saved = self._resolve_boundary_call(
+        boundary = self._resolve_boundary_call(
             boundary_saving_config, use_boundary_saving, wavelet.shape[-1])
         if self.use_ckpt and self.ckpt_mode not in {"chunk", "recursive"}:
             raise ValueError(f"Unsupported ckpt_mode '{self.ckpt_mode}'. Expected 'chunk' or 'recursive'.")
@@ -2324,8 +2368,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         models, coes_list = self._prepare_call_models(models, padding, M, batch_size)
 
         plan = self._resolve_call_plan(
-            boundary_cfg, boundary_tail_steps, nt_saved, wavelet, models,
-            unpadded_models, batch_size)
+            boundary, wavelet, models, unpadded_models, batch_size)
         buffers = self._allocate_call_buffers(plan)
         params = self._build_call_params(
             plan, buffers, sources, receivers, source_field_indices,
@@ -2343,12 +2386,12 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         return syn
 
     def _resolve_boundary_call(self, boundary_saving_config, use_boundary_saving, nt):
-        """Resolve this call's boundary-saving configuration.
+        """Resolve this call's boundary-saving configuration into a
+        ``_BoundaryCall``.
 
-        Returns ``(boundary_cfg, boundary_tail_steps, nt_saved)``. Sets
-        ``self.nt`` -- the buffer cache keys and the shape helpers read it --
-        between the compression check and the tail check, where ``forward()``
-        always set it.
+        Sets ``self.nt`` -- the buffer cache keys and the shape helpers read
+        it -- between the compression check and the tail check, where
+        ``forward()`` always set it.
         """
         boundary_cfg = self.resolve_boundary_saving_config(
             override=boundary_saving_config,
@@ -2379,7 +2422,20 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                     "backward (cuda_layout.supports_boundary_tail_steps).")
             boundary_tail_steps = int(boundary_tail_steps)
         nt_saved = min(self.nt, boundary_tail_steps) if boundary_tail_steps else self.nt
-        return boundary_cfg, boundary_tail_steps, nt_saved
+        return _BoundaryCall(
+            enabled=use_boundary_saving,
+            storage=boundary_cfg["storage"],
+            transfer_interval=boundary_cfg["transfer_interval"],
+            ring_buffers=boundary_cfg["ring_buffers"],
+            pinned_memory=boundary_cfg["pinned_memory"],
+            disk_dir=boundary_cfg.get("disk_dir"),
+            disk_async_read=boundary_cfg["disk_async_read"],
+            compress=boundary_compress,
+            compress_budget=float(boundary_cfg.get("compress_budget", BOUNDARY_DEFAULTS.compress_budget)),
+            storage_dtype=boundary_cfg.get("storage_dtype"),
+            tail_steps=boundary_tail_steps,
+            nt_saved=nt_saved,
+        )
 
     def _canonicalize_call_inputs(self, mode, batch_size, nsrc_per_shot, wavelet, sources, receivers):
         """Device tensors in the layout the compiled entry reads.
@@ -2439,8 +2495,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             models = list(prepare(models))
         return models, (lap_coes, grad_coes)
 
-    def _resolve_call_plan(self, boundary_cfg, boundary_tail_steps, nt_saved, wavelet, models,
-                           unpadded_models, batch_size):
+    def _resolve_call_plan(self, boundary, wavelet, models, unpadded_models, batch_size):
         """Decide how this call runs, before any buffer is sized: whether a
         backward follows, which gradient-memory mode it uses and the
         checkpoint steps.
@@ -2452,7 +2507,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         below is sized from it) and the illumination / ADCIG outputs, reset
         for this call.
         """
-        use_boundary_saving = boundary_cfg["enabled"]
+        use_boundary_saving = boundary.enabled
         # Will this call run a backward? Decided HERE, before Wrapper.apply, and
         # handed to Wrapper.forward (CompiledCallParams.requires_backward):
         # requires_grad is a tensor property, blind to grad mode, and a per-shot
@@ -2478,7 +2533,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         if callable(refuse) and requires_backward:
             refuse(bool(requires_wavelet_grad), self._model_grad_mask,
                    boundary_saving=bool(use_boundary_saving),
-                   boundary_dtype=(_resolve_boundary_dtype(boundary_cfg.get('storage_dtype'))
+                   boundary_dtype=(_resolve_boundary_dtype(boundary.storage_dtype)
                                    if use_boundary_saving else None),
                    checkpoint=bool(self.use_ckpt))
         # So does every backward without a written wavelet slot (the elastic,
@@ -2508,7 +2563,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             self.adcig = None
         use_checkpoint = bool(self.use_ckpt and requires_backward)
         validate_memory_strategy(use_checkpoint, use_boundary_saving,
-                                 boundary_tail_steps)
+                                 boundary.tail_steps)
         if not requires_backward:
             use_boundary_saving = False
         self._guard_boundary_saving_topography(use_boundary_saving and requires_backward)
@@ -2534,9 +2589,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                 max_segment = self.ckpt_chunks
         return _CallPlan(
             batch_size=batch_size,
-            boundary_cfg=boundary_cfg,
-            boundary_tail_steps=boundary_tail_steps,
-            nt_saved=nt_saved,
+            boundary=boundary,
             requires_backward=requires_backward,
             use_boundary_saving=use_boundary_saving,
             use_checkpoint=use_checkpoint,
@@ -2565,19 +2618,10 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         needs_store = plan.needs_store
         checkpoint_steps = plan.checkpoint_steps
         max_segment = plan.max_segment
-        nt_saved = plan.nt_saved
-        boundary_cfg = plan.boundary_cfg
-        boundary_storage = boundary_cfg["storage"]
-        boundary_on_cpu = boundary_storage in {"cpu", "disk"}
-        boundary_on_disk = boundary_storage == "disk"
-        transfer_interval = boundary_cfg["transfer_interval"]
-        boundary_ring_buffers = boundary_cfg["ring_buffers"]
-        use_pinned_memory = boundary_cfg["pinned_memory"]
-        boundary_disk_dir = boundary_cfg.get("disk_dir")
-        boundary_compress = boundary_cfg.get("compress") or None
-        boundary_compress_budget = float(boundary_cfg.get("compress_budget", BOUNDARY_DEFAULTS.compress_budget))
-        # Every storage saves through the GPU ring when compressing.
-        boundary_staged = boundary_on_cpu or boundary_compress is not None
+        boundary = plan.boundary
+        boundary_on_cpu = boundary.on_cpu
+        boundary_on_disk = boundary.on_disk
+        boundary_staged = boundary.staged
         save_all_wavefields = plan.save_all_wavefields
         self._ensure_wavefield_buffers(batch_size, persist_forward_state=save_all_wavefields, need_adjoint=requires_backward)
         # Same condition as the adjoint wavefields on the line above: the
@@ -2639,10 +2683,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         last_two = torch.empty(0, device=self.dev)
         if use_boundary_saving and private_store:
             # Fresh zeros at exactly this batch: nothing to zero or narrow.
-            store = self._allocate_boundary_store(
-                batch_size, boundary_storage, transfer_interval, use_pinned_memory,
-                boundary_disk_dir, boundary_ring_buffers, boundary_cfg.get('storage_dtype'), nt_saved,
-                boundary_compress, boundary_compress_budget)
+            store = self._allocate_boundary_store(batch_size, boundary)
             if store.disk_root is not None:
                 weakref.finalize(lease, shutil.rmtree, store.disk_root, True)
             boundary_cpu = store.boundary_cpu
@@ -2652,8 +2693,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             last_two = store.last_two
             boundary_disk_files = store.disk_files
         elif use_boundary_saving:
-            self._ensure_boundary_buffers(boundary_storage, transfer_interval, use_pinned_memory, boundary_disk_dir, boundary_ring_buffers, boundary_dtype=boundary_cfg.get('storage_dtype'), nt_saved=nt_saved,
-                                          compress=boundary_compress, compress_budget=boundary_compress_budget)
+            self._ensure_boundary_buffers(boundary)
             if boundary_on_disk:
                 self.boundary_cpu_allocator.zero_()
                 self.boundary_gpu_allocator.zero_()
@@ -2697,10 +2737,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         """The ``CompiledCallParams`` of this call: the plan's flags, the
         buffers bound to it and the per-call constants read off ``self``."""
         batch_size = plan.batch_size
-        boundary_cfg = plan.boundary_cfg
-        boundary_storage = boundary_cfg["storage"]
-        boundary_on_cpu = boundary_storage in {"cpu", "disk"}
-        boundary_on_disk = boundary_storage == "disk"
+        boundary = plan.boundary
         spacing = self._cuda_spacing()
 
         # Topography: the image method's runtime surface rows.
@@ -2737,14 +2774,14 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             checkpoint_steps=plan.checkpoint_steps,
             checkpoint_on_cpu=plan.checkpoint_on_cpu,
             use_boundary_saving=plan.use_boundary_saving,
-            use_pinned_memory=boundary_cfg["pinned_memory"],
+            use_pinned_memory=boundary.pinned_memory,
             free_surface=self._image_method_active,
-            transfer_interval=boundary_cfg["transfer_interval"],
-            boundary_ring_buffers=boundary_cfg["ring_buffers"],
-            boundary_on_cpu=boundary_on_cpu,
-            boundary_on_disk=boundary_on_disk,
-            boundary_disk_async_read=boundary_cfg["disk_async_read"],
-            boundary_tail_steps=plan.boundary_tail_steps,
+            transfer_interval=boundary.transfer_interval,
+            boundary_ring_buffers=boundary.ring_buffers,
+            boundary_on_cpu=boundary.on_cpu,
+            boundary_on_disk=boundary.on_disk,
+            boundary_disk_async_read=boundary.disk_async_read,
+            boundary_tail_steps=boundary.tail_steps,
             forward_wavefields=buffers.forward_wavefields,
             forward_workspace=buffers.forward_workspace,
             derived_model_nvar_forward=self._derived_model_count("forward"),
