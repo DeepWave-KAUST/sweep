@@ -27,32 +27,6 @@ call, for example inside `torch.no_grad()` during a line search, has no
 backward pass to prepare: under any mode it runs the plain forward steps and
 saves no boundary, no checkpoint and no wavefield.
 
-!!! warning "The older spellings still work, and now warn"
-    `memory=MemoryOptions(strategy=..., boundary=..., ckpt=...)` and the flat
-    `boundary_saving_config={...}` dict are read exactly as before and emit a
-    `DeprecationWarning`; the removal criterion is written next to the shim.
-    `use_ckpt=` is **not** deprecated — it stays a plain supported keyword.
-
-Three rules make that resolution predictable:
-
-* **An off-switch means `'full'`, not "the other trick".**  `use_ckpt=False`
-  (or `boundary_saving_config={'enabled': False}`) with nothing else selects
-  full-wavefield storage on both backends — the long-standing meaning of
-  `impl='c', use_ckpt=False`.  The implicit backend default applies only when
-  no gradient-memory knob is passed at all.
-* **A request is honoured, not out-voted.**
-  `boundary_saving_config={'enabled': True}` now really runs the boundary
-  backward; it used to lose silently to the `use_ckpt=True` default, so
-  scripts that thought they were measuring boundary saving were checkpointing.
-* **`memory=` may sit next to a legacy knob when they agree.**
-  `memory=BoundarySaving(), use_ckpt=False` states one intent twice and is
-  accepted; `memory=BoundarySaving(), use_ckpt=True` contradicts it and
-  raises.  Where both carry detail, `memory=` wins.
-
-Tail truncation has a legacy dict spelling too — `boundary_saving_config=
-{'enabled': True, 'tail_steps': K}` is equivalent to
-`BoundarySaving(tail_steps=K)`.
-
 | Feature | Path | Configured by |
 | --- | --- | --- |
 | Full storage (no reconstruction) | both | `Full()` |
@@ -66,25 +40,52 @@ Tail truncation has a legacy dict spelling too — `boundary_saving_config=
 | [Several time steps per compiled call](eager-tuning.md#steps-per-call) (default 4 for 2-D gradient rollouts on a GPU) | `impl="eager"`, full tape, checkpointing and boundary saving | `EagerOptions(steps_per_call=...)` |
 | [Inductor's C++ wrapper and combo kernels](eager-tuning.md#inductor-options) (default on 2-D grids on a GPU) | `impl="eager"` | `EagerOptions(compile_cpp_wrapper=..., compile_combo_kernels=...)` |
 
-**Several forwards before one backward.** Summing the losses of several
-forwards on one propagator and calling `backward()` once gives the same
-gradient as a backward after each forward — on `impl="c"` in every memory
-mode, and on the eager backend with `Full()` or `BoundarySaving()` (eager
-`Ckpt()` still raises "modified by an inplace operation" when another forward
-runs before the backward).  On `impl="c"` the boundary / checkpoint storage the
-backward reads lives on the propagator: the first forward whose backward is
-still pending uses it, and each further forward allocates storage of its own,
-freed when its backward runs or its graph is dropped — so K pending forwards
-hold K copies of that storage.  A forward → backward loop never allocates more
-than one.  A call under `torch.no_grad()` saves nothing for a backward and
-touches none of this storage, whatever `requires_grad` its inputs carry.
-`ModelParallel` keeps one set per instance and refuses a second forward while
-a backward is pending (see [Parallel](parallel.md)).
-
 A runnable comparison of these options lives in the
 [Memory · strategies notebook](../notebooks/hpc/07_memory_strategies.ipynb), which
 exercises full-wavefield, boundary saving, and checkpointing on the same
 Marmousi shot and prints the per-mode peak GPU / host memory.
+
+??? note "Details: several forwards before one backward"
+    **Several forwards before one backward.** Summing the losses of several
+    forwards on one propagator and calling `backward()` once gives the same
+    gradient as a backward after each forward — on `impl="c"` in every memory
+    mode, and on the eager backend with `Full()` or `BoundarySaving()` (eager
+    `Ckpt()` still raises "modified by an inplace operation" when another forward
+    runs before the backward).  On `impl="c"` the boundary / checkpoint storage the
+    backward reads lives on the propagator: the first forward whose backward is
+    still pending uses it, and each further forward allocates storage of its own,
+    freed when its backward runs or its graph is dropped — so K pending forwards
+    hold K copies of that storage.  A forward → backward loop never allocates more
+    than one.  A call under `torch.no_grad()` saves nothing for a backward and
+    touches none of this storage, whatever `requires_grad` its inputs carry.
+    `ModelParallel` keeps one set per instance and refuses a second forward while
+    a backward is pending (see [Parallel](parallel.md)).
+
+??? warning "The older spellings still work, and now warn"
+    `memory=MemoryOptions(strategy=..., boundary=..., ckpt=...)` and the flat
+    `boundary_saving_config={...}` dict are read exactly as before and emit a
+    `DeprecationWarning`; the removal criterion is written next to the shim.
+    `use_ckpt=` is **not** deprecated — it stays a plain supported keyword.
+
+    Three rules make that resolution predictable:
+
+    * **An off-switch means `'full'`, not "the other trick".**  `use_ckpt=False`
+      (or `boundary_saving_config={'enabled': False}`) with nothing else selects
+      full-wavefield storage on both backends — the long-standing meaning of
+      `impl='c', use_ckpt=False`.  The implicit backend default applies only when
+      no gradient-memory knob is passed at all.
+    * **A request is honoured, not out-voted.**
+      `boundary_saving_config={'enabled': True}` now really runs the boundary
+      backward; it used to lose silently to the `use_ckpt=True` default, so
+      scripts that thought they were measuring boundary saving were checkpointing.
+    * **`memory=` may sit next to a legacy knob when they agree.**
+      `memory=BoundarySaving(), use_ckpt=False` states one intent twice and is
+      accepted; `memory=BoundarySaving(), use_ckpt=True` contradicts it and
+      raises.  Where both carry detail, `memory=` wins.
+
+    Tail truncation has a legacy dict spelling too — `boundary_saving_config=
+    {'enabled': True, 'tail_steps': K}` is equivalent to
+    `BoundarySaving(tail_steps=K)`.
 
 ## Boundary saving next to the PML (eager and JAX) {#bs-near-pml}
 
@@ -97,20 +98,6 @@ no PML cells beyond the saved ring, so the model derivative of those cells reads
 slightly wrong values.  The CUDA backward images from the saved full-step fields
 and never reads the C-PML memory.
 
-The error is small for most equations and large for `AcousticVRR`.  Measured
-against the gradient on the outermost ring of cells itself (fp64, order 4):
-
-| Equation | Error on the outermost ring |
-| --- | --- |
-| `AcousticVRR` (`vp`) | 66 % |
-| `ElasticVRR` (`vp`, `vs`) | 5-7 % |
-| The other equations with eager boundary saving | 0.01-0.3 % |
-
-In a 300-iteration Adam FWI of a downsampled Marmousi with absorbing faces on
-all four sides, `Acoustic` with boundary saving ended at most 2.3 m/s from the
-`Full()` result, with the same model error.  `AcousticVRR` drove its outermost
-cells to the velocity bounds and ended with a model error about 4 % larger.
-
 The default keeps this error.  To make eager or JAX boundary saving exact, pass
 a sigma=0 buffer of `M + 1` cells:
 
@@ -119,15 +106,34 @@ PropTorch(eq, ..., impl="eager", memory=BoundarySaving(),
           boundary_buffer=3)                      # M + 1 at spatial_order=4
 ```
 
-The cells with the error then fall in the buffer, whose gradient is cropped, and
-the gradient matches `Full()` to rounding on every physical cell (checked in
-fp64 for every equation with eager boundary saving).  The buffer moves the PML
-ramp out by `M + 1` cells, so the solution itself changes at the level of the
-PML's reflection (the records by 3e-6 to 2e-3 relative in our tests), and each
-absorbing axis grows by `2(M + 1)` cells.  It cannot be combined with
-`topography=` yet.  `impl="c"` needs no buffer, and the eager default `Ckpt()`
-is exact without one.  `AcousticVRR` has no compiled kernel: when its outermost
-cells matter, use the buffer or `Ckpt()`.
+With the buffer:
+
+- The cells with the error then fall in the buffer, whose gradient is cropped,
+  and the gradient matches `Full()` to rounding on every physical cell (checked
+  in fp64 for every equation with eager boundary saving).
+- The buffer moves the PML ramp out by `M + 1` cells, so the solution itself
+  changes at the level of the PML's reflection (the records by 3e-6 to 2e-3
+  relative in our tests), and each absorbing axis grows by `2(M + 1)` cells.
+- It cannot be combined with `topography=` yet.
+- `impl="c"` needs no buffer, and the eager default `Ckpt()` is exact without
+  one.
+- `AcousticVRR` has no compiled kernel: when its outermost cells matter, use
+  the buffer or `Ckpt()`.
+
+??? note "Measured: the size of the error and its effect on an inversion"
+    The error is small for most equations and large for `AcousticVRR`.  Measured
+    against the gradient on the outermost ring of cells itself (fp64, order 4):
+
+    | Equation | Error on the outermost ring |
+    | --- | --- |
+    | `AcousticVRR` (`vp`) | 66 % |
+    | `ElasticVRR` (`vp`, `vs`) | 5-7 % |
+    | The other equations with eager boundary saving | 0.01-0.3 % |
+
+    In a 300-iteration Adam FWI of a downsampled Marmousi with absorbing faces on
+    all four sides, `Acoustic` with boundary saving ended at most 2.3 m/s from the
+    `Full()` result, with the same model error.  `AcousticVRR` drove its outermost
+    cells to the velocity bounds and ended with a model error about 4 % larger.
 
 ## Boundary tail truncation (`BoundarySaving.tail_steps`)
 
@@ -209,29 +215,6 @@ memory=BoundarySaving(storage="gpu", storage_dtype="int8",
   `1 - compress_budget` of the ring, not the ratio it happens to reach.  A run
   that overflows it raises, naming the live set that did not fit and the
   budget it needed.  The disk file is sparse and takes no budget.
-- **What the arena holds, and how to set the budget.**  With a ring as
-  long as the record every chunk stays: the arena holds the whole forward
-  packed, and `compress_budget = 1 / ratio` fits.  A ring refilled per
-  segment (`ModelParallel(segment_steps=K)`: the ring is `K + 1` steps and
-  the forward overwrites it) holds only the chunks the ring still covers,
-  at most `ceil((K + 1) / transfer_interval) + 1`; older chunks are
-  evicted and the arena is allocated circularly, which can waste up to one
-  packed chunk at the wrap.  The budget therefore multiplies that live
-  window plus one chunk, so `1 / ratio` of the *live set* fits here too.
-  Read the budget off a run instead of guessing it:
-  `propagator.boundary_compress_report()` returns, besides the per-face
-  bytes of the chunks in the arena *now* (`ratio`), the fullest live set the
-  last call held at any time (`peak_ratio`, `peak_bytes`: for a segmented
-  ring the forward's last segment or whichever refill packed worst, since
-  the backward replays the segments in reverse and leaves the first,
-  quietest one in the arena) and `budget_needed`, the `compress_budget`
-  that set needed without margin; set about 10 % more.
-  `propagator.last_boundary_compress_ratio` is `peak_ratio`.  Under
-  `ModelParallel` the store lives on the captured tile params, so call
-  `ddp.boundary_compress_report()` / `ddp.last_boundary_compress_ratio` on
-  the wrapper (per rank; ranks differ, take the lowest ratio).  Each chunk's
-  index row records the steps it was compressed with, so segment ends need
-  not align with `transfer_interval`.
 - **Chunking.**  The chunk is `transfer_interval` steps (the ring's slot);
   with `storage="gpu"` the knobs `transfer_interval` / `ring_buffers` apply
   as on the staged storages and default to 16 / 2.  `storage="disk"` needs
@@ -257,3 +240,28 @@ memory=BoundarySaving(storage="gpu", storage_dtype="int8",
   `NotImplementedError` rather than ignoring the option.  `ModelParallel`
   inherits it per tile like `storage_dtype`.  Worked example:
   [Compress the saved boundary with nvCOMP](../notebooks/hpc/35_boundary_ring_compression.ipynb).
+
+??? note "Details: what the arena holds, and how to set the budget"
+    **What the arena holds, and how to set the budget.**  With a ring as
+    long as the record every chunk stays: the arena holds the whole forward
+    packed, and `compress_budget = 1 / ratio` fits.  A ring refilled per
+    segment (`ModelParallel(segment_steps=K)`: the ring is `K + 1` steps and
+    the forward overwrites it) holds only the chunks the ring still covers,
+    at most `ceil((K + 1) / transfer_interval) + 1`; older chunks are
+    evicted and the arena is allocated circularly, which can waste up to one
+    packed chunk at the wrap.  The budget therefore multiplies that live
+    window plus one chunk, so `1 / ratio` of the *live set* fits here too.
+    Read the budget off a run instead of guessing it:
+    `propagator.boundary_compress_report()` returns, besides the per-face
+    bytes of the chunks in the arena *now* (`ratio`), the fullest live set the
+    last call held at any time (`peak_ratio`, `peak_bytes`: for a segmented
+    ring the forward's last segment or whichever refill packed worst, since
+    the backward replays the segments in reverse and leaves the first,
+    quietest one in the arena) and `budget_needed`, the `compress_budget`
+    that set needed without margin; set about 10 % more.
+    `propagator.last_boundary_compress_ratio` is `peak_ratio`.  Under
+    `ModelParallel` the store lives on the captured tile params, so call
+    `ddp.boundary_compress_report()` / `ddp.last_boundary_compress_ratio` on
+    the wrapper (per rank; ranks differ, take the lowest ratio).  Each chunk's
+    index row records the steps it was compressed with, so segment ends need
+    not align with `transfer_interval`.
