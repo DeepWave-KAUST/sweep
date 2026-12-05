@@ -74,6 +74,10 @@ def _band_split(mesh, cp, mask_e, split):
 class ElasticSEM2DDeformed(DerivedInitState):
     """Elastic SEM on a deformed Quad9 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="displacement")
+
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     # Memory layout: 4 displacement levels + 4 strain-memory + 2 displ-memory.
     # The 6 memory fields each carry the two SPECFEM convolution branches in a

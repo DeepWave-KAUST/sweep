@@ -70,6 +70,10 @@ class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
     element memories ``e1_l, e11_l, e13_l`` and the last step's strains, and with a C-PML the
     band's second copies of them. See the module docstring."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(attenuation="specfem")
+
     # PropSEM refuses memory=BoundarySaving() with this reason
     bs_refusal: ClassVar[str] = (
         "ViscoElasticSEM2DDeformed has no boundary saving: the attenuation is dissipative, so "

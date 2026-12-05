@@ -48,6 +48,10 @@ from ..mesh.quad9 import Quad9Mesh, boundary_element_edges
 class AcousticSEM2DDeformed(DerivedInitState, DirichletNodes):
     """Cached factors + ops for 2-D acoustic SEM on a :class:`Quad9Mesh`."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="scalar")
+
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     field_specs: ClassVar[list] = [
         FieldSpec("u", supports_source=True, supports_receiver=True,

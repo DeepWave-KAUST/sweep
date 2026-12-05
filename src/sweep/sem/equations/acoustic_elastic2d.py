@@ -47,6 +47,11 @@ from .elastic2d_deformed import ElasticSEM2DDeformed
 class AcousticElasticSEM2D(DerivedInitState):
     """Fluid–solid coupled SEM. State: ``(χ, χ_prev, u_x, u_z, u_x_prev, u_z_prev)``."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="fluid-solid", symmetry="iso", attenuation=None,
+                  formulation="potential-displacement")
+
     field_specs: ClassVar[list] = [
         # χ must stay at index 0 — the source-kind dispatch keys on it; indices
         # 0-5 are frozen (receivers, BS ring specs and callers rely on them).

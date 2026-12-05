@@ -395,6 +395,11 @@ class ElasticVRR(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="momentum-stress",
+                  grid="sg", purpose="forward", parameterization="reflectivity", ndim=2)
     # Read in the step with getattr(..., None) and attached only sometimes.
     # The class default keeps the read safe for Dynamo before torch 2.5,
     # whose guard on it is a plain attribute access: on an instance without

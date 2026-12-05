@@ -35,6 +35,10 @@ class ViscoBiotVSSEM2DDeformed(BiotVSSEM2DDeformed):
     """Biot SEM with a GSLS frame: the Biot state, then ``3 L`` frame memories
     ``r_xx_l, r_zz_l, r_xz_l``. See the module docstring."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(attenuation="gsls")
+
     @classmethod
     def build(
         cls,

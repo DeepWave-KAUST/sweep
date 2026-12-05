@@ -95,6 +95,11 @@ class Acoustic1st(FirstOrderEquation):
         - ``receiver_type``: ``['p']``
         - ``pml_type``: ``'cpmls'``
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="velocity-pressure",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Acoustic P-wave velocity model.", unit="m/s"),
         ModelSpec("rho", aliases=("density",), description="Density model.", unit="kg/m^3"),

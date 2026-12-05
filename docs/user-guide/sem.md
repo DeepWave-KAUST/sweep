@@ -75,8 +75,11 @@ Two SEM-specific constraints to know up front:
   (the default, `None`, is ten elements).
 
 Equations are discovered automatically — `sweep.sem.equations.describe()`
-prints the full table (mesh family, C-PML support, fields, receiver
-components) for every equation class. `sweep list equations` lists them
+prints the full table (physics, symmetry, attenuation, formulation, mesh
+family, C-PML support, fields, receiver components) for every equation class,
+and `sweep.sem.equations.find(...)` the rows that meet conditions on those
+columns (see [Equations](equations.md#sem-family-spectral-elements)).
+`sweep list equations` lists them
 next to the finite-difference ones, `sweep show <Equation>` prints one's
 fields, source and receiver types and the `models=` it takes (see
 [CLI](cli.md)), and the API is in the [SEM reference](../api/sem/index.md).

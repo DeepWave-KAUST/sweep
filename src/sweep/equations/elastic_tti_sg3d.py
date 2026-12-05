@@ -172,6 +172,11 @@ class ElasticTTISG3D(FirstOrderEquation):
 
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="tti", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=3)
+
     # The isotropic image-method free surface is WRONG for an anisotropic
     # medium (see EquationBase.supports_free_surface); fail loud instead.
     supports_free_surface = False

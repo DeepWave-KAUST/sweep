@@ -34,6 +34,10 @@ from .elastic_vs_deformed import ElasticVSSEM2DDeformed
 class ElasticVTISEM2DDeformed(ElasticVSSEM2DDeformed):
     """VTI velocity-stress elastic SEM (vertical symmetry axis)."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(symmetry="vti")
+
     # Boundary saving: the model leaves are the Voigt cij (not the isotropic
     # Lamé params), so the per-step VJP substitutes / differentiates these.
     bs_model_attrs = ("_c11", "_c13", "_c33", "_c55")
@@ -90,6 +94,10 @@ class ElasticTTISEM2DDeformed(ElasticVTISEM2DDeformed):
 
     ``theta = 0`` reduces bit-for-bit to :class:`ElasticVTISEM2DDeformed`.
     """
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(symmetry="tti")
 
     bs_model_attrs = ("_c11", "_c13", "_c15", "_c33", "_c35", "_c55")
 

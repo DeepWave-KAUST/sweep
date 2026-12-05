@@ -56,6 +56,10 @@ from ..receivers import fluid_receivers
 class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     """SPECFEM-normalized variable-density acoustic (potential χ) on Quad9."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="potential")
+
     # PropSEM fills ``rho`` from its ``density=`` and takes ``models=[vp, ...]``
     takes_density: ClassVar[bool] = True
 

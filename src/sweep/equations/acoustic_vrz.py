@@ -179,6 +179,11 @@ class AcousticVRZ(SecondOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="node", purpose="forward", parameterization="impedance", ndim=2)
     C_NAME = "acoustic_vrz2d"
     # div(lambda*vp*grad p) in the gradient: reach 2M, one M beyond the shell.
     BOUNDARY_BUFFER_REACH = 1
@@ -313,6 +318,11 @@ class AcousticVRZ3D(SecondOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="node", purpose="forward", parameterization="impedance", ndim=3)
     C_NAME = "acoustic_vrz3d"
     BOUNDARY_BUFFER_REACH = 1
 

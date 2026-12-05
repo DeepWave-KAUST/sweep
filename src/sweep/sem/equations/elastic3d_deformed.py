@@ -70,6 +70,10 @@ def _DTgam(D, F): return contract("Zz,eZyx->ezyx", D, F)
 class ElasticSEM3DDeformed(DerivedInitState):
     """Cached factors + ops for 3-D isotropic elastic SEM on a Hex27 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="displacement")
+
     field_specs: ClassVar[list] = [
         FieldSpec("u_x", supports_source=True, supports_receiver=True,
                   seis_key="seis_x", snap_key="snapshots_x"),

@@ -95,6 +95,11 @@ class AcousticVRR(SecondOrderEquation):
         - ``receiver_type``: ``['h1']``
         - ``pml_type``: ``'cpmlr'``
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
+                  grid="node", purpose="forward", parameterization="reflectivity", ndim=2)
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Acoustic velocity model.", unit="m/s"),
         ModelSpec("rx", description="Auxiliary horizontal parameter used by the VRR formulation."),

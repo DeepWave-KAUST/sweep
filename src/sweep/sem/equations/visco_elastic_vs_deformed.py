@@ -217,6 +217,10 @@ class ViscoElasticVSSEM2DDeformed(ElasticVSSEM2DDeformed):
     """Visco-elastic (GSLS) velocity-stress SEM: the elastic state, then ``3 L`` memories
     ``r_xx_l, r_zz_l, r_xz_l``. See the module docstring."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(attenuation="gsls")
+
     # PropSEM refuses memory=BoundarySaving() with this reason
     bs_refusal: ClassVar[str] = (
         "ViscoElasticVSSEM2DDeformed has no boundary saving: the attenuation is dissipative, "

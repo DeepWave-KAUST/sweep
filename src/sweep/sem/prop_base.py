@@ -947,6 +947,34 @@ class PropSEM:
             return Full()
         return Ckpt(chunks=_DEFAULT_CKPT_CHUNK)
 
+    @staticmethod
+    def _absorbing_alternatives(equation):
+        """For the refusal of an ``abcn``: the classes of the same medium that
+        take an absorbing layer. They are not ``equation`` with a C-PML -- the
+        3-D ones are the velocity-stress form -- and the message says so."""
+        from .equations import alternatives, named
+        other = alternatives(equation, cpml=True)
+        if not other:
+            return ""
+        return (f" The classes of this medium that take an absorbing layer: "
+                f"{named(other)}. A class of another formulation or mesh is "
+                f"another discretisation and does not give the same numbers.")
+
+    @staticmethod
+    def _topography_alternatives(equation):
+        """For the refusal of a ``topography``: the curved-mesh classes of the
+        same medium and formulation, else of the same medium."""
+        from .equations import alternatives, named, summary
+        same = alternatives(equation, topography=True,
+                            formulation=summary(equation)["formulation"])
+        if same:
+            return f" That is: {named(same)}."
+        other = alternatives(equation, topography=True)
+        if other:
+            return (f" There is none of this formulation; the classes of this "
+                    f"medium that take a topography: {named(other)}.")
+        return ""
+
     def _resolve_equation(self, equation, shape, abcn_elements, source_type, receiver_type,
                           equation_options=None):
         """Derive and validate everything PropSEM needs from the equation:
@@ -963,9 +991,13 @@ class PropSEM:
         # them: which mesh family build() takes, and which models it wants.
         kind = mesh_kind(equation)
         if MESH_NDIM[kind] != self.ndim:
+            from .equations import alternatives, named
+            other = alternatives(equation, ndim=self.ndim)
             raise ValueError(
                 f"{equation.__name__} builds on a {kind} mesh "
-                f"({MESH_NDIM[kind]}-D); shape {shape} is {self.ndim}-D.")
+                f"({MESH_NDIM[kind]}-D); shape {shape} is {self.ndim}-D."
+                + (f" Its {self.ndim}-D counterparts: {named(other)}."
+                   if other else ""))
         # Positional models of build(), MINUS the ones PropSEM supplies
         # itself (see propsem_models). Deriving the raw signature here would
         # be more faithful to build() and would break the density= contract.
@@ -1002,7 +1034,8 @@ class PropSEM:
                 f"{equation.__name__}.build takes no `cpml` argument, so it "
                 f"cannot carry PropSEM's absorbing layer. Pass "
                 f"abcn=0 for a bare reflecting box, or use "
-                f"SEMPropagator directly.")
+                f"SEMPropagator directly."
+                + self._absorbing_alternatives(equation))
 
         # "acoustic" here means the FD-facing calling convention: ONE source
         # field, so a scalar source and a single receiver component. Read off
@@ -1242,7 +1275,8 @@ class PropSEM:
             raise ValueError(
                 f"topography needs a curved-element mesh; "
                 f"{equation.__name__} builds on a {kind} mesh. Use the "
-                f"'Deformed' variant of this equation.")
+                f"'Deformed' variant of this equation."
+                + self._topography_alternatives(equation))
         # Both dimensions build the same call; 3-D only has a y axis to add.
         # ``shape`` and ``elems_pad`` are (z, [y,] x), so index 0 is z and -1
         # is x in either.

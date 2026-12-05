@@ -96,6 +96,10 @@ def _band_split(mesh, cp, top_elem_ids, split):
 class ElasticVSSEM2DDeformed(DerivedInitState):
     """1st-order velocity-stress elastic SEM on a deformed Quad9 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress")
+
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     # (v_x, v_z, sigma_xx, sigma_zz, sigma_xz, then the 8 CPML memory variables —
     #  of the divergence by derivative direction (m_sxx_x: the x part of the

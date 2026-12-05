@@ -334,6 +334,11 @@ class ViscoElastic(FirstOrderEquation):
         1252-1264, doi:10.1190/1.1442386 -- the constant-Q fit (linear least
         squares for the strengths at fixed relaxation frequencies).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation="gsls", formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("p_velocity",), description="P-wave phase velocity at f_ref.", unit="m/s"),
         ModelSpec("vs", aliases=("s_velocity",), description="S-wave phase velocity at f_ref.", unit="m/s"),

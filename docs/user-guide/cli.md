@@ -231,6 +231,68 @@ choices are a subset; use the equation's `available_fields(role="source")` or
 `available_fields(role="receiver")` Python helper for that. For an SEM class
 `show` prints those two subsets itself.
 
+## `sweep find`
+
+Lists the equation classes that meet conditions on what they solve, in both
+families. The conditions are `key=value` on the columns printed:
+
+```bash
+sweep find physics=elastic symmetry=tti ndim=3
+```
+
+```text
+Finite difference (sweep.equations, run with PropTorch):
+
+  equation        physics  sym atten  formulation      grid  purpose param  D   c  fs topo  models
+  ElasticTTISG3D  elastic  tti -      velocity-stress  sg    forward -      3 yes  no   no  vp0, vs0, rho, ...
+
+Spectral element (sweep.sem.equations, run with PropSEM):
+
+  equation                 physics  sym atten  formulation      mesh   D  topo  cpml  flds  records
+  ElasticTTISEM3D          elastic  tti -      velocity-stress  hex8   3    no   yes    27  v_x, v_y, v_z
+  ElasticTTISEM3DDeformed  elastic  tti -      velocity-stress  hex27  3   yes   yes    27  v_x, v_y, v_z
+```
+
+`none`, `true`, `false` and integers are read as such (`attenuation=none`,
+`c=true`, `cpml=true`). A condition left out does not filter. `--family fd` or
+`--family sem` searches one family. A family that has no such condition
+(`grid` is finite-difference, `mesh` spectral-element) or value is reported as
+"not searched" with the reason; a query that no family can run exits 2. With
+no condition it prints every class, the tables of `sweep.equations.describe()`
+and `sweep.sem.equations.describe()`.
+
+## `sweep select`
+
+Takes the same `key=value` conditions and answers with the one class they
+leave in each family, the import that gets it and the models it takes.
+`physics=` and `ndim=` are required; the rest of the medium defaults to the
+plain one (isotropic, no attenuation), and nothing is assumed about the
+formulation, the grid or the mesh:
+
+```bash
+sweep select physics=elastic symmetry=tti ndim=3 topography=true
+```
+
+```text
+Finite difference:
+
+  select(physics='elastic', ndim=3, symmetry='tti', ..., topography=True) matches no class.
+    without topography=True: ElasticTTISG3D (topography=False)
+
+Spectral element:
+
+  ElasticTTISEM3DDeformed
+    from sweep.sem import ElasticTTISEM3DDeformed
+    models: ['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']
+    run with PropSEM; details: sweep show ElasticTTISEM3DDeformed
+```
+
+Where several classes remain it prints them with the columns they differ in
+and what to state, as `select` does in Python; it does not pick. It exits 0
+when a family gives a class, 1 when none does, and 2 for a query no family can
+run (no `physics=` or `ndim=`, an unknown condition). `--family fd` or
+`--family sem` asks one family.
+
 ## Python-side equivalents
 
 The CLI is a thin wrapper around the introspection helpers in

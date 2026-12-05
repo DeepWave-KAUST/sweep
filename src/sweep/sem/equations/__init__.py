@@ -9,13 +9,19 @@ private module path. Discovery makes that failure impossible: dropping a new
 equation module into this directory exports it.
 
 The listing below is likewise generated (see ``describe()``), so it cannot drift
-from the code the way the previous hand-written table did.
+from the code the way the previous hand-written table did. What a class cannot
+derive from its mesh and its ``build`` -- the physics, the symmetry, the
+attenuation, the formulation -- it states in a ``traits`` class attribute, and
+``find()`` lists the classes that meet conditions on any of these.
 """
 
 from __future__ import annotations
 
 import importlib
 import pkgutil
+
+from ..._equation_select import (AmbiguousEquation, Catalogue, NoEquation,  # noqa: F401
+                                merged_traits)
 
 _EQUATIONS: dict[str, type] = {}
 _MODULE_OF: dict[str, str] = {}
@@ -41,10 +47,44 @@ def equation_classes() -> dict[str, type]:
     return dict(_EQUATIONS)
 
 
+#: The physics an equation states about itself in its ``traits`` class attribute
+#: and the values each may take. ``physics``, ``symmetry``, ``attenuation`` and
+#: ``formulation`` are required of every class; ``permeability`` is the
+#: poroelastic classes' own and ``None`` elsewhere.
+#:
+#: ``formulation``: ``"scalar"`` is the constant-density wave equation in one
+#: field, ``"potential"`` SPECFEM's variable-density potential,
+#: ``"displacement"`` the 2nd-order (Newmark) scheme and ``"velocity-stress"``
+#: the 1st-order one. ``attenuation``: ``"gsls"`` is the velocity-stress
+#: classes' generalized standard linear solid (``Qp``, ``Qs``), ``"specfem"``
+#: SPECFEM2D's scheme on the displacement and potential forms (``Qk``, ``Qmu``).
+TRAIT_VALUES: dict[str, tuple] = {
+    "physics": ("acoustic", "elastic", "sh", "poroelastic", "fluid-solid"),
+    "symmetry": ("iso", "vti", "tti"),
+    "attenuation": (None, "gsls", "specfem"),
+    "formulation": ("scalar", "potential", "displacement", "velocity-stress",
+                    "potential-displacement"),
+    "permeability": (None, "isotropic", "anisotropic"),
+}
+_OPTIONAL_TRAITS = ("permeability",)
+_FLAT_MESH = ("quad4", "hex8")
+
+
+def traits(cls) -> dict:
+    """The class's ``traits``: its bases' merged, the class's own last.
+
+    A subclass therefore states only what differs (``ElasticVTISEM3D`` says
+    ``symmetry="vti"`` over ``ElasticTTISEM3D``). A missing required trait or a
+    value outside :data:`TRAIT_VALUES` raises.
+    """
+    return merged_traits(cls, TRAIT_VALUES, _OPTIONAL_TRAITS)
+
+
 def summary(cls) -> dict:
     """What picks an equation, as data -- the columns of :func:`describe`.
 
-    ``mesh`` (``"quad4"``, ``"quad9"``, ``"hex8"`` or ``"hex27"``), ``ndim``,
+    The class's :func:`traits` (``physics``, ``symmetry``, ``attenuation``,
+    ``formulation``, ``permeability``), then ``mesh`` (``"quad4"``, ``"quad9"``, ``"hex8"`` or ``"hex27"``), ``ndim``,
     ``topography`` (the mesh family admits one), ``cpml`` (``"yes"``,
     ``"split"`` or ``"NO"``, see :func:`describe`), ``fields`` (the state, in
     order), ``sources`` and ``receivers`` (the fields a source drives and the
@@ -65,6 +105,7 @@ def summary(cls) -> dict:
             else "split" if any(k.startswith("cpml_") for k in params)
             else "NO")
     return {
+        **traits(cls),
         "mesh": kind,
         "ndim": MESH_NDIM[kind],
         "topography": MESH_BUILDERS[kind][1] is not None,
@@ -76,6 +117,23 @@ def summary(cls) -> dict:
     }
 
 
+def _table(names) -> str:
+    """The :func:`describe` rows of the classes named."""
+    head = (f"  {'equation':27s} {'physics':11s} {'sym':3s} {'atten':7s} "
+            f"{'formulation':22s} {'mesh':6s} {'D':>1s} {'topo':>5s} "
+            f"{'cpml':>5s} {'flds':>5s}  records")
+    rows = [head, "  " + "-" * (len(head) - 2)]
+    for name in names:
+        s = summary(_EQUATIONS[name])
+        topo = "yes" if s["topography"] else "no"
+        rows.append(f"  {name:27s} {s['physics']:11s} {s['symmetry']:3s} "
+                    f"{s['attenuation'] or '-':7s} {s['formulation']:22s} "
+                    f"{s['mesh']:6s} {s['ndim']:>1d} {topo:>5s} "
+                    f"{s['cpml']:>5s} {len(s['fields']):>5d}  "
+                    f"{', '.join(s['receivers'])}")
+    return "\n".join(rows)
+
+
 def describe() -> str:
     """One line per equation: everything needed to pick one.
 
@@ -83,20 +141,127 @@ def describe() -> str:
     ``AcousticPotentialSEM2D`` has no "Deformed" in its name yet runs on a
     curved mesh and supports topography; ``ElasticVSSEM3D`` has none either and
     does not. And ``VS`` (velocity-stress) is a different FORMULATION, not a
-    different mesh -- read it off the recorded fields: ``u_*`` is the 2nd-order
-    displacement scheme, ``v_*`` the 1st-order velocity-stress one.
+    different mesh, which the anisotropic classes' names do not carry at all
+    (``ElasticTTISEM3D`` is velocity-stress): read it off the ``formulation``
+    column.
 
-    ``topo`` says the mesh family admits a ``topography``; ``cpml`` says
-    ``build()`` accepts an absorbing profile at all. An equation with
-    ``cpml no`` is a reflecting box: PropSEM refuses an ``abcn`` for it.
+    ``physics``, ``sym`` (symmetry), ``atten`` (attenuation) and
+    ``formulation`` are the class's :func:`traits`. ``topo`` says the mesh
+    family admits a ``topography``; ``cpml`` says ``build()`` accepts an
+    absorbing profile at all. An equation with ``cpml no`` is a reflecting box:
+    PropSEM refuses an ``abcn`` for it. :func:`find` gives the rows that meet
+    conditions.
     """
-    head = (f"  {'equation':26s} {'mesh':6s} {'D':>1s} {'topo':>5s} "
-            f"{'cpml':>5s} {'flds':>5s}  records")
-    rows = [head, "  " + "-" * (len(head) - 2)]
-    for name in __all__:
-        s = summary(_EQUATIONS[name])
-        topo = "yes" if s["topography"] else "no"
-        rows.append(f"  {name:26s} {s['mesh']:6s} {s['ndim']:>1d} {topo:>5s} "
-                    f"{s['cpml']:>5s} {len(s['fields']):>5d}  "
-                    f"{', '.join(s['receivers'])}")
-    return "\n".join(rows)
+    return _table(__all__)
+
+
+def find(**conditions) -> list:
+    """The equation classes that meet every condition, as a list.
+
+    The conditions are the columns of :func:`describe`: the traits
+    (``physics``, ``symmetry``, ``attenuation``, ``formulation``,
+    ``permeability``; values in :data:`TRAIT_VALUES`), ``ndim`` (2 or 3),
+    ``mesh`` (``"flat"``, ``"curved"`` or a family, ``"quad4"``, ``"quad9"``,
+    ``"hex8"``, ``"hex27"``), ``topography`` (the class takes one) and ``cpml``
+    (it takes an absorbing layer). A condition left out does not filter: nothing
+    is assumed, so ``find(physics="elastic")`` lists the anisotropic and the
+    attenuating classes too. An unknown condition or value raises.
+
+    >>> import sweep.sem.equations as eq
+    >>> eq.find(physics="elastic", symmetry="tti", ndim=3, topography=True)
+    [<class 'sweep.sem.equations.elastic_tti_vs3d.ElasticTTISEM3DDeformed'>]
+    >>> print(eq.find(physics="elastic", symmetry="iso", attenuation=None, ndim=3))
+    ... # the four classes, one per row: displacement or velocity-stress, flat or curved
+
+    It only lists; the choice among several rows (displacement or
+    velocity-stress, flat or curved) changes the numbers and is the caller's.
+    """
+    return _catalogue.find(**conditions)
+
+
+def select(*, physics, ndim=None, shape=None, **conditions) -> type:
+    """THE equation class that meets the conditions; raises unless it is one.
+
+    ``physics`` and the dimension (``ndim``, or the model's ``shape``) are
+    required. What describes the medium has the plain medium as its default:
+    ``symmetry="iso"``, ``attenuation=None`` and, for
+    ``physics="poroelastic"``, ``permeability="isotropic"``. What picks an
+    implementation -- ``formulation`` and ``mesh`` (``"flat"``, ``"curved"`` or
+    a family) -- has NO default: left out, it does not filter. ``topography=True``
+    and ``cpml=True`` require a class that takes a topography or an absorbing
+    layer; leave them out otherwise. The values are :func:`find`'s.
+
+    >>> import sweep.sem.equations as eq
+    >>> eq.select(physics="elastic", symmetry="tti", ndim=3, topography=True)
+    <class 'sweep.sem.equations.elastic_tti_vs3d.ElasticTTISEM3DDeformed'>
+
+    Several classes left raise :class:`AmbiguousEquation`, which lists them and
+    the columns they differ in: they are different discretisations (the
+    displacement and the velocity-stress forms, a flat and a curved mesh) whose
+    numbers differ, so the choice is stated, never defaulted. None left raises
+    :class:`NoEquation`, which names the conditions whose removal leaves some.
+    A class added later can make a call that had one answer ambiguous; a
+    configuration that must keep running names the class, which is what this
+    returns (``select(...).__name__``).
+    """
+    return _catalogue.select(physics=physics, ndim=ndim, shape=shape,
+                             **conditions)
+
+
+def _allowed():
+    from ..fields import MESH_NDIM
+    return {
+        **TRAIT_VALUES,
+        "ndim": (2, 3),
+        "mesh": ("flat", "curved") + tuple(sorted(MESH_NDIM)),
+        "topography": (True, False),
+        "cpml": (True, False),
+    }
+
+
+def _meets(info, key, value):
+    if key == "mesh" and value in ("flat", "curved"):
+        return (info["mesh"] in _FLAT_MESH) == (value == "flat")
+    if key == "cpml":
+        return (info["cpml"] != "NO") == value
+    return info[key] == value
+
+
+def _condition_value(cls, key):
+    """What ``cls`` has for the :func:`find` condition ``key``."""
+    info = summary(cls)
+    if key == "cpml":
+        return info["cpml"] != "NO"
+    return info[key]
+
+
+def alternatives(cls, **changes) -> list:
+    """The classes of ``cls``'s physics, symmetry, attenuation, permeability
+    and dimension that meet ``changes`` (:func:`find` conditions), ``cls``
+    excluded -- what an error about ``cls`` can point to. The formulation is
+    not held: an alternative may be another discretisation, which
+    :func:`named` says."""
+    info = summary(cls)
+    keep = {k: info[k] for k in ("physics", "symmetry", "attenuation",
+                                 "permeability", "ndim")}
+    return [c for c in find(**{**keep, **changes}) if c is not cls]
+
+
+def named(classes) -> str:
+    """``"A (formulation, mesh), B (...)"`` for an error message."""
+    return ", ".join(
+        f"{c.__name__} ({summary(c)['formulation']}, {summary(c)['mesh']})"
+        for c in classes)
+
+
+_catalogue = Catalogue(
+    classes=lambda: {name: _EQUATIONS[name] for name in __all__},
+    info=summary, allowed=_allowed, table=_table, meets=_meets,
+    value_of=_condition_value,
+    defaults=lambda physics: {
+        "symmetry": "iso", "attenuation": None,
+        "permeability": "isotropic" if physics == "poroelastic" else None},
+    implementation=("formulation", "mesh"),
+    capabilities=("topography", "cpml"),
+    capability_note=" (mesh='flat' asks for the flat mesh)",
+)

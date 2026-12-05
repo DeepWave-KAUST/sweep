@@ -81,6 +81,10 @@ class ViscoElasticVSSEM3D(ElasticVSSEM3D):
     """Visco-elastic (GSLS) velocity-stress SEM on Hex8: the elastic state, then ``6 L``
     memories ``r_xx_l ... r_yz_l``. See the module docstring."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(attenuation="gsls")
+
     # the elastic class whose build gives the geometry, the mass and the C-PML
     _elastic: ClassVar[type] = ElasticVSSEM3D
     # PropSEM refuses memory=BoundarySaving() with this reason

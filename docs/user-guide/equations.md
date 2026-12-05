@@ -148,6 +148,60 @@ print(sorted(equation_classes().keys()))
 print(torch_binding_supported_equations())
 ```
 
+### Finding a class by what it solves
+
+The class names carry implementation detail (`ElasticTTISG` is the standard
+staggered grid, `ElasticTTI` the rotated one; `Elastic3D` and `AcousticVTI1st3D`
+are the 3-D classes of different naming schemes). `find` lists the
+finite-difference classes that meet conditions, and `select` returns the class
+when exactly one does:
+
+```python
+import sweep.equations as eq
+
+print(eq.describe())                      # every class, one row each
+
+eq.find(physics="elastic", symmetry="tti", ndim=2)
+# [ElasticTTI, ElasticTTI2nd, ElasticTTISG]
+
+Eq = eq.select(physics="elastic", symmetry="tti", ndim=3)   # ElasticTTISG3D
+solver = PropTorch(Eq(spatial_order=8, device=dev), shape=shape, dh=dh, dt=dt)
+```
+
+The conditions are the columns of `describe()`: `physics` (`"acoustic"`,
+`"elastic"`, `"pseudoelastic"`, `"poroelastic"`), `symmetry` (`"iso"`, `"vti"`,
+`"tti"`), `attenuation` (`None`, `"constant-q"`, `"gsls"`), `formulation`,
+`grid` (`"node"`, `"sg"`, `"rsg"`, `"curvilinear"`), `purpose` (`"forward"`,
+`"born"`, `"das"`), `parameterization` (`None`, `"impedance"`,
+`"reflectivity"`), `ndim`, and `c`, `free_surface`, `topography` for what the
+class supports. `find` assumes nothing about a condition left out. `select`
+needs `physics` and the dimension (`ndim=` or `shape=`) and takes the plain
+problem for the rest (`symmetry="iso"`, `attenuation=None`,
+`purpose="forward"`, `parameterization=None`), but it has no default for
+`formulation` and `grid`: where several classes remain they are different
+discretisations whose numbers differ, and it raises `AmbiguousEquation` with
+the candidates rather than pick one.
+
+```text
+>>> eq.select(physics="elastic", symmetry="tti", ndim=2, c=True)
+AmbiguousEquation: select(physics='elastic', ndim=2, symmetry='tti', attenuation=None
+(default), purpose='forward' (default), c=True) leaves 2 classes, which differ in
+formulation, grid:
+  equation       physics  sym atten  formulation      grid  ...  models
+  ElasticTTI2nd  elastic  tti -      displacement     node       vh, vs, rho, epsilon, eta, theta
+  ElasticTTISG   elastic  tti -      velocity-stress  sg         vp0, vs0, rho, epsilon, delta, gamma, theta, phi
+These are different discretisations and do not give the same numbers; state
+formulation= or grid=.
+```
+
+Conditions no class meets raise `NoEquation`, which names the conditions whose
+removal leaves some. The spectral-element package has the same two functions
+over its own classes (below), and `sweep find physics=elastic symmetry=tti
+ndim=3` searches both from the shell (see [CLI](cli.md#sweep-find)). The
+`AcousticAniso` and `DAS` entry points are unchanged. A runnable walkthrough is
+in the [Choosing an equation](../notebooks/wavefields/104_choosing_an_equation.ipynb)
+notebook.
+
 Five SEM classes additionally run **multi-GPU model decomposition** on
 `impl='c'` (x strips; the 3-D cut is a YZ plane) — `AcousticPotentialSEM2D`,
 `ElasticSEM2DDeformed`, `AcousticElasticSEM2D`, `AcousticSEM3D` and
@@ -156,13 +210,70 @@ See [Domain decomposition](sem.md#domain-decomposition-multi-gpu-phase-1).
 The whitelist is exact, so any other class, a subclass of one of these
 included, raises rather than falling through to a sibling's path.
 
-The SEM registry has its own one-liner — mesh family, topography and C-PML
-support, field counts and receiver components for every class:
+The SEM registry has its own one-liner — physics, symmetry, attenuation,
+formulation, mesh family, topography and C-PML support, field counts and
+receiver components for every class:
 
 ```python
 import sweep.sem.equations
 print(sweep.sem.equations.describe())
 ```
+
+A class name does not say all of this (`ElasticTTISEM3D` is velocity–stress,
+`AcousticPotentialSEM2D` runs on a curved mesh), so `find` looks a class up by
+what it does. The conditions are the columns of `describe()`: `physics`
+(`"acoustic"`, `"elastic"`, `"sh"`, `"poroelastic"`, `"fluid-solid"`),
+`symmetry` (`"iso"`, `"vti"`, `"tti"`), `attenuation` (`None`, `"gsls"`,
+`"specfem"`), `formulation` (`"scalar"`, `"potential"`, `"displacement"`,
+`"velocity-stress"`), `ndim`, `mesh` (`"flat"`, `"curved"`), `topography` and
+`cpml`:
+
+```python
+import sweep.sem.equations as eq
+
+eq.find(physics="elastic", symmetry="tti", ndim=3, topography=True, cpml=True)
+# [ElasticTTISEM3DDeformed]
+
+print(eq.find(physics="elastic", symmetry="iso", attenuation=None, ndim=3, topography=True))
+#   equation                physics  sym atten  formulation      mesh   D  topo  cpml ...
+#   ElasticSEM3DDeformed    elastic  iso -      displacement     hex27  3   yes    NO
+#   ElasticVSSEM3DDeformed  elastic  iso -      velocity-stress  hex27  3   yes   yes
+```
+
+A condition left out does not filter, and `find` only lists. An unknown
+condition or value raises.
+
+`select` takes the same conditions and returns the class, to hand to
+`PropSEM`, when they leave exactly one:
+
+```python
+Eq = eq.select(physics="elastic", symmetry="tti", shape=shape, topography=True)
+# ElasticTTISEM3DDeformed
+solver = PropSEM(Eq, shape=shape, dh=dh, dt=dt, topography=topo, abcn=40)
+```
+
+`physics` and the dimension (`ndim=` or `shape=`) are required. What describes
+the medium defaults to the plain one (`symmetry="iso"`, `attenuation=None`).
+What picks an implementation, `formulation` and `mesh`, has no default: where
+several classes remain they are different discretisations whose numbers
+differ, and `select` raises `AmbiguousEquation` with the candidates rather
+than pick one:
+
+```text
+AmbiguousEquation: select(physics='elastic', ndim=3, symmetry='iso' (default),
+attenuation=None (default), topography=True) leaves 2 classes, which differ in
+formulation, cpml:
+  equation                physics  sym atten  formulation      mesh   D  topo  cpml ...
+  ElasticSEM3DDeformed    elastic  iso -      displacement     hex27  3   yes    NO
+  ElasticVSSEM3DDeformed  elastic  iso -      velocity-stress  hex27  3   yes   yes
+These are different discretisations and do not give the same numbers; state
+formulation= (or require cpml=True).
+```
+
+Conditions that no class meets raise `NoEquation`, which names the conditions
+whose removal leaves some. A class added in a later release can make a call
+that had one answer ambiguous, so a configuration that must keep running
+records the class name (`Eq.__name__`).
 
 ## Acoustic
 

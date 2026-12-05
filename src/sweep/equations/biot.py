@@ -150,6 +150,11 @@ class Biot(FirstOrderEquation):
     ``p`` or the flux.
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="poroelastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
+
     MODEL_SPECS = (
         ModelSpec("H", description="Undrained P-wave modulus lambda_u + 2 mu.", unit="Pa"),
         ModelSpec("mu", aliases=("shear_modulus",), description="Shear modulus of the frame.", unit="Pa"),

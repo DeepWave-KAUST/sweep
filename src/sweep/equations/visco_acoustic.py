@@ -185,6 +185,11 @@ class ViscoAcoustic(SecondOrderEquation):
         validated against the Kjartansson power law to 0.4% over the band;
         attenuation to 2%).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation="constant-q", formulation="pressure",
+                  grid="node", purpose="forward", parameterization=None, ndim=2)
     # Read in the step with getattr(..., None) and attached only sometimes.
     # The class default keeps the read safe for Dynamo before torch 2.5,
     # whose guard on it is a plain attribute access: on an instance without

@@ -33,6 +33,11 @@ class Elastic(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
     C_NAME = "elastic2d"
 
     MODEL_SPECS = (
