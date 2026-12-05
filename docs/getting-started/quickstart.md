@@ -88,6 +88,8 @@ vp[50:, :] = 2000
 
   <p>
     Construct the equation, wrap it in a propagator, and call <code>forward()</code>.
+    Every argument is listed on the
+    <a href="../../user-guide/proptorch-arguments/">PropTorch arguments</a> page.
   </p>
 </section>
 

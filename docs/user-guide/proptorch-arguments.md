@@ -261,13 +261,17 @@ record = prop(wavelet, sources, receivers, models=None, return_wavefield=False)
 
 - **models**{: #models } (*list of tensors*, default `None`) – The model
   parameters, in the order of `equation.models`, each a float32 tensor of
-  size `shape`. Another dtype raises `TypeError`. Tensors with
-  `requires_grad=True` receive gradients from `backward()`.
+  size `shape`, shared by all shots. Another dtype raises `TypeError`.
+  Tensors with `requires_grad=True` receive gradients from `backward()`.
 
     ```python
     vp = torch.full((nz, nx), 2000.0, device=dev, requires_grad=True)
     record = prop(wavelet, sources, receivers, models=[vp])
     ```
+
+    !!! note "One model per shot"
+        2-D `Acoustic` and `Elastic` also take `(nshots, nz, nx)`, one model
+        per shot. Other equations and 3-D raise `NotImplementedError`.
 
 - **return_wavefield**{: #return_wavefield } (*bool*, default `False`) –
   With `True`, the call returns `(record, snapshots)`. `snapshot_times=` or
@@ -286,7 +290,7 @@ These still work. New code uses the argument in the right-hand column.
 | Argument | Use instead |
 | --- | --- |
 | `dev` | `device` |
-| `use_ckpt`, `ckpt_chunks`, `ckpt_mode`, `ckpt_num`, `ckpt_storage`, `ckpt_pinned_memory` | `memory=Ckpt(...)` |
+| `use_ckpt` (warns), `ckpt_chunks`, `ckpt_mode`, `ckpt_num`, `ckpt_storage`, `ckpt_pinned_memory` | `memory=Ckpt(...)` |
 | `boundary_saving_config` (warns) | `memory=BoundarySaving(...)` |
 | `backend_options` | the arguments themselves; the dict is merged into the keyword arguments |
 
