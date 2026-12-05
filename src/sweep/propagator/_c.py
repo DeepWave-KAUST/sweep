@@ -371,6 +371,92 @@ class _BoundaryStore:
     disk_files: tuple = ()
 
 
+@dataclass
+class _BoundaryCall:
+    """The boundary-saving configuration one ``forward()`` call resolved
+    (``_CompiledPropagator._resolve_boundary_call``): the propagator's
+    ``boundary_saving_config`` with the call's overrides applied."""
+    # What was asked for; a call without a backward still saves nothing
+    # (``_CallPlan.use_boundary_saving``).
+    enabled: bool
+    storage: str                # 'gpu' / 'cpu' / 'disk'
+    transfer_interval: int
+    ring_buffers: int
+    pinned_memory: bool
+    disk_dir: object
+    disk_async_read: bool
+    compress: object            # None when not compressing
+    compress_budget: float
+    # As given (None = fp32); resolved and validated where the buffers are
+    # allocated (_resolve_boundary_dtype).
+    storage_dtype: object
+    tail_steps: int             # 0 = the whole record
+    # Boundary steps the store holds: nt, or the tail when truncating.
+    nt_saved: int
+
+    @property
+    def on_cpu(self):
+        return self.storage in {"cpu", "disk"}
+
+    @property
+    def on_disk(self):
+        return self.storage == "disk"
+
+    @property
+    def staged(self):
+        # Every storage saves through the GPU ring when compressing.
+        return self.on_cpu or self.compress is not None
+
+
+@dataclass
+class _CallPlan:
+    """What one ``forward()`` call decided before it sized any buffer
+    (``_CompiledPropagator._resolve_call_plan``)."""
+    batch_size: int
+    boundary: _BoundaryCall
+    requires_backward: bool
+    # The gradient-memory mode, each flag already off when no backward runs
+    # (``boundary.enabled`` still says what was asked for).
+    use_boundary_saving: bool
+    use_checkpoint: bool
+    use_recursive_checkpoint: bool
+    checkpoint_on_cpu: bool
+    save_all_wavefields: bool
+    # 'recursive' / 'ckpt' / 'bs' / 'full': the mode the backward runs in;
+    # None without a backward.
+    workspace_mode: object
+    # Whether the call saves boundary or checkpoint storage for a backward.
+    needs_store: bool
+    checkpoint_steps: torch.Tensor
+    # Longest replay segment of a checkpointed backward; None otherwise.
+    max_segment: object
+
+
+@dataclass
+class _CallBuffers:
+    """The buffers one ``forward()`` call binds, narrowed to its batch
+    (``_CompiledPropagator._allocate_call_buffers``)."""
+    forward_wavefields: tuple
+    adjoint_wavefields: tuple
+    forward_workspace: tuple
+    adjoint_workspace: tuple
+    derived_model_nvar_backward: int
+    forward_state_shapes: tuple
+    bs_replay_shapes: tuple
+    checkpoint_buffers: tuple
+    checkpoint_replay: tuple
+    last_two: torch.Tensor
+    boundary_cpu: tuple
+    boundary_gpu: tuple
+    boundary_staging: tuple
+    boundary_compress: tuple
+    boundary_disk_files: tuple
+    # The _BufferLease of a call that saves for a backward (else None), and
+    # whether it saved into storage of its own instead of the propagator's.
+    lease: object
+    private_store: bool
+
+
 def _create_disk_files(disk_dir, specs):
     """Sparse files ``(name, nbytes)`` under a fresh temp dir; returns (root, paths)."""
     root = tempfile.mkdtemp(prefix="sweep_boundary_", dir=disk_dir)
@@ -398,6 +484,271 @@ def _require_float32_models(models, names):
                 f"is {m.dtype}. Cast it before the call with .float(). (A NumPy array is "
                 "float64 unless made float32, and np.linspace(a, b, n, np.float32) is "
                 "float64 too: its fourth positional argument is endpoint.)")
+
+
+def _bind_backward_accumulators(params, ctx, cp):
+    """Bind what the compiled backward accumulates into besides the gradients
+    -- illumination, the ADCIG cube, RWI term III -- zeroed per call. Returns
+    whether term III was asked for."""
+    # Compute source/receiver illumination only if the caller requested it
+    # (solver.compute_illumination=True allocates a real, non-empty buffer in
+    # forward).  It is a ~1/3-of-backward extra grid pass; vp grad unaffected.
+    def _wants_illum(b):
+        return isinstance(b, torch.Tensor) and b.numel() > 0
+    params.compute_illumination = (
+        _wants_illum(cp.source_illumination_buffer)
+        or _wants_illum(cp.receiver_illumination_buffer)
+    )
+    # The illumination accumulators the driver adds into (source, receiver),
+    # zeroed per backward call, handed over as illum_out for the drivers that
+    # declare cuda_layout.illum_nvar; a driver that binds nothing allocates
+    # its own only when illumination was asked for.
+    if params.compute_illumination and cp.illum_nvar > 0:
+        like = ctx.models[0]
+        params.illum_out = [torch.zeros(like.shape, device=like.device) for _ in range(cp.illum_nvar)]
+    # Space-lag ADCIG: a real, non-empty buffer allocated in forward is the
+    # ON signal (mirrors illumination).  ``adcig_max_lag`` sizes the lag axis.
+    params.compute_adcig = _wants_illum(cp.adcig_buffer)
+    params.adcig_max_lag = int(cp.adcig_max_lag)
+    if params.compute_adcig and not ctx.use_boundary_saving:
+        raise RuntimeError(
+            "compute_adcig=True currently requires boundary-saving mode. The "
+            "full/checkpoint forward stores vp^2*Lap(u) for the vp gradient, "
+            "not the raw pressure the space-lag ADCIG imaging condition needs. "
+            "Enable boundary saving with memory=BoundarySaving()."
+        )
+    # The cube the driver accumulates into, Python-owned like the
+    # illumination pair: (nlag, N, C, nz, nx[, ny]) over the padded model,
+    # zeroed per backward call, handed over as adcig_out and read back
+    # from there for the model-shaped fit below.
+    if params.compute_adcig:
+        like = ctx.models[0]
+        params.adcig_out = torch.zeros((2 * params.adcig_max_lag + 1, *like.shape),
+                                       dtype=like.dtype, device=like.device)
+    # RWI term III, split out of grad_vp (full / bs only: the checkpoint modes
+    # carry no vp gradient for LSRTM).  Unbound unless asked for.
+    split_iii = (cp.rwi_split_iii and not ctx.use_checkpoint
+                 and os.environ.get(SPLIT_III_ENV, "") == "1")
+    if split_iii:
+        like = ctx.models[0]
+        params.grad_split_iii_out = torch.zeros(like.shape, dtype=like.dtype, device=like.device)
+    return split_iii
+
+
+def _bind_backward_inputs(params, ctx, cp, adjoint_source, adjoint_sources_loc,
+                          source_field_indices, receiver_field_indices, lap_coes, grad_coes):
+    """Bind what every memory mode's backward reads: the adjoint source, the
+    models, the adjoint state and the call's constants."""
+    abcn = cp.abcn
+    M  = cp.M
+    nt = ctx.nt
+    dt = ctx.dt
+    fs_faces = cp.fs_faces
+    cut_face_mask = cp.cut_face_mask
+    params.transfer_interval = cp.transfer_interval
+    params.boundary_ring_buffers = cp.boundary_ring_buffers
+    params.boundary_tail_steps = cp.boundary_tail_steps
+    params.checkpoint_interval = cp.checkpoint_interval
+    params.checkpoint_count = cp.checkpoint_count
+    params.adjoint_wavefields = [a.zero_() for a in cp.adjoint_wavefields]
+    params.adjoint_workspace = list(cp.adjoint_workspace)
+    params.models = [m.contiguous() for m in ctx.models]
+    params.derived_models = _derived_model_buffers(cp.derived_model_nvar_backward, params.models[0])
+    params.grads_out = _gradient_buffers(cp.grads_out_has_wavelet, ctx.forward_source,
+                                         params.models)
+    params.eq_aux = [t.contiguous() for t in cp.eq_aux]
+    # ``adjoint_source`` arrives in the canonical (B, nt, nrec, nfield)
+    # layout that ``forward`` returned; permute it back to the raw CUDA
+    # layout the C++ adjoint-source kernels expect.
+    cuda_record_ndim = getattr(ctx, "cuda_record_ndim", None)
+    if cp.drop_air_receivers and cp.has_topo_param:
+        adjoint_source = _drop_air_receivers(adjoint_source, adjoint_sources_loc,
+                                             cp.topo_rows_param)
+    if cuda_record_ndim is None:
+        params.adjoint_source = adjoint_source.contiguous()
+    else:
+        params.adjoint_source = _canonical_to_cuda_record(
+            adjoint_source, cuda_record_ndim
+        )
+    params.lap_coes = lap_coes.contiguous()
+    params.grad_coes = grad_coes.contiguous()
+    params.M = M
+    params.abcn = abcn
+    params.adjoint_sources_loc = adjoint_sources_loc.contiguous()
+    params.source_field_indices = source_field_indices.contiguous()
+    params.receiver_field_indices = receiver_field_indices.contiguous()
+    params.pml_vals = [p.contiguous() for p in cp.pml_vals]
+    params.nt = nt
+    params.dt = dt
+    params.spacing = ctx.spacing
+    params.free_surface = cp.free_surface
+    params.fs_faces = fs_faces
+    params.cut_face_mask = cut_face_mask   # see the forward path
+    # Topography plumbing (image method) — mirrors forward path.
+    # ``ctx`` carries the runtime row tensor saved at forward time;
+    # ``self`` doesn't exist here (Wrapper.backward is a staticmethod).
+    topo_rows_rt = cp.topo_rows_param
+    has_topo     = bool(cp.has_topo_param)
+    if has_topo and topo_rows_rt is not None:
+        params.topo_rows = topo_rows_rt.to(torch.int32).contiguous()
+        params.has_topo = True
+    else:
+        params.topo_rows = torch.empty(
+            0, dtype=torch.int32, device=adjoint_source.device,
+        )
+        params.has_topo = False
+    params.boundary_on_cpu = cp.boundary_on_cpu
+    params.boundary_on_disk = cp.boundary_on_disk
+    params.boundary_disk_async_read = cp.boundary_disk_async_read
+    params.use_pinned_memory = cp.use_pinned_memory
+    params.checkpoint_on_cpu = cp.checkpoint_on_cpu
+
+
+def _run_compiled_backward(params, ctx, cp, u_allt, last, forward_sources_loc,
+                           checkpoint_steps, checkpoint_tensors):
+    """Bind the forward state of this call's memory mode and run its backward
+    entry (checkpointing beats boundary saving beats the full history)."""
+    if ctx.use_checkpoint:
+        params.checkpoints = list(checkpoint_tensors)
+        params.checkpoint_replay = list(cp.checkpoint_replay)
+        params.checkpoint_steps = checkpoint_steps.contiguous()
+        params.forward_source = ctx.forward_source.contiguous()
+        params.forward_sources_loc = forward_sources_loc.contiguous()
+        # the replay state sets (set 0 = replay / segment start state, the
+        # rest = the bisection's scratch states), one backward call's lifetime
+        params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
+                                                           params.models[0].device)
+        if ctx.use_recursive_checkpoint:
+            cp.backward_recursive_ckpt_func(params)
+        else:
+            cp.backward_ckpt_func(params)
+    elif not ctx.use_boundary_saving:
+        params.u_forward = u_allt.contiguous()
+        params.forward_source = ctx.forward_source.contiguous()
+        params.forward_sources_loc = forward_sources_loc.contiguous()
+        cp.backward_func(params)
+    else:
+        params.boundary_cpu = (list(cp.boundary_cpu)
+                               if (cp.boundary_on_cpu or cp.boundary_compress) else [])
+        params.boundary_gpu = list(cp.boundary_gpu) if ctx.use_boundary_saving else []
+        # The same staging the forward quantized through: dequantize_step
+        # refills it in full before every restore, so it carries nothing
+        # across and needs no zeroing here either.
+        params.boundary_staging = list(cp.boundary_staging) if ctx.use_boundary_saving else []
+        params.boundary_compress = list(cp.boundary_compress)
+        params.boundary_disk_files = list(cp.boundary_disk_files) if cp.boundary_on_disk else []
+        params.u_last_two = last.contiguous()
+        # on the models' device: with cpu/disk boundary staging ``last`` may
+        # live on the host, and the reconstruction is stepped on the GPU
+        params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
+                                                           params.models[0].device)
+        # only a driver whose boundary-saving backward re-runs the forward
+        # (cuda_layout.bs_backward_replays_forward: DASZhao3D) gets a replay
+        # history, for this call's lifetime; () for every reconstructing one
+        params.checkpoint_replay = _forward_state_buffers(cp.bs_replay_shapes,
+                                                          params.models[0].device)
+        params.forward_source = ctx.forward_source.contiguous()
+        params.forward_sources_loc = forward_sources_loc.contiguous()
+        cp.backward_bs_func(params)
+
+
+def _collect_illumination(params, cp):
+    """Crop the illumination pair the backward accumulated to the model and
+    copy it into the buffers the caller reads back."""
+    if params.illum_out:
+        source_illumination, receiver_illumination = params.illum_out[0], params.illum_out[1]
+        source_buffer = cp.source_illumination_buffer
+        receiver_buffer = cp.receiver_illumination_buffer
+
+        def fit_illumination_to_model(illumination, target):
+            while illumination.dim() > target.dim():
+                illumination = illumination.sum(dim=0)
+
+            slices = [slice(None)] * illumination.dim()
+            pad = cp.illumination_padding
+            pad_pairs = min(len(pad) // 2, illumination.dim(), target.dim())
+            for i in range(pad_pairs):
+                left = int(pad[2 * i])
+                right = int(pad[2 * i + 1])
+                dim = -(i + 1)
+                end = -right if right > 0 else None
+                slices[dim] = slice(left, end)
+
+            illumination = illumination[tuple(slices)]
+            if illumination.shape != target.shape:
+                trim = []
+                for size, target_size in zip(illumination.shape, target.shape):
+                    trim.append(slice(0, target_size))
+                illumination = illumination[tuple(trim)]
+            return illumination
+
+        try:
+            if (
+                isinstance(source_buffer, torch.Tensor)
+                and isinstance(source_illumination, torch.Tensor)
+            ):
+                source_buffer.copy_(fit_illumination_to_model(source_illumination, source_buffer))
+        except RuntimeError as e:
+            # The buffer stays all-zeros -- do not let that read as "no
+            # illumination" without a trace.
+            warnings.warn(f"source illumination left as zeros: crop-to-model failed ({e})")
+        try:
+            if (
+                isinstance(receiver_buffer, torch.Tensor)
+                and isinstance(receiver_illumination, torch.Tensor)
+            ):
+                receiver_buffer.copy_(fit_illumination_to_model(receiver_illumination, receiver_buffer))
+        except RuntimeError as e:
+            warnings.warn(f"receiver illumination left as zeros: crop-to-model failed ({e})")
+
+
+def _collect_adcig(params, cp):
+    """Sum the ADCIG cube over the batch, crop it to the model and copy it
+    into the buffer the caller reads back as ``solver.adcig``."""
+    # Space-lag ADCIG cube (``adcig_out``): (nlag, N, C, nz, nx[, ny]) on
+    # the runtime-padded grid.  Sum over the batch (N, C) — keeping the
+    # leading lag axis — then crop the PML/halo padding, and copy into the
+    # model-shaped buffer the user reads back as ``solver.adcig``.
+    adcig_buffer = cp.adcig_buffer
+    if params.compute_adcig:
+        adcig_returned = params.adcig_out
+        if isinstance(adcig_returned, torch.Tensor) and adcig_returned.numel() > 0:
+            def fit_adcig_to_model(adcig, target):
+                # collapse batch dims (dim 1 == N, then C); keep lag at dim 0
+                while adcig.dim() > target.dim():
+                    adcig = adcig.sum(dim=1)
+                slices = [slice(None)] * adcig.dim()
+                pad = cp.illumination_padding
+                # never crop the leading lag axis (dim 0)
+                pad_pairs = min(len(pad) // 2, adcig.dim() - 1)
+                for i in range(pad_pairs):
+                    left = int(pad[2 * i])
+                    right = int(pad[2 * i + 1])
+                    end = -right if right > 0 else None
+                    slices[-(i + 1)] = slice(left, end)
+                adcig = adcig[tuple(slices)]
+                if adcig.shape != target.shape:
+                    adcig = adcig[tuple(slice(0, s) for s in target.shape)]
+                return adcig
+            try:
+                adcig_buffer.copy_(fit_adcig_to_model(adcig_returned, adcig_buffer))
+            except RuntimeError as e:
+                warnings.warn(f"ADCIG cube left as zeros: crop-to-model failed ({e})")
+
+
+def _store_grad_split_iii(params, cp):
+    """Keep RWI term III of this backward for ``last_grad_split_iii()``."""
+    global _LAST_GRAD_SPLIT_III
+    # Undo exactly what autograd undoes for vp.grad: _model_to_cuda_batch
+    # broadcast the shared model as m[None, None].repeat(B, ...), whose
+    # adjoint sums the shots and drops the channel axis; EdgePadding's
+    # adjoint then crops.  (LSRTM has no per-shot model form --
+    # supports_batched_models is off -- so the shared form is the only one.)
+    iii = params.grad_split_iii_out
+    assert iii.dim() == len(cp.illumination_padding) // 2 + 2 and iii.shape[1] == 1, \
+        f"grad_split_iii_out has an unexpected layout {tuple(iii.shape)}"
+    _LAST_GRAD_SPLIT_III = _crop_like_edge_padding(
+        iii.sum(dim=0)[0], cp.illumination_padding).detach().clone()
 
 
 class Wrapper(torch.autograd.Function):
@@ -641,257 +992,28 @@ class Wrapper(torch.autograd.Function):
         # `[p.contiguous() for p in p.pml_vals]` would work by accident.
         cp = ctx.cp
 
-        abcn = cp.abcn
-        M  = cp.M
-        nt = ctx.nt
-        dt = ctx.dt
-        fs_faces = cp.fs_faces
-        cut_face_mask = cp.cut_face_mask
-
         _C = _get_C()
         params = _C.BackwardInput()
-        # common
-        params.transfer_interval = cp.transfer_interval
-        params.boundary_ring_buffers = cp.boundary_ring_buffers
-        params.boundary_tail_steps = cp.boundary_tail_steps
-        params.checkpoint_interval = cp.checkpoint_interval
-        params.checkpoint_count = cp.checkpoint_count
-        # Compute source/receiver illumination only if the caller requested it
-        # (solver.compute_illumination=True allocates a real, non-empty buffer in
-        # forward).  It is a ~1/3-of-backward extra grid pass; vp grad unaffected.
-        def _wants_illum(b):
-            return isinstance(b, torch.Tensor) and b.numel() > 0
-        params.compute_illumination = (
-            _wants_illum(cp.source_illumination_buffer)
-            or _wants_illum(cp.receiver_illumination_buffer)
-        )
-        # The illumination accumulators the driver adds into (source, receiver),
-        # zeroed per backward call, handed over as illum_out for the drivers that
-        # declare cuda_layout.illum_nvar; a driver that binds nothing allocates
-        # its own only when illumination was asked for.
-        if params.compute_illumination and cp.illum_nvar > 0:
-            like = ctx.models[0]
-            params.illum_out = [torch.zeros(like.shape, device=like.device) for _ in range(cp.illum_nvar)]
-        # Space-lag ADCIG: a real, non-empty buffer allocated in forward is the
-        # ON signal (mirrors illumination).  ``adcig_max_lag`` sizes the lag axis.
-        params.compute_adcig = _wants_illum(cp.adcig_buffer)
-        params.adcig_max_lag = int(cp.adcig_max_lag)
-        if params.compute_adcig and not ctx.use_boundary_saving:
-            raise RuntimeError(
-                "compute_adcig=True currently requires boundary-saving mode. The "
-                "full/checkpoint forward stores vp^2*Lap(u) for the vp gradient, "
-                "not the raw pressure the space-lag ADCIG imaging condition needs. "
-                "Enable boundary saving with memory=BoundarySaving()."
-            )
-        # The cube the driver accumulates into, Python-owned like the
-        # illumination pair: (nlag, N, C, nz, nx[, ny]) over the padded model,
-        # zeroed per backward call, handed over as adcig_out and read back
-        # from there for the model-shaped fit below.
-        if params.compute_adcig:
-            like = ctx.models[0]
-            params.adcig_out = torch.zeros((2 * params.adcig_max_lag + 1, *like.shape),
-                                           dtype=like.dtype, device=like.device)
-        # RWI term III, split out of grad_vp (full / bs only: the checkpoint modes
-        # carry no vp gradient for LSRTM).  Unbound unless asked for.
-        split_iii = (cp.rwi_split_iii and not ctx.use_checkpoint
-                     and os.environ.get(SPLIT_III_ENV, "") == "1")
-        if split_iii:
-            like = ctx.models[0]
-            params.grad_split_iii_out = torch.zeros(like.shape, dtype=like.dtype, device=like.device)
-        params.adjoint_wavefields = [a.zero_() for a in cp.adjoint_wavefields]
-        params.adjoint_workspace = list(cp.adjoint_workspace)
-        params.models = [m.contiguous() for m in ctx.models]
-        params.derived_models = _derived_model_buffers(cp.derived_model_nvar_backward, params.models[0])
-        params.grads_out = _gradient_buffers(cp.grads_out_has_wavelet, ctx.forward_source,
-                                             params.models)
-        params.eq_aux = [t.contiguous() for t in cp.eq_aux]
-        # ``adjoint_source`` arrives in the canonical (B, nt, nrec, nfield)
-        # layout that ``forward`` returned; permute it back to the raw CUDA
-        # layout the C++ adjoint-source kernels expect.
-        cuda_record_ndim = getattr(ctx, "cuda_record_ndim", None)
-        if cp.drop_air_receivers and cp.has_topo_param:
-            adjoint_source = _drop_air_receivers(adjoint_source, adjoint_sources_loc,
-                                                 cp.topo_rows_param)
-        if cuda_record_ndim is None:
-            params.adjoint_source = adjoint_source.contiguous()
-        else:
-            params.adjoint_source = _canonical_to_cuda_record(
-                adjoint_source, cuda_record_ndim
-            )
-        params.lap_coes = lap_coes.contiguous()
-        params.grad_coes = grad_coes.contiguous()
-        params.M = M
-        params.abcn = abcn
-        params.adjoint_sources_loc = adjoint_sources_loc.contiguous()
-        params.source_field_indices = source_field_indices.contiguous()
-        params.receiver_field_indices = receiver_field_indices.contiguous()
-        params.pml_vals = [p.contiguous() for p in cp.pml_vals]
-        params.nt = nt
-        params.dt = dt
-        params.spacing = ctx.spacing
-        params.free_surface = cp.free_surface
-        params.fs_faces = fs_faces
-        params.cut_face_mask = cut_face_mask   # see the forward path
-        # Topography plumbing (image method) — mirrors forward path.
-        # ``ctx`` carries the runtime row tensor saved at forward time;
-        # ``self`` doesn't exist here (Wrapper.backward is a staticmethod).
-        topo_rows_rt = cp.topo_rows_param
-        has_topo     = bool(cp.has_topo_param)
-        if has_topo and topo_rows_rt is not None:
-            params.topo_rows = topo_rows_rt.to(torch.int32).contiguous()
-            params.has_topo = True
-        else:
-            params.topo_rows = torch.empty(
-                0, dtype=torch.int32, device=adjoint_source.device,
-            )
-            params.has_topo = False
-        params.boundary_on_cpu = cp.boundary_on_cpu
-        params.boundary_on_disk = cp.boundary_on_disk
-        params.boundary_disk_async_read = cp.boundary_disk_async_read
-        params.use_pinned_memory = cp.use_pinned_memory
-        params.checkpoint_on_cpu = cp.checkpoint_on_cpu
-
-        if ctx.use_checkpoint:
-            params.checkpoints = list(checkpoint_tensors)
-            params.checkpoint_replay = list(cp.checkpoint_replay)
-            params.checkpoint_steps = checkpoint_steps.contiguous()
-            params.forward_source = ctx.forward_source.contiguous()
-            params.forward_sources_loc = forward_sources_loc.contiguous()
-            # the replay state sets (set 0 = replay / segment start state, the
-            # rest = the bisection's scratch states), one backward call's lifetime
-            params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
-                                                               params.models[0].device)
-            if ctx.use_recursive_checkpoint:
-                cp.backward_recursive_ckpt_func(params)
-            else:
-                cp.backward_ckpt_func(params)
-        elif not ctx.use_boundary_saving:
-            params.u_forward = u_allt.contiguous()
-            params.forward_source = ctx.forward_source.contiguous()
-            params.forward_sources_loc = forward_sources_loc.contiguous()
-            cp.backward_func(params)
-        else:
-            params.boundary_cpu = (list(cp.boundary_cpu)
-                                   if (cp.boundary_on_cpu or cp.boundary_compress) else [])
-            params.boundary_gpu = list(cp.boundary_gpu) if ctx.use_boundary_saving else []
-            # The same staging the forward quantized through: dequantize_step
-            # refills it in full before every restore, so it carries nothing
-            # across and needs no zeroing here either.
-            params.boundary_staging = list(cp.boundary_staging) if ctx.use_boundary_saving else []
-            params.boundary_compress = list(cp.boundary_compress)
-            params.boundary_disk_files = list(cp.boundary_disk_files) if cp.boundary_on_disk else []
-            params.u_last_two = last.contiguous()
-            # on the models' device: with cpu/disk boundary staging ``last`` may
-            # live on the host, and the reconstruction is stepped on the GPU
-            params.forward_wavefields = _forward_state_buffers(cp.forward_state_shapes,
-                                                               params.models[0].device)
-            # only a driver whose boundary-saving backward re-runs the forward
-            # (cuda_layout.bs_backward_replays_forward: DASZhao3D) gets a replay
-            # history, for this call's lifetime; () for every reconstructing one
-            params.checkpoint_replay = _forward_state_buffers(cp.bs_replay_shapes,
-                                                              params.models[0].device)
-            params.forward_source = ctx.forward_source.contiguous()
-            params.forward_sources_loc = forward_sources_loc.contiguous()
-            cp.backward_bs_func(params)
+        split_iii = _bind_backward_accumulators(params, ctx, cp)
+        _bind_backward_inputs(params, ctx, cp, adjoint_source, adjoint_sources_loc,
+                              source_field_indices, receiver_field_indices, lap_coes, grad_coes)
+        _run_compiled_backward(params, ctx, cp, u_allt, last, forward_sources_loc,
+                               checkpoint_steps, checkpoint_tensors)
 
         # The backward entries return nothing: the core accumulated into the
         # tensors bound above -- the gradients in ``grads_out``, the
         # illumination pair in ``illum_out`` (bound only when illumination was
         # asked for) and the ADCIG cube in ``adcig_out``.
-        if params.illum_out:
-            source_illumination, receiver_illumination = params.illum_out[0], params.illum_out[1]
-            source_buffer = cp.source_illumination_buffer
-            receiver_buffer = cp.receiver_illumination_buffer
-
-            def fit_illumination_to_model(illumination, target):
-                while illumination.dim() > target.dim():
-                    illumination = illumination.sum(dim=0)
-
-                slices = [slice(None)] * illumination.dim()
-                pad = cp.illumination_padding
-                pad_pairs = min(len(pad) // 2, illumination.dim(), target.dim())
-                for i in range(pad_pairs):
-                    left = int(pad[2 * i])
-                    right = int(pad[2 * i + 1])
-                    dim = -(i + 1)
-                    end = -right if right > 0 else None
-                    slices[dim] = slice(left, end)
-
-                illumination = illumination[tuple(slices)]
-                if illumination.shape != target.shape:
-                    trim = []
-                    for size, target_size in zip(illumination.shape, target.shape):
-                        trim.append(slice(0, target_size))
-                    illumination = illumination[tuple(trim)]
-                return illumination
-
-            try:
-                if (
-                    isinstance(source_buffer, torch.Tensor)
-                    and isinstance(source_illumination, torch.Tensor)
-                ):
-                    source_buffer.copy_(fit_illumination_to_model(source_illumination, source_buffer))
-            except RuntimeError as e:
-                # The buffer stays all-zeros -- do not let that read as "no
-                # illumination" without a trace.
-                warnings.warn(f"source illumination left as zeros: crop-to-model failed ({e})")
-            try:
-                if (
-                    isinstance(receiver_buffer, torch.Tensor)
-                    and isinstance(receiver_illumination, torch.Tensor)
-                ):
-                    receiver_buffer.copy_(fit_illumination_to_model(receiver_illumination, receiver_buffer))
-            except RuntimeError as e:
-                warnings.warn(f"receiver illumination left as zeros: crop-to-model failed ({e})")
-
-        # Space-lag ADCIG cube (``adcig_out``): (nlag, N, C, nz, nx[, ny]) on
-        # the runtime-padded grid.  Sum over the batch (N, C) — keeping the
-        # leading lag axis — then crop the PML/halo padding, and copy into the
-        # model-shaped buffer the user reads back as ``solver.adcig``.
-        adcig_buffer = cp.adcig_buffer
-        if params.compute_adcig:
-            adcig_returned = params.adcig_out
-            if isinstance(adcig_returned, torch.Tensor) and adcig_returned.numel() > 0:
-                def fit_adcig_to_model(adcig, target):
-                    # collapse batch dims (dim 1 == N, then C); keep lag at dim 0
-                    while adcig.dim() > target.dim():
-                        adcig = adcig.sum(dim=1)
-                    slices = [slice(None)] * adcig.dim()
-                    pad = cp.illumination_padding
-                    # never crop the leading lag axis (dim 0)
-                    pad_pairs = min(len(pad) // 2, adcig.dim() - 1)
-                    for i in range(pad_pairs):
-                        left = int(pad[2 * i])
-                        right = int(pad[2 * i + 1])
-                        end = -right if right > 0 else None
-                        slices[-(i + 1)] = slice(left, end)
-                    adcig = adcig[tuple(slices)]
-                    if adcig.shape != target.shape:
-                        adcig = adcig[tuple(slice(0, s) for s in target.shape)]
-                    return adcig
-                try:
-                    adcig_buffer.copy_(fit_adcig_to_model(adcig_returned, adcig_buffer))
-                except RuntimeError as e:
-                    warnings.warn(f"ADCIG cube left as zeros: crop-to-model failed ({e})")
+        _collect_illumination(params, cp)
+        _collect_adcig(params, cp)
+        if split_iii:
+            _store_grad_split_iii(params, cp)
 
         # grads_out is [grad_wavelet?, *model_grads]; the prefix is declared
         # (cuda_layout.grads_out_has_wavelet), the same rule _gradient_buffers
         # bound it by.  A driver that declares the slot but never writes it
         # (acoustic_vrz*, grads_out_wavelet_written=False) leaves the wavelet
         # gradient None, as before; forward() refused a wavelet that asked for it.
-        if split_iii:
-            global _LAST_GRAD_SPLIT_III
-            # Undo exactly what autograd undoes for vp.grad: _model_to_cuda_batch
-            # broadcast the shared model as m[None, None].repeat(B, ...), whose
-            # adjoint sums the shots and drops the channel axis; EdgePadding's
-            # adjoint then crops.  (LSRTM has no per-shot model form --
-            # supports_batched_models is off -- so the shared form is the only one.)
-            iii = params.grad_split_iii_out
-            assert iii.dim() == len(cp.illumination_padding) // 2 + 2 and iii.shape[1] == 1, \
-                f"grad_split_iii_out has an unexpected layout {tuple(iii.shape)}"
-            _LAST_GRAD_SPLIT_III = _crop_like_edge_padding(
-                iii.sum(dim=0)[0], cp.illumination_padding).detach().clone()
-
         returned_grads = list(params.grads_out)
         wavelet_grad = None
         model_grads = returned_grads
@@ -1270,13 +1392,22 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             scale_shapes.append(tuple(outer) + (n_blocks,))
         return tuple(scale_shapes)
 
-    def _ensure_boundary_buffers(self, boundary_storage, transfer_interval, use_pinned_memory, disk_dir=None, ring_buffers=1, boundary_dtype=None, nt_saved=None,
-                                 compress=None, compress_budget=BOUNDARY_DEFAULTS.compress_budget):
+    def _ensure_boundary_buffers(self, boundary):
+        """Make the persistent boundary store match ``boundary`` (a
+        ``_BoundaryCall``) at the propagator's batch capacity; a no-op when
+        the cache key is unchanged."""
+        boundary_storage = boundary.storage
+        transfer_interval = boundary.transfer_interval
+        ring_buffers = boundary.ring_buffers
+        disk_dir = boundary.disk_dir
+        compress = boundary.compress
+        compress_budget = boundary.compress_budget
         # nt_saved < self.nt when boundary tail truncation is active: buffers
         # only hold the last nt_saved steps (the C++ side indexes them in
         # shifted saved-step coordinates).
-        staging_pinned = use_pinned_memory or boundary_storage == "disk"
-        boundary_dtype = _resolve_boundary_dtype(boundary_dtype)
+        nt_saved = boundary.nt_saved
+        staging_pinned = boundary.pinned_memory or boundary_storage == "disk"
+        boundary_dtype = _resolve_boundary_dtype(boundary.storage_dtype)
         # All storage locations (gpu/cpu/disk) support every storage_dtype
         # (fp32/fp16/bf16/int8).  Staged int8 uses a uint8 main + FP32 per-block
         # scale ring (and, for disk, parallel uint8 + scale files); see the
@@ -1290,7 +1421,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             and self._boundary_cache_ring_buffers == ring_buffers
             and self._boundary_cache_pinned == staging_pinned
             and self._boundary_cache_disk_dir == disk_dir
-            and self._boundary_cache_nt == (self.nt if nt_saved is None else nt_saved)
+            and self._boundary_cache_nt == nt_saved
             and getattr(self, '_boundary_cache_dtype', None) == boundary_dtype
             and getattr(self, '_boundary_cache_compress', None) == (compress, float(compress_budget))
             # the saved field count can change per call (AcousticBorn: 2 when vp
@@ -1299,9 +1430,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         ):
             return
 
-        store = self._allocate_boundary_store(
-            self.B, boundary_storage, transfer_interval, use_pinned_memory, disk_dir,
-            ring_buffers, boundary_dtype, nt_saved, compress, compress_budget)
+        store = self._allocate_boundary_store(self.B, boundary)
         self._remove_boundary_disk_cache()
         self.boundary_cpu_allocator = store.cpu_allocator
         self.boundary_gpu_allocator = store.gpu_allocator
@@ -1322,52 +1451,20 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         self._boundary_cache_ring_buffers = ring_buffers
         self._boundary_cache_pinned = staging_pinned
         self._boundary_cache_disk_dir = disk_dir
-        self._boundary_cache_nt = self.nt if nt_saved is None else nt_saved
+        self._boundary_cache_nt = nt_saved
         self._boundary_cache_batch = self.B
 
-    def _allocate_boundary_store(self, batch, boundary_storage, transfer_interval, use_pinned_memory,
-                                 disk_dir, ring_buffers, boundary_dtype, nt_saved,
-                                 compress=None, compress_budget=BOUNDARY_DEFAULTS.compress_budget):
-        """Allocate one boundary-saving store at ``batch`` without touching the
-        propagator: the persistent one (``_ensure_boundary_buffers``) and the
-        private one a forward takes while the persistent store is leased to a
-        pending backward (``forward``) come out of this same code."""
-        boundary_on_cpu = boundary_storage in {"cpu", "disk"}
-        compress = compress or None
-        # Compressing stages every storage through the ring: 'gpu' keeps the
-        # packed chunks in a device arena instead of the full-nt buffer.
-        staged = boundary_on_cpu or compress is not None
-        staging_pinned = use_pinned_memory or boundary_storage == "disk"
-        staging_interval = transfer_interval * ring_buffers
-        boundary_dtype = _resolve_boundary_dtype(boundary_dtype)
+    def _allocate_boundary_store(self, batch, boundary):
+        """Allocate one boundary-saving store at ``batch`` for ``boundary`` (a
+        ``_BoundaryCall``) without touching the propagator: the persistent one
+        (``_ensure_boundary_buffers``) and the private one a forward takes
+        while the persistent store is leased to a pending backward
+        (``_allocate_call_buffers``) come out of this same code."""
+        boundary_dtype = _resolve_boundary_dtype(boundary.storage_dtype)
         cuda_layout = self._cuda_layout()
-        # A frame shell (cuda_layout.boundary_frame) also covers the whole
-        # absorbing pad: abcn more cells across and abcn more tangentially.
-        # The C side (save_width / bs_tangent_pad in the driver) assumes one
-        # pad on every face, so anything else is refused here.
-        frame = int(self.abcn) if getattr(cuda_layout, "boundary_frame", False) else 0
-        if frame and any(int(p) != frame for p in self.pml_pad):
-            raise NotImplementedError(
-                f"boundary saving for {type(self.equation).__name__} needs the same "
-                f"absorbing pad on every face (abcn={self.abcn}), got {tuple(self.pml_pad)}; "
-                "use a uniform abcn without a free surface, or memory=Full().")
-        layout = Layout(
-            self.shape_cuda,
-            cuda_layout.resolved_boundary_save_nvar(),
-            self.nt if nt_saved is None else nt_saved,
-            self.abcn,
-            self.equation.so // 2,
-            batch,
-            staging_interval if staged else transfer_interval,
-            self._image_method_active,
-            self.equation.so // 2 * cuda_layout.boundary_save_reach + 1 + frame,
-            tangent_pad=cuda_layout.boundary_tangent_pad + frame,
-            pad=self.pml_pad,   # ramp only: the C side's phys box includes the buffer
-            cut_mask=getattr(self, "_dd_cut_mask", 0),
-        )
+        layout = self._boundary_layout(batch, boundary, cuda_layout)
 
         store = _BoundaryStore(cpu_allocator=Allocator('cpu'), gpu_allocator=Allocator(self.dev))
-        cpu_alloc, gpu_alloc = store.cpu_allocator, store.gpu_allocator
         last_two_shape = [
             cuda_layout.resolved_last_two_storage_nvar(),
             cuda_layout.last_two_nvar,
@@ -1375,14 +1472,6 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             1,
             *self.shape_cuda,
         ]
-
-        # Storage dtype for the boundary buffers (fp32 default).  int8 is
-        # handled separately (gpu-only) below; ``last_two`` always stays fp32.
-        _bdry_dtype = {
-            'fp32': torch.float32,
-            'fp16': torch.float16,
-            'bf16': torch.bfloat16,
-        }.get(boundary_dtype, torch.float32)
 
         # FP32 staging for the scaled (int8/fp16) store: the ONE-timestep band
         # per face that the boundary kernel writes, ``launch_quantize_*``
@@ -1407,15 +1496,69 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         # ``forward()`` calls ``boundary_gpu_allocator.zero_()`` per call, which
         # re-zeroes these too; a superset of "once", so still bit-exact.)
         store.boundary_staging = ()
-
-        if compress is not None:
+        if boundary.compress is not None:
             self._allocate_compressed_store(
-                store, layout, batch, boundary_storage, transfer_interval, ring_buffers,
-                boundary_dtype, disk_dir, staging_pinned, compress, compress_budget,
-                last_two_shape)
-            return store
+                store, layout, batch, boundary.storage, boundary.transfer_interval,
+                boundary.ring_buffers, boundary_dtype, boundary.disk_dir,
+                boundary.pinned_memory or boundary.on_disk, boundary.compress,
+                boundary.compress_budget, last_two_shape)
+        elif boundary.on_cpu:
+            self._allocate_staged_store(store, layout, boundary, boundary_dtype, last_two_shape)
+        else:
+            self._allocate_device_store(store, layout, boundary_dtype, last_two_shape)
+        return store
 
-        if boundary_on_cpu and boundary_dtype in ('int8', 'fp16'):
+    # ``last_two`` always stays fp32; the scaled dtypes (int8 / fp16) take
+    # their own two-tensor layout in the allocators below.
+    _BOUNDARY_TORCH_DTYPE = {
+        'fp32': torch.float32,
+        'fp16': torch.float16,
+        'bf16': torch.bfloat16,
+    }
+
+    def _boundary_layout(self, batch, boundary, cuda_layout):
+        """The ``Layout`` (face shapes) of a boundary store at ``batch``."""
+        transfer_interval = boundary.transfer_interval
+        # Compressing stages every storage through the ring: 'gpu' keeps the
+        # packed chunks in a device arena instead of the full-nt buffer.
+        staged = boundary.staged
+        staging_interval = transfer_interval * boundary.ring_buffers
+        # A frame shell (cuda_layout.boundary_frame) also covers the whole
+        # absorbing pad: abcn more cells across and abcn more tangentially.
+        # The C side (save_width / bs_tangent_pad in the driver) assumes one
+        # pad on every face, so anything else is refused here.
+        frame = int(self.abcn) if getattr(cuda_layout, "boundary_frame", False) else 0
+        if frame and any(int(p) != frame for p in self.pml_pad):
+            raise NotImplementedError(
+                f"boundary saving for {type(self.equation).__name__} needs the same "
+                f"absorbing pad on every face (abcn={self.abcn}), got {tuple(self.pml_pad)}; "
+                "use a uniform abcn without a free surface, or memory=Full().")
+        layout = Layout(
+            self.shape_cuda,
+            cuda_layout.resolved_boundary_save_nvar(),
+            boundary.nt_saved,
+            self.abcn,
+            self.equation.so // 2,
+            batch,
+            staging_interval if staged else transfer_interval,
+            self._image_method_active,
+            self.equation.so // 2 * cuda_layout.boundary_save_reach + 1 + frame,
+            tangent_pad=cuda_layout.boundary_tangent_pad + frame,
+            pad=self.pml_pad,   # ramp only: the C side's phys box includes the buffer
+            cut_mask=getattr(self, "_dd_cut_mask", 0),
+        )
+        return layout
+
+    def _allocate_staged_store(self, store, layout, boundary, boundary_dtype, last_two_shape):
+        """Fill ``store`` for storage='cpu' / 'disk' without compression: the
+        host buffers (for 'disk' one staging window, the full record being in
+        the files) and the GPU staging ring."""
+        cpu_alloc, gpu_alloc = store.cpu_allocator, store.gpu_allocator
+        boundary_storage = boundary.storage
+        disk_dir = boundary.disk_dir
+        staging_pinned = boundary.pinned_memory or boundary_storage == "disk"
+        _bdry_dtype = self._BOUNDARY_TORCH_DTYPE.get(boundary_dtype, torch.float32)
+        if boundary_dtype in ('int8', 'fp16'):
             # Staged scaled storage (int8 / fp16): a persistent payload main
             # (uint8 or fp16) + FP32 per-block scale on the cpu side
             # (boundary_cpu = main..., scale...) AND a payload main ring +
@@ -1458,7 +1601,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                 dev='cpu',
                 pin_memory=staging_pinned,
             )[0]
-        elif boundary_on_cpu:
+        else:
             if boundary_storage == "disk":
                 store.disk_root, store.disk_files = _create_disk_files(
                     disk_dir, self._boundary_disk_specs(
@@ -1487,51 +1630,55 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                 dev='cpu',
                 pin_memory=staging_pinned,
             )[0]
+
+    def _allocate_device_store(self, store, layout, boundary_dtype, last_two_shape):
+        """Fill ``store`` for storage='gpu' without compression: the whole
+        record on the device."""
+        gpu_alloc = store.gpu_allocator
+        _bdry_dtype = self._BOUNDARY_TORCH_DTYPE.get(boundary_dtype, torch.float32)
+        store.boundary_cpu = ()
+        store.boundary_gpu = ()
+        # Boundary storage dtype: FP32 (default) / FP16 / BF16 cast at
+        # the storage boundary inside boundary_kernel*_{fp16,bf16}, or
+        # INT8 with per-block symmetric quantization (DeepWave-style,
+        # see boundarysaver.cu: quantize_int8_kernel).  last_two stays
+        # FP32 — it's a wavefield snapshot used to bootstrap backward.
+        if boundary_dtype in ('int8', 'fp16'):
+            # Scaled storage (int8 / fp16): Python owns a persistent
+            # payload main (uint8 or fp16) + FP32 scale tensors so they
+            # survive across forward/backward calls (CUDA-side saver is
+            # recreated each call and would otherwise lose the data).
+            # Layout: list of N main payload tensors followed by N scale
+            # FP32 tensors, where N = 4 (2D) or 6 (3D).  Saver detects
+            # this pattern via dtype and binds main + scale, and takes
+            # the FP32 staging from ``boundary_staging`` (allocated just
+            # below).  fp16 shares int8's two-pass flow because a bare
+            # fp16 cast flushes values below 2^-24 to zero, wiping the
+            # velocity faces of elastic wavefields.
+            # Scale shapes preserve the batch dimension so that
+            # ``_slice_boundary_buffers`` narrows the same axis as the
+            # main tensors.  Spatial dims collapse to n_blocks (shared
+            # with the staged path via ``_int8_scale_shapes``).
+            #   3D main  (nvar*nt, B, W, Ny_b, Nx_b)
+            #     scale  (nvar*nt, B, n_blocks_per_step)
+            #   2D main  (nvar, nt, B, W, Nx_b)
+            #     scale  (nvar, nt, B, n_blocks_per_step)
+            main_dtype = torch.uint8 if boundary_dtype == 'int8' else torch.float16
+            main_shapes = layout.gpu_full_shapes
+            main_tensors = gpu_alloc.zeros(
+                main_shapes, dtype=main_dtype)
+            scale_tensors = gpu_alloc.zeros(
+                self._int8_scale_shapes(main_shapes), dtype=torch.float32)
+            store.boundary_gpu_full = tuple(main_tensors) + tuple(scale_tensors)
+            store.boundary_staging = tuple(gpu_alloc.zeros(
+                layout.staging_shapes, dtype=torch.float32))
         else:
-            store.boundary_cpu = ()
-            store.boundary_gpu = ()
-            # Boundary storage dtype: FP32 (default) / FP16 / BF16 cast at
-            # the storage boundary inside boundary_kernel*_{fp16,bf16}, or
-            # INT8 with per-block symmetric quantization (DeepWave-style,
-            # see boundarysaver.cu: quantize_int8_kernel).  last_two stays
-            # FP32 — it's a wavefield snapshot used to bootstrap backward.
-            if boundary_dtype in ('int8', 'fp16'):
-                # Scaled storage (int8 / fp16): Python owns a persistent
-                # payload main (uint8 or fp16) + FP32 scale tensors so they
-                # survive across forward/backward calls (CUDA-side saver is
-                # recreated each call and would otherwise lose the data).
-                # Layout: list of N main payload tensors followed by N scale
-                # FP32 tensors, where N = 4 (2D) or 6 (3D).  Saver detects
-                # this pattern via dtype and binds main + scale, and takes
-                # the FP32 staging from ``boundary_staging`` (allocated just
-                # below).  fp16 shares int8's two-pass flow because a bare
-                # fp16 cast flushes values below 2^-24 to zero, wiping the
-                # velocity faces of elastic wavefields.
-                # Scale shapes preserve the batch dimension so that
-                # ``_slice_boundary_buffers`` narrows the same axis as the
-                # main tensors.  Spatial dims collapse to n_blocks (shared
-                # with the staged path via ``_int8_scale_shapes``).
-                #   3D main  (nvar*nt, B, W, Ny_b, Nx_b)
-                #     scale  (nvar*nt, B, n_blocks_per_step)
-                #   2D main  (nvar, nt, B, W, Nx_b)
-                #     scale  (nvar, nt, B, n_blocks_per_step)
-                main_dtype = torch.uint8 if boundary_dtype == 'int8' else torch.float16
-                main_shapes = layout.gpu_full_shapes
-                main_tensors = gpu_alloc.zeros(
-                    main_shapes, dtype=main_dtype)
-                scale_tensors = gpu_alloc.zeros(
-                    self._int8_scale_shapes(main_shapes), dtype=torch.float32)
-                store.boundary_gpu_full = tuple(main_tensors) + tuple(scale_tensors)
-                store.boundary_staging = tuple(gpu_alloc.zeros(
-                    layout.staging_shapes, dtype=torch.float32))
-            else:
-                store.boundary_gpu_full = gpu_alloc.zeros(
-                    layout.gpu_full_shapes, dtype=_bdry_dtype)
-            # In the store's own allocator, not forward_allocator: a full-mode
-            # forward zeroes forward_allocator on every call, which wiped the
-            # seed of a boundary-saving backward still pending on this store.
-            store.last_two = gpu_alloc.zeros([last_two_shape])[0]
-        return store
+            store.boundary_gpu_full = gpu_alloc.zeros(
+                layout.gpu_full_shapes, dtype=_bdry_dtype)
+        # In the store's own allocator, not forward_allocator: a full-mode
+        # forward zeroes forward_allocator on every call, which wiped the
+        # seed of a boundary-saving backward still pending on this store.
+        store.last_two = gpu_alloc.zeros([last_two_shape])[0]
 
     def _alloc_padded_ring(self, alloc, shapes, dtype):
         """The ring faces with every per-step pitch rounded up to a multiple of
@@ -2251,29 +2398,63 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             wavelet, sources, receivers
         )
 
+        boundary = self._resolve_boundary_call(
+            boundary_saving_config, use_boundary_saving, wavelet.shape[-1])
+        if self.use_ckpt and self.ckpt_mode not in {"chunk", "recursive"}:
+            raise ValueError(f"Unsupported ckpt_mode '{self.ckpt_mode}'. Expected 'chunk' or 'recursive'.")
+        M, padding, sources, receivers = self._prepare_runtime_geometry(
+            kwargs, sources, receivers)
+        (wavelet, sources, receivers, source_field_indices,
+         receiver_field_indices) = self._canonicalize_call_inputs(
+            mode, batch_size, nsrc_per_shot, wavelet, sources, receivers)
+
+        # Get the model parameters
+        models = list(models if models is not None else self.parameters())
+        _require_float32_models(models, self.model_names)
+        # Called from forward() itself, not from a helper: its stacklevel=3
+        # attributes the warning to forward()'s caller.
+        self._warn_pml_reference_velocity(models, kwargs)
+        unpadded_models = models
+        models, coes_list = self._prepare_call_models(models, padding, M, batch_size)
+
+        plan = self._resolve_call_plan(
+            boundary, wavelet, models, unpadded_models, batch_size)
+        buffers = self._allocate_call_buffers(plan)
+        params = self._build_call_params(
+            plan, buffers, sources, receivers, source_field_indices,
+            receiver_field_indices, coes_list, M, padding)
+        # Non-differentiable arguments travel as one object; only the wavelet
+        # and the models stay positional, because those are the two autograd
+        # must see to return gradients for them.
+        syn = Wrapper.apply(params, wavelet, *models)
+        if plan.needs_store and not buffers.private_store:
+            # Claimed only now that the forward has run: one that raised leaves
+            # no backward behind, and its traceback -- which a notebook keeps,
+            # and with it this frame's ``buffers.lease`` -- must not hold the
+            # store, or every later call would pay for a private one on top of it.
+            self._store_lease = weakref.ref(buffers.lease)
+        return syn
+
+    def _resolve_boundary_call(self, boundary_saving_config, use_boundary_saving, nt):
+        """Resolve this call's boundary-saving configuration into a
+        ``_BoundaryCall``.
+
+        Sets ``self.nt`` -- the buffer cache keys and the shape helpers read
+        it -- between the compression check and the tail check, where
+        ``forward()`` always set it.
+        """
         boundary_cfg = self.resolve_boundary_saving_config(
             override=boundary_saving_config,
             use_boundary_saving=use_boundary_saving,
         )
         use_boundary_saving = boundary_cfg["enabled"]
-        boundary_storage = boundary_cfg["storage"]
-        boundary_on_cpu = boundary_storage in {"cpu", "disk"}
-        boundary_on_disk = boundary_storage == "disk"
-        transfer_interval = boundary_cfg["transfer_interval"]
-        boundary_ring_buffers = boundary_cfg["ring_buffers"]
-        boundary_disk_async_read = boundary_cfg["disk_async_read"]
-        use_pinned_memory = boundary_cfg["pinned_memory"]
-        boundary_disk_dir = boundary_cfg.get("disk_dir")
         boundary_compress = boundary_cfg.get("compress") or None
-        boundary_compress_budget = float(boundary_cfg.get("compress_budget", BOUNDARY_DEFAULTS.compress_budget))
         if boundary_compress is not None and not self._cuda_layout().supports_boundary_compress:
             raise NotImplementedError(
                 f"compress: the {type(self.equation).__name__} impl='c' driver does not "
                 "implement boundary compression (cuda_layout.supports_boundary_compress).")
-        # Every storage saves through the GPU ring when compressing.
-        boundary_staged = boundary_on_cpu or boundary_compress is not None
 
-        self.nt = wavelet.shape[-1]
+        self.nt = nt
 
         # Boundary tail truncation (steady-state / frequency-selection FWI):
         # save + back-propagate only the last ``tail_steps`` boundary steps.
@@ -2291,13 +2472,27 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                     "backward (cuda_layout.supports_boundary_tail_steps).")
             boundary_tail_steps = int(boundary_tail_steps)
         nt_saved = min(self.nt, boundary_tail_steps) if boundary_tail_steps else self.nt
-        if self.use_ckpt and self.ckpt_mode not in {"chunk", "recursive"}:
-            raise ValueError(f"Unsupported ckpt_mode '{self.ckpt_mode}'. Expected 'chunk' or 'recursive'.")
-        checkpoint_steps = torch.empty(0, dtype=torch.int32)
+        return _BoundaryCall(
+            enabled=use_boundary_saving,
+            storage=boundary_cfg["storage"],
+            transfer_interval=boundary_cfg["transfer_interval"],
+            ring_buffers=boundary_cfg["ring_buffers"],
+            pinned_memory=boundary_cfg["pinned_memory"],
+            disk_dir=boundary_cfg.get("disk_dir"),
+            disk_async_read=boundary_cfg["disk_async_read"],
+            compress=boundary_compress,
+            compress_budget=float(boundary_cfg.get("compress_budget", BOUNDARY_DEFAULTS.compress_budget)),
+            storage_dtype=boundary_cfg.get("storage_dtype"),
+            tail_steps=boundary_tail_steps,
+            nt_saved=nt_saved,
+        )
 
-        M, padding, sources, receivers = self._prepare_runtime_geometry(
-            kwargs, sources, receivers)
+    def _canonicalize_call_inputs(self, mode, batch_size, nsrc_per_shot, wavelet, sources, receivers):
+        """Device tensors in the layout the compiled entry reads.
 
+        Returns ``(wavelet, sources, receivers, source_field_indices,
+        receiver_field_indices)``.
+        """
         # Canonicalize wavelet/sources to (B, nsrc_per_shot, nt) / (B, nsrc_per_shot, ndim).
         # `mode` was validated by _normalize_io above.
         if isinstance(wavelet, torch.Tensor):
@@ -2323,12 +2518,14 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         receivers = torch.from_numpy(receivers).to(self.dev).int()
         source_field_indices = self._field_indices_tensor(self.source_type, is_source=True)
         receiver_field_indices = self._field_indices_tensor(self.receiver_type, is_source=False)
-        # Get the model parameters
+        return wavelet, sources, receivers, source_field_indices, receiver_field_indices
 
-        models = list(models if models is not None else self.parameters())
-        _require_float32_models(models, self.model_names)
-        self._warn_pml_reference_velocity(models, kwargs)
-        unpadded_models = models
+    def _prepare_call_models(self, models, padding, M, batch_size):
+        """Pad the models to the runtime grid and batch them for the kernels.
+
+        Returns ``(models, (lap_coes, grad_coes))``; keeps the padded,
+        unbatched models on ``self.models_padded``.
+        """
         models = [EdgePadding.apply(para, padding) for para in models]
         self.models_padded = models
 
@@ -2346,6 +2543,21 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                     "but does not define prepare_models()."
                 )
             models = list(prepare(models))
+        return models, (lap_coes, grad_coes)
+
+    def _resolve_call_plan(self, boundary, wavelet, models, unpadded_models, batch_size):
+        """Decide how this call runs, before any buffer is sized: whether a
+        backward follows, which gradient-memory mode it uses and the
+        checkpoint steps.
+
+        ``wavelet`` and ``models`` are the canonicalised inputs
+        ``Wrapper.apply`` receives. Refuses what the compiled backward cannot
+        return. State left on ``self``: ``_model_grad_mask`` (picks the layout
+        of equations that declare ``cuda_layout_for_grads``; every buffer
+        below is sized from it) and the illumination / ADCIG outputs, reset
+        for this call.
+        """
+        use_boundary_saving = boundary.enabled
         # Will this call run a backward? Decided HERE, before Wrapper.apply, and
         # handed to Wrapper.forward (CompiledCallParams.requires_backward):
         # requires_grad is a tensor property, blind to grad mode, and a per-shot
@@ -2371,7 +2583,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         if callable(refuse) and requires_backward:
             refuse(bool(requires_wavelet_grad), self._model_grad_mask,
                    boundary_saving=bool(use_boundary_saving),
-                   boundary_dtype=(_resolve_boundary_dtype(boundary_cfg.get('storage_dtype'))
+                   boundary_dtype=(_resolve_boundary_dtype(boundary.storage_dtype)
                                    if use_boundary_saving else None),
                    checkpoint=bool(self.use_ckpt))
         # So does every backward without a written wavelet slot (the elastic,
@@ -2401,7 +2613,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             self.adcig = None
         use_checkpoint = bool(self.use_ckpt and requires_backward)
         validate_memory_strategy(use_checkpoint, use_boundary_saving,
-                                 boundary_tail_steps)
+                                 boundary.tail_steps)
         if not requires_backward:
             use_boundary_saving = False
         self._guard_boundary_saving_topography(use_boundary_saving and requires_backward)
@@ -2410,6 +2622,57 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         )
         checkpoint_on_cpu = bool(use_checkpoint and self.ckpt_storage == "cpu")
         save_all_wavefields = bool(requires_backward and not use_boundary_saving and not use_checkpoint)
+        # The memory mode this backward will run in, in the backward's own
+        # precedence (checkpointing beats boundary saving).
+        workspace_mode = None
+        if requires_backward:
+            workspace_mode = ("recursive" if use_recursive_checkpoint else "ckpt" if use_checkpoint
+                              else "bs" if use_boundary_saving else "full")
+        needs_store = bool(requires_backward and (use_boundary_saving or use_checkpoint))
+        checkpoint_steps = torch.empty(0, dtype=torch.int32)
+        max_segment = None
+        if use_checkpoint:
+            if use_recursive_checkpoint:
+                checkpoint_steps = self._build_recursive_checkpoint_steps(self.nt, self.ckpt_num)
+                max_segment = self._longest_segment(checkpoint_steps)
+            elif self.backward_ckpt_func is not None:
+                max_segment = self.ckpt_chunks
+        return _CallPlan(
+            batch_size=batch_size,
+            boundary=boundary,
+            requires_backward=requires_backward,
+            use_boundary_saving=use_boundary_saving,
+            use_checkpoint=use_checkpoint,
+            use_recursive_checkpoint=use_recursive_checkpoint,
+            checkpoint_on_cpu=checkpoint_on_cpu,
+            save_all_wavefields=save_all_wavefields,
+            workspace_mode=workspace_mode,
+            needs_store=needs_store,
+            checkpoint_steps=checkpoint_steps,
+            max_segment=max_segment,
+        )
+
+    def _allocate_call_buffers(self, plan):
+        """Size, zero and narrow to this batch every buffer the call binds.
+
+        The persistent buffers live on ``self`` (grown or re-made when their
+        cache key changes); a call that saves for a backward while an earlier
+        backward is still pending on the persistent store gets a private one.
+        """
+        batch_size = plan.batch_size
+        requires_backward = plan.requires_backward
+        use_boundary_saving = plan.use_boundary_saving
+        use_checkpoint = plan.use_checkpoint
+        use_recursive_checkpoint = plan.use_recursive_checkpoint
+        workspace_mode = plan.workspace_mode
+        needs_store = plan.needs_store
+        checkpoint_steps = plan.checkpoint_steps
+        max_segment = plan.max_segment
+        boundary = plan.boundary
+        boundary_on_cpu = boundary.on_cpu
+        boundary_on_disk = boundary.on_disk
+        boundary_staged = boundary.staged
+        save_all_wavefields = plan.save_all_wavefields
         self._ensure_wavefield_buffers(batch_size, persist_forward_state=save_all_wavefields, need_adjoint=requires_backward)
         # Same condition as the adjoint wavefields on the line above: the
         # workspace is read by the backward only, so a forward-only call must
@@ -2420,10 +2683,6 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         forward_state_shapes = ()
         bs_replay_shapes = ()
         if requires_backward:
-            # The memory mode this backward will run in, in the backward's own
-            # precedence (checkpointing beats boundary saving).
-            workspace_mode = ("recursive" if use_recursive_checkpoint else "ckpt" if use_checkpoint
-                              else "bs" if use_boundary_saving else "full")
             self._ensure_adjoint_workspace_buffers(batch_size, workspace_mode)
             derived_model_nvar_backward = self._derived_model_count(workspace_mode)
         # The boundary / checkpoint storage the backward reads back lives on the
@@ -2431,22 +2690,17 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         # alive, see _BufferLease) a call that saves for a backward must not
         # write there: it gets storage of its own, freed with its graph, and
         # leaves the persistent storage alone. Otherwise it takes the lease
-        # once its forward has run (below). A call that saves nothing binds no
-        # storage at all.
-        needs_store = bool(requires_backward and (use_boundary_saving or use_checkpoint))
+        # once its forward has run (in forward()). A call that saves nothing
+        # binds no storage at all.
         lease = _BufferLease() if needs_store else None
         private_store = needs_store and self._store_lease is not None and self._store_lease() is not None
-        max_segment = None
         checkpoint_buffers, checkpoint_replay = (), ()
         if use_checkpoint:
             if use_recursive_checkpoint:
-                checkpoint_steps = self._build_recursive_checkpoint_steps(self.nt, self.ckpt_num)
-                max_segment = self._longest_segment(checkpoint_steps)
                 checkpoint_buffers, checkpoint_replay = self._ensure_checkpoint_buffers(
                     checkpoint_count=int(checkpoint_steps.numel()), batch_size=batch_size,
                     max_segment=max_segment, mode="recursive", private=private_store)
             elif self.backward_ckpt_func is not None:
-                max_segment = self.ckpt_chunks
                 checkpoint_buffers, checkpoint_replay = self._ensure_checkpoint_buffers(
                     checkpoint_interval=self.ckpt_chunks, batch_size=batch_size,
                     max_segment=max_segment, mode="ckpt", private=private_store)
@@ -2479,10 +2733,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         last_two = torch.empty(0, device=self.dev)
         if use_boundary_saving and private_store:
             # Fresh zeros at exactly this batch: nothing to zero or narrow.
-            store = self._allocate_boundary_store(
-                batch_size, boundary_storage, transfer_interval, use_pinned_memory,
-                boundary_disk_dir, boundary_ring_buffers, boundary_cfg.get('storage_dtype'), nt_saved,
-                boundary_compress, boundary_compress_budget)
+            store = self._allocate_boundary_store(batch_size, boundary)
             if store.disk_root is not None:
                 weakref.finalize(lease, shutil.rmtree, store.disk_root, True)
             boundary_cpu = store.boundary_cpu
@@ -2492,8 +2743,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             last_two = store.last_two
             boundary_disk_files = store.disk_files
         elif use_boundary_saving:
-            self._ensure_boundary_buffers(boundary_storage, transfer_interval, use_pinned_memory, boundary_disk_dir, boundary_ring_buffers, boundary_dtype=boundary_cfg.get('storage_dtype'), nt_saved=nt_saved,
-                                          compress=boundary_compress, compress_budget=boundary_compress_budget)
+            self._ensure_boundary_buffers(boundary)
             if boundary_on_disk:
                 self.boundary_cpu_allocator.zero_()
                 self.boundary_gpu_allocator.zero_()
@@ -2512,7 +2762,32 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             boundary_compress_bufs = self.boundary_compress
             last_two = self._slice_last_two(batch_size)
             boundary_disk_files = self._boundary_disk_files if boundary_on_disk else ()
+        return _CallBuffers(
+            forward_wavefields=forward_wavefields,
+            adjoint_wavefields=adjoint_wavefields,
+            forward_workspace=forward_workspace,
+            adjoint_workspace=adjoint_workspace,
+            derived_model_nvar_backward=derived_model_nvar_backward,
+            forward_state_shapes=forward_state_shapes,
+            bs_replay_shapes=bs_replay_shapes,
+            checkpoint_buffers=checkpoint_buffers,
+            checkpoint_replay=checkpoint_replay,
+            last_two=last_two,
+            boundary_cpu=boundary_cpu,
+            boundary_gpu=boundary_gpu,
+            boundary_staging=boundary_staging,
+            boundary_compress=boundary_compress_bufs,
+            boundary_disk_files=boundary_disk_files,
+            lease=lease,
+            private_store=private_store,
+        )
 
+    def _build_call_params(self, plan, buffers, sources, receivers, source_field_indices,
+                           receiver_field_indices, coes_list, M, padding):
+        """The ``CompiledCallParams`` of this call: the plan's flags, the
+        buffers bound to it and the per-call constants read off ``self``."""
+        batch_size = plan.batch_size
+        boundary = plan.boundary
         spacing = self._cuda_spacing()
 
         # Topography: the image method's runtime surface rows.
@@ -2526,89 +2801,75 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         # doesn't feed host pointers to the CUDA kernel -> illegal address.
         # ``.to`` is a no-op when the tensors already live on ``self.dev``.
         pml_vals = [b.to(self.dev) for b in self.equation.b]
-        syn = Wrapper.apply(
-                # Non-differentiable arguments travel as one object; only the
-                # wavelet and the models stay positional, because those are the
-                # two autograd must see to return gradients for them.
-                CompiledCallParams(
-                    forward_func=self.forward_func,
-                    backward_func=self.backward_func,
-                    backward_bs_func=self.backward_bs_func,
-                    backward_ckpt_func=self.backward_ckpt_func,
-                    backward_recursive_ckpt_func=self.backward_recursive_ckpt_func,
-                    sources_loc=sources,
-                    receivers_loc=receivers,
-                    source_field_indices=source_field_indices,
-                    receiver_field_indices=receiver_field_indices,
-                    coes_list=(lap_coes, grad_coes),
-                    M=M,
-                    abcn=self.abcn,
-                    spacing=spacing,
-                    dt=self._dt,
-                    pml_vals=pml_vals,
-                    use_checkpoint=use_checkpoint,
-                    checkpoint_interval=self.ckpt_chunks,
-                    use_recursive_checkpoint=use_recursive_checkpoint,
-                    checkpoint_count=int(checkpoint_steps.numel()),
-                    checkpoint_steps=checkpoint_steps,
-                    checkpoint_on_cpu=checkpoint_on_cpu,
-                    use_boundary_saving=use_boundary_saving,
-                    use_pinned_memory=use_pinned_memory,
-                    free_surface=self._image_method_active,
-                    transfer_interval=transfer_interval,
-                    boundary_ring_buffers=boundary_ring_buffers,
-                    boundary_on_cpu=boundary_on_cpu,
-                    boundary_on_disk=boundary_on_disk,
-                    boundary_disk_async_read=boundary_disk_async_read,
-                    boundary_tail_steps=boundary_tail_steps,
-                    forward_wavefields=forward_wavefields,
-                    forward_workspace=forward_workspace,
-                    derived_model_nvar_forward=self._derived_model_count("forward"),
-                    derived_model_nvar_backward=derived_model_nvar_backward,
-                    create_graph_instead=substitute_for(self.equation, HESSIAN_ALTERNATIVES),
-                    forward_state_shapes=forward_state_shapes,
-                    bs_replay_shapes=bs_replay_shapes,
-                    u_allt_shape=self._history_shape(batch_size),
-                    record_shape=self._record_shape(batch_size, receivers, receiver_field_indices),
-                    grads_out_has_wavelet=bool(self._cuda_layout().grads_out_has_wavelet),
-                    rwi_split_iii=bool(self._cuda_layout().rwi_split_iii),
-                    grads_out_wavelet_written=bool(self._cuda_layout().grads_out_wavelet_written),
-                    illum_nvar=int(self._cuda_layout().illum_nvar),
-                    adjoint_wavefields=adjoint_wavefields,
-                    adjoint_workspace=adjoint_workspace,
-                    checkpoint_buffers=checkpoint_buffers,
-                    checkpoint_replay=checkpoint_replay,
-                    last_two=last_two,
-                    boundary_cpu=boundary_cpu,
-                    boundary_gpu=boundary_gpu,
-                    boundary_staging=boundary_staging,
-                    boundary_compress=boundary_compress_bufs,
-                    boundary_disk_files=boundary_disk_files,
-                    requires_backward=requires_backward,
-                    buffer_lease=lease,
-                    source_illumination_buffer=self.source_illumination if self.source_illumination is not None else torch.empty(0, device=self.dev),
-                    receiver_illumination_buffer=self.receiver_illumination if self.receiver_illumination is not None else torch.empty(0, device=self.dev),
-                    illumination_padding=tuple(padding),
-                    adcig_buffer=self.adcig if self.adcig is not None else torch.empty(0, device=self.dev),
-                    adcig_max_lag=int(self.adcig_max_lag),
-                    topo_rows_param=topo_rows_arg,
-                    has_topo_param=has_topo_arg,
-                    drop_air_receivers=bool(has_topo_arg and getattr(
-                        self.equation, "air_cells_are_vacuum", False)),
-                    fs_faces=self._fs_faces_c,
-                    cut_face_mask=getattr(self, "_dd_cut_mask", 0),
-                    eq_aux=tuple(self._c_eq_aux()),
-                ),
-                wavelet,
-                *models,
-            )
-        if needs_store and not private_store:
-            # Claimed only now that the forward has run: one that raised leaves
-            # no backward behind, and its traceback -- which a notebook keeps,
-            # and with it this frame's ``lease`` -- must not hold the store, or
-            # every later call would pay for a private one on top of it.
-            self._store_lease = weakref.ref(lease)
-        return syn
+        return CompiledCallParams(
+            forward_func=self.forward_func,
+            backward_func=self.backward_func,
+            backward_bs_func=self.backward_bs_func,
+            backward_ckpt_func=self.backward_ckpt_func,
+            backward_recursive_ckpt_func=self.backward_recursive_ckpt_func,
+            sources_loc=sources,
+            receivers_loc=receivers,
+            source_field_indices=source_field_indices,
+            receiver_field_indices=receiver_field_indices,
+            coes_list=coes_list,
+            M=M,
+            abcn=self.abcn,
+            spacing=spacing,
+            dt=self._dt,
+            pml_vals=pml_vals,
+            use_checkpoint=plan.use_checkpoint,
+            checkpoint_interval=self.ckpt_chunks,
+            use_recursive_checkpoint=plan.use_recursive_checkpoint,
+            checkpoint_count=int(plan.checkpoint_steps.numel()),
+            checkpoint_steps=plan.checkpoint_steps,
+            checkpoint_on_cpu=plan.checkpoint_on_cpu,
+            use_boundary_saving=plan.use_boundary_saving,
+            use_pinned_memory=boundary.pinned_memory,
+            free_surface=self._image_method_active,
+            transfer_interval=boundary.transfer_interval,
+            boundary_ring_buffers=boundary.ring_buffers,
+            boundary_on_cpu=boundary.on_cpu,
+            boundary_on_disk=boundary.on_disk,
+            boundary_disk_async_read=boundary.disk_async_read,
+            boundary_tail_steps=boundary.tail_steps,
+            forward_wavefields=buffers.forward_wavefields,
+            forward_workspace=buffers.forward_workspace,
+            derived_model_nvar_forward=self._derived_model_count("forward"),
+            derived_model_nvar_backward=buffers.derived_model_nvar_backward,
+            create_graph_instead=substitute_for(self.equation, HESSIAN_ALTERNATIVES),
+            forward_state_shapes=buffers.forward_state_shapes,
+            bs_replay_shapes=buffers.bs_replay_shapes,
+            u_allt_shape=self._history_shape(batch_size),
+            record_shape=self._record_shape(batch_size, receivers, receiver_field_indices),
+            grads_out_has_wavelet=bool(self._cuda_layout().grads_out_has_wavelet),
+            rwi_split_iii=bool(self._cuda_layout().rwi_split_iii),
+            grads_out_wavelet_written=bool(self._cuda_layout().grads_out_wavelet_written),
+            illum_nvar=int(self._cuda_layout().illum_nvar),
+            adjoint_wavefields=buffers.adjoint_wavefields,
+            adjoint_workspace=buffers.adjoint_workspace,
+            checkpoint_buffers=buffers.checkpoint_buffers,
+            checkpoint_replay=buffers.checkpoint_replay,
+            last_two=buffers.last_two,
+            boundary_cpu=buffers.boundary_cpu,
+            boundary_gpu=buffers.boundary_gpu,
+            boundary_staging=buffers.boundary_staging,
+            boundary_compress=buffers.boundary_compress,
+            boundary_disk_files=buffers.boundary_disk_files,
+            requires_backward=plan.requires_backward,
+            buffer_lease=buffers.lease,
+            source_illumination_buffer=self.source_illumination if self.source_illumination is not None else torch.empty(0, device=self.dev),
+            receiver_illumination_buffer=self.receiver_illumination if self.receiver_illumination is not None else torch.empty(0, device=self.dev),
+            illumination_padding=tuple(padding),
+            adcig_buffer=self.adcig if self.adcig is not None else torch.empty(0, device=self.dev),
+            adcig_max_lag=int(self.adcig_max_lag),
+            topo_rows_param=topo_rows_arg,
+            has_topo_param=has_topo_arg,
+            drop_air_receivers=bool(has_topo_arg and getattr(
+                self.equation, "air_cells_are_vacuum", False)),
+            fs_faces=self._fs_faces_c,
+            cut_face_mask=getattr(self, "_dd_cut_mask", 0),
+            eq_aux=tuple(self._c_eq_aux()),
+        )
 
 
     def _longest_segment(self, checkpoint_steps):
