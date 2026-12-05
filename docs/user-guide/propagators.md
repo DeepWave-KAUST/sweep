@@ -310,6 +310,8 @@ fail loudly at construction time rather than during a long FWI run.
 
 ## Related pages
 
+- [PropTorch arguments](proptorch-arguments.md) — every argument with its
+  default, one entry each.
 - [Memory-saving features](memory.md) — full storage, boundary saving and
   checkpointing for gradients.
 - [Derivative products](derivatives.md) — Hessian-vector and Jacobian-vector

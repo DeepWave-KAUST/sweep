@@ -96,6 +96,7 @@ nav:
   - User Guide:
       - Core concepts:
           - Propagators: user-guide/propagators.md
+          - PropTorch arguments: user-guide/proptorch-arguments.md
           - Equations:
               - Overview: user-guide/equations.md
               - Pure-qP VTI / TTI: user-guide/qp_born.md
