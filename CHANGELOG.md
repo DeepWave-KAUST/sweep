@@ -9,6 +9,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+- SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
+  conditions on what they do rather than on their names: `physics`,
+  `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
+  `"curved"`), `topography` and `cpml`. For example
+  `find(physics="elastic", symmetry="tti", ndim=3, topography=True)` is
+  `[ElasticTTISEM3DDeformed]`. Each class states its physics in a `traits`
+  class attribute (a subclass only what differs from its bases), read with
+  `sweep.sem.equations.traits(cls)`; `summary()` and `describe()` carry the
+  four as new entries and columns. `find` only lists: a condition left out
+  does not filter, and an unknown condition or value raises. No existing class
+  or call changes.
+
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a
   `DeprecationWarning` that names the current one: `use_ckpt=` on `PropTorch`

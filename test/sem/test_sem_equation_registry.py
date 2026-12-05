@@ -142,3 +142,108 @@ def test_describe_marks_the_three_equations_without_any_cpml():
     for name in ("ElasticSEM2D", "ElasticSEM3D", "ElasticSEM3DDeformed"):
         line = next(l for l in text.splitlines() if l.strip().startswith(name))
         assert " NO " in line, f"{name} should be flagged as having no C-PML"
+
+
+# --------------------------------------------------------------------------- #
+# traits and find(): what a class name does not say, as data
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("name", sorted(_defined_equations()))
+def test_each_equation_states_its_traits(name):
+    """``traits()`` raises on a missing trait or a value outside TRAIT_VALUES,
+    so a new equation cannot be discovered without stating its physics."""
+    t = EQ.traits(getattr(S, name))
+    assert list(t) == list(EQ.TRAIT_VALUES)
+
+
+def test_no_two_equations_share_traits_and_mesh():
+    """A subclass inherits its bases' traits, so one that states nothing of its
+    own on the same mesh family would be indistinguishable from its parent to
+    ``find`` -- BiotAnisoPermSEM2DDeformed over BiotVSSEM2DDeformed is the case
+    that needs a trait of its own."""
+    seen = {}
+    for name in EQ.__all__:
+        s = EQ.summary(getattr(S, name))
+        key = tuple(s[k] for k in (*EQ.TRAIT_VALUES, "mesh"))
+        assert key not in seen, f"{name} and {seen[key]} both are {key}"
+        seen[key] = name
+
+
+def test_traits_are_the_ones_the_class_names_hide():
+    """The anisotropic classes carry no ``VS`` in their names and are
+    velocity-stress; the SH class subclasses the acoustic potential form and is
+    neither acoustic nor a potential."""
+    for name in ("ElasticVTISEM3D", "ElasticTTISEM3DDeformed",
+                 "ElasticTTISEM2DDeformed"):
+        assert EQ.traits(getattr(S, name))["formulation"] == "velocity-stress"
+    assert EQ.traits(S.ElasticVTISEM3D)["symmetry"] == "vti"      # over its TTI base
+    assert EQ.traits(S.ElasticVTISEM3DDeformed)["symmetry"] == "vti"
+    sh = EQ.traits(S.ElasticSHSEM2DDeformed)
+    assert (sh["physics"], sh["formulation"]) == ("sh", "displacement")
+    assert EQ.traits(S.ViscoElasticVSSEM3DDeformed)["attenuation"] == "gsls"
+    assert EQ.traits(S.ViscoElasticSEM2DDeformed)["attenuation"] == "specfem"
+
+
+def test_find_filters_on_traits_and_on_what_summary_derives():
+    assert EQ.find(physics="elastic", symmetry="tti", ndim=3, topography=True,
+                   cpml=True) == [S.ElasticTTISEM3DDeformed]
+    # isotropic elastic in 3-D with a topography: two formulations, and only
+    # one of them takes an absorbing layer -- find lists both, it does not pick
+    both = EQ.find(physics="elastic", symmetry="iso", attenuation=None, ndim=3,
+                   topography=True)
+    assert both == [S.ElasticSEM3DDeformed, S.ElasticVSSEM3DDeformed]
+    assert EQ.find(physics="elastic", symmetry="iso", attenuation=None, ndim=3,
+                   topography=True, cpml=True) == [S.ElasticVSSEM3DDeformed]
+    assert EQ.find(cpml=False) == [S.ElasticSEM2D, S.ElasticSEM3D,
+                                   S.ElasticSEM3DDeformed]
+    assert set(EQ.find(mesh="flat")) == set(EQ.find(mesh="quad4") + EQ.find(mesh="hex8"))
+    assert len(EQ.find(mesh="flat")) + len(EQ.find(mesh="curved")) == len(EQ.__all__)
+    assert EQ.find(permeability="anisotropic") == [S.BiotAnisoPermSEM2DDeformed]
+    # the split C-PML of the fluid-solid form is an absorbing layer
+    assert S.AcousticElasticSEM2D in EQ.find(cpml=True)
+
+
+def test_find_assumes_nothing_about_a_condition_left_out():
+    """No condition, every class; ``physics`` alone keeps the anisotropic and
+    the attenuating classes."""
+    assert EQ.find() == [getattr(S, n) for n in EQ.__all__]
+    elastic = EQ.find(physics="elastic")
+    assert S.ElasticTTISEM3D in elastic and S.ViscoElasticVSSEM3D in elastic
+    assert EQ.find(physics="elastic", symmetry="tti", formulation="displacement") == []
+
+
+def test_find_prints_the_describe_rows_of_what_it_found():
+    found = EQ.find(physics="elastic", ndim=3, symmetry="iso", attenuation=None)
+    lines = str(found).splitlines()
+    assert lines[0] == EQ.describe().splitlines()[0]
+    assert [l.split()[0] for l in lines[2:]] == [c.__name__ for c in found]
+
+
+def test_find_refuses_an_unknown_condition_or_value():
+    with pytest.raises(TypeError, match=r"unknown condition\(s\) \['grid'\]"):
+        EQ.find(grid="sg")
+    with pytest.raises(ValueError, match="symmetry is one of"):
+        EQ.find(symmetry="TI")
+    with pytest.raises(ValueError, match="ndim is one of"):
+        EQ.find(ndim=True)
+    with pytest.raises(ValueError, match="cpml is one of"):
+        EQ.find(cpml=1)
+
+
+def test_traits_refuses_a_class_that_states_none_or_a_wrong_one():
+    class Bare:
+        pass
+
+    with pytest.raises(ValueError, match="declares no"):
+        EQ.traits(Bare)
+
+    class Wrong(S.ElasticVSSEM3D):
+        traits = dict(symmetry="hti")
+
+    with pytest.raises(ValueError, match="it is one of"):
+        EQ.traits(Wrong)
+
+    class Typo(S.ElasticVSSEM3D):
+        traits = dict(symetry="vti")
+
+    with pytest.raises(ValueError, match="unknown key"):
+        EQ.traits(Typo)

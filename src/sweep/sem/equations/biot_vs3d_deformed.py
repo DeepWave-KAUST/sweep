@@ -84,6 +84,11 @@ def _flux_blocks(ibool, n_global):
 class BiotVSSEM3DDeformed:
     """1st-order velocity-stress Biot poroelastic SEM on a deformed Hex27 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="poroelastic", symmetry="iso", attenuation=None,
+                  formulation="velocity-stress", permeability="isotropic")
+
     field_specs: ClassVar[list] = [
         FieldSpec("v_x", supports_source=True, supports_receiver=True),
         FieldSpec("v_y", supports_source=True, supports_receiver=True),

@@ -208,6 +208,11 @@ def viscous_relaxation_times(q0: float, f0: float):
 class BiotVSSEM2DDeformed:
     """1st-order velocity-stress Biot poroelastic SEM on a deformed Quad9 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="poroelastic", symmetry="iso", attenuation=None,
+                  formulation="velocity-stress", permeability="isotropic")
+
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     field_specs: ClassVar[list] = [
         FieldSpec("v_x", supports_source=True, supports_receiver=True),
@@ -701,6 +706,10 @@ class BiotAnisoPermSEM2DDeformed(BiotVSSEM2DDeformed):
     down), SPECFEM2D's ``kxx, kxz, kzz``; build it with
     :func:`sweep.equations.biot_params.biot_drag_tensor`. The flux copies at a node then
     advance with both components coupled through the drag."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(permeability="anisotropic")
 
     tensor_drag: ClassVar[bool] = True
 

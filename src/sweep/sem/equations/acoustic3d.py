@@ -44,6 +44,10 @@ from ..mesh.hex8 import Hex8Mesh, boundary_element_faces
 class AcousticSEM3D(DerivedInitState, DirichletNodes):
     """Cached factors + ops for 3-D acoustic SEM on a :class:`Hex8Mesh`."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="scalar")
+
     field_specs: ClassVar[list] = [
         FieldSpec("u", supports_source=True, supports_receiver=True,
                   seis_key="seismograms", snap_key="snapshots"),

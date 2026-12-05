@@ -48,6 +48,10 @@ class ViscoAcousticPotentialSEM2D(AcousticPotentialSEM2D):
     """Visco-acoustic (GSLS bulk attenuation) potential SEM: the potential state, then the
     ``L`` node memories ``e_l`` and the last step's ``d``. See the module docstring."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(attenuation="specfem")
+
     # PropSEM refuses memory=BoundarySaving() with this reason
     bs_refusal: ClassVar[str] = (
         "ViscoAcousticPotentialSEM2D has no boundary saving: the attenuation is dissipative, "

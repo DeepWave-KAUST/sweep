@@ -156,13 +156,40 @@ See [Domain decomposition](sem.md#domain-decomposition-multi-gpu-phase-1).
 The whitelist is exact, so any other class, a subclass of one of these
 included, raises rather than falling through to a sibling's path.
 
-The SEM registry has its own one-liner — mesh family, topography and C-PML
-support, field counts and receiver components for every class:
+The SEM registry has its own one-liner — physics, symmetry, attenuation,
+formulation, mesh family, topography and C-PML support, field counts and
+receiver components for every class:
 
 ```python
 import sweep.sem.equations
 print(sweep.sem.equations.describe())
 ```
+
+A class name does not say all of this (`ElasticTTISEM3D` is velocity–stress,
+`AcousticPotentialSEM2D` runs on a curved mesh), so `find` looks a class up by
+what it does. The conditions are the columns of `describe()`: `physics`
+(`"acoustic"`, `"elastic"`, `"sh"`, `"poroelastic"`, `"fluid-solid"`),
+`symmetry` (`"iso"`, `"vti"`, `"tti"`), `attenuation` (`None`, `"gsls"`,
+`"specfem"`), `formulation` (`"scalar"`, `"potential"`, `"displacement"`,
+`"velocity-stress"`), `ndim`, `mesh` (`"flat"`, `"curved"`), `topography` and
+`cpml`:
+
+```python
+import sweep.sem.equations as eq
+
+eq.find(physics="elastic", symmetry="tti", ndim=3, topography=True, cpml=True)
+# [ElasticTTISEM3DDeformed]
+
+print(eq.find(physics="elastic", symmetry="iso", attenuation=None, ndim=3, topography=True))
+#   equation                physics  sym atten  formulation      mesh   D  topo  cpml ...
+#   ElasticSEM3DDeformed    elastic  iso -      displacement     hex27  3   yes    NO
+#   ElasticVSSEM3DDeformed  elastic  iso -      velocity-stress  hex27  3   yes   yes
+```
+
+A condition left out does not filter, and `find` only lists: where several
+classes remain, as in the second call, they are different discretisations
+(here only the velocity–stress one takes an absorbing layer) and the choice is
+yours. An unknown condition or value raises.
 
 ## Acoustic
 

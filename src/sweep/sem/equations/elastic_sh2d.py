@@ -29,6 +29,10 @@ from .acoustic_potential2d import AcousticPotentialSEM2D
 class ElasticSHSEM2DDeformed(AcousticPotentialSEM2D):
     """SH elastic SEM (``u_y``, traction-free surface) on a Quad9 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="sh", formulation="displacement")
+
     takes_density: ClassVar[bool] = False
     field_specs: ClassVar[list] = [
         FieldSpec("u_y", supports_source=True, supports_receiver=True,

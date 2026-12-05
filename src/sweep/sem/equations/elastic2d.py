@@ -75,6 +75,10 @@ from ..receivers import solid_receivers
 class ElasticSEM2D(DerivedInitState):
     """Cached SEM operators for 2-D isotropic elastic on a :class:`Quad4Mesh`."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="displacement")
+
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     field_specs: ClassVar[list] = [
         FieldSpec("u_x", supports_source=True, supports_receiver=True,

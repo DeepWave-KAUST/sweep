@@ -528,6 +528,14 @@ module of `sweep.sem.equations` is one.
     options:
       heading_level: 3
 
+::: sweep.sem.equations.find
+    options:
+      heading_level: 3
+
+::: sweep.sem.equations.traits
+    options:
+      heading_level: 3
+
 ## Acoustic
 
 The potential form (SPECFEM's) is the FWI workhorse: shot batching, per-shot
