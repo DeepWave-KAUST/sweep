@@ -29,6 +29,26 @@ and this project adheres to
   displacement and velocity-stress forms, a flat and a curved mesh: their
   numbers differ, so none is picked); none left raises `NoEquation` with the
   conditions whose removal leaves some.
+- Finite differences: `sweep.equations.find(...)`, `select(...)`,
+  `describe()`, `summary(cls)` and `traits(cls)`, the counterparts of the SEM
+  ones over the 33 registered classes. The conditions are `physics`,
+  `symmetry`, `attenuation`, `formulation`, `grid` (`"node"`, `"sg"`, `"rsg"`,
+  `"curvilinear"`), `purpose` (`"forward"`, `"born"`, `"das"`),
+  `parameterization`, `ndim`, and `c`, `free_surface`, `topography` for what a
+  class supports. `select(physics="elastic", symmetry="tti", ndim=3)` is
+  `ElasticTTISG3D`; in 2-D the three TTI discretisations raise
+  `AmbiguousEquation` until `formulation=` or `grid=` is stated.
+- CLI: `sweep find key=value ...` lists the classes of both families that meet
+  the conditions (`sweep find physics=elastic symmetry=tti ndim=3`);
+  `--family fd|sem` searches one.
+- Examples: a notebook on looking an equation up, "Choosing an equation · find
+  and select" (104, under Wavefield topics): 2-D elastic TTI found in both
+  families, the ambiguity among the three finite-difference classes, and
+  `ElasticTTISG` and `ElasticTTISEM2DDeformed` run on one medium.
+- CLI: `sweep select key=value ...` names the one class the conditions leave
+  in each family, with its import and its models, or prints the candidates
+  and what to state where there is not exactly one (exit 0 / 1; 2 for a query
+  no family can run).
 
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a
@@ -42,22 +62,6 @@ and this project adheres to
   `boundary_saving_config={...}`, the loose constructor keywords). Each warning
   fires once per process and is attributed to the calling line, whatever the
   depth of the call chain in between.
-- Finite differences: `sweep.equations.find(...)`, `select(...)`,
-  `describe()`, `summary(cls)` and `traits(cls)`, the counterparts of the SEM
-  ones over the 33 registered classes. The conditions are `physics`,
-  `symmetry`, `attenuation`, `formulation`, `grid` (`"node"`, `"sg"`, `"rsg"`,
-  `"curvilinear"`), `purpose` (`"forward"`, `"born"`, `"das"`),
-  `parameterization`, `ndim`, and `c`, `free_surface`, `topography` for what a
-  class supports. `select(physics="elastic", symmetry="tti", ndim=3)` is
-  `ElasticTTISG3D`; in 2-D the three TTI discretisations raise
-  `AmbiguousEquation` until `formulation=` or `grid=` is stated.
-- CLI: `sweep find key=value ...` lists the classes of both families that meet
-  the conditions (`sweep find physics=elastic symmetry=tti ndim=3`);
-  `--family fd|sem` searches one.
-- CLI: `sweep select key=value ...` names the one class the conditions leave
-  in each family, with its import and its models, or prints the candidates
-  and what to state where there is not exactly one (exit 0 / 1; 2 for a query
-  no family can run).
 
 ### Fixed
 - `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,

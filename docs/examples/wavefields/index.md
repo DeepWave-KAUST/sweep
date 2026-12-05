@@ -2,8 +2,8 @@
 
 Forward-modelling topics that are not tied to one equation: how the solver
 settings change the wavefield, an irregular free surface, free surfaces on any
-of the four faces, sources and receivers between grid points, and elastic TTI
-in 3-D. Each equation has its own notebook under
+of the four faces, sources and receivers between grid points, elastic TTI
+in 3-D, and looking an equation class up by what it solves. Each equation has its own notebook under
 [FD equations](../fd-equations/index.md).
 
 <div class="grid cards" markdown>
@@ -68,5 +68,18 @@ in 3-D. Each equation has its own notebook under
     at φ = 45° the qP front leaves the x–z plane, which no 2-D run can show.
 
     [:material-notebook-outline: Open notebook](../../notebooks/wavefields/27_wavefield_elastic_tti_3d.ipynb)
+
+-   ![Choosing an equation](../../figures/gallery/104_choosing_an_equation.png){ loading=lazy }
+
+    **Choosing an equation · find and select**
+
+    ---
+
+    `find` lists the equation classes that solve what you describe and
+    `select` returns the one class, or the candidates when there are several:
+    2-D elastic TTI looked up in the finite-difference and the
+    spectral-element families and run on the same medium.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/wavefields/104_choosing_an_equation.ipynb)
 
 </div>

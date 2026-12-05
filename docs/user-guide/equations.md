@@ -198,7 +198,9 @@ Conditions no class meets raise `NoEquation`, which names the conditions whose
 removal leaves some. The spectral-element package has the same two functions
 over its own classes (below), and `sweep find physics=elastic symmetry=tti
 ndim=3` searches both from the shell (see [CLI](cli.md#sweep-find)). The
-`AcousticAniso` and `DAS` entry points are unchanged.
+`AcousticAniso` and `DAS` entry points are unchanged. A runnable walkthrough is
+in the [Choosing an equation](../notebooks/wavefields/104_choosing_an_equation.ipynb)
+notebook.
 
 Five SEM classes additionally run **multi-GPU model decomposition** on
 `impl='c'` (x strips; the 3-D cut is a YZ plane) — `AcousticPotentialSEM2D`,

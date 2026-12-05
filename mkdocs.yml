@@ -172,6 +172,7 @@ nav:
               - Per-edge free surface (4 faces): notebooks/wavefields/24_wavefield_per_edge_free_surface.ipynb
               - Sources and receivers between grid points: notebooks/wavefields/86_wavefield_off_grid_locations.ipynb
               - Elastic TTI · 3-D: notebooks/wavefields/27_wavefield_elastic_tti_3d.ipynb
+              - Choosing an equation · find and select: notebooks/wavefields/104_choosing_an_equation.ipynb
           - SEM:
               - examples/sem/index.md
               - Hello · SEM · forward and backward: notebooks/sem/43_sem_forward_backward.ipynb

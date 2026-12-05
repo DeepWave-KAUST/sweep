@@ -71,10 +71,10 @@ linked at the bottom of this page.
     ---
 
     Topics that are not tied to one equation: solver settings, topography,
-    free surfaces on any face, sources and receivers between grid points, and
-    elastic TTI in 3-D.
+    free surfaces on any face, sources and receivers between grid points,
+    elastic TTI in 3-D, and choosing an equation class with `find` / `select`.
 
-    [:octicons-arrow-right-24: 5 notebooks](wavefields/index.md)
+    [:octicons-arrow-right-24: 6 notebooks](wavefields/index.md)
 
 -   [![SEM](../figures/gallery/41_fd_vs_sem_topography.png){ loading=lazy }](sem/index.md)
 
