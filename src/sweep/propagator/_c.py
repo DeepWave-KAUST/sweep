@@ -1424,47 +1424,11 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         (``_ensure_boundary_buffers``) and the private one a forward takes
         while the persistent store is leased to a pending backward
         (``_allocate_call_buffers``) come out of this same code."""
-        boundary_storage = boundary.storage
-        transfer_interval = boundary.transfer_interval
-        ring_buffers = boundary.ring_buffers
-        disk_dir = boundary.disk_dir
-        compress = boundary.compress
-        compress_budget = boundary.compress_budget
-        boundary_on_cpu = boundary.on_cpu
-        # Compressing stages every storage through the ring: 'gpu' keeps the
-        # packed chunks in a device arena instead of the full-nt buffer.
-        staged = boundary.staged
-        staging_pinned = boundary.pinned_memory or boundary_storage == "disk"
-        staging_interval = transfer_interval * ring_buffers
         boundary_dtype = _resolve_boundary_dtype(boundary.storage_dtype)
         cuda_layout = self._cuda_layout()
-        # A frame shell (cuda_layout.boundary_frame) also covers the whole
-        # absorbing pad: abcn more cells across and abcn more tangentially.
-        # The C side (save_width / bs_tangent_pad in the driver) assumes one
-        # pad on every face, so anything else is refused here.
-        frame = int(self.abcn) if getattr(cuda_layout, "boundary_frame", False) else 0
-        if frame and any(int(p) != frame for p in self.pml_pad):
-            raise NotImplementedError(
-                f"boundary saving for {type(self.equation).__name__} needs the same "
-                f"absorbing pad on every face (abcn={self.abcn}), got {tuple(self.pml_pad)}; "
-                "use a uniform abcn without a free surface, or memory=Full().")
-        layout = Layout(
-            self.shape_cuda,
-            cuda_layout.resolved_boundary_save_nvar(),
-            boundary.nt_saved,
-            self.abcn,
-            self.equation.so // 2,
-            batch,
-            staging_interval if staged else transfer_interval,
-            self._image_method_active,
-            self.equation.so // 2 * cuda_layout.boundary_save_reach + 1 + frame,
-            tangent_pad=cuda_layout.boundary_tangent_pad + frame,
-            pad=self.pml_pad,   # ramp only: the C side's phys box includes the buffer
-            cut_mask=getattr(self, "_dd_cut_mask", 0),
-        )
+        layout = self._boundary_layout(batch, boundary, cuda_layout)
 
         store = _BoundaryStore(cpu_allocator=Allocator('cpu'), gpu_allocator=Allocator(self.dev))
-        cpu_alloc, gpu_alloc = store.cpu_allocator, store.gpu_allocator
         last_two_shape = [
             cuda_layout.resolved_last_two_storage_nvar(),
             cuda_layout.last_two_nvar,
@@ -1472,14 +1436,6 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             1,
             *self.shape_cuda,
         ]
-
-        # Storage dtype for the boundary buffers (fp32 default).  int8 is
-        # handled separately (gpu-only) below; ``last_two`` always stays fp32.
-        _bdry_dtype = {
-            'fp32': torch.float32,
-            'fp16': torch.float16,
-            'bf16': torch.bfloat16,
-        }.get(boundary_dtype, torch.float32)
 
         # FP32 staging for the scaled (int8/fp16) store: the ONE-timestep band
         # per face that the boundary kernel writes, ``launch_quantize_*``
@@ -1504,15 +1460,69 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         # ``forward()`` calls ``boundary_gpu_allocator.zero_()`` per call, which
         # re-zeroes these too; a superset of "once", so still bit-exact.)
         store.boundary_staging = ()
-
-        if compress is not None:
+        if boundary.compress is not None:
             self._allocate_compressed_store(
-                store, layout, batch, boundary_storage, transfer_interval, ring_buffers,
-                boundary_dtype, disk_dir, staging_pinned, compress, compress_budget,
-                last_two_shape)
-            return store
+                store, layout, batch, boundary.storage, boundary.transfer_interval,
+                boundary.ring_buffers, boundary_dtype, boundary.disk_dir,
+                boundary.pinned_memory or boundary.on_disk, boundary.compress,
+                boundary.compress_budget, last_two_shape)
+        elif boundary.on_cpu:
+            self._allocate_staged_store(store, layout, boundary, boundary_dtype, last_two_shape)
+        else:
+            self._allocate_device_store(store, layout, boundary_dtype, last_two_shape)
+        return store
 
-        if boundary_on_cpu and boundary_dtype in ('int8', 'fp16'):
+    # ``last_two`` always stays fp32; the scaled dtypes (int8 / fp16) take
+    # their own two-tensor layout in the allocators below.
+    _BOUNDARY_TORCH_DTYPE = {
+        'fp32': torch.float32,
+        'fp16': torch.float16,
+        'bf16': torch.bfloat16,
+    }
+
+    def _boundary_layout(self, batch, boundary, cuda_layout):
+        """The ``Layout`` (face shapes) of a boundary store at ``batch``."""
+        transfer_interval = boundary.transfer_interval
+        # Compressing stages every storage through the ring: 'gpu' keeps the
+        # packed chunks in a device arena instead of the full-nt buffer.
+        staged = boundary.staged
+        staging_interval = transfer_interval * boundary.ring_buffers
+        # A frame shell (cuda_layout.boundary_frame) also covers the whole
+        # absorbing pad: abcn more cells across and abcn more tangentially.
+        # The C side (save_width / bs_tangent_pad in the driver) assumes one
+        # pad on every face, so anything else is refused here.
+        frame = int(self.abcn) if getattr(cuda_layout, "boundary_frame", False) else 0
+        if frame and any(int(p) != frame for p in self.pml_pad):
+            raise NotImplementedError(
+                f"boundary saving for {type(self.equation).__name__} needs the same "
+                f"absorbing pad on every face (abcn={self.abcn}), got {tuple(self.pml_pad)}; "
+                "use a uniform abcn without a free surface, or memory=Full().")
+        layout = Layout(
+            self.shape_cuda,
+            cuda_layout.resolved_boundary_save_nvar(),
+            boundary.nt_saved,
+            self.abcn,
+            self.equation.so // 2,
+            batch,
+            staging_interval if staged else transfer_interval,
+            self._image_method_active,
+            self.equation.so // 2 * cuda_layout.boundary_save_reach + 1 + frame,
+            tangent_pad=cuda_layout.boundary_tangent_pad + frame,
+            pad=self.pml_pad,   # ramp only: the C side's phys box includes the buffer
+            cut_mask=getattr(self, "_dd_cut_mask", 0),
+        )
+        return layout
+
+    def _allocate_staged_store(self, store, layout, boundary, boundary_dtype, last_two_shape):
+        """Fill ``store`` for storage='cpu' / 'disk' without compression: the
+        host buffers (for 'disk' one staging window, the full record being in
+        the files) and the GPU staging ring."""
+        cpu_alloc, gpu_alloc = store.cpu_allocator, store.gpu_allocator
+        boundary_storage = boundary.storage
+        disk_dir = boundary.disk_dir
+        staging_pinned = boundary.pinned_memory or boundary_storage == "disk"
+        _bdry_dtype = self._BOUNDARY_TORCH_DTYPE.get(boundary_dtype, torch.float32)
+        if boundary_dtype in ('int8', 'fp16'):
             # Staged scaled storage (int8 / fp16): a persistent payload main
             # (uint8 or fp16) + FP32 per-block scale on the cpu side
             # (boundary_cpu = main..., scale...) AND a payload main ring +
@@ -1555,7 +1565,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                 dev='cpu',
                 pin_memory=staging_pinned,
             )[0]
-        elif boundary_on_cpu:
+        else:
             if boundary_storage == "disk":
                 store.disk_root, store.disk_files = _create_disk_files(
                     disk_dir, self._boundary_disk_specs(
@@ -1584,51 +1594,55 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                 dev='cpu',
                 pin_memory=staging_pinned,
             )[0]
+
+    def _allocate_device_store(self, store, layout, boundary_dtype, last_two_shape):
+        """Fill ``store`` for storage='gpu' without compression: the whole
+        record on the device."""
+        gpu_alloc = store.gpu_allocator
+        _bdry_dtype = self._BOUNDARY_TORCH_DTYPE.get(boundary_dtype, torch.float32)
+        store.boundary_cpu = ()
+        store.boundary_gpu = ()
+        # Boundary storage dtype: FP32 (default) / FP16 / BF16 cast at
+        # the storage boundary inside boundary_kernel*_{fp16,bf16}, or
+        # INT8 with per-block symmetric quantization (DeepWave-style,
+        # see boundarysaver.cu: quantize_int8_kernel).  last_two stays
+        # FP32 — it's a wavefield snapshot used to bootstrap backward.
+        if boundary_dtype in ('int8', 'fp16'):
+            # Scaled storage (int8 / fp16): Python owns a persistent
+            # payload main (uint8 or fp16) + FP32 scale tensors so they
+            # survive across forward/backward calls (CUDA-side saver is
+            # recreated each call and would otherwise lose the data).
+            # Layout: list of N main payload tensors followed by N scale
+            # FP32 tensors, where N = 4 (2D) or 6 (3D).  Saver detects
+            # this pattern via dtype and binds main + scale, and takes
+            # the FP32 staging from ``boundary_staging`` (allocated just
+            # below).  fp16 shares int8's two-pass flow because a bare
+            # fp16 cast flushes values below 2^-24 to zero, wiping the
+            # velocity faces of elastic wavefields.
+            # Scale shapes preserve the batch dimension so that
+            # ``_slice_boundary_buffers`` narrows the same axis as the
+            # main tensors.  Spatial dims collapse to n_blocks (shared
+            # with the staged path via ``_int8_scale_shapes``).
+            #   3D main  (nvar*nt, B, W, Ny_b, Nx_b)
+            #     scale  (nvar*nt, B, n_blocks_per_step)
+            #   2D main  (nvar, nt, B, W, Nx_b)
+            #     scale  (nvar, nt, B, n_blocks_per_step)
+            main_dtype = torch.uint8 if boundary_dtype == 'int8' else torch.float16
+            main_shapes = layout.gpu_full_shapes
+            main_tensors = gpu_alloc.zeros(
+                main_shapes, dtype=main_dtype)
+            scale_tensors = gpu_alloc.zeros(
+                self._int8_scale_shapes(main_shapes), dtype=torch.float32)
+            store.boundary_gpu_full = tuple(main_tensors) + tuple(scale_tensors)
+            store.boundary_staging = tuple(gpu_alloc.zeros(
+                layout.staging_shapes, dtype=torch.float32))
         else:
-            store.boundary_cpu = ()
-            store.boundary_gpu = ()
-            # Boundary storage dtype: FP32 (default) / FP16 / BF16 cast at
-            # the storage boundary inside boundary_kernel*_{fp16,bf16}, or
-            # INT8 with per-block symmetric quantization (DeepWave-style,
-            # see boundarysaver.cu: quantize_int8_kernel).  last_two stays
-            # FP32 — it's a wavefield snapshot used to bootstrap backward.
-            if boundary_dtype in ('int8', 'fp16'):
-                # Scaled storage (int8 / fp16): Python owns a persistent
-                # payload main (uint8 or fp16) + FP32 scale tensors so they
-                # survive across forward/backward calls (CUDA-side saver is
-                # recreated each call and would otherwise lose the data).
-                # Layout: list of N main payload tensors followed by N scale
-                # FP32 tensors, where N = 4 (2D) or 6 (3D).  Saver detects
-                # this pattern via dtype and binds main + scale, and takes
-                # the FP32 staging from ``boundary_staging`` (allocated just
-                # below).  fp16 shares int8's two-pass flow because a bare
-                # fp16 cast flushes values below 2^-24 to zero, wiping the
-                # velocity faces of elastic wavefields.
-                # Scale shapes preserve the batch dimension so that
-                # ``_slice_boundary_buffers`` narrows the same axis as the
-                # main tensors.  Spatial dims collapse to n_blocks (shared
-                # with the staged path via ``_int8_scale_shapes``).
-                #   3D main  (nvar*nt, B, W, Ny_b, Nx_b)
-                #     scale  (nvar*nt, B, n_blocks_per_step)
-                #   2D main  (nvar, nt, B, W, Nx_b)
-                #     scale  (nvar, nt, B, n_blocks_per_step)
-                main_dtype = torch.uint8 if boundary_dtype == 'int8' else torch.float16
-                main_shapes = layout.gpu_full_shapes
-                main_tensors = gpu_alloc.zeros(
-                    main_shapes, dtype=main_dtype)
-                scale_tensors = gpu_alloc.zeros(
-                    self._int8_scale_shapes(main_shapes), dtype=torch.float32)
-                store.boundary_gpu_full = tuple(main_tensors) + tuple(scale_tensors)
-                store.boundary_staging = tuple(gpu_alloc.zeros(
-                    layout.staging_shapes, dtype=torch.float32))
-            else:
-                store.boundary_gpu_full = gpu_alloc.zeros(
-                    layout.gpu_full_shapes, dtype=_bdry_dtype)
-            # In the store's own allocator, not forward_allocator: a full-mode
-            # forward zeroes forward_allocator on every call, which wiped the
-            # seed of a boundary-saving backward still pending on this store.
-            store.last_two = gpu_alloc.zeros([last_two_shape])[0]
-        return store
+            store.boundary_gpu_full = gpu_alloc.zeros(
+                layout.gpu_full_shapes, dtype=_bdry_dtype)
+        # In the store's own allocator, not forward_allocator: a full-mode
+        # forward zeroes forward_allocator on every call, which wiped the
+        # seed of a boundary-saving backward still pending on this store.
+        store.last_two = gpu_alloc.zeros([last_two_shape])[0]
 
     def _alloc_padded_ring(self, alloc, shapes, dtype):
         """The ring faces with every per-step pitch rounded up to a multiple of
