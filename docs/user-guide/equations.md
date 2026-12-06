@@ -37,7 +37,7 @@ the classes' declarations.
 | Equation | Models | Dim | Notes | `impl="c"` |
 | --- | --- | --- | --- | --- |
 | `AcousticAniso` | varies (see facade) | 2D / 3D | **Unified facade** — `method=` picks duveneck / liang / alkhalifah; mirrors the `DAS` facade | varies |
-| `AcousticVTI` | `['vp', 'epsilon', 'delta']` | 2D | Pure qP VTI, new acoustic approximation (Liang K. et al. 2023) — aliases `AcousticVTILiang` / `AcousticVTIDefault`; `s_gradient=` picks the adjoint ([forward, adjoint and Born](qp_born.md)) | ✅ full / bs |
+| `AcousticVTI` | `['vp', 'epsilon', 'delta']` | 2D | Pure qP VTI, new acoustic approximation (Liang K. et al. 2023) — aliases `AcousticVTILiang` / `AcousticVTIDefault`; `s_gradient=` picks the adjoint ([forward, adjoint and Born](../api/equations/acoustic_vti.md)) | ✅ full / bs |
 | `AcousticTTI` | `['vp', 'epsilon', 'delta', 'theta']` | 2D | Pure qP TTI (Liang K. et al. 2023, appendix A) — alias `AcousticTTILiang` | ✅ full / bs |
 | `AcousticVTIBorn` | `['vp', 'epsilon', 'delta', 'mp']` | 2D | Born / LSRTM pair of `AcousticVTI` (background `h1`, scattered `sh1`, reflectivity `mp`) | ✅ full / bs, `mp` gradient |
 | `AcousticTTIBorn` | `['vp', 'epsilon', 'delta', 'theta', 'mp']` | 2D | Born / LSRTM pair of `AcousticTTI` | ✅ full / bs, `mp` gradient |
@@ -448,7 +448,7 @@ Two entry points:
   `impl="eager"` and `impl="c"`.
 - [Propagators](propagators.md) — wiring an equation into `PropTorch` or
   `PropJax`.
-- [Pure-qP VTI / TTI](qp_born.md) — the forward, adjoint and Born equations
+- [AcousticVTI / AcousticTTI](../api/equations/acoustic_vti.md) — the forward, adjoint and Born equations
   of `AcousticVTI` / `AcousticTTI`.
 - [Extending](extending.md) — adding a new equation class (reference) and the
   [companion notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)

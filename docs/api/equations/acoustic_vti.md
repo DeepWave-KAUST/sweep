@@ -1,4 +1,4 @@
-# Pure-qP VTI / TTI: forward, adjoint and Born equations
+# AcousticVTI and AcousticTTI (pure qP)
 
 `AcousticVTI` / `AcousticTTI` implement the decoupled pure-qP equation with the
 "new acoustic approximation" of Liang, Cao, Sun and Yin (2023, *Geophysics*
@@ -7,7 +7,7 @@
 page writes down the three operators the code implements: the forward step, its
 adjoint (the FWI gradient) and the Born equation. A worked example, RTM and LSRTM
 of a tilted anisotropic bed, is the notebook
-[LSRTM · pure-qP VTI / TTI](../notebooks/imaging/34_lsrtm_qp_vti_tti.ipynb).
+[LSRTM · pure-qP VTI / TTI](../../notebooks/imaging/34_lsrtm_qp_vti_tti.ipynb).
 
 ## Forward
 
@@ -256,3 +256,13 @@ $$
 models and wavelet without gradient); asking it for the background models' or
 the wavelet's gradient raises, since those need the background adjoint --
 `impl='eager'` returns them all.
+
+## API
+
+::: sweep.equations.AcousticVTI
+
+::: sweep.equations.AcousticTTI
+
+::: sweep.equations.AcousticVTIBorn
+
+::: sweep.equations.AcousticTTIBorn

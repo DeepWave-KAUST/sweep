@@ -1,7 +1,7 @@
 """Born (LSRTM) equations of the pure-qP VTI / TTI operators of ``qP_vti`` /
 ``qP_tti`` (Liang et al. 2023, doi:10.1190/geo2022-0292.1, eqs 14/20, A-7).
 
-Derivation (docs/user-guide/qp_born.md).  The operator of eq. 14 is linear in
+Derivation (docs/api/equations/acoustic_vti.md).  The operator of eq. 14 is linear in
 P, with the anisotropy carried by S_k, a function of the wavenumber direction
 only.  Write it as  P_tt = v^2 F[P]  and perturb v -> v + dv, P -> P0 + dP:
 

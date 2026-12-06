@@ -99,7 +99,6 @@ nav:
           - PropTorch arguments: user-guide/proptorch-arguments.md
           - Equations:
               - Overview: user-guide/equations.md
-              - Pure-qP VTI / TTI: user-guide/qp_born.md
               - Capability matrix: user-guide/capabilities.md
           - Backends: user-guide/backends.md
       - Advanced:
@@ -261,6 +260,7 @@ nav:
           - AcousticBorn: api/equations/acoustic_born.md
           - AcousticBorn3D: api/equations/acoustic_born3d.md
           - ViscoAcoustic: api/equations/visco_acoustic.md
+          - AcousticVTI / AcousticTTI: api/equations/acoustic_vti.md
           - Elastic: api/equations/elastic.md
           - Elastic3D: api/equations/elastic3d.md
           - ElasticBorn: api/equations/elastic_born.md
