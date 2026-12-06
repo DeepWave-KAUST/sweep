@@ -442,7 +442,7 @@ class AcousticVTI(SecondOrderEquation):
       shrink with the amplitude, so it moves by percents with the forward's
       rounding (fp32 against fp64 eager ~2%); full storage only.
 
-    See docs/user-guide/qp_born.md.
+    See docs/api/equations/acoustic_vti.md.
 
     
     """

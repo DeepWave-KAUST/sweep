@@ -87,6 +87,10 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- Docs: the pure-qP VTI / TTI derivation page moved from the user guide
+  (Core concepts → Equations) to the API reference as
+  `api/equations/acoustic_vti.md`, where it now also carries the class
+  reference of `AcousticVTI`, `AcousticTTI` and their Born equations.
 - `PropSEM`: three refusals now name the classes that would do. An `abcn` for
   a class without a C-PML lists the classes of the same medium that take one
   (for `ElasticSEM3D`: `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed`, and that

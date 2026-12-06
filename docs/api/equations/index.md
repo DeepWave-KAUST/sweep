@@ -374,7 +374,8 @@ wavefields, and backend / binding behavior:
 
 **Anisotropic acoustic family**
 
-The raw equation classes (API on [Other equations](others.md)) are:
+The raw equation classes (API on [Other equations](others.md); the pure-qP
+pair on [AcousticVTI / AcousticTTI](acoustic_vti.md)) are:
 
 | Class | Symmetry | Dim | Reference |
 | --- | --- | --- | --- |

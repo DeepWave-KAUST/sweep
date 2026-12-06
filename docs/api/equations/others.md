@@ -237,21 +237,13 @@ classes. `method="duveneck"` returns
 
 ::: sweep.equations.AcousticAniso
 
-The pure-qP pair and its Born equations: the derivation, the three
-`s_gradient` modes and the compiled backend are in
-[Pure-qP VTI / TTI](../../user-guide/qp_born.md). `AcousticVTI` and
-`AcousticTTI` solve the decoupled pure-qP equation obtained with the acoustic
-approximation of Liang et al. (2023), in which the qSV phase velocity is set to
-zero in every direction; the operator $S_n$ follows Xu and Zhou (2014), as
-cited in the code.
-
-::: sweep.equations.AcousticVTI
-
-::: sweep.equations.AcousticTTI
-
-::: sweep.equations.AcousticVTIBorn
-
-::: sweep.equations.AcousticTTIBorn
+`AcousticVTI` and `AcousticTTI` solve the decoupled pure-qP equation obtained
+with the acoustic approximation of Liang et al. (2023), in which the qSV phase
+velocity is set to zero in every direction; the operator $S_n$ follows Xu and
+Zhou (2014), as cited in the code. These two classes and their Born equations
+(`AcousticVTIBorn`, `AcousticTTIBorn`) have their own page,
+[AcousticVTI / AcousticTTI](acoustic_vti.md): the derivation, the three
+`s_gradient` modes, the compiled backend and the class reference.
 
 ### `AcousticTariq`
 
