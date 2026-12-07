@@ -16,11 +16,22 @@ per step, as it has on a 2-D grid:
 
 - `cpp_wrapper`: the host code of a compiled call (allocating its outputs,
   launching its kernels) is generated as C++ instead of Python. The kernels
-  are the same, and so are the records and gradients, bit for bit.
+  are the same, and so are the records and gradients, bit for bit, where the
+  kernels launch with the same configurations (see below).
 - `combo_kernels`: independent small kernels of one compiled graph (the source
   injection, the receivers, the C-PML strips, the boundary ring) run as one
   launch. The records stay the same bit for bit; the gradients differ at the
   level of float32 round-off, as a few sums are taken in another order.
+
+Inductor picks the configuration a kernel launches with (how many grid points a
+thread computes, among others) by timing the candidates the first time it runs
+the kernel, and keeps the pick in its cache. A compile with `cpp_wrapper` and
+one without pick apart, as do two runs on separate caches, and the pick can
+move the results by float32 round-off (up to 7e-7 of the peak of a 2-D elastic
+record after 48 steps). In a `compile_mode` other than `"max-autotune"` and
+`"max-autotune-no-cudagraphs"` (which time the candidates regardless),
+`torch._inductor.config.triton.autotune_pointwise = False` makes every kernel
+launch with one configuration, the same in every compile.
 
 `EagerOptions(compile_cpp_wrapper=..., compile_combo_kernels=...)` sets them:
 
@@ -86,8 +97,8 @@ per step, as it has on a 2-D grid:
     Most of it is `cpp_wrapper`'s: alone, it made a gradient step of one shot 1.13
     (acoustic) and 1.21 (elastic) times faster, and `combo_kernels` alone 1.02 and
     1.03 times. The records were the same bit for bit and the gradients the same or
-    within 2e-8 relative; the gap is that of two independent compiles, which can
-    pick different configurations for a reduction kernel. The first compile of the
+    within 2e-8 relative; the gap is that of two compiles that picked the
+    configurations of their kernels apart (see above). The first compile of the
     step took about 10 s longer (17 s instead of 7 s for the acoustic forward,
     25 s instead of 17 s for its gradient), and the peak GPU memory of a gradient
     call grew by at most 5 %. In 3-D (both options asked for: the default leaves

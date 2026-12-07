@@ -75,7 +75,9 @@ INDUCTOR_23 = (2, 3) <= torch.__version__ < (2, 4)
 # boundary saving); a 3-D step keeps the GPU busy, and there they gained
 # nothing (combo_kernels made the elastic gradient 1.5 % slower).  cpp_wrapper
 # generates the host code of a call (allocations, kernel launches) as C++
-# instead of Python: the same kernels, so the same results bit for bit.
+# instead of Python: the same kernels, so the same results bit for bit where
+# they launch with the same configs (Inductor picks those by timing, for each
+# compile apart, and the pick moves float32 results by round-off).
 # combo_kernels launches the independent small kernels of a graph (C-PML
 # strips, source, receivers, boundary ring) as one: results the same up to
 # float32 round-off.
