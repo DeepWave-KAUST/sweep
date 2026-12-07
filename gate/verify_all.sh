@@ -12,7 +12,7 @@
 #     the visco and VTI-1st suites below still run as independent checks.)
 #
 # Usage:  . gate/env.sh && gate/verify_all.sh [--quick]
-#   --quick  skips gate tier B (165 configs, the long pole) and the full matrix.
+#   --quick  skips gate tier B (the long pole) and the full matrix.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 QUICK=${1:-}
