@@ -7,10 +7,19 @@ For a 2-D grid on a CUDA device from torch 2.9 the step compiles with Inductor's
 included, it compiles as before.
 ``cpp_wrapper`` keeps the kernels, so the records and gradients stay bit for bit
 those of a compile without it; ``combo_kernels`` keeps the records and moves the
-gradients by float32 round-off.  The comparisons compile both sides in one
-process and so one Inductor cache: Inductor times the candidate configs of a
-reduction kernel on its first compile, and two independent compiles of the same
-graph can pick different ones, which alone moves a gradient by ~1e-7.
+gradients by float32 round-off.  The comparisons compile both sides with one
+launch config for each kernel (``triton.autotune_pointwise=False``, see
+_compiled).  By default Inductor times the candidate configs of a kernel, a
+pointwise one included (XBLOCK 128 or 256 for most kernels here), the first time
+it runs it -- with a C++ wrapper, when it compiles it -- and keeps the fastest in
+its cache; and the config a kernel launches with moves the float32 results, an
+elastic record by up to ~7e-7 of its peak.  Compiles that time their kernels
+separately pick separately: one with the C++ wrapper and one without never share
+a timing (the wrapper marks each kernel's source with ``store_cubin``), nor do
+two compiles in caches of their own.  Compared that way, elastic records with
+and without the wrapper differed in 16 of 20 pairs, two without it in 7 of 10,
+and the comparison failed in every run on a shared cache whose two sides earlier
+processes had timed.
 
 A step whose C++ wrapper does not build (no CUDA toolkit to build it against, a
 C++ compiler that rejects Inductor's flags) compiles again without it -- not
@@ -335,10 +344,15 @@ def deterministic(monkeypatch):
 @lru_cache(maxsize=None)
 def _compiled(eq, memory, cpp, combo):
     """Record and gradients of a compile with the options asked for: not one
-    that dropped them (a C++ wrapper that failed before goes without a word)."""
+    that dropped them (a C++ wrapper that failed before goes without a word).
+    Each kernel launches with the one config Inductor's heuristics give it, as
+    under torch.use_deterministic_algorithms, not with the fastest of its
+    candidates as this compile timed them (see the module docstring)."""
+    import torch._inductor.config as inductor_config
     torch._dynamo.reset()            # each variant its own compile, under the recompile cap
     assert "cuda" not in TE._CPP_WRAPPER_FAILED
-    with warnings.catch_warnings(record=True) as caught:
+    with inductor_config.patch({"triton.autotune_pointwise": False}), \
+            warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         solver = _solver("cuda", eq, memory, compile_cpp_wrapper=cpp, compile_combo_kernels=combo)
         out, grads = _gradient(solver, "cuda", eq)

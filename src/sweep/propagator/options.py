@@ -172,12 +172,13 @@ class EagerOptions:
     steps_per_call: int | None = EAGER_DEFAULTS.steps_per_call
     # Two Inductor options of the compiled step.  cpp_wrapper generates the host
     # code of each compiled call (allocations, kernel launches) as C++ instead
-    # of Python: the same kernels, results bit for bit.  combo_kernels launches
-    # independent small kernels of one graph as one: results the same up to
-    # float32 round-off.  None = on with Inductor for a 2-D grid on a CUDA
-    # device from torch 2.9 (cpp_wrapper only in a compile_mode without CUDA
-    # graphs and where torch finds the CUDA toolkit), off elsewhere, 3-D
-    # included; True / False force them.
+    # of Python: the same kernels, results bit for bit at the same launch
+    # configs (Inductor picks them by timing, for each compile apart).
+    # combo_kernels launches independent small kernels of one graph as one:
+    # results the same up to float32 round-off.  None = on with Inductor for a
+    # 2-D grid on a CUDA device from torch 2.9 (cpp_wrapper only in a
+    # compile_mode without CUDA graphs and where torch finds the CUDA toolkit),
+    # off elsewhere, 3-D included; True / False force them.
     # A step whose C++ wrapper does not build compiles without it.  See
     # docs/user-guide/eager-tuning.md.
     compile_cpp_wrapper: bool | None = EAGER_DEFAULTS.compile_cpp_wrapper
