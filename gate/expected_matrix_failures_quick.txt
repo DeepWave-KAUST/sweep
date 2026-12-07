@@ -3,7 +3,8 @@
 # fails the run, so this is updated deliberately.
 #
 # Both entries are the equation refusing a mode it has no binding for
-# ("AcousticVTI1st{2D,3D} CUDA backward_recursive_ckpt is not yet implemented"),
-# which the harness counts as a failure.
+# ("Ckpt(mode='recursive'): AcousticVTI1st has no recursive-checkpoint C
+# binding; ...", AcousticVTI1st3D likewise), which the harness counts as a
+# failure.  The list is keyed on the cell, not on this wording.
 acoustic_vti_1st_2d/ckpt_recursive/c-cuda
 acoustic_vti_1st_3d/ckpt_recursive/c-cuda
