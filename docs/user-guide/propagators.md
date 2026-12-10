@@ -70,6 +70,12 @@ plotting with depth growing downward. The propagator reverses the user-supplied
 `(x, z)` / `(x, y, z)` coordinate tuples internally before indexing into the
 wavefield tensor.
 
+Coordinates count from the model's first cell and must stay inside the model,
+`0 <= x <= nx - 1` and likewise on the other axes: a point in the absorbing pad
+raises a `ValueError` on every impl before anything runs. Its record would be
+damped, and near the pad's outer edge it differs between impls. To place a
+point further out, extend the model.
+
 ### Sources and receivers between grid points {#location-interp}
 
 Coordinates are whole grid indices by default, and a fractional one raises a

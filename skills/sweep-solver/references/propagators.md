@@ -61,7 +61,8 @@ the rank of `sources`:
 | B (encoded) | `(1, nsrc, ndim)` | `(nt,)` or `(nsrc, nt)` | `(1, nrec, ndim)` | 1 super-shot, all sources fire together |
 
 Every shot needs the same `nrec` (pad or split otherwise). Coordinates are grid indices,
-horizontal first: `(x, z)` / `(x, y, z)`.
+horizontal first: `(x, z)` / `(x, y, z)`, and must lie inside the model (`0 <= x <= nx - 1`, ...):
+a point in the absorbing pad raises `ValueError` on every impl.
 
 ```python
 import numpy as np, torch

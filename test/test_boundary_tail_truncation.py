@@ -41,7 +41,8 @@ def _grad_2d(tail, nt=1200, n_probe=300, storage="gpu"):
     vp[40:70, 50:90] += 180.0
     vp = vp.clone().requires_grad_(True)
     src = np.array([[[45, 80]]], dtype=np.int64)
-    rec = np.array([[[22, x] for x in range(4, 156, 6)]], dtype=np.int64)
+    # (x, z): a column at x = 22 down to the model's last rows (z = 0..139)
+    rec = np.array([[[22, z] for z in range(4, 140, 6)]], dtype=np.int64)
     syn = p(_steady_wavelet(nt, dt), src, rec, models=[vp])
     g = torch.Generator(device="cpu").manual_seed(7)
     w = torch.rand(syn.shape[-2], generator=g).to(DEV)[None, None, :, None]

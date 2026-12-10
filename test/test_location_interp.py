@@ -46,7 +46,7 @@ def _prop(impl, cls_name="Acoustic", shape=SHAPE, memory="full", **kw):
     dev = "cuda" if (impl == "c" or torch.cuda.is_available()) else "cpu"
     eq = getattr(eqs, cls_name)(spatial_order=4, device=dev, backend="torch")
     mem = {"full": Full(), "bs": BoundarySaving(), "ckpt": Ckpt(chunks=40)}[memory]
-    common = dict(shape=shape, abcn=12, dh=DH, dt=DT, dev=dev, memory=mem, **kw)
+    common = dict(shape=shape, abcn=kw.pop("abcn", 12), dh=DH, dt=DT, dev=dev, memory=mem, **kw)
     if impl == "eager":
         return PropTorch(eq, impl="eager", eager_options=EagerOptions(use_compile=False), **common)
     return PropTorch(eq, impl="c", **common)
@@ -361,10 +361,47 @@ def test_taps_beyond_free_surface_are_refused():
 
 
 def test_taps_outside_the_pad_are_refused():
-    p = _prop("eager", location_interp="hicks")
+    """A point inside the model whose taps reach past a pad thinner than the
+    weighting."""
+    p = _prop("eager", location_interp="hicks", abcn=2)
     with pytest.raises(ValueError, match="outside the grid"):
-        p(_wavelet(), np.array([[20.0, 6.0]]), np.array([[[-10.5, 6.0]]]),
+        p(_wavelet(), np.array([[20.0, 6.0]]), np.array([[[0.5, 6.0]]]),
           models=[_vp(dev=_dev(p))])
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_points_outside_the_model_are_refused(impl):
+    """Both impls refuse a point outside the model -- in the absorbing pad, in
+    the stencil halo or beyond -- before running, on every input path. They
+    used to run it: damped in the pad, impl-dependent near its outer edge, and
+    beyond the runtime grid impl='c' returned a zero record without a word."""
+    nz, nx = SHAPE
+    p = _prop(impl)
+    m = [_vp(dev=_dev(p))]
+    rec, rec2 = np.array([[[30, 6]]]), np.array([[[30, 6]]] * 2)
+    cases = [   # (sources, receivers, models, match)
+        (np.array([[nx, 6]]), rec, m, r"source 0 of shot 0 at \(x, z\) = \(48, 6\).*along x"),
+        (np.array([[20, 6], [-1, 6]]), rec2, m, "source 0 of shot 1.*along x"),
+        (np.array([[20, 6], [nx + 40, 6]]), rec2, m, "source 0 of shot 1.*along x"),  # off the runtime grid
+        (np.array([[[20, 6], [20, nz]]]), rec, m, "source 1 of shot 0.*along z"),     # encoded
+        (np.array([[20, 6]]), np.array([[[30, 6], [30, -1]]]), m, "receiver 1 of shot 0.*along z"),
+        (np.array([[20, 6], [nx, 6]]), rec2, [torch.stack(m * 2)], "source 0 of shot 1"),  # per-shot models
+    ]
+    for src, r, models, match in cases:
+        with pytest.raises(ValueError, match=match):
+            p(_wavelet(), src, r, models=models)
+    li = _prop(impl, location_interp="hicks")
+    for src in (np.array([[nx, 6]]), np.array([[nx - 0.5, 6.0]])):   # whole index, fractional
+        with pytest.raises(ValueError, match="source 0 of shot 0.*outside the model along x"):
+            li(_wavelet(), src, rec, models=m)
+    shape3 = (20, 18, 22)                             # (nz, ny, nx)
+    q = _prop(impl, cls_name="Acoustic3D", shape=shape3)
+    with pytest.raises(ValueError, match=r"receiver 0 of shot 0 at \(x, y, z\).*along y"):
+        q(_wavelet(nt=40), np.array([[10, 8, 9]]), np.array([[[15, shape3[1], 4]]]),
+          models=[torch.full(shape3, 2000.0, device=_dev(q))])
+    # the model's last cell runs, and so does a point whose taps reach into the pad
+    p(_wavelet(nt=40), np.array([[nx - 1, nz - 1]]), rec, models=m)
+    li(_wavelet(nt=40), np.array([[nx - 1.5, 6.0]]), rec, models=m)
 
 
 def test_taps_above_topography_are_refused():
