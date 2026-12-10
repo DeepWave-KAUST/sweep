@@ -893,7 +893,53 @@ class PropBase:
                     f"{where} is not on a grid point, and this entry point does not apply "
                     f"location_interp={self.location_interp!r}: only PropTorch.forward does "
                     "(not imaging, domain decomposition or the backends called directly).")
+            self._refuse_points_off_runtime_grid(sources, receivers)
         return out
+
+    def _runtime_coord_box(self):
+        """``(lo, hi)``, per coordinate in ``(x, [y,] z)`` order: the lowest and
+        highest physical grid index that still lands on the runtime grid (the
+        model, its absorbing pad and the stencil halo)."""
+        halo = self._runtime_fd_halo()
+        lo, hi = [], []
+        for c in range(self.ndim):                 # (x, [y,] z) -> axis-major
+            ax = self.ndim - 1 - c
+            lo.append(-self.pad[2 * ax] - halo)
+            hi.append(self._shape_phys[ax] - 1 + self.pad[2 * ax + 1] + halo)
+        return lo, hi
+
+    def _refuse_points_off_runtime_grid(self, sources, receivers):
+        """Raise for a whole-index source or receiver beyond the runtime grid.
+
+        Checked here, before any backend shifts the coordinates, so every impl
+        refuses the same points: impl='eager' used to refuse them only when it
+        built its injection, and impl='c' never did -- its kernels skip a cell
+        off the grid, so such a source injected nothing and such a receiver
+        recorded zeros, without a word. A curvilinear grid places its points
+        itself (``_place_on_curvilinear`` refuses those outside the model), and
+        a domain-decomposed run hands each tile its own points.
+        """
+        if self.model_parallel is not None:
+            return
+        lo, hi = self._runtime_coord_box()
+        names = "xyz" if self.ndim == 3 else "xz"
+        for role, coords in (("source", sources), ("receiver", receivers)):
+            c = np.asarray(offgrid._as_numpy(coords))
+            if np.issubdtype(c.dtype, np.floating):
+                c = np.rint(c)          # off-grid points were refused above
+            bad = (c < lo) | (c > hi)
+            if not bad.any():
+                continue
+            where = tuple(int(i) for i in np.argwhere(bad.any(axis=-1))[0])
+            shot, i = (where[0], 0) if len(where) == 1 else where
+            a = int(np.argmax(bad[where]))
+            point = ", ".join(f"{v:g}" for v in c[where].tolist())
+            raise ValueError(
+                f"{role} {i} of shot {shot} at ({', '.join(names)}) = ({point}) lies "
+                f"outside the runtime grid along {names[a]}: the model spans "
+                f"{names[a]} = 0..{self._shape_phys[self.ndim - 1 - a] - 1}, and with its "
+                f"absorbing pad and stencil halo the grid spans {lo[a]}..{hi[a]}. "
+                "Coordinates are physical grid indices.")
 
     def _location_plan(self, sources, receivers):
         """``(plan, sources, receivers)`` for a call: ``plan`` a

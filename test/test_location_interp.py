@@ -367,6 +367,40 @@ def test_taps_outside_the_pad_are_refused():
           models=[_vp(dev=_dev(p))])
 
 
+@pytest.mark.parametrize("impl", IMPLS)
+def test_points_off_the_runtime_grid_are_refused(impl):
+    """Both impls refuse a whole-index point beyond the runtime grid (model,
+    pad and stencil halo) before running, on every input path; impl='c' used
+    to skip it without a word and return a zero record."""
+    halo, pad = 2, 12                       # spatial_order 4, abcn 12
+    nz, nx = SHAPE
+    p = _prop(impl)
+    m = [_vp(dev=_dev(p))]
+    rec, rec2 = np.array([[[30, 6]]]), np.array([[[30, 6]]] * 2)
+    cases = [   # (sources, receivers, models, match)
+        (np.array([[nx + pad + halo, 6]]), rec, m, r"source 0 of shot 0 at \(x, z\).*along x"),
+        (np.array([[20, 6], [-pad - halo - 1, 6]]), rec2, m, "source 0 of shot 1.*along x"),
+        (np.array([[[20, 6], [20, nz + pad + halo]]]), rec, m, "source 1 of shot 0.*along z"),
+        (np.array([[20, 6]]), np.array([[[30, 6], [30, -pad - halo - 1]]]), m,
+         "receiver 1 of shot 0.*along z"),
+        (np.array([[20, 6], [nx + pad + halo, 6]]), rec2, [torch.stack(m * 2)],   # per-shot models
+         "source 0 of shot 1.*along x"),
+    ]
+    for src, r, models, match in cases:
+        with pytest.raises(ValueError, match=match):
+            p(_wavelet(), src, r, models=models)
+    li = _prop(impl, location_interp="linear")       # a whole-index point skips the plan
+    with pytest.raises(ValueError, match="source 0 of shot 0.*outside the runtime grid"):
+        li(_wavelet(), np.array([[nx + pad + halo, 6]]), rec, models=m)
+    shape3 = (20, 18, 22)                             # (nz, ny, nx)
+    q = _prop(impl, cls_name="Acoustic3D", shape=shape3)
+    with pytest.raises(ValueError, match=r"receiver 0 of shot 0 at \(x, y, z\).*along y"):
+        q(_wavelet(nt=40), np.array([[10, 8, 9]]), np.array([[[15, shape3[1] + pad + halo, 4]]]),
+          models=[torch.full(shape3, 2000.0, device=_dev(q))])
+    # the last cell of the runtime grid still runs
+    p(_wavelet(nt=40), np.array([[nx + pad + halo - 1, 6]]), rec, models=m)
+
+
 def test_taps_above_topography_are_refused():
     topo = np.full(SHAPE[1], 4, np.int64)
     p = _prop("eager", location_interp="linear", topography=topo)

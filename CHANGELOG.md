@@ -64,6 +64,14 @@ and this project adheres to
   depth of the call chain in between.
 
 ### Fixed
+- A whole-index source or receiver beyond the runtime grid (the model, its
+  absorbing pad and the stencil halo) ran on `impl='c'` without a word: its
+  kernels skip a cell off the grid, so the source injected nothing and the
+  receiver recorded zeros. `impl='eager'` refused the source with its padded
+  indices. Every impl now raises the same `ValueError` before running, with the
+  point's own coordinates and the range of the offending axis, for one source
+  per shot, an encoded super-shot, receivers and per-shot models, in 2-D and
+  3-D. Points on the runtime grid run as before.
 - `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,
   so `Acoustic1st(device=...)` raised `ModuleNotFoundError: No module named
   'jax'` where jax is not installed. It now defaults to `'torch'` like every
