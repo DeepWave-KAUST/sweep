@@ -91,7 +91,7 @@ struct AcousticCPMLTensor {
 // PML-carrying wavefield tensor struct exist, before any kernel launch.
 template <typename WF>
 inline void acoustic_init_aux_slabs(SolverContext& ctx, const WF& wf) {
-    long lz = -1, ly = -1, lx = -1;
+    int64_t lz = -1, ly = -1, lx = -1;
     if (wf.use_pml && wf.psix_t.defined() && wf.psix_t.numel() > 0) {
         lx = wf.psix_t.size(-1);
         lz = wf.psiz_t.size(2);
@@ -135,9 +135,9 @@ struct AcousticWavefieldPointer {
     // from the bound tensor shapes.  Equals spatial_size for full-domain
     // (legacy) tensors, the slab numel for strip tensors — so the batch
     // offset below is correct for both layouts without any driver flag.
-    long aux_bn_x = -1;
-    long aux_bn_y = -1;
-    long aux_bn_z = -1;
+    int64_t aux_bn_x = -1;
+    int64_t aux_bn_y = -1;
+    int64_t aux_bn_z = -1;
 
     __device__ AcousticWavefieldPointer offset(
         int b,
@@ -147,9 +147,9 @@ struct AcousticWavefieldPointer {
         AcousticWavefieldPointer out = *this;
 
         int shift = b * spatial_size;
-        long sx = aux_bn_x >= 0 ? (long)b * aux_bn_x : (long)shift;
-        long sy = aux_bn_y >= 0 ? (long)b * aux_bn_y : (long)shift;
-        long sz = aux_bn_z >= 0 ? (long)b * aux_bn_z : (long)shift;
+        int64_t sx = aux_bn_x >= 0 ? (int64_t)b * aux_bn_x : (int64_t)shift;
+        int64_t sy = aux_bn_y >= 0 ? (int64_t)b * aux_bn_y : (int64_t)shift;
+        int64_t sz = aux_bn_z >= 0 ? (int64_t)b * aux_bn_z : (int64_t)shift;
 
         out.u_prev += shift;
         out.u_now  += shift;
@@ -391,7 +391,7 @@ struct AcousticWavefieldTensor {
         }
 
         if (use_pml) {
-            auto bn = [](const Buf& t) -> long {
+            auto bn = [](const Buf& t) -> int64_t {
                 return t.defined() && t.numel() > 0 ? t.numel() / t.size(0) : -1;
             };
             v.aux_bn_x = bn(psix_t);

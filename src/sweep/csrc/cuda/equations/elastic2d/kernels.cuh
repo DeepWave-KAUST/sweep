@@ -111,8 +111,8 @@ void elastic_velocity_cell(
     // __restrict__ re-read was register-forwarded anyway), and stores are
     // gated by stored() -- outside the band they wrote exact zeros.  The
     // float expression tree is unchanged.
-    long xi = solver.aux_rd_x2(iz, ix);
-    long zi = solver.aux_rd_z2(iz, ix);
+    int64_t xi = solver.aux_rd_x2(iz, ix);
+    int64_t zi = solver.aux_rd_z2(iz, ix);
     bool st_x = solver.aux_x.stored(ix);
     bool st_z = solver.aux_z.stored(iz);
 
@@ -260,8 +260,8 @@ void elastic_stress_cell(
     float bxh = cpml.bxh[ix];
 
     // Slab-resident memory variables: see elastic_velocity_kernel.
-    long xi = solver.aux_rd_x2(iz, ix);
-    long zi = solver.aux_rd_z2(iz, ix);
+    int64_t xi = solver.aux_rd_x2(iz, ix);
+    int64_t zi = solver.aux_rd_z2(iz, ix);
     bool st_x = solver.aux_x.stored(ix);
     bool st_z = solver.aux_z.stored(iz);
 
@@ -724,8 +724,8 @@ void elastic_stress_adjoint_prepare_cell(
     // Slab-resident memory variables: unweighted reads go through rd() but
     // feed only b*-weighted terms (zero outside the band); stores are gated
     // by stored() and grouped per axis (independent arrays, same thread).
-    long xi = solver.aux_rd_x2(iz, ix);
-    long zi = solver.aux_rd_z2(iz, ix);
+    int64_t xi = solver.aux_rd_x2(iz, ix);
+    int64_t zi = solver.aux_rd_z2(iz, ix);
 
     float tmp_vxx = f.m_vxx[xi] + bar_dvx_dx;
     float tmp_vzz = f.m_vzz[zi] + bar_dvz_dz;
@@ -934,8 +934,8 @@ void elastic_velocity_adjoint_prepare_cell(
     float bxh = cpml.bxh[ix];
 
     // Slab-resident memory variables: see elastic_stress_adjoint_prepare.
-    long xi = solver.aux_rd_x2(iz, ix);
-    long zi = solver.aux_rd_z2(iz, ix);
+    int64_t xi = solver.aux_rd_x2(iz, ix);
+    int64_t zi = solver.aux_rd_z2(iz, ix);
 
     float tmp_sxxx = f.m_sxxx[xi] + bar_dsxx_dx;
     float tmp_sxzz = f.m_sxzz[zi] + bar_dsxz_dz;

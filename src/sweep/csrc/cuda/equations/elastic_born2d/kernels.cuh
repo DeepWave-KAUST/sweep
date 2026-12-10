@@ -91,8 +91,8 @@ __global__ void __launch_bounds__(256) elastic_born_velocity_kernel(
         float axh = cpml.axh[ix];
         float bxh = cpml.bxh[ix];
 
-        long xi = solver.aux_rd_x2(iz, ix);
-        long zi = solver.aux_rd_z2(iz, ix);
+        int64_t xi = solver.aux_rd_x2(iz, ix);
+        int64_t zi = solver.aux_rd_z2(iz, ix);
         bool st_x = solver.aux_x.stored(ix);
         bool st_z = solver.aux_z.stored(iz);
 
@@ -202,7 +202,7 @@ __global__ void __launch_bounds__(256) elastic_born_stress_kernel(
 
     float az = 0.f, bz = 0.f, azh = 0.f, bzh = 0.f;
     float ax = 0.f, bx = 0.f, axh = 0.f, bxh = 0.f;
-    long xi = 0, zi = 0;
+    int64_t xi = 0, zi = 0;
     bool st_x = false, st_z = false;
     if (in_pml) {
         az = cpml.az[iz]; bz = cpml.bz[iz]; azh = cpml.azh[iz]; bzh = cpml.bzh[iz];

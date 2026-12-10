@@ -27,8 +27,8 @@ std::vector<Buf> slice_wavefields(
         "Acoustic LSRTM 3D wavefield buffer does not contain enough tensors."
     );
     return std::vector<Buf>(
-        tensors.begin() + static_cast<long>(start),
-        tensors.begin() + static_cast<long>(start + count)
+        tensors.begin() + static_cast<int64_t>(start),
+        tensors.begin() + static_cast<int64_t>(start + count)
     );
 }
 

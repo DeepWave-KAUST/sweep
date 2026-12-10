@@ -8,9 +8,9 @@ built for CUDA 13 and needs driver >= 580. With an older driver torch cannot sta
 CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
 `impl='c'` reports no visible GPU. Install the matching torch first, then sweep:
 
-!!! tip "On a Mac?"
-    Pick **macOS** in the selector. [macOS (Apple silicon)](#macos-apple-silicon) covers
-    what runs there and what does not.
+!!! tip "On a Mac or on Windows?"
+    Pick your OS in the selector. [macOS (Apple silicon)](#macos-apple-silicon) and
+    [Windows](#windows) cover what runs there and what does not.
 
 <div class="sweep-install" id="sweep-install">
   <div class="sweep-install__row" data-key="os">
@@ -18,6 +18,7 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     <div class="sweep-install__opts">
       <button data-v="linux">Linux</button>
       <button data-v="mac">macOS (Apple silicon)</button>
+      <button data-v="win">Windows</button>
     </div>
   </div>
   <div class="sweep-install__row" data-key="pkg">
@@ -42,6 +43,8 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
       <button data-v="bw" data-os="linux">B200 · RTX 50 (Blackwell)</button>
       <button data-v="none" data-os="linux">No NVIDIA GPU</button>
       <button data-v="apple" data-os="mac">Apple silicon (M1–M4)</button>
+      <button data-v="winnv" data-os="win">NVIDIA GPU</button>
+      <button data-v="winnone" data-os="win">No NVIDIA GPU</button>
     </div>
   </div>
   <div class="sweep-install__row" data-key="cuda">
@@ -57,6 +60,8 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
       <button data-v="cu132" data-os="linux">CUDA 13.2</button>
       <button data-v="cpu" data-os="linux">CPU</button>
       <button data-v="mps" data-os="mac">MPS · CPU</button>
+      <button data-v="wincu128" data-os="win">CUDA 12.8</button>
+      <button data-v="wincpu" data-os="win">CPU</button>
     </div>
   </div>
   <div class="sweep-install__row sweep-install__row--cmd">
@@ -94,10 +99,15 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
 (function () {
   var root = document.getElementById("sweep-install");
   if (!root) return;
-  var isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) ||
-                          navigator.platform || "");
+  var platform = (navigator.userAgentData && navigator.userAgentData.platform) ||
+                 navigator.platform || "";
   var state = { os: "linux", pkg: "sweepx", tool: "pip", gpu: "std", cuda: "cu126" };
-  var linuxPick = { gpu: "std", cuda: "cu126" };  // restored when switching back from macOS
+  // The GPU and compute platform last picked under each OS, restored on switching back.
+  var osPick = {
+    linux: { gpu: "std", cuda: "cu126" },
+    mac:   { gpu: "apple", cuda: "mps" },
+    win:   { gpu: "winnv", cuda: "wincu128" }
+  };
   // Which compute platforms a card can use (torch.cuda.get_arch_list()):
   // cu121, cu124 and cu126 carry sm_70; cu128 (torch 2.11, what pip picks there),
   // cu129 and cu13x do not (nor does sweep's cu13 core). cu121, cu124 and cu126
@@ -107,7 +117,9 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     std:   ["auto", "cu126", "cu121", "cu124", "cu128", "cu129", "cu130", "cu132"],
     bw:    ["auto", "cu130", "cu132", "cu128", "cu129"],  // first = default
     none:  ["cpu"],
-    apple: ["mps"]
+    apple: ["mps"],
+    winnv:   ["wincu128"],
+    winnone: ["wincpu"]
   };
   var notes = {
     cu121: "Driver >= 525. This index stops at <strong>torch 2.5</strong>; pip picks 2.5.1. " +
@@ -135,16 +147,20 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
            "(<code>impl='eager'</code>) on the Apple GPU or the CPU; <code>impl='c'</code> needs CUDA. " +
            "PyPI has no macOS wheel, so pip builds sweep from the source distribution " +
            "(about a minute, no compiler needed). MPS has no float64: see " +
-           "<a href=\"#macos-apple-silicon\">macOS (Apple silicon)</a>."
+           "<a href=\"#macos-apple-silicon\">macOS (Apple silicon)</a>.",
+    wincu128: "PyPI has no Windows wheel, so pip installs the source distribution and " +
+           "<code>python -m sweep.build</code> compiles the CUDA core on your machine, once. " +
+           "That needs Visual Studio 2022 Build Tools and a CUDA 12 Toolkit: see " +
+           "<a href=\"#windows\">Windows</a>. The core compiles and loads on Windows 10; " +
+           "it has not been run on a Windows machine with an NVIDIA GPU yet.",
+    wincpu: "PyPI's torch for Windows is the CPU build. sweep runs on the eager backend " +
+           "(<code>impl='eager'</code>); nothing compiles and no compiler is needed. " +
+           "<code>impl='c'</code> on the CPU is Linux-only: see <a href=\"#windows\">Windows</a>."
   };
   function pick(key, v) {
     if (key === "os" && v !== state.os) {
-      if (v === "mac") {
-        linuxPick = { gpu: state.gpu, cuda: state.cuda };
-        state.gpu = "apple"; state.cuda = "mps";
-      } else {
-        state.gpu = linuxPick.gpu; state.cuda = linuxPick.cuda;
-      }
+      osPick[state.os] = { gpu: state.gpu, cuda: state.cuda };
+      state.gpu = osPick[v].gpu; state.cuda = osPick[v].cuda;
     }
     state[key] = v;
     if (state.tool !== "uv" && state.cuda === "auto") state.cuda = "cu126";
@@ -154,9 +170,16 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
   }
   function command() {
     var p = state.pkg, c = state.cuda;
-    if (state.os === "mac") {
+    if (state.os === "mac" || c === "wincpu") {
       return state.tool === "uv" ? "uv pip install torch " + p
                                  : "pip install torch\npip install " + p;
+    }
+    if (state.os === "win") {
+      return (state.tool === "uv"
+                ? "uv pip install " + p + " --torch-backend=cu128"
+                : "pip install torch --index-url https://download.pytorch.org/whl/cu128\n" +
+                  "pip install " + p) +
+             "\npython -m sweep.build";
     }
     if (state.tool === "uv") {
       return "uv pip install " + p + " --torch-backend=" + c;
@@ -186,7 +209,9 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     var row = b.closest(".sweep-install__row[data-key]");
     if (row) pick(row.getAttribute("data-key"), b.getAttribute("data-v"));
   });
-  if (isMac) pick("os", "mac"); else render();
+  if (/mac/i.test(platform)) pick("os", "mac");
+  else if (/win/i.test(platform)) pick("os", "win");
+  else render();
 })();
 </script>
 
@@ -250,6 +275,61 @@ dev = torch.device("cuda" if torch.cuda.is_available()
   takes more than 25 minutes on an M3 Max. Measured on an M3 Max (36 GB), 42 of the
   62 notebooks run to the end on MPS.
 
+## Windows
+
+sweep installs on Windows (x86-64). PyPI has a prebuilt wheel only for Linux,
+so pip installs the source distribution; that needs no compiler. What runs:
+
+- **Without an NVIDIA GPU**: the eager backend (`impl='eager'`) on the CPU.
+- **With an NVIDIA GPU**: the eager backend on the GPU, and `impl='c'` once the CUDA
+  core has been compiled on your machine (below).
+
+!!! note "Not yet run on a Windows GPU"
+    On Windows 10 the CUDA core compiles and loads, and the tests that need no GPU pass.
+    We have no Windows machine with an NVIDIA GPU, so the compiled kernels have not been
+    run there. If you try it, please
+    [open an issue](https://github.com/DeepWave-KAUST/sweep/issues) with what you see.
+
+### CPU only
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+pip install torch
+pip install sweepx
+```
+
+### With an NVIDIA GPU
+
+Compiling the CUDA core needs two things installed first:
+
+- **Visual Studio 2022** or its **Build Tools**, with the *Desktop development with C++*
+  workload. sweep locates it itself, so any terminal works; no Developer Command Prompt.
+- A **CUDA Toolkit** of your torch's CUDA major (12.x for the command below). Its
+  installer sets `CUDA_PATH`, which is how sweep finds `nvcc.exe`.
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install sweepx
+python -m sweep.build
+```
+
+`python -m sweep.build` compiles the core once (about two minutes on 32 cores) and caches
+it; later runs load the cached `sweep_core.dll`. On a machine with no visible GPU (a CI
+runner, a VM), name the target architecture first: `set TORCH_CUDA_ARCH_LIST=8.9`, then
+`python -m sweep.build --no-gpu-required`.
+
+- **Linux-only**: `impl='c'` on the CPU (the host core needs g++ or clang++) and
+  boundary compression (`BoundarySaving(compress='bitcomp')`). A script that asks for
+  `impl='c'` on the CPU runs eager instead.
+- **`torch.compile` on the CPU needs `cl.exe` on the `PATH`.** From a plain terminal it
+  is not, so sweep warns and runs the eager step uncompiled (slower, same result). Start
+  Python from the *x64 Native Tools Command Prompt for VS 2022* to compile it.
+- **Tested with** Windows 10 22H2 (Chinese GBK system locale), Python 3.12, Visual
+  Studio 2022 Build Tools (MSVC 14.44), CUDA Toolkit 12.8 and torch 2.11.0+cu128.
+
 ## From source
 
 Install torch first, as above, then:
@@ -294,7 +374,8 @@ device: cuda | backend: c
 gather: (1, 500, 64, 1) | finite: True
 ```
 
-On a Mac, expect `device: mps | backend: eager`.
+On a Mac, expect `device: mps | backend: eager`; on Windows without an NVIDIA GPU,
+`device: cpu | backend: eager`.
 
 `backend: c` on `device: cuda` means the compiled CUDA backend is working. If you see `device: cpu` on
 a GPU machine, torch cannot use your GPU: reinstall it with the selector above. If you

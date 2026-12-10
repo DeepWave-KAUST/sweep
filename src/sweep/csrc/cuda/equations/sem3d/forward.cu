@@ -20,7 +20,7 @@ void acoustic3d_forward(const Sem3dForwardInputCore& in) {
     const int m = ngll * ngll * ngll, nrec = in.n_rec, nt = in.nt, B = in.batch;
     const float dt2 = static_cast<float>(in.dt * in.dt);
     const int kdir = static_cast<int>(in.dirichlet_idx.numel());
-    const long ngB = static_cast<long>(ng) * B;
+    const int64_t ngB = static_cast<int64_t>(ng) * B;
 
     const int*  ibool = in.ibool.data_ptr<int32_t>();
     const float* D = in.D.data_ptr<float>();
@@ -42,8 +42,8 @@ void acoustic3d_forward(const Sem3dForwardInputCore& in) {
     const float* inv_M = in.inv_M.data_ptr<float>();
     const float* pattern = in.src_pattern.data_ptr<float>();
     const float* wavelet = in.wavelet.data_ptr<float>();
-    const long*  didx = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  didx = kdir > 0 ? in.dirichlet_idx.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* seis = nrec > 0 ? in.seis.data_ptr<float>() : nullptr;
 
@@ -110,8 +110,8 @@ void acoustic3d_forward(const Sem3dForwardInputCore& in) {
 // Python builds both sides; a mismatch would address the wrong node silently.
 static void sem3d_check_slab(const Sem3dCpmlForwardInputCore& in) {
     if (in.psi_slab == 0) return;
-    SWEEP_CHECK(static_cast<long>(in.nx) * in.ny * in.nz == in.n_global,
-                "psi_slab: nx*ny*nz = ", static_cast<long>(in.nx) * in.ny * in.nz,
+    SWEEP_CHECK(static_cast<int64_t>(in.nx) * in.ny * in.nz == in.n_global,
+                "psi_slab: nx*ny*nz = ", static_cast<int64_t>(in.nx) * in.ny * in.nz,
                 " != n_global ", in.n_global);
     SWEEP_CHECK(in.tab_x.numel() == in.nx && in.tab_y.numel() == in.ny
                 && in.tab_z.numel() == in.nz, "psi_slab: table lengths != nx/ny/nz");
@@ -123,7 +123,7 @@ static void sem3d_check_slab(const Sem3dCpmlForwardInputCore& in) {
     SWEEP_CHECK(in.ring_slot_x.element_size() == 8 && in.dir_slot_x.element_size() == 8
                 && in.ring_slot_y.element_size() == 8 && in.ring_slot_z.element_size() == 8,
                 "psi_slab: slot lists must be int64");
-    const long n[3] = {sem3d_slab_len(0, in), sem3d_slab_len(1, in), sem3d_slab_len(2, in)};
+    const int64_t n[3] = {sem3d_slab_len(0, in), sem3d_slab_len(1, in), sem3d_slab_len(2, in)};
     const Buf* f[21] = {&in.psi_x, &in.psi_y, &in.psi_z, &in.zeta_x, &in.zeta_y, &in.zeta_z,
                                   &in.psi_x_n, &in.psi_y_n, &in.psi_z_n,
                                   &in.zeta_x_n, &in.zeta_y_n, &in.zeta_z_n,
@@ -249,7 +249,7 @@ void acoustic3d_cpml_dd_step(const Sem3dCpmlForwardInputCore& in, int64_t n) {
         in.zeta_y_n.data_ptr<float>(), in.zeta_z_n.data_ptr<float>(), ng, sl);
     if (kdir > 0) {
         const int db = (kdir + TPB - 1) / TPB;
-        const long* didx = in.dirichlet_idx.data_ptr<int64_t>();
+        const int64_t* didx = in.dirichlet_idx.data_ptr<int64_t>();
         SWEEP_LAUNCH_ON(sem2d::sem2d_dirichlet_fill, db, TPB, 0, stream, in.u_next.data_ptr<float>(), didx, kdir);
         float* f[6] = {in.psi_x_n.data_ptr<float>(), in.psi_y_n.data_ptr<float>(),
                        in.psi_z_n.data_ptr<float>(), in.zeta_x_n.data_ptr<float>(),
@@ -308,7 +308,7 @@ void acoustic3d_cpml_dd_step(const Sem3dCpmlForwardInputCore& in, int64_t n) {
         // BS composes with the decomposition at zero extra exchange.
         const int nband = static_cast<int>(in.band_idx.numel());
         if (nband > 0) {
-            const long* bg = in.band_idx.data_ptr<int64_t>();
+            const int64_t* bg = in.band_idx.data_ptr<int64_t>();
             const int bkind = in.band_kind;
             float* f[7] = {in.u_next.data_ptr<float>(),
                            in.psi_x_n.data_ptr<float>(),
@@ -378,7 +378,7 @@ void elastic3d_forward(const Sem3dElasticForwardInputCore& in) {
     const float* py_ = in.pat_y.data_ptr<float>();
     const float* pz_ = in.pat_z.data_ptr<float>();
     const float* wav = in.wavelet.data_ptr<float>();
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* sx = nrec > 0 ? in.seis_x.data_ptr<float>() : nullptr;
     float* sy = nrec > 0 ? in.seis_y.data_ptr<float>() : nullptr;
@@ -506,7 +506,7 @@ void elastic_vs3d_forward(const Sem3dVsForwardInputCore& in) {
     const float* py_ = in.pat_y.data_ptr<float>();
     const float* pz_ = in.pat_z.data_ptr<float>();
     const float* wav = in.wavelet.data_ptr<float>();
-    const long*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
+    const int64_t*  rec_G = nrec > 0 ? in.rec_G.data_ptr<int64_t>() : nullptr;
     const float* rec_W = nrec > 0 ? in.rec_W.data_ptr<float>() : nullptr;
     float* sx = nrec > 0 ? in.seis_x.data_ptr<float>() : nullptr;
     float* sy = nrec > 0 ? in.seis_y.data_ptr<float>() : nullptr;
@@ -527,7 +527,7 @@ void elastic_vs3d_forward(const Sem3dVsForwardInputCore& in) {
     float* s_vy = save ? in.save_vy.data_ptr<float>() : nullptr;
     float* s_vz = save ? in.save_vz.data_ptr<float>() : nullptr;
     float* s_gv = save ? in.save_gv.data_ptr<float>() : nullptr;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
 
     const size_t sh_v = static_cast<size_t>(9 * m) * sizeof(float);
     const size_t sh_g = static_cast<size_t>(3 * m) * sizeof(float);

@@ -225,7 +225,7 @@ def parse_equation_header(path: Path) -> list[tuple[str, list[tuple[str, str, st
     blocks: list[tuple[str, list]] = []
     ns = None
     pending = ""
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         if not pending and _SKIP.match(raw):
             continue
         if not pending:

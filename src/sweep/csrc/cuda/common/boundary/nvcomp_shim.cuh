@@ -23,7 +23,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#if !defined(SWEEP_HOST_CORE)
+#if !defined(SWEEP_HOST_CORE) && !defined(_WIN32)
 #include <dlfcn.h>   // the host core links without -ldl and never loads nvCOMP
 #endif
 
@@ -109,6 +109,10 @@ inline void load(const char* path)
 #if defined(SWEEP_HOST_CORE)
     SWEEP_CHECK(false, "nvCOMP (", path, ") cannot be loaded into the host core: boundary "
                 "compression runs on a CUDA device only.");
+#elif defined(_WIN32)
+    // dlopen/dlsym below are POSIX; the Windows core has no loader for nvCOMP.
+    SWEEP_CHECK(false, "nvCOMP (", path, ") cannot be loaded on Windows: boundary "
+                "compression (compress='bitcomp') is available on Linux only.");
 #else
     std::lock_guard<std::mutex> lock(api_mutex());
     Api& a = api();

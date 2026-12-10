@@ -32,7 +32,7 @@ pip install sweepx
 Install a torch built for your driver first: PyPI's default torch is CUDA 13 and needs
 driver >= 580, so on an older driver (or a V100) use `cu126` as above. The
 [install selector](https://sweepx.deepwave.group/solver/getting-started/installation/)
-gives the exact command for your GPU and driver.
+gives the exact command for your GPU and driver, and for macOS and Windows.
 
 The wheel ships prebuilt CUDA cores, so the compiled backend (`impl='c'`) works right
 after install with any PyTorch version: no nvcc, no compiler, no build step. It needs

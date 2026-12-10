@@ -120,7 +120,7 @@ ForwardOutputCore forward_core(const ForwardInputCore& in)
     auto record = bound_required(p.record_out, {N, nrec, p.nt},
                                  "record_out (acoustic_vrz3d/forward, cuda_layout.record_shape)");
     SWEEP_CHECK(record.is_contiguous() &&
-                record.size(-1) == static_cast<long>(p.nt),
+                record.size(-1) == static_cast<int64_t>(p.nt),
                 "record_out must be contiguous with trailing dim nt");
 
     // save_all_wavefields keeps a fresh per-call buffer; it is a full-run-only

@@ -33,7 +33,7 @@ static __global__ void biot3d_grad_p(
     if (tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     extern __shared__ float sh[];
     sh[tid] = p[ibool[off]];
     __syncthreads();
@@ -78,13 +78,13 @@ static __global__ void biot3d_force(
 
 // K4 (points): a fluid's pressure on the solid, f += w p n.
 static __global__ void biot3d_ifc_el(
-    const float* __restrict__ p, const long* __restrict__ gidx, const float* __restrict__ w,
+    const float* __restrict__ p, const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ ny, const float* __restrict__ nz,
     float* __restrict__ f, int n_pts, int ng)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_pts) return;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float pw = w[j] * p[g];
     atomicAdd(&f[g], pw * nx[j]);
     atomicAdd(&f[ng + g], pw * ny[j]);
@@ -107,14 +107,14 @@ static __global__ void biot3d_flux(
     const float* __restrict__ pqx, const float* __restrict__ pqy, const float* __restrict__ pqz,
     float wv, int velocity_mode, float dt,
     float* __restrict__ s_f, float* __restrict__ s_qs, float* __restrict__ s_rs,
-    int n_k, int coff, long eoff, int noff, int m, long Em, int ng)
+    int n_k, int coff, int64_t eoff, int noff, int m, int64_t Em, int ng)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_k) return;
     const int node = node_order[noff + j];
     const int base = coff + j * K;
-    const float* Ei = dragE + eoff + static_cast<long>(j) * K * K;
-    const float* Pi = dragP + eoff + static_cast<long>(j) * K * K;
+    const float* Ei = dragE + eoff + static_cast<int64_t>(j) * K * K;
+    const float* Pi = dragP + eoff + static_cast<int64_t>(j) * K * K;
     const float im = inv_m[node];
     const float fd[3] = {f[node], f[ng + node], f[2 * ng + node]};
     float sq[3] = {0.f, 0.f, 0.f};
@@ -206,7 +206,7 @@ static __global__ void biot3d_stress(
     if (tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     extern __shared__ float sh[];
     float* s_vx = sh; float* s_vy = sh + m; float* s_vz = sh + 2 * m;
     const int g0 = ibool[off];
@@ -270,7 +270,7 @@ static __global__ void biot3d_div_q(
     const float* __restrict__ Igx, const float* __restrict__ Igy,
     const float* __restrict__ Igz,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    float* __restrict__ divq, float* __restrict__ Pq, int ngll, int E, long n_global)
+    float* __restrict__ divq, float* __restrict__ Pq, int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -278,7 +278,7 @@ static __global__ void biot3d_div_q(
     if (tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const bool layer = a_x && __syncthreads_or(
         a_x[off] != 0.f || a_y[off] != 0.f || a_z[off] != 0.f ||
         b_x[off] != 0.f || b_y[off] != 0.f || b_z[off] != 0.f);
@@ -342,13 +342,13 @@ static __global__ void biot3d_cpml_q(
 // K9 (points): div q -= w v.n.
 static __global__ void biot3d_ifc_ac(
     const float* __restrict__ vx, const float* __restrict__ vy, const float* __restrict__ vz,
-    const long* __restrict__ gidx, const float* __restrict__ w, const float* __restrict__ nx,
+    const int64_t* __restrict__ gidx, const float* __restrict__ w, const float* __restrict__ nx,
     const float* __restrict__ ny, const float* __restrict__ nz, float* __restrict__ divq,
     int n_pts)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_pts) return;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     atomicAdd(&divq[g], -w[j] * (nx[j] * vx[g] + ny[j] * vy[g] + nz[j] * vz[g]));
 }
 
@@ -357,9 +357,9 @@ static __global__ void biot3d_stress2(
     float* __restrict__ sig, float* __restrict__ r, const float* __restrict__ q,
     const float* __restrict__ alpha, const float* __restrict__ dp,
     const float* __restrict__ b, float decay, float gain, int viscous,
-    float* __restrict__ save_q, const int* __restrict__ ibool, long Em)
+    float* __restrict__ save_q, const int* __restrict__ ibool, int64_t Em)
 {
-    const long off = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t off = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (off >= Em) return;
     const float ds = alpha[off] * dp[ibool[off]];
     sig[off] -= ds; sig[Em + off] -= ds; sig[2 * Em + off] -= ds;
@@ -387,9 +387,9 @@ static __global__ void biot3d_stress_T(
     float decay, float gain, int viscous, const int* __restrict__ ibool,
     float* __restrict__ lgv, float* __restrict__ ldp,
     float* __restrict__ gLd, float* __restrict__ gMu, float* __restrict__ gAl,
-    float* __restrict__ gB, long Em)
+    float* __restrict__ gB, int64_t Em)
 {
-    const long off = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t off = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (off >= Em) return;
     float L[6], g[9];
     #pragma unroll
@@ -427,13 +427,13 @@ static __global__ void biot3d_stress_T(
 
 // K9^T (points).
 static __global__ void biot3d_ifc_ac_T(
-    const float* __restrict__ ldivq, const long* __restrict__ gidx, const float* __restrict__ w,
+    const float* __restrict__ ldivq, const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ ny, const float* __restrict__ nz,
     float* __restrict__ lvx, float* __restrict__ lvy, float* __restrict__ lvz, int n_pts)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_pts) return;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     const float l = -w[j] * ldivq[g];
     atomicAdd(&lvx[g], l * nx[j]);
     atomicAdd(&lvy[g], l * ny[j]);
@@ -464,7 +464,7 @@ static __global__ void biot3d_stress_grad_T(
     if (tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const int g = ibool[off];
     const float ladiv = -ldivq[g];
     const float wa = wJ[off] * alpha[off];
@@ -548,7 +548,7 @@ static __global__ void biot3d_div_q_T(
     const float* __restrict__ Igx, const float* __restrict__ Igy,
     const float* __restrict__ Igz,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global)
+    int ngll, int E, int64_t n_global)
 {
     const int e = blockIdx.x;
     if (e >= E) return;
@@ -556,7 +556,7 @@ static __global__ void biot3d_div_q_T(
     if (tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     const bool layer = a_x && __syncthreads_or(
         a_x[off] != 0.f || a_y[off] != 0.f || a_z[off] != 0.f ||
         b_x[off] != 0.f || b_y[off] != 0.f || b_z[off] != 0.f);
@@ -596,18 +596,18 @@ static __global__ void biot3d_flux_T(
     float wv, int velocity_mode, float dt, float* __restrict__ lf, float* __restrict__ lg,
     float* __restrict__ gE, float* __restrict__ gP, float* __restrict__ gwr,
     float* __restrict__ gshare, float* __restrict__ gim, float* __restrict__ gMm,
-    float* __restrict__ gW, int kstep, int n_k, int coff, long eoff, int noff, int m,
-    long Em, int ng)
+    float* __restrict__ gW, int kstep, int n_k, int coff, int64_t eoff, int noff, int m,
+    int64_t Em, int ng)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     float wgrad = 0.f;
     if (j < n_k) {
         const int node = node_order[noff + j];
         const int base = coff + j * K;
-        const float* Ei = dragE + eoff + static_cast<long>(j) * K * K;
-        const float* Pi = dragP + eoff + static_cast<long>(j) * K * K;
-        float* gEi = gE + eoff + static_cast<long>(j) * K * K;
-        float* gPi = gP + eoff + static_cast<long>(j) * K * K;
+        const float* Ei = dragE + eoff + static_cast<int64_t>(j) * K * K;
+        const float* Pi = dragP + eoff + static_cast<int64_t>(j) * K * K;
+        float* gEi = gE + eoff + static_cast<int64_t>(j) * K * K;
+        float* gPi = gP + eoff + static_cast<int64_t>(j) * K * K;
         const float im = inv_m[node];
         const float fd[3] = {s_f[node], s_f[ng + node], s_f[2 * ng + node]};
         const float lv[3] = {lvx[node], lvy[node], lvz[node]};
@@ -730,9 +730,9 @@ static __global__ void biot3d_flux_T(
 // K5^T (element part).
 static __global__ void biot3d_g_T(
     const float* __restrict__ lg, float* __restrict__ lr, float* __restrict__ lgp,
-    const float* __restrict__ wJ, const float* __restrict__ qmask, int m, long Em)
+    const float* __restrict__ wJ, const float* __restrict__ qmask, int m, int64_t Em)
 {
-    const long off = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t off = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (off >= Em) return;
     const float w = wJ[off] * qmask[off / m];
     #pragma unroll
@@ -762,13 +762,13 @@ static __global__ void biot3d_force_T(
 
 // K4^T (points).
 static __global__ void biot3d_ifc_el_T(
-    const float* __restrict__ lf, const long* __restrict__ gidx, const float* __restrict__ w,
+    const float* __restrict__ lf, const int64_t* __restrict__ gidx, const float* __restrict__ w,
     const float* __restrict__ nx, const float* __restrict__ ny, const float* __restrict__ nz,
     float* __restrict__ lp, int n_pts, int ng)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_pts) return;
-    const long g = gidx[j];
+    const int64_t g = gidx[j];
     atomicAdd(&lp[g], w[j] * (nx[j] * lf[g] + ny[j] * lf[ng + g] + nz[j] * lf[2 * ng + g]));
 }
 
@@ -792,7 +792,7 @@ static __global__ void biot3d_grad_p_T(
     if (tid >= m) return;
     const int kx = tid % ngll, ky = (tid / ngll) % ngll, kz = tid / (ngll * ngll);
     const int off = e * m + tid;
-    const long Em = static_cast<long>(E) * m;
+    const int64_t Em = static_cast<int64_t>(E) * m;
     float l3[3] = {lgp[off], lgp[Em + off], lgp[2 * Em + off]};
     if (lmp) {
         const float a3[3] = {a_x[off], a_y[off], a_z[off]};

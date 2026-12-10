@@ -175,7 +175,8 @@ def make_build_extension(BuildExtension):
 def shipped_core_paths(root_dir=ROOT_DIR):
     """Every prebuilt core under src/sweep/lib/<tag>/: one per CUDA major the
     wheel ships (cu12, cu13) and the host core (cpu), sorted by tag."""
-    return sorted(glob.glob(os.path.join(root_dir, "src", "sweep", "lib", "*", "libsweep_core.so")))
+    name = "sweep_core.dll" if sys.platform == "win32" else "libsweep_core.so"
+    return sorted(glob.glob(os.path.join(root_dir, "src", "sweep", "lib", "*", name)))
 
 
 def shipped_core_tags(root_dir=ROOT_DIR):
@@ -247,6 +248,10 @@ def require_shipped_core(root_dir=ROOT_DIR):
 def host_wheel_platform():
     """manylinux tag of the build host, or plain linux when glibc is unknown."""
     machine = platform.machine() or "x86_64"
+    if sys.platform == "win32":
+        # wheel's tag for 64-bit Windows; sys.platform_machine would give the
+        # invalid "win32_AMD64"
+        return "win_amd64" if machine.lower() in ("amd64", "x86_64") else f"win_{machine.lower()}"
     if not sys.platform.startswith("linux"):
         return f"{sys.platform}_{machine}"
     libc, version = platform.libc_ver()

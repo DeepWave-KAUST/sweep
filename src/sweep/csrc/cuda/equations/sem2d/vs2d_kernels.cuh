@@ -20,7 +20,7 @@ namespace sem2d {
 // tp = ptau_l (vx_x + vz_z), ts = mtau_l, and the stress takes dt/2 sum (r+ + r).
 // rmem (3 nsls, E*m), xx zz xz per mechanism; w = (a_0 .., c_0 ..).
 __device__ __forceinline__ void vs2d_gsls_step(
-    float* __restrict__ sig, float* __restrict__ rmem, long Em, int off,
+    float* __restrict__ sig, float* __restrict__ rmem, int64_t Em, int off,
     const float gv[4], float dt, int nsls, const float* __restrict__ ptau,
     const float* __restrict__ mtau, const float* __restrict__ w)
 {
@@ -32,7 +32,7 @@ __device__ __forceinline__ void vs2d_gsls_step(
         const float F[3] = {tp - 2.f * ts * gv[1], tp - 2.f * ts * gv[0], ts * exz};
         #pragma unroll
         for (int k = 0; k < 3; ++k) {
-            float* r = rmem + static_cast<long>(3 * l + k) * Em + off;
+            float* r = rmem + static_cast<int64_t>(3 * l + k) * Em + off;
             const float r0 = *r, rn = a * r0 - c * F[k];
             sums[k] += rn + r0;
             *r = rn;
@@ -45,7 +45,7 @@ __device__ __forceinline__ void vs2d_gsls_step(
 
 // The adjoint of vs2d_gsls_step (see vs3d_gsls_adjoint).
 __device__ __forceinline__ void vs2d_gsls_adjoint(
-    const float* __restrict__ lsig, float* __restrict__ lrmem, long Em, int off,
+    const float* __restrict__ lsig, float* __restrict__ lrmem, int64_t Em, int off,
     const float* __restrict__ gvs, float dt, int nsls, const float* __restrict__ ptau,
     const float* __restrict__ mtau, const float* __restrict__ w,
     float* __restrict__ gPt, float* __restrict__ gMt, float lg[4])
@@ -63,7 +63,7 @@ __device__ __forceinline__ void vs2d_gsls_adjoint(
         float mu[3];
         #pragma unroll
         for (int k = 0; k < 3; ++k) {
-            float* lr = lrmem + static_cast<long>(3 * l + k) * Em + off;
+            float* lr = lrmem + static_cast<int64_t>(3 * l + k) * Em + off;
             const float lam = *lr + h * ls[k];
             *lr = a * lam + h * ls[k];
             mu[k] = -c * lam;
@@ -89,7 +89,7 @@ __global__ void sem2d_vs_sigma_div(
     const float* __restrict__ Iex, const float* __restrict__ Iez,
     const int* __restrict__ ibool, const float* __restrict__ D,
     float* __restrict__ Rx, float* __restrict__ Rz, float* __restrict__ P,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // C: the C-PML on the divergence by direction, per node: psi_j = a psi_j + b P_j
 // (the slot's direction j % 2), R_i += its two slots of P + psi. a_n (4, n_global):
@@ -153,7 +153,7 @@ __global__ void sem2d_vs_sigma_div_T(
     const float* __restrict__ Ixx, const float* __restrict__ Ixz,
     const float* __restrict__ Iex, const float* __restrict__ Iez,
     const int* __restrict__ ibool, const float* __restrict__ D,
-    int ngll, int E, long n_global);
+    int ngll, int E, int64_t n_global);
 
 // Launch KERNEL<NC> for the input's stiffness count (0 isotropic, 4 VTI, 6 TTI).
 // KERNEL##_by_nc is the kernel's table, <6>, <4>, <0>.

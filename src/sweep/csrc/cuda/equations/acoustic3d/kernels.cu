@@ -228,11 +228,11 @@ __global__ void accumulate_adcig_3d(
 
     int stride_y = nx;
     int stride_z = nx * ny;
-    long spatial_size = (long)nx * ny * nz;
+    int64_t spatial_size = (int64_t)nx * ny * nz;
 
     const float* u_forward_b  = u_forward  + b * spatial_size;
     const float* u_backward_b = u_backward + b * spatial_size;
-    long base = (long)iz * stride_z + (long)iy * stride_y;   // + ix
+    int64_t base = (int64_t)iz * stride_z + (int64_t)iy * stride_y;   // + ix
 
     for (int l = -max_lag; l <= max_lag; ++l) {
         int xs = ix - l;   // u_s(x - h)
@@ -241,7 +241,7 @@ __global__ void accumulate_adcig_3d(
             continue;
         float prod = u_forward_b[base + xs] * u_backward_b[base + xr];
         int lbin = l + max_lag;
-        adcig[((long)lbin * B + b) * spatial_size + base + ix] += prod;
+        adcig[((int64_t)lbin * B + b) * spatial_size + base + ix] += prod;
     }
 }
 
@@ -313,15 +313,15 @@ __global__ void acoustic3d_air_clear_kernel(
     // implicit zero (the FD kernel never writes them), so only clear the
     // stored part.  Full-domain (legacy) tensors report stored() everywhere.
     if (solver.aux_x.stored(ix)) {
-        long xi = solver.aux_idx_x3(iz, iy, ix);
+        int64_t xi = solver.aux_idx_x3(iz, iy, ix);
         f.psix[xi] = 0.f; f.zetax[xi] = 0.f;
     }
     if (solver.aux_y.stored(iy)) {
-        long yi = solver.aux_idx_y3(iz, iy, ix);
+        int64_t yi = solver.aux_idx_y3(iz, iy, ix);
         f.psiy[yi] = 0.f; f.zetay[yi] = 0.f;
     }
     if (solver.aux_z.stored(iz)) {
-        long zi = solver.aux_idx_z3(iz, iy, ix);
+        int64_t zi = solver.aux_idx_z3(iz, iy, ix);
         f.psiz[zi] = 0.f; f.zetaz[zi] = 0.f;
     }
     if (u_this) u_this[b * spatial_size + idx] = 0.f;

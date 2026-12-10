@@ -92,7 +92,7 @@ struct ElasticCPMLTensor {
 // twin).  Full-length tensors select the identity (legacy) layout.
 template <typename WF>
 inline void elastic_init_aux_slabs(SolverContext& ctx, const WF& wf) {
-    long lz = -1, ly = -1, lx = -1;
+    int64_t lz = -1, ly = -1, lx = -1;
     if (wf.use_pml && wf.m_vxx_t.defined() && wf.m_vxx_t.numel() > 0) {
         lx = wf.m_vxx_t.size(-1);
         lz = wf.m_vzz_t.size(2);
@@ -153,9 +153,9 @@ struct ElasticWavefieldPointer {
     float* __restrict__ m_syzy;
     float* __restrict__ m_syzz;
 
-    long aux_bn_x = -1;
-    long aux_bn_y = -1;
-    long aux_bn_z = -1;
+    int64_t aux_bn_x = -1;
+    int64_t aux_bn_y = -1;
+    int64_t aux_bn_z = -1;
 
     __device__ ElasticWavefieldPointer offset(int b, int spatial_size) const
     {
@@ -163,9 +163,9 @@ struct ElasticWavefieldPointer {
         const int shift = b * spatial_size;
         // Memory variables may live in per-axis slabs; view() records their
         // per-batch numels (== spatial_size for legacy full-domain tensors).
-        const long sx_ = aux_bn_x >= 0 ? (long)b * aux_bn_x : (long)shift;
-        const long sy_ = aux_bn_y >= 0 ? (long)b * aux_bn_y : (long)shift;
-        const long sz_ = aux_bn_z >= 0 ? (long)b * aux_bn_z : (long)shift;
+        const int64_t sx_ = aux_bn_x >= 0 ? (int64_t)b * aux_bn_x : (int64_t)shift;
+        const int64_t sy_ = aux_bn_y >= 0 ? (int64_t)b * aux_bn_y : (int64_t)shift;
+        const int64_t sz_ = aux_bn_z >= 0 ? (int64_t)b * aux_bn_z : (int64_t)shift;
 
         out.vx += shift;
         if (out.vy) out.vy += shift;
@@ -365,7 +365,7 @@ struct ElasticWavefieldTensor {
         }
 
         if (use_pml) {
-            auto bn = [](const Buf& t) -> long {
+            auto bn = [](const Buf& t) -> int64_t {
                 return t.defined() && t.numel() > 0 ? t.numel() / t.size(0) : -1;
             };
             v.aux_bn_x = bn(m_vxx_t);

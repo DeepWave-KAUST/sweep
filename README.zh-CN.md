@@ -29,7 +29,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126   # 按驱�
 pip install sweepx
 ```
 
-先装和驱动匹配的 torch:PyPI 默认的 torch 是 CUDA 13 版,要求驱动 >= 580;驱动更旧(或用 V100)就按上面装 `cu126`。[安装选择器](https://sweepx.deepwave.group/solver/getting-started/installation/)会按你的 GPU 和驱动给出具体命令。
+先装和驱动匹配的 torch:PyPI 默认的 torch 是 CUDA 13 版,要求驱动 >= 580;驱动更旧(或用 V100)就按上面装 `cu126`。[安装选择器](https://sweepx.deepwave.group/solver/getting-started/installation/)会按你的 GPU 和驱动给出具体命令,macOS 和 Windows 也在里面选。
 
 wheel 自带预编译的 CUDA core,装完就能用编译版后端(`impl='c'`),任意 PyTorch 版本都行:不需要 nvcc、不需要编译器,也没有编译步骤。只需要 NVIDIA GPU 和驱动;按你 torch 的 CUDA 版本自动选 core(CUDA 12:V100 及更新的卡;CUDA 13:T4 及更新的卡,驱动 >= 580)。eager(PyTorch)和 JAX 后端是纯 Python。
 

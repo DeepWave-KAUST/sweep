@@ -49,6 +49,11 @@ and this project adheres to
   in each family, with its import and its models, or prints the candidates
   and what to state where there is not exactly one (exit 0 / 1; 2 for a query
   no family can run).
+- Windows: `python -m sweep.build` compiles the CUDA core with Visual Studio
+  2022 and a CUDA Toolkit (`sweep_core.dll`), from any terminal; `impl='c'`
+  then loads it as on Linux. The host (CPU) core and
+  `BoundarySaving(compress='bitcomp')` remain Linux-only. The Linux build is
+  unchanged.
 
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a

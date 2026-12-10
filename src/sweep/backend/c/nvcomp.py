@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 
 from .loader import _ERR_CAP, _raise_core, any_core_lib, core_lib, kind_for_device
 
@@ -27,6 +28,9 @@ _LIB_NAME = "libnvcomp.so.6"
 
 def find_library() -> str:
     """The ``libnvcomp.so.6`` to load, or raise ImportError saying how to get one."""
+    if sys.platform == "win32":
+        raise ImportError("BoundarySaving(compress='bitcomp') is available on Linux only: "
+                          "the Windows core has no loader for nvCOMP.")
     env = os.environ.get("SWEEP_NVCOMP_LIB", "").strip()
     if env:
         if not os.path.isfile(env):

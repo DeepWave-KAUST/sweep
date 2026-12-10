@@ -37,6 +37,29 @@ _PKG = Path(__file__).resolve().parents[2]   # the ``sweep`` package: this modul
 _CSRC = _PKG / "csrc"
 _LIB = _PKG / "lib"      # shipped cores: lib/<cu tag>/libsweep_core.so + core.json
 
+# Windows differs in file names (sweep_core.dll, nvcc.exe, cufft64_<n>.dll,
+# nvcuda.dll), in having no rpath (a dependent DLL is found through
+# os.add_dll_directory or by already being loaded), in its host compiler
+# (MSVC: its own flag spellings, see _CORE_FLAGS_WIN) and in its quoting.  The
+# POSIX paths below are untouched: the Linux build.ninja is pinned byte for
+# byte by test_build_windows.py, because its flags are the numerics.
+_WIN = sys.platform == "win32"
+
+
+def core_filename() -> str:
+    """The core's file name: ``libsweep_core.so``; ``sweep_core.dll`` on Windows
+    (no ``lib`` prefix -- the import library beside it is ``sweep_core.lib``)."""
+    return "sweep_core.dll" if _WIN else "libsweep_core.so"
+
+
+def _nvcc_name() -> str:
+    return "nvcc.exe" if _WIN else "nvcc"
+
+
+def _shim_ext() -> str:
+    """Suffix torch's cpp_extension gives the compiled shim (``LIB_EXT``)."""
+    return ".pyd" if _WIN else ".so"
+
 _module = None          # cached compiled module (SWEEP_JIT_FULL; process-local)
 _core_so = None         # cached Path of the core this process runs on
 
@@ -77,6 +100,8 @@ def _of_major(path: str, major: int | None) -> bool:
     version is insufficient for CUDA runtime version")."""
     if major is None:
         return True
+    if os.path.basename(path) == "x64":        # Windows: nvidia/<drawer>/lib/x64
+        path = os.path.dirname(path)
     m = _tag_major(os.path.basename(os.path.dirname(path)))
     return m is None or m == major
 
@@ -152,11 +177,11 @@ def _pip_nvcc_homes(want: int | None) -> list[Path]:
     homes: list[Path] = []
     for root in _nvidia_pip_roots():
         r = Path(root)
-        drawers = [Path(p).parent.parent for p in glob.glob(str(r / "cu[0-9]*" / "bin" / "nvcc"))]
+        drawers = [Path(p).parent.parent for p in glob.glob(str(r / "cu[0-9]*" / "bin" / _nvcc_name()))]
         drawers.sort(key=lambda p: _tag_major(p.name) or 0, reverse=True)
         mine = [p for p in drawers if want is not None and _tag_major(p.name) == want]
         homes += mine
-        if (r / "cuda_nvcc" / "bin" / "nvcc").is_file():
+        if (r / "cuda_nvcc" / "bin" / _nvcc_name()).is_file():
             homes.append(r / "cuda_nvcc")
         homes += [p for p in drawers if p not in mine]
     return homes
@@ -202,7 +227,7 @@ def _find_cuda_home() -> str | None:
     # 1. explicit env (respect user config, but only if it matches torch's CUDA)
     for env in ("CUDA_HOME", "CUDA_PATH"):
         h = os.environ.get(env)
-        if h and match(Path(h) / "bin" / "nvcc"):
+        if h and match(Path(h) / "bin" / _nvcc_name()):
             result = h
             break
     # 2. the pip nvcc wheel, in either layout (nvidia/cu13/bin/nvcc or
@@ -210,7 +235,7 @@ def _find_cuda_home() -> str | None:
     #    refuses the other major's nvcc whichever directory it sits in
     if result is None:
         for home in _pip_nvcc_homes(want):
-            if match(home / "bin" / "nvcc"):
+            if match(home / "bin" / _nvcc_name()):
                 result = str(home)
                 break
     # 3. nvcc on PATH (version-checked -> skips old /usr/bin/nvcc)
@@ -230,11 +255,23 @@ def _nvidia_pip_libs(major: int | None = None) -> list[str]:
     glob covers both layouts); with ``major``, only that CUDA major's (see
     :func:`_of_major`)."""
     libs: list[str] = []
+    # Windows wheels keep the linker's import libraries one level deeper.
+    pats = [("*", "lib", "x64"), ("*", "lib")] if _WIN else [("*", "lib")]
     for base in _nvidia_pip_roots():
-        for lib in sorted(glob.glob(os.path.join(base, "*", "lib"))):
-            if _of_major(lib, major):
+        for pat in pats:
+            for lib in sorted(glob.glob(os.path.join(base, *pat))):
+                if not _of_major(lib, major):
+                    continue
                 libs.append(lib)
     return libs
+
+
+def _nvidia_pip_bins() -> list[str]:
+    """``nvidia/*/bin``: where the pip CUDA wheels keep their DLLs on Windows."""
+    bins: list[str] = []
+    for base in _nvidia_pip_roots():
+        bins += sorted(glob.glob(os.path.join(base, "*", "bin")))
+    return bins
 
 
 def _ensure_ninja_on_path() -> None:
@@ -302,7 +339,7 @@ def _shim_abi() -> int | None:
     except Exception:
         pass
     try:
-        text = (_CSRC / "core" / "capi.h").read_text()
+        text = (_CSRC / "core" / "capi.h").read_text(encoding="utf-8")
         m = re.search(r"^\s*#define\s+SWEEP_CORE_ABI_VERSION\s+(\d+)", text, re.M)
         return int(m.group(1)) if m else None
     except Exception:
@@ -315,7 +352,7 @@ def _driver_version_raw() -> int | None:
     driver library or the call fails."""
     import ctypes
     try:
-        lib = ctypes.CDLL("libcuda.so.1")
+        lib = ctypes.CDLL("nvcuda.dll" if _WIN else "libcuda.so.1")
         fn = lib.cuDriverGetVersion
         fn.argtypes = [ctypes.POINTER(ctypes.c_int)]
         fn.restype = ctypes.c_int
@@ -434,9 +471,9 @@ def _shipped_core() -> tuple[Path | None, str]:
         so = Path(env).expanduser().resolve()
         if not so.is_file():
             return None, f"SWEEP_CORE={env} is not a file"
-        if so.name != "libsweep_core.so":
+        if so.name != core_filename():
             # -lsweep_core is what the link line says, so the name is fixed.
-            return None, "SWEEP_CORE must point at a file named libsweep_core.so"
+            return None, f"SWEEP_CORE must point at a file named {core_filename()}"
         side = so.parent / "core.json"
         if not side.is_file():
             if _torch_cuda_major() is None:
@@ -453,7 +490,7 @@ def _shipped_core() -> tuple[Path | None, str]:
     if ver is None:
         return None, "torch has no CUDA build"
     d = _LIB / _core_tag(ver)
-    so = d / "libsweep_core.so"
+    so = d / core_filename()
     if not so.is_file():
         return None, f"no shipped core for {_core_tag(ver)} (no {so})"
     try:
@@ -468,7 +505,7 @@ def _shipped_tags() -> list[str]:
     """The ``lib/<tag>/`` drawers of this install that hold a
     ``libsweep_core.so`` (``["cu12", "cu13"]`` for a full wheel), sorted -- fit
     or not, so a user can see which cores the install carries."""
-    hits = glob.glob(os.path.join(str(_LIB), "*", "libsweep_core.so"))
+    hits = glob.glob(os.path.join(str(_LIB), "*", core_filename()))
     return sorted(os.path.basename(os.path.dirname(p)) for p in hits if os.path.isfile(p))
 
 
@@ -490,6 +527,39 @@ def _cufft_soname(major: int | None) -> str | None:
     return f"libcufft.so.{major - 1}" if major in (12, 13) else None
 
 
+def _cufft_dll(major: int | None) -> str | None:
+    """Windows' name for the same runtime :func:`_cufft_soname` names:
+    ``cufft64_11.dll`` for the cu12 core, ``cufft64_12.dll`` for cu13."""
+    return f"cufft64_{major - 1}.dll" if major in (12, 13) else None
+
+
+_dll_dirs: list = []   # os.add_dll_directory handles, held so the dirs stay added
+
+
+def _preload_cufft_win(cuda_home: str | None) -> None:
+    """:func:`_preload_cufft` for Windows.  There is no rpath, and since
+    Python 3.8 ctypes no longer searches PATH for a DLL's dependencies, so the
+    directory holding cuFFT is added with ``os.add_dll_directory`` and the DLL
+    itself loaded by full path -- a DLL already in the process satisfies the
+    core's import of the same name."""
+    import ctypes
+    dll = _cufft_dll(_torch_cuda_major())
+    dirs = _nvidia_pip_bins()
+    if cuda_home:
+        dirs.append(os.path.join(cuda_home, "bin"))
+    for d in dirs:
+        cands = [os.path.join(d, dll)] if dll else \
+            sorted(glob.glob(os.path.join(d, "cufft64_*.dll")), key=len)
+        for c in cands:
+            if os.path.isfile(c):
+                try:
+                    _dll_dirs.append(os.add_dll_directory(d))
+                    ctypes.CDLL(c)
+                    return
+                except OSError:
+                    continue
+
+
 def _pip_wheel(name: str, major: int | None) -> str:
     """The pip name of an NVIDIA CUDA wheel for a CUDA major, for messages:
     CUDA 12 (and older) wheels carry the major as a suffix
@@ -505,6 +575,8 @@ def _preload_cufft(cuda_home: str | None) -> None:
     site-packages) still resolves -- the soname of torch's major, so a mixed
     install never hands a cu13 core the cu12 runtime.  Nothing found: fall
     through to the dynamic loader silently."""
+    if _WIN:
+        return _preload_cufft_win(cuda_home)
     import ctypes
     dirs = _nvidia_pip_libs(_torch_cuda_major())
     if cuda_home:
@@ -620,7 +692,7 @@ def can_build() -> tuple[bool, str]:
 def _build_major(cuda_home: str | None) -> int | None:
     """The CUDA major of the nvcc under ``cuda_home`` (torch's when it cannot be
     asked): the one whose pip libraries a link line may reach."""
-    ver = _nvcc_version(os.path.join(cuda_home, "bin", "nvcc")) if cuda_home else None
+    ver = _nvcc_version(os.path.join(cuda_home, "bin", _nvcc_name())) if cuda_home else None
     return ver[0] if ver else _torch_cuda_major()
 
 
@@ -631,6 +703,8 @@ def _cufft_link_flag(cuda_home: str) -> str:
     at link time -- the soname of the toolkit's own major (``libcufft.so.11``
     for a CUDA 12 nvcc, ``.so.12`` for CUDA 13), never the other layout's on a
     mixed install; the shortest ``libcufft.so.*`` around is the last resort."""
+    if _WIN:
+        return "-lcufft"        # the import library cufft.lib carries no version
     toolkit_libs = [os.path.join(cuda_home, "lib64"), os.path.join(cuda_home, "lib")]
     major = _build_major(cuda_home)
     pip = _nvidia_pip_libs(major)
@@ -686,9 +760,38 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def _proc_stat_win(pid: int) -> tuple[str, str] | None:
+    """:func:`_proc_stat` for Windows: ``("R" | "X", creation time)`` from the
+    process handle.  ``("X", "")`` when the PID names no process; None when it
+    cannot be asked (another user's process: alive as far as this one can tell)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenProcess(0x1000, False, pid)             # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ("X", "") if ctypes.get_last_error() == 87 else None   # ERROR_INVALID_PARAMETER
+    try:
+        code = wintypes.DWORD()
+        t = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)) \
+                or not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+            return None
+        start = (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+        return ("R" if code.value == 259 else "X", str(start))        # 259: STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
 def _proc_stat(pid: int) -> tuple[str, str] | None:
     """(state, start time in clock ticks since boot) of a process, from
     /proc/<pid>/stat; None where that cannot be read (no /proc, or gone)."""
+    if _WIN:
+        return _proc_stat_win(pid)
     try:
         with open(f"/proc/{pid}/stat", "rb") as fh:
             text = fh.read().decode(errors="replace")
@@ -731,6 +834,10 @@ def _holder_gone(record: str) -> bool:
         return False
     if pid <= 0 or machine != _machine():
         return False
+    if _WIN:
+        # os.kill(pid, 0) is no probe on Windows (signal 0 is CTRL_C_EVENT).
+        st = _proc_stat(pid)
+        return st is not None and (st[0] == "X" or bool(rest and st[1] != rest[0]))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -747,6 +854,23 @@ def _read_text(path: str) -> str | None:
             return fh.read()
     except OSError:
         return None
+
+
+def _remove_file(path: str) -> None:
+    """``os.remove``.  Windows refuses to delete a file another process has
+    open (WinError 32) -- a waiter reading the holder's record, for a few
+    microseconds -- so there the removal is retried for up to two seconds.
+    POSIX deletes an open file; one call, as before."""
+    import time
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.remove(path)
+            return
+        except PermissionError:
+            if not _WIN or time.monotonic() > deadline:
+                raise
+            time.sleep(0.005)
 
 
 class _FileBaton:
@@ -771,6 +895,10 @@ class _FileBaton:
             self.fd = os.open(self.lock_file_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             return False
+        except PermissionError:
+            if not _WIN:
+                raise
+            return False            # Windows: the file is there, mid-delete or mid-read
         try:
             os.write(self.fd, _holder_record().encode())
             os.fsync(self.fd)       # readable on another NFS client too
@@ -838,7 +966,7 @@ class _FileBaton:
             return False            # not ours to touch (permissions): wait, as before
         try:
             if _read_text(self.lock_file_path) == record:
-                os.remove(self.lock_file_path)
+                _remove_file(self.lock_file_path)
             gone = True             # removed, or a fresh lock took its place
         except FileNotFoundError:
             gone = True
@@ -847,7 +975,7 @@ class _FileBaton:
         finally:
             os.close(fd)
             try:
-                os.remove(breaker)
+                _remove_file(breaker)
             except OSError:
                 pass
         return gone
@@ -857,7 +985,7 @@ class _FileBaton:
             os.close(self.fd)
             self.fd = None
         try:
-            os.remove(self.lock_file_path)
+            _remove_file(self.lock_file_path)
         except FileNotFoundError:
             pass
 
@@ -1049,7 +1177,7 @@ def _arch_ceiling_reason(cuda_home: str) -> str:
     if floor is None:
         return ""
     need, arch = floor
-    ver = _nvcc_version(os.path.join(cuda_home, "bin", "nvcc"))
+    ver = _nvcc_version(os.path.join(cuda_home, "bin", _nvcc_name()))
     if ver is None or ver >= need:
         return ""
     return (f"the nvcc found ({cuda_home}, CUDA {ver[0]}.{ver[1]}) cannot compile for "
@@ -1066,9 +1194,85 @@ _CORE_FLAGS = ["--expt-relaxed-constexpr", "--compiler-options", "'-fPIC'", "-O3
                "-Xcompiler=-Wno-deprecated-declarations", "-Xcompiler=-fvisibility=hidden", "-std=c++17"]
 
 
+# The same numerics in MSVC's spelling.  -fPIC and -fvisibility=hidden have no
+# Windows meaning (a DLL exports only what capi.h marks __declspec(dllexport)).
+# torch's cpp_extension used to add /MD and /EHsc to every MSVC compile; this
+# graph is sweep's own, so they are spelled here -- /EHsc in particular, as the
+# core throws internally and catches at the C boundary, and without it MSVC
+# does not unwind destructors.  /utf-8: 58 csrc files are UTF-8 with non-ASCII
+# bytes, some inside string literals, which MSVC otherwise decodes in the
+# system code page.  Measured on a zh-CN (GBK, cp936) Windows without it: the
+# build *succeeds*, with 1792 C4819 warnings, and string literals are silently
+# rewritten -- "FS \u2014 follow-up" came out of the DLL as "FS \xe2\x80?follow-up",
+# a GBK lead byte having swallowed the space after it.  Not /permissive-: that
+# worked around torch's compiled_autograd.h, and the core includes no torch
+# header.
+_CORE_FLAGS_WIN = ["--expt-relaxed-constexpr", "-O3", "--use_fast_math",
+                   "-Xcompiler=/wd4996", "-Xcompiler=/MD", "-Xcompiler=/EHsc",
+                   "-Xcompiler=/utf-8", "-std=c++17"]
+# nvcc -shared links through cl.exe, not link.exe directly, and a cl given no
+# runtime flag defaults to /MT -- it hands link.exe the STATIC CRT's default
+# libraries, against objects compiled /MD that import the DLL CRT (__imp_fminf
+# & co.): LNK4098 and ~2400 unresolved __imp_* symbols.  So /MD goes to the
+# link step as well.  And NVIDIA's cudart_static.lib is itself built /MT
+# (dumpbin /directives: /DEFAULTLIB:LIBCMT), which would leave two CRTs in one
+# DLL -- two heaps -- so LIBCMT is refused and cudart's CRT calls bind to the
+# DLL CRT like everything else.  cudart stays static, as on Linux: no
+# cudart64_*.dll to find at load time.
+_LINK_FLAGS_WIN = ["-Xcompiler=/MD", "-Xlinker=/NODEFAULTLIB:LIBCMT"]
+
+
+def _ninja_path(p: str) -> str:
+    """A path in ninja's own build-line syntax: ``$``, spaces and the drive
+    colon (``C$:``) escaped -- what torch's cpp_extension writes on Windows."""
+    return p.replace("$", "$$").replace(" ", "$ ").replace(":", "$:")
+
+
+def _ninja_cmd(args: list[str]) -> str:
+    """Arguments for a command in a ninja file on Windows: CreateProcess quoting
+    (``subprocess.list2cmdline``), then ninja's ``$`` escape.  ``shlex.quote``
+    is POSIX shell quoting; Windows reads its single quotes literally."""
+    import subprocess
+    return subprocess.list2cmdline(args).replace("$", "$$")
+
+
+def _core_ninja_win(core_dir: Path, sources: list[str], inc: list[str], cuda_home: str) -> str:
+    """:func:`_core_ninja` for Windows: the same two rules and the same
+    defines and gencode, with MSVC flags, Windows quoting and a DLL.  Paths
+    are taken apart with Windows semantics explicitly (``ntpath`` /
+    ``PureWindowsPath``), so the graph does not depend on the host that writes
+    it -- a ``PosixPath`` would read a whole ``C:\\...`` path as one name."""
+    import ntpath
+    from pathlib import PureWindowsPath
+    nvcc = ntpath.join(cuda_home, "bin", _nvcc_name())
+    libs = [f"-L{d}" for d in _nvidia_pip_libs(_build_major(cuda_home))] + [_cufft_link_flag(cuda_home)]
+    cflags = _CORE_DEFINES + _gencode_flags() + _CORE_FLAGS_WIN + [f"-I{d}" for d in inc]
+    lines = [f"nvcc = {_ninja_cmd([nvcc])}", f"cflags = {_ninja_cmd(cflags)}", "",
+             "rule nvcc",
+             "  command = $nvcc --generate-dependencies-with-compile --dependency-output $out.d $cflags -c $in -o $out",
+             "  depfile = $out.d", "  deps = gcc", "",
+             # nvcc -shared drives link.exe /DLL; it leaves sweep_core.lib (the
+             # import library) and sweep_core.exp beside the DLL.
+             "rule link", f"  command = $nvcc -shared {_ninja_cmd(_LINK_FLAGS_WIN)} -o $out $in "
+                          f"{_ninja_cmd(libs)}", ""]
+    objs = []
+    for src in sources:
+        # .obj: cl.exe, which nvcc links through, takes ".o" for an unknown
+        # file type (D9024 once per object) -- harmless, but it is the noise
+        # the real link errors would otherwise drown in.
+        obj = _ninja_path(PureWindowsPath(src).stem + ".obj")
+        objs.append(obj)
+        lines.append(f"build {obj}: nvcc {_ninja_path(src)}")
+    name = core_filename()
+    lines += ["", f"build {name}: link {' '.join(objs)}", "", f"default {name}", ""]
+    return "\n".join(lines)
+
+
 def _core_ninja(core_dir: Path, sources: list[str], inc: list[str], cuda_home: str) -> str:
+    if _WIN:
+        return _core_ninja_win(core_dir, sources, inc, cuda_home)
     import shlex
-    nvcc = os.path.join(cuda_home, "bin", "nvcc")
+    nvcc = os.path.join(cuda_home, "bin", _nvcc_name())
     cufft = _cufft_link_flag(cuda_home)
     if not cufft.startswith("-lcufft"):
         cufft = "-Xlinker " + cufft                     # -l:libcufft.so.<n> is the host linker's spelling
@@ -1108,7 +1312,13 @@ def _source_stamp() -> str:
         h.update(_digest(p).encode())
         h.update(b"\n")
     h.update(b"--\n")
-    for flag in _CORE_DEFINES + _gencode_flags() + _CORE_FLAGS:
+    # The flags this platform's graph actually writes.  On Windows that is the
+    # MSVC list *and* the link flags, which are constants there (POSIX link
+    # flags depend on where cuFFT sits and were never in the stamp): without
+    # them a changed link line reuses the stale DLL silently.  POSIX unchanged,
+    # so a core cached by an earlier version stays current.
+    flags = (_CORE_FLAGS_WIN + _LINK_FLAGS_WIN) if _WIN else _CORE_FLAGS
+    for flag in _CORE_DEFINES + _gencode_flags() + flags:
         h.update(flag.encode())
         h.update(b"\n")
     return h.hexdigest()
@@ -1132,7 +1342,7 @@ def _local_core_current(build_dir: Path) -> bool:
     the stamp written when it was built equals :func:`_source_stamp` now.
     Anything that cannot be told (no torch, unreadable files) is "not current",
     which falls through to the build path and its own diagnostics."""
-    so = build_dir / "core" / "libsweep_core.so"
+    so = build_dir / "core" / core_filename()
     stamp = _stamp_path(build_dir)
     if not so.is_file() or not stamp.is_file():
         return False
@@ -1150,7 +1360,48 @@ def _cached_local_core() -> Path | None:
         build_dir = _build_dir()
     except OSError:
         return None
-    return build_dir / "core" / "libsweep_core.so" if _local_core_current(build_dir) else None
+    return build_dir / "core" / core_filename() if _local_core_current(build_dir) else None
+
+
+def _msvc_env() -> dict | None:
+    """The environment ``vcvars64.bat`` sets up, for a Windows shell that has
+    none: nvcc needs ``cl.exe`` on PATH.  torch's cpp_extension activated MSVC
+    like this before every Windows build; this graph is sweep's own, so it does
+    it itself rather than lean on a private helper (setuptools dropped
+    ``msvc14_get_vc_env``; distutils' ``_get_vc_env`` now warns it is private).
+    ``vswhere`` -- installed with every Visual Studio / Build Tools since 2017
+    -- names the newest install with the x64 C++ tools.
+
+    None when a developer prompt is already active or a ``cl.exe`` is on PATH
+    (the user's choice stands), or when nothing is found; the build then fails
+    with nvcc's own "Cannot find compiler 'cl.exe' in PATH"."""
+    if not _WIN or "VSCMD_ARG_TGT_ARCH" in os.environ or shutil.which("cl"):
+        return None
+    import subprocess
+    vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                           "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    try:
+        inst = subprocess.run(
+            [vswhere, "-latest", "-products", "*", "-requires",
+             "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
+            capture_output=True, text=True, timeout=60).stdout.strip().splitlines()
+        bat = os.path.join(inst[0], "VC", "Auxiliary", "Build", "vcvars64.bat") if inst else ""
+        if not os.path.isfile(bat):
+            return None
+        # "call" first: a line opening with a quote has its outer quotes
+        # stripped by cmd /c when the path holds a special character -- and
+        # "Program Files (x86)" does -- which would cut it at the space.  /u
+        # makes set print UTF-16, so non-ASCII values survive any code page.
+        out = subprocess.run(f'cmd /u /c call "{bat}" >nul && set',
+                             capture_output=True, timeout=120).stdout.decode("utf-16-le", "replace")
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return None
+    env = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k:
+            env[k] = v
+    return env if "VSCMD_ARG_TGT_ARCH" in env else None
 
 
 def _build_core(build_dir: Path, sources: list[str], inc: list[str], cuda_home: str, verbose: bool) -> Path:
@@ -1175,17 +1426,18 @@ def _build_core(build_dir: Path, sources: list[str], inc: list[str], cuda_home: 
     while not baton.try_acquire():
         baton.wait()
         if _local_core_current(build_dir):
-            return core_dir / "libsweep_core.so"
+            return core_dir / core_filename()
     try:
-        r = subprocess.run(_ninja_command(core_dir), capture_output=not verbose, text=True)
+        r = subprocess.run(_ninja_command(core_dir), capture_output=not verbose, text=True,
+                           env=_msvc_env())        # None: inherit (always, off Windows)
         if r.returncode != 0:
-            raise RuntimeError("sweep core build (libsweep_core.so) failed:\n"
+            raise RuntimeError(f"sweep core build ({core_filename()}) failed:\n"
                                + (r.stdout or "")[-4000:] + (r.stderr or "")[-4000:])
-        if (core_dir / "libsweep_core.so").exists():
+        if (core_dir / core_filename()).exists():
             _write_stamp(build_dir, _source_stamp())
     finally:
         baton.release()
-    so = core_dir / "libsweep_core.so"
+    so = core_dir / core_filename()
     if not so.exists():
         raise RuntimeError(f"sweep core build left no {so}")
     return so
@@ -1216,7 +1468,7 @@ def _will_build(build_dir: Path, core_shipped: bool = False) -> bool:
     core build."""
     if not core_shipped and _core_will_build(build_dir):
         return True
-    if not (build_dir / "sweep_C.so").exists() or not (build_dir / "build.ninja").exists():
+    if not (build_dir / ("sweep_C" + _shim_ext())).exists() or not (build_dir / "build.ninja").exists():
         return True
     _ensure_ninja_on_path()
     return _ninja_has_work(build_dir)
@@ -1229,7 +1481,7 @@ def _core_will_build(build_dir: Path) -> bool:
     if _local_core_current(build_dir):
         return False
     core = build_dir / "core"
-    if not (core / "libsweep_core.so").exists() or not (core / "build.ninja").exists():
+    if not (core / core_filename()).exists() or not (core / "build.ninja").exists():
         return True
     _ensure_ninja_on_path()
     return _ninja_has_work(core)
@@ -1259,6 +1511,15 @@ def _build_dir() -> Path:
     the ``sweep_C`` drawer -- what ``cpp_extension._get_build_directory("sweep_C")``
     returns on Linux, so the two paths share one staging and one core."""
     root = os.environ.get("TORCH_EXTENSIONS_DIR")
+    if root is None and _WIN:
+        # torch's own Windows default (_appdirs.user_cache_dir), so the core and
+        # the SWEEP_JIT_FULL shim still share one drawer there.
+        base = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                            "torch_extensions", "torch_extensions", "Cache")
+        ver = _torch_cuda_version()
+        cu = "cpu" if ver is None else "cu" + ver.replace(".", "")
+        root = os.path.join(os.path.realpath(base),
+                            f"py{sys.version_info.major}{sys.version_info.minor}_{cu}")
     if root is None:
         cache = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
         ver = _torch_cuda_version()
@@ -1303,7 +1564,7 @@ def _local_core(core_why: str) -> Path:
     current (no toolkit needed), else build it with nvcc."""
     build_dir = _build_dir()
     if _local_core_current(build_dir):
-        return build_dir / "core" / "libsweep_core.so"
+        return build_dir / "core" / core_filename()
     ok, why = can_compile()
     if not ok:
         raise RuntimeError(
@@ -1394,13 +1655,34 @@ def load(compile_only: bool = False):
     _core_so = core_so                     # core_path() agrees with the module it just linked
     core_dir = str(core_so.parent)
     _preload_cufft(cuda_home)
+    if _WIN:
+        # cpp_extension runs `where cl` while writing its ninja file -- before
+        # its own vcvars activation, which covers only the ninja run -- so from
+        # a plain shell it raises.  Activate MSVC in this process first, as a
+        # developer prompt would have (no-op inside one).
+        os.environ.update(_msvc_env() or {})
+        # cpp_extension hands these to cl.exe / link.exe verbatim.  The shim
+        # links the core's import library; with no rpath the DLL is found via
+        # its directory (and is already loaded by the ctypes path anyway).
+        _dll_dirs.append(os.add_dll_directory(core_dir))
+        cflags = ["/O2", "/utf-8"]
+        # c10_cuda.lib: the shim calls c10::cuda::getCurrentCUDAStream, and
+        # a .cpp-only load() is with_cuda=False, so torch does not link it.
+        # Linux gets away with that -- an .so may leave the symbol to load
+        # time, when torch has already brought libc10_cuda in -- but a .pyd
+        # must resolve everything when it is linked (LNK2019 otherwise).
+        ldflags = ([f"/LIBPATH:{core_dir}", "sweep_core.lib", "c10_cuda.lib"]
+                   + [f"/LIBPATH:{d}" for d in _nvidia_pip_libs(_build_major(cuda_home))])
+    else:
+        cflags = ["-O3", "-Wno-attributes"]
+        ldflags = ([f"-L{core_dir}", "-lsweep_core", f"-Wl,-rpath,{core_dir}"]
+                   + [f"-L{d}" for d in _nvidia_pip_libs(_build_major(cuda_home))])
     _module = cpp_extension.load(
         name="sweep_C",
         sources=_shim_sources(sources),                 # module.cpp: C++ only, no nvcc
         extra_include_paths=inc,
-        extra_cflags=["-O3", "-Wno-attributes"],
-        extra_ldflags=[f"-L{core_dir}", "-lsweep_core", f"-Wl,-rpath,{core_dir}"]
-                      + [f"-L{d}" for d in _nvidia_pip_libs(_build_major(cuda_home))],
+        extra_cflags=cflags,
+        extra_ldflags=ldflags,
         build_directory=str(build_dir),
         verbose=building,
     )
