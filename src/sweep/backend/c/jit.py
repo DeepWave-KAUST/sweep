@@ -522,6 +522,57 @@ def _preload_cufft(cuda_home: str | None) -> None:
                     continue
 
 
+# The oldest driver release (R-number) that runs a torch built for a CUDA major.
+_MIN_DRIVER_R = {12: 525, 13: 580}
+# torch wheel tags of the CUDA 12 line, newest first, with the driver CUDA
+# release each wants to run its own kernels; a driver below the last row still
+# runs the oldest tag (CUDA minor-version compatibility, R525 and newer).
+_TORCH_CU12_TAGS = (((12, 9), "cu129"), ((12, 8), "cu128"), ((0, 0), "cu126"))
+_TORCH_INDEX = "https://download.pytorch.org/whl"
+_TORCH_INDEX_CN = "https://mirrors.nju.edu.cn/pytorch/whl"
+# The installation page's section on a driver below R525 (CUDA forward
+# compatibility on a data-centre GPU); the heading there fixes the anchor.
+_DOC_OLD_DRIVER = ("https://sweepx.deepwave.group/solver/getting-started/installation/"
+                   "#driver-older-than-r525")
+
+
+def old_driver_hint() -> str | None:
+    """Why torch cannot see the GPU when the cause is a driver older than torch's
+    CUDA build, and what to do about it; None in every other case.
+
+    torch built for CUDA 13 on a driver that supports CUDA 12 does not fail
+    loudly: ``torch.cuda.is_available()`` is False (with a one-line warning)
+    and a script that falls back to the CPU runs on, slowly.  ``pip install
+    sweepx`` brings PyPI's default torch, which is the CUDA 13 build, so this is
+    the first thing a user on an older driver meets.  The answer needs three
+    things: torch has a CUDA build, the driver's CUDA release is below torch's
+    major, and torch really sees no device.  A driver that cannot be probed (no
+    libcuda) is not this case.
+    """
+    want = _torch_cuda_version()
+    major = _torch_cuda_major()
+    drv = _driver_cuda_version()
+    if want is None or major is None or drv is None or drv[0] >= major:
+        return None
+    import torch
+    if torch.cuda.is_available():
+        return None
+    head = (f"torch is built for CUDA {want} but the NVIDIA driver here supports only "
+            f"CUDA {drv[0]}.{drv[1]}, so torch cannot see the GPU. ")
+    need = _MIN_DRIVER_R.get(major)
+    upgrade = f"update the NVIDIA driver (R{need} or newer)" if need else "update the NVIDIA driver"
+    if drv[0] < 12:
+        # No torch build below CUDA 12 gets a sweep core, so a pip install cannot
+        # help: the driver can, or on a data-centre GPU CUDA forward compatibility.
+        return (head + f"sweep's CUDA cores need CUDA 12 or newer; {upgrade}. "
+                f"A data-centre GPU (A100, V100, ...) can also run on this driver through "
+                f"CUDA forward compatibility, without root: {_DOC_OLD_DRIVER}")
+    tag = next(t for floor, t in _TORCH_CU12_TAGS if drv >= floor)
+    return (head + "Install a torch built for CUDA 12:\n"
+            f"    pip install --force-reinstall torch --index-url {_TORCH_INDEX}/{tag}\n"
+            f"(in mainland China: --index-url {_TORCH_INDEX_CN}/{tag}), or {upgrade}.")
+
+
 def can_compile() -> tuple[bool, str]:
     """(usable, reason) — True when a CUDA core can be had here, device or not.
 
@@ -610,7 +661,8 @@ def can_build() -> tuple[bool, str]:
     except Exception:
         return False, "PyTorch is not installed"
     if not torch.cuda.is_available():
-        return False, "no CUDA GPU is visible"
+        hint = old_driver_hint()
+        return False, "no CUDA GPU is visible" + (f": {hint}" if hint else "")
     return can_compile()
 
 

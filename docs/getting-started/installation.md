@@ -205,6 +205,38 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     installs the solver alone (Python >= 3.9). Either way you `import sweep`: the bare
     name `sweep` is taken on PyPI.
 
+## Driver older than R525
+
+The CUDA 12 builds of torch need driver R525 or newer. On an older driver (R470 reports
+CUDA 11.4) a **data-centre GPU** (A100, V100, H100 and the like) can still run them
+through NVIDIA's CUDA forward compatibility: the `cuda-compat` package carries a newer
+`libcuda`, and putting it first on `LD_LIBRARY_PATH` makes torch load it in place of the
+driver's own. It needs no root and leaves the installed driver alone. GeForce and other
+consumer cards do not support it; there, update the driver, or install a CUDA 11 torch
+and use `impl='eager'` (see the notes above).
+
+```bash
+conda create -n sweep-compat -c conda-forge python=3.12 cuda-compat=12.8.1
+conda activate sweep-compat
+export LD_LIBRARY_PATH=$CONDA_PREFIX/cuda-compat:$LD_LIBRARY_PATH   # before the system libcuda
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install sweepx
+python -c "import torch; print(torch.cuda.is_available())"          # True
+```
+
+Put the `export` line in the job script or the environment's activation script, so every
+run has it. Without it torch prints `The NVIDIA driver on your system is too old` and sees
+no GPU.
+
+- **Use a compat release your driver accepts.** Checked on R470 with an A100: 12.1, 12.4,
+  12.6 and 12.8.1 work, 12.9.1 is refused (`CUDA error 803`), and a CUDA 13 torch does
+  not run this way at all. Match the torch to the compat release: `cu128` for 12.8,
+  `cu126` for 12.6.
+- **sweep's CUDA 12 core runs unchanged** under compat (checked on R470 A100s with
+  sweep's `impl='c'` tests and a four-GPU domain-decomposed inversion).
+- **Check that torch really sees the GPU** before a long run: a test suite or a script
+  that falls back to the CPU finishes without error and looks fine.
+
 ## macOS (Apple silicon)
 
 sweep runs on a Mac on the eager backend (`impl='eager'`), on the Apple GPU (MPS) or

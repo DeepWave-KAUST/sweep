@@ -49,6 +49,20 @@ and this project adheres to
   in each family, with its import and its models, or prints the candidates
   and what to state where there is not exactly one (exit 0 / 1; 2 for a query
   no family can run).
+- A torch built for a newer CUDA than the NVIDIA driver supports (PyPI's
+  default torch is the CUDA 13 build, which needs driver R580) sees no GPU
+  without an error, and a run that falls back to the host runs on, slowly.
+  sweep now says so: the first load of the host core warns once, and the
+  reason `sweep.backend.torch.diagnostics()` gives for an unusable CUDA backend
+  names both versions and the `pip install torch --index-url ...` command for
+  a CUDA 12 build that fits the driver, with the mainland-China mirror, or the
+  driver release that runs the torch installed. Below CUDA 12 no pip command
+  helps, so the message points a data-centre GPU to the new installation-page
+  section "Driver older than R525": CUDA forward compatibility (`cuda-compat`
+  on `LD_LIBRARY_PATH`), which runs the CUDA 12 builds on R470 without root.
+  Nothing is said when the driver cannot be probed, when torch sees a GPU, or
+  when the driver supports torch's CUDA major. No change to which core loads or
+  to any result.
 
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a
