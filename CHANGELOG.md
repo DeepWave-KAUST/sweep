@@ -114,6 +114,14 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- Docs: the SEM user guide is split into five pages. `user-guide/sem.md` keeps
+  the solver call, meshes, models, sources, receivers and snapshots;
+  `sem-memory.md` has eager speed, shot batching and boundary saving,
+  `sem-physics.md` the plane waves, anisotropy, attenuation, SH and Biot,
+  `sem-parallel.md` the domain decomposition, and `sem-validation.md` the
+  comparisons with SPECFEM2D and SPECFEM3D, the Biot checks, the
+  boundary-saving and multi-GPU measurements and backend parity. Links into
+  the old page's sections point to their new pages.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class

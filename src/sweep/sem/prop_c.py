@@ -857,8 +857,9 @@ class SEMCudaPropagator(SEMPropagator):
         self._c_memory = memory
         self._c_bs_store = bs_store_dtype
         # element rings may be stored coarser than the node rings: see
-        # "Ring precision" in docs/user-guide/sem.md for why that is the
-        # useful split. None -> follow bs_store_dtype.
+        # "Ring precision" in docs/user-guide/sem-memory.md (measurements in
+        # sem-validation.md) for why that is the useful split. None -> follow
+        # bs_store_dtype.
         self._c_bs_store_elem = (bs_store_dtype if bs_store_dtype_elem is None
                                  else bs_store_dtype_elem)
         if bs_store_dtype_elem is not None and not _has_element_rings(self.eq):
