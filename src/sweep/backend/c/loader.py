@@ -225,7 +225,28 @@ def core_lib(kind: str = "cuda"):
         _libs[kind] = lib
         if _lib is None:
             _lib = lib
+        if kind == "cpu":
+            _warn_old_driver()
         return lib
+
+
+def _warn_old_driver() -> None:
+    """Once, when the host core loads: a CPU run on a box whose driver is older
+    than torch's CUDA build is almost never what the user meant (torch hides
+    the GPU without an error), so say why and how to fix it.  A process that
+    never imported torch (the torch-free use of the core) is not asked: the
+    question would import it."""
+    import sys
+    if "torch" not in sys.modules:
+        return
+    try:
+        from . import jit
+        hint = jit.old_driver_hint()
+    except Exception:    # a diagnostic never breaks a run
+        return
+    if hint:
+        import warnings
+        warnings.warn(f"sweep impl='c' is running on the CPU: {hint}", RuntimeWarning)
 
 
 def core_lib_for(device):
