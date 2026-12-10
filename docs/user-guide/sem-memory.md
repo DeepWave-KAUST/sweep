@@ -226,162 +226,15 @@ prop = PropSEM(..., impl="c", memory=BoundarySaving(storage_dtype="bf16"),
 The measurements, and the reverse-march stability behind boundary saving, are in
 [Validation](sem-validation.md#boundary-saving-reconstruction).
 
-### One index set per field
+### Save-all or boundary saving
 
-The acoustic paths (2-D potential, 3-D, and their DD strips, `impl='c'` and
-`'eager'`) do not ring every saved field on the whole band. A C-PML memory
-field `psi_x` / `zeta_x` is updated as `b_x · (…) + a_x · psi_x` from a zero
-start, so it is **exactly zero** wherever `b_x == 0` — on the whole band except
-the two x-slabs — and storing it there stores zeros. Each memory field
-therefore rings only the band nodes its own coefficient is non-zero on
-(`band_idx_x/y/z` in the consts); the wavefield itself keeps the whole band.
-The union of the three slabs is about 2.4× any one of them, so the seven 3-D
-rings shrink from `7 · |band|` to about half (measured: 244,699 → 122,077
-node-slots on a 33³ grid; DD rank memory for forward + backward 921 → 581
-B per global node at 161³). In `'rim'` mode they cover the band's first
-element layer only, like the wavefield ring. Nothing changes in
-what is reconstructed — `test_sem_bs_ring_split.py` checks on the stored
-bytes that the dropped entries were all zero, and the eager path is bitwise
-identical to the old layout.
-
-### The memory fields live on their slabs
-
-The same fact shrinks the fields themselves, not just their rings. On the
-3-D acoustic C path (`AcousticSEM3D`, `AcousticSEM3DDeformed`, single domain
-and every DD strip) the fifteen per-node arrays that carry `psi_d`, `zeta_d`,
-their double buffers and `a_d·psi_d` used to be `n_global` long each — 60
-bytes per node holding zeros on ~93% of a production grid. Each is now
-stored only on the index **slab** of its axis, the planes on which some node
-has `b_d ≠ 0`; the node numbering `g = (iz·ny + iy)·nx + ix` gives the slot
-arithmetically from one short table per axis, so there is no per-node map.
-The kernels' floating-point work is unchanged (the SASS of both layouts has
-the same multiset of fp32 arithmetic instructions; the additions are the
-integer divisions of the slot arithmetic), and what they no longer store is
-exactly the `+0.0` the full arrays held, checked bitwise on the full-length
-tapes with the wave inside the layers. Measured on one RTX 6000 Ada rank:
-
-| forward-only | full layout | slabs |
-|---|---|---|
-| 193³ nodes (`nex=48`) | 180.2 B/node | **131.0** B/node |
-| 257³ nodes (`nex=64`) | 177.2 B/node | **125.9** B/node |
-| forward + backward, boundary saving, 161³ | 580.6 B/node | 554.3 B/node |
-
-The saving grows with the grid (the slabs are a fixed number of planes); at
-the 1000³ scale it is ~58 B/node. The backward's six restores and three
-products follow the same layout. A save-all tape (no boundary saving,
-gradient requested) keeps the full layout, since the tape copies whole
-arrays — production runs boundary saving, where the slabs apply.
-
-The backward's twelve adjoint carries (`lpsi_d`, `lzeta_d` and their double
-buffers, 48 B/node) live on the slabs too. They are a different case: off
-the layer they are **not** zero — the adjoint update accumulates
-`a_d·(λ + lap)` there with `a_d = 1` — but they are dead, consumed only as
-`b_d·λ` with `b_d = +0.0`. Dropping them changes no value; it can change the
-sign of an exact-zero product, which nothing downstream can see. The check
-is bit for bit where that is attainable: one reverse step is run on the same
-input in both layouts (the full copy carrying random values off the slabs)
-and the node kernels' outputs compared bitwise, differing at most in ±0.0.
-The assembled adjoint sums `lapx/y/z` stay full-length: they cross the DD
-cuts. The 2-D acoustic path keeps its full-length carries, but no longer
-allocates three scratch arrays (`apsi_x`, `apsi_z`, `w_sum`, 12 B/node) that
-its C entries never read or wrote — proven by filling them with NaN.
-
-### One driver for 3-D acoustic
-
-On CUDA the 3-D acoustic C-PML families (`AcousticSEM3D`,
-`AcousticSEM3DDeformed`) have a single driver: the strip driver of
-`sweep.sem.dd`. `PropSEM.forward` runs it with one strip, placing sources
-and receivers as point stamps (Lagrange weights over one element, since
-grid positions are not GLL nodes); `SEMModelParallel` runs the same driver
-with `px` strips, and the low-level `SEMCudaPropagator.forward` (a built
-equation, no `PropSEM`) reaches it through `SEMModelParallel.for_equation`
-and `run`. The fused single-domain driver it replaced built the
-global equation first and was measured slower and heavier (129³, nt=60:
-backward −15% to −22%, peak memory −43% to −52% with the strip driver).
-Only at very small grids does the Python-stepped loop show its ~40 µs per
-step. Per-shot model batches (a leading batch axis on the model) still take
-the equation path.
-
-### Where the CUDA drivers live
-
-Each equation family's autograd Functions sit in one module of
-`sweep/sem/drivers/` (`acoustic2d`, `acoustic3d`, `elastic2d`,
-`fluid_solid`, `vs2d` for the 2-D velocity-stress family, and `bare` for the
-paths without a C-PML and the 3-D velocity-stress classes, whose chunked
-checkpoints both velocity-stress modules take from `vs_chunks`) — the fused
-single-domain Function (the C entry runs the time loop) next to the strip
-Function `SEMModelParallel` steps (Python runs the stepped entries with one
-exchange per assembly). A module names
-its struct field families once and fills the forward and backward input
-structs through `sweep/sem/cdrive.py`: `fill` copies the constant tables,
-`Alloc` hands out the per-step buffers (families a C entry re-zeroes
-together are the rows of one buffer, so one memset covers them),
-`check_filled` refuses to call a C entry with a field left unset (an unset
-tensor is a null pointer on the other side), and the forward's saves reach
-the backward by name (`take` / `give`) rather than as a positional tuple.
-`prop_c` and `dd` re-export the Functions, so `SEMCudaPropagator`,
-`SEMModelParallel`, the shot-batch path and the graph runner see no change.
-The constant tables a Function reads come from one builder per family: on
-the fused side `SEMCudaPropagator._consts_*` on top of `_ConstsBase` (the
-receiver gather, the source patterns, the ibool and geometry casts and the
-scalar tail, gathered once per call), on the strip side
-`SEMModelParallel._consts_*` on top of `_Strip` — each a single dict
-literal with the source of every C-side value beside its key.
-
-The kernels are entries of the same torch-free core as the FD equations
-(`libsweep_core.so`): kind 3 of the C API (`core/capi.h`), called through
-`sweep_sem_call` with the step index the DD phase entries take. Their input
-structs are generated: `utils/gen_input_core.py` turns the torch-typed specs
-`cuda/equations/sem2d/sem_types.h` and `sem3d/sem3d_types.h` into the twins the
-drivers take (`core/sem_input_core.h`), their ctypes mirror and the layout
-probe. On the Python side an input (`sweep._C.SemForwardInput` and the rest,
-`sweep/backend/c/sem.py`) writes each assignment straight into its twin, so a
-call hands the core a pointer — the C-PML paths call the DD phase entries
-several times a step, and re-packing a struct of up to ~230 fields per call
-would cost more than the step. Add a field to a spec (never rename or remove
-one) and re-run the generator; `test/test_input_core_generated.py` fails on a
-stale twin.
-
-### The 3-D save-all backward keeps one tape
-
-Without boundary saving the 3-D acoustic C path used to tape seven
-fields per step (`u`, `psi_d`, `zeta_d`; 28 B per node per step) and, at
-every reverse step, run the forward's assembly again — `a·psi`, nine
-memsets, the element kernel, and under DD an exchange of the nine assembled
-fields — only to recompute `w_sum^k`. In 3-D the material gradient enters
-through `w_sum` alone and the adjoint element kernel reads no forward
-field, so `w_sum^k` is the only forward quantity the backward needs. The
-forward now saves it (one `(nt, n_global)` tape, 4 B/node/step) and the
-backward rebuilds nothing: the reverse step is the adjoint node algebra,
-the adjoint element kernel and `combine`, with one DD exchange per step
-instead of two. The memory-field slabs apply in this mode too. What the
-old backward recomputed was the forward's `w_sum` up to the assembly's
-run-to-run floor; the tape hands it the forward's own bits, and given the
-same `w_sum^k` the reverse step is bit-identical (checked kernel by
-kernel). The old seven-tape path stays behind `prop_c._WSUM_TAPE = False`.
-
-This moves the line between the two memory modes: save-all now costs
-`4·nt·n_global` bytes, while boundary saving keeps its rings (a fraction
-of that) plus per-node reconstruction buffers. On small grids the one-tape
-save-all is the smaller of the two (measured: 335 MB vs 585 MB on a 33×49×129
-DD test grid); boundary saving wins once `nt·n_global` no longer fits,
-which is every production run.
-
-### The 2-D save-all backward keeps two tapes
-
-The same trade one dimension down. The 2-D acoustic C-PML save-all backward
-used to tape five fields per step (`chi`, `psi_d`, `zeta_d`; 20 B per node
-per step) and, at every reverse step, re-run the forward's assembly on the
-taped state only to recompute `w_sum^k` — whose consumers are the combine
-kernel and `grad_inv_Mg`, which every driver discards. Unlike 3-D, the chi
-tape has to stay: the adjoint element kernel images `inv_rho` from `chi^k`.
-So the forward now stores `w_sum^n` as well and drops the four memory-field
-tapes (8 B per node per step), and the reverse step loses one element
-kernel, six memsets and, under DD, the exchange of the six assembled
-fields — one exchange per reverse step instead of two. `grad_inv_Mg` is
-then never accumulated (it needs the assembly) and stays zero. Boundary
-saving is untouched: its reverse march needs `w_sum^k` rebuilt on the fly.
-The five-tape path stays behind `prop_c._WSUM_TAPE_2D = False`.
+On `impl='c'` the acoustic C-PML paths' save-all backward (`Full()`) tapes only
+what the reverse step reads: `w_sum` in 3-D (4 B per node per step), `chi` and
+`w_sum` in 2-D (8 B). On small grids that tape can be smaller than boundary
+saving's rings plus its reconstruction buffers (335 MB against 585 MB on a
+33×49×129 grid); boundary saving wins once `nt · n_global` no longer fits, which
+is the case for production-sized runs. How the rings and tapes are laid out is in
+[SEM internals](../dev/sem_internals.md#boundary-saving-storage).
 
 ### Rim mode
 
@@ -424,17 +277,6 @@ memories, where the old one stored four node lines and no memory) and still
 4-5x less than the full band on the acoustic paths. On these small test grids
 the 3-D full band is most of the mesh, so boundary saving there costs more
 than the tape; that is unrelated to rim.
-
-An element belongs to the band when `b_x`, `b_y`, `b_z` (or the elastic
-`node_in_pml`) is non-zero at one of its *interior* GLL nodes. Interior nodes
-only, because on the band's inner face the profile is zero only up to the
-coordinate round-off (measured `b_z = -3.8e-16` on a top edge line). The
-derivative profiles `dbx_dx` … come from `np.gradient` and are non-zero on
-the model's edge line outright. The first rim used them: it counted the edge
-line as band, zeroed it in the reverse march and stored the model's outermost
-element instead of the band's first. That element's gradient was wrong (2-D acoustic
-`1 - cos` 0.35 uncropped, exact two elements in), and the fluid-solid "2e-5
-plateau" this page used to report was the same error.
 
 **Element rings are exempt** and always cover the whole band. The elastic C-PML
 memory fields live only inside it, and zeroing them corrupts the adjoint

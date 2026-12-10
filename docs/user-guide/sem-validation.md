@@ -33,7 +33,7 @@ receivers):
 | `ViscoElasticSEM2DDeformed` | the rock with Qkappa = Qmu = 30 read at 15 Hz, an explosion; with Qkappa = 60, Qmu = 20 read as unrelaxed, a force | 7e-14 |
 | `ViscoElasticSEM2DDeformed`, `fit="nonlinear"` | Qkappa = 30, Qmu = 10 with SPECFEM2D's `USE_SOLVOPT`, a force | 2e-5; 6e-14 on SPECFEM2D's own mechanisms |
 | `ViscoAcousticPotentialSEM2D` | the water with Qkappa = 30, SPECFEM2D's conventions | 3e-2; 8e-13 with SPECFEM2D's memory-update line |
-| `ElasticSEM2DDeformed`, `ElasticSHSEM2DDeformed`, a `PlaneWave` | plane P, SV and SH waves and an SV wave under a soft basin, SPECFEM2D's `initialfield` far from its Stacey edges | 1.3e-4 to 2.5e-4, each run's own error (see [Plane-wave incidence](sem-physics.md#plane-wave-incidence)) |
+| `ElasticSEM2DDeformed`, `ElasticSHSEM2DDeformed`, a `PlaneWave` | plane P, SV and SH waves and an SV wave under a soft basin, SPECFEM2D's `initialfield` far from its Stacey edges | 1.3e-4 to 2.5e-4, each run's own error (see [Plane waves](#plane-waves)) |
 
 Matching the two codes takes these conventions on our side:
 
@@ -61,10 +61,10 @@ The remaining differences are round-off, except for two classes:
   (`|gamma| = 1.010`, `1.003` in its log), and extrapolates that element's basis; ours
   interpolates in the element that holds the point. The table leaves those two out.
 - **The velocity-stress visco-elastic records** keep the time scheme of the memory variables
-  (see [Visco-elastic attenuation](sem-physics.md#visco-elastic-attenuation)). The displacement class runs
+  (see [Attenuation](#attenuation)). The displacement class runs
   SPECFEM2D's scheme and agrees to round-off.
 - **The visco-acoustic records** keep a line of SPECFEM2D's that we do not reproduce (see
-  [Visco-acoustic attenuation](sem-physics.md#visco-acoustic-attenuation)).
+  [Visco-acoustic](#visco-acoustic)).
 
 The Biot classes discretize the poroelastic equations differently from SPECFEM2D (see
 [Biot poroelastic](#biot-poroelastic)). The 3-D classes are compared with SPECFEM3D in the next section.
@@ -136,6 +136,141 @@ by the anisotropy flag of the material. The case generator writes the 21 stiffne
 case (`sweep_aniso_cij.inc`) for that routine to include; in SPECFEM3D's z-up axes the eight
 entries with one index in `yz` or `xz` change sign. The generator computes them with its own
 numpy Bond rotation, and the comparison first checks that the classes build the same ones.
+
+## Plane waves
+
+For a `PlaneWave` source ([Plane-wave incidence](sem-physics.md#plane-wave-incidence)) the
+run's error inside the box is the leapfrog's error in time. In a flat half-space (an SV
+wave at 20 degrees, 10 Hz, 20 m elements: 8 points per wavelength at 25 Hz) it is 1.4e-3 of the
+peak with a 0.4 ms step and 4.1e-4 with 0.2 ms, the leak outside the band falling from 1.6e-4
+to 3.9e-5; halving the elements then moves it to 3.5e-4.
+
+`test/sem/specfem_compare/run_compare_planewave.py` runs the cases of
+`make_specfem_planewave_cases.py`: the rock vp 2, vs 1, rho 1 (no dimensions, as SPECFEM2D's
+own plane-wave examples), elements of 0.1, a Ricker of f0 = 1, dt = 2^-9, SPECFEM2D 8.1.0 in
+double precision with its Stacey edges and Bielak's conditions on the sides and bottom. Ours
+starts earlier, at rest, and the records are aligned on the plane wave's time. Relative L2 over
+all receivers and components:
+
+| Case (domain) | ours vs the plane wave | SPECFEM2D vs the plane wave | ours vs SPECFEM2D |
+| --- | --- | --- | --- |
+| P at 30° (8 x 4) | 2.0e-4 | 2.9e-3 | 3.0e-3 |
+| SV at 20° (8 x 4) | 3.7e-4 | 2.3e-3 | 2.3e-3 |
+| SV at 40°, past the critical angle (8 x 4) | 4.2e-4 | 2.0e-3 | 2.0e-3 |
+| Rayleigh (8 x 4) | 4.0e-4 | 2.5e-3 | 2.7e-3 |
+| SH at 30° (8 x 4) | 3.9e-4 | 1.0e-1 | 1.0e-1 |
+| P at 20° in a whole space (8 x 4, Stacey on all four sides) | 1.6e-4 | 4.7e-3 | 4.8e-3 |
+| P at 30° (24 x 12) | 2.4e-4 | 2.5e-4 | 1.3e-4 |
+| SV at 20° (24 x 12) | 4.6e-4 | 2.4e-4 | 2.4e-4 |
+| SH at 30° (24 x 12) | 4.8e-4 | 2.7e-4 | 2.3e-4 |
+| SV at 20° under a soft basin (24 x 12) | — | — | 2.5e-4 |
+
+- SPECFEM2D starts with the exact plane wave in its mesh; ours is the one the mesh carried in
+  from the band. Each run is off the plane wave by its own discretization error.
+- In the small domain SPECFEM2D's Stacey edges, 1 to 3 from the receivers, add 2e-3 to 5e-3
+  of their own. In the large one they are far from the receivers, and the two runs agree to
+  1.3e-4 to 2.5e-4, under the basin (vs 0.5, 2 wide and 0.4 deep) as well.
+- SPECFEM2D's amplitude conventions, which the script also fits: below the critical angle
+  the incident displacement at its reference point is the Ricker `R(t - t0)` (fitted 0.999996
+  to 1.0002). Past it and for the Rayleigh wave it is
+  `-0.5 R(t - 1.2 / f0)`, from its frequency-domain field (`paco_beyond_critical`; fitted
+  -0.50007 and -0.50028). In SH it is `cos(a) R`, the x component of its SV polarization
+  (0.866027 at 30°).
+- In SH, SPECFEM2D's Stacey edges take no Bielak terms: the SH branch of
+  `compute_stacey_elastic.f90` damps `rho vs v_y` alone, so the incident wave is not fed in
+  there and the records near the edges miss the plane wave by up to 20% of the peak.
+- SPECFEM2D computes its frequency-domain field point by point, at 32768 frequencies in the
+  large domain, which made those cases too slow to run (under 500 of 460000 points in ten
+  minutes). The past-critical and Rayleigh cases are compared in the small domain only.
+
+## Attenuation
+
+### Velocity-stress visco-elastic (2-D)
+
+`test/sem/test_sem_visco_elastic.py` checks the elastic limit, the checkpointed and vmapped
+rollouts, the gradients in `vp`, `Qp` and `Qs` against central differences, and the two
+options of [Visco-elastic attenuation](sem-physics.md#visco-elastic-attenuation) against
+SPECFEM2D's formulas. Against SPECFEM2D itself (Q = 30, three mechanisms over
+its band `f_ref / 10 .. 10 f_ref`; see [Against SPECFEM2D](#against-specfem2d)), the records
+differ by 0.9% in relative L2 with the defaults. The difference is almost entirely a time
+shift from the velocity reading: the visco/elastic spectral ratios of the two codes agree to
+0.1% in amplitude, and differ in phase linearly with frequency. With both options the
+records agree to 2e-4 at a time step of 0.2 ms. What is left is the time scheme of the memory
+variables: SPECFEM2D convolves its strain memories recursively at the displacement's step,
+while ours advance by the trapezoidal rule at the half step. Both are second order in `dt`,
+and halving the step divides the difference by four (4.2e-5 at 0.1 ms).
+`test/sem/specfem_compare/run_compare_visco.py`, an earlier comparison on a half-space with
+Stacey sides, gives 1.2% for the visco-elastic records and 1.7% for the elastic ones; there the
+absorbing conditions of the two codes differ as well.
+
+### Velocity-stress visco-elastic (3-D)
+
+A vertical point force in a whole space (a C-PML on all six sides, Q = 25 and 15, 5 m GLL
+spacing, a 12 Hz Ricker) matches the visco-elastic Green's function -- the elastic one, near
+field included, with the GSLS complex moduli of the built equation in the frequency domain --
+to 0.7e-3 to 1.2e-3 in relative L2 at 60 to 113 m from the source, where the attenuation
+changes the records by 12% to 47%. On the same grid the elastic class is 1.2e-3 to 1.7e-3
+from its own Green's function. `test/sem/test_sem_visco_elastic3d.py` runs a coarser version
+of that check, the elastic limit on both meshes, the checkpointed and vmapped rollouts and the
+gradients in `vp`, `Qp` and `Qs`. Against SPECFEM3D the records agree to 3.6e-3
+on its own mechanisms, which is the time discretization of the memory variables (see
+[Against SPECFEM3D](#against-specfem3d)).
+
+### SPECFEM2D's displacement scheme
+
+`ViscoElasticSEM2DDeformed` attenuates in the absorbing layer as well. Without attenuation in the layer the medium's modulus would jump at its edge, by the
+dispersion over the band (a few percent at Q = 30), and the layer would reflect the jump. On a
+200 m x 400 m box with a free top, a 100 m layer, `Qkappa = 30` and `Qmu = 20`, the
+reflection is 5.1e-2 of the record with the layer elastic and 4.7e-4 with it attenuating; the
+elastic medium's C-PML gives 1.0e-3. Run for 8 s, the energy falls steadily to 4e-19 of its
+peak.
+
+Against SPECFEM2D's visco-elastic C-PML, on the absorbing-layer case of the elastic comparison
+with `Qkappa = 30` and `Qmu = 20` (a 2000 m x 1000 m interior, a 10-element layer, 6000 steps
+in double precision; `test/sem/specfem_compare/run_compare_absorb_visco.py`), the records agree
+to 2.5e-7 of the reference's norm, and the two layers reflect alike: 9.3e-5 of the record over
+every receiver, 2.4e-3 at most on a line 50 m above the layer. With the layer elastic the
+reflection was 5.3e-3 over every receiver and up to 0.11 on a line inside the left layer. Our
+run of the larger box agrees with SPECFEM2D's to 9e-14.
+
+`test/sem/test_sem_visco_elastic_displacement.py` checks the elastic limit, the decay with
+distance, that `Qmu` takes the shear wave down while `Qk` leaves it alone, the attenuating
+layer (its reflection, the pinned outer edge, the band split), the gradients and the two
+readings.
+
+### The nonlinear fit
+
+For `fit="nonlinear"` ([The nonlinear fit](sem-physics.md#the-nonlinear-fit)), the largest
+error of `Q(f)` over SPECFEM2D's band:
+
+| Mechanisms, Q | linear, `2 n_sls - 1` frequencies | linear, 200 | nonlinear, `4 n_sls` |
+| --- | --- | --- | --- |
+| 3, Q = 30 | 5.1% | 4.9% | 3.3% |
+| 3, Q = 10 | 5.8% | 5.1% | 3.5% |
+| 3, Q = 3 | 8.5% | 6.7% | 5.0% |
+| 4, Q = 30 | 3.4% | 5.2% | 0.7% |
+| 4, Q = 10 | 4.0% | 6.1% | 0.8% |
+| 4, Q = 3 | 7.0% | 10.1% | 1.0% |
+
+The dense linear fit minimises the mean square, not the largest error.
+
+Against SPECFEM2D's own SolvOpt (`test/sem/specfem_compare/specfem_solvopt_driver.f90` links its
+`attenuation_model`), the mechanisms agree to 2.5e-4 for two to four mechanisms and Q from 2
+to 10^4, our residual a little lower; `test/sem/test_sem_gsls_nonlinear.py` checks that, the
+flatter `Q(f)`, the table against direct fits and the derivative in Q. Against SPECFEM2D run
+with `USE_SOLVOPT` (`Qkappa = 30`, `Qmu = 10`, a force in the free box of
+[Against SPECFEM2D](#against-specfem2d)) the records differ by 1.8e-5, which is that
+difference of the mechanisms; with SPECFEM2D's own mechanisms fed in they agree to 6e-14.
+
+### Visco-acoustic
+
+Against SPECFEM2D, with its mechanisms, its fit (`n_fit = 2 n_sls - 1`) and its reading of the
+velocity, the records differ by 2.8% (Q = 30, 0.2 ms steps, see
+[Against SPECFEM2D](#against-specfem2d)). The difference is in SPECFEM2D 8.1.0:
+`update_memory_var_acous_weak_form` sets `dot_e1_old = dot_e1` inside its loop over the
+mechanisms, so every mechanism after the first convolves the current `d` in place of the last
+step's. That makes those mechanisms first order in `dt` instead of second. With that one line
+reproduced (`SpecfemMemoryLine` in the comparison script) the records agree to 8e-13.
 
 ## Biot poroelastic
 

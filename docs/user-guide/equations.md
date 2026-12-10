@@ -206,7 +206,7 @@ Five SEM classes additionally run **multi-GPU model decomposition** on
 `impl='c'` (x strips; the 3-D cut is a YZ plane) — `AcousticPotentialSEM2D`,
 `ElasticSEM2DDeformed`, `AcousticElasticSEM2D`, `AcousticSEM3D` and
 `AcousticSEM3DDeformed`; the first two also compose it with boundary saving.
-See [Domain decomposition](sem-parallel.md#domain-decomposition-multi-gpu-phase-1).
+See [Domain decomposition](sem-parallel.md).
 The whitelist is exact, so any other class, a subclass of one of these
 included, raises rather than falling through to a sibling's path.
 

@@ -120,8 +120,12 @@ and this project adheres to
   `sem-physics.md` the plane waves, anisotropy, attenuation, SH and Biot,
   `sem-parallel.md` the domain decomposition, and `sem-validation.md` the
   comparisons with SPECFEM2D and SPECFEM3D, the Biot checks, the
-  boundary-saving and multi-GPU measurements and backend parity. Links into
-  the old page's sections point to their new pages.
+  boundary-saving and multi-GPU measurements and backend parity. The
+  implementation notes (ring and tape layout, the CUDA driver modules, how the
+  domain decomposition matches the single-domain adjoint, the attenuation
+  memory updates and the nonlinear fit) move to the new developer page
+  `dev/sem_internals.md`. Links into the old page's sections point to their
+  new pages.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class
