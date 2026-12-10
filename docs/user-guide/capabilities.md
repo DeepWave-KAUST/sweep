@@ -4,36 +4,34 @@
      Do not edit by hand: change the script (or the declaration) and re-run
      `python utils/gen_capabilities.py`. -->
 
-What works with what. This page is generated from the code, so it matches what
-the library accepts.
+What works with what, generated from the code.
 
 | Symbol | Meaning |
 | --- | --- |
 | ✅ | works |
-| ❌ | not available: you get an error message |
-| ⚠️ | works with the setting shown |
-| – | does not apply (the class has no compiled version) |
+| ❌ | not available (raises an error) |
+| ⚠️ | works with a restriction |
+| – | no compiled version |
 
-`impl='c'` is the compiled backend (fastest, CUDA or CPU); `impl='eager'` is
-the pure-PyTorch backend, which runs every class.
+`impl='c'` is the compiled backend (CUDA or CPU); `impl='eager'` is the
+PyTorch backend and runs every class.
 
 ## Pick by task
 
-| I want to do | Equation class | Backend | Gradient memory |
+| Task | Class | Backend | Gradient memory |
 | --- | --- | --- | --- |
-| 2-D / 3-D acoustic FWI | `Acoustic` / `Acoustic3D` | `'c'` | `BoundarySaving()` |
-| Acoustic FWI with density | `AcousticVRZ` / `AcousticVRZ3D` | `'c'` | `BoundarySaving()` |
-| Elastic FWI | `Elastic` / `Elastic3D` | `'c'` | `BoundarySaving()` |
-| A 3-D model too large for one GPU | `Acoustic3D`, `AcousticVRZ3D`, `Elastic3D`, `AcousticBorn3D` | `'c'` + `ModelParallel` | `BoundarySaving()` |
-| Any other class on several GPUs | see [Multi-GPU](#multi-gpu) | `'eager'` + `ModelParallel` | `Full()` or `Ckpt` |
-| Attenuation (Q) | `ViscoAcoustic`, `ViscoElastic` | `'c'` | `Ckpt` or `Full()` |
-| Anisotropic acoustic (VTI / TTI) | `AcousticVTI`, `AcousticTTI` | `'c'` | `BoundarySaving()` or `Full()` |
-| Anisotropic elastic | `ElasticTTISG` / `ElasticTTISG3D` | `'c'` | `BoundarySaving()` |
-| LSRTM / Born modelling | `AcousticBorn` / `AcousticBorn3D`, `ElasticBorn`, `AcousticVTIBorn`, `AcousticTTIBorn` | `'c'` | `BoundarySaving()` |
-| Acoustic with surface topography | `Acoustic` / `Acoustic3D` with `topography=` | `'c'` | `Ckpt` or `Full()` |
-| Elastic with surface topography | `ElasticCurvilinear` (2-D) or [spectral elements](#spectral-elements) | `'eager'` / `PropSEM` | – |
-| Free surface in an anisotropic model | [spectral-element](#spectral-elements) VTI / TTI classes | `PropSEM` | – |
-| Invert for the source wavelet | `Acoustic`, `Acoustic3D`, `AcousticVTI`, `AcousticTTI`, `ViscoAcoustic` on `'c'`; any class on `'eager'` | – | – |
+| Acoustic FWI | `Acoustic`, `Acoustic3D` | `'c'` | <code style="white-space: nowrap">BoundarySaving()</code> |
+| Acoustic + density | `AcousticVRZ`, `AcousticVRZ3D` | `'c'` | <code style="white-space: nowrap">BoundarySaving()</code> |
+| Elastic FWI | `Elastic`, `Elastic3D` | `'c'` | <code style="white-space: nowrap">BoundarySaving()</code> |
+| VTI / TTI acoustic | `AcousticVTI`, `AcousticTTI` | `'c'` | <code style="white-space: nowrap">BoundarySaving()</code> |
+| TTI elastic | `ElasticTTISG`, `ElasticTTISG3D` | `'c'` | <code style="white-space: nowrap">BoundarySaving()</code> |
+| Attenuation (Q) | `ViscoAcoustic`, `ViscoElastic` | `'c'` | `Ckpt` |
+| LSRTM / Born | `AcousticBorn`, `AcousticBorn3D`, `ElasticBorn` | `'c'` | <code style="white-space: nowrap">BoundarySaving()</code> |
+| Acoustic + topography | `Acoustic`, `Acoustic3D` | `'c'` | `Ckpt` |
+| Elastic + topography | `ElasticCurvilinear` or [SEM](#spectral-elements) | `'eager'` | – |
+| Anisotropic + free surface | [SEM](#spectral-elements) | `PropSEM` | – |
+| Several GPUs | see [Multi-GPU](#multi-gpu) | `'c'` or `'eager'` | – |
+| Source wavelet inversion | any | `'eager'` | – |
 
 ## Finite differences
 
@@ -41,198 +39,227 @@ Classes of `sweep.equations`, used with `PropTorch`.
 
 | Column | Meaning |
 | --- | --- |
-| Free surface | flat surface at the top, `free_surface=True` |
-| Topography | an uneven surface, `topography=` |
-| `BoundarySaving()` with `impl='eager'` | the least-memory gradient strategy on the PyTorch backend (for `impl='c'` see the next section) |
-| Different model per shot | each shot in a batch has its own model (2-D only) |
-| Born / LSRTM version | the class to use for Born modelling or LSRTM with this equation |
+| Models | model parameters |
+| Compiled | runs with `impl='c'` |
+| Free surface | `free_surface=True` (flat top) |
+| Topography | `topography=`; "eager only" needs `impl='eager'` |
+
+Not in the tables:
+
+- Names ending in `3D` are 3-D; the rest are 2-D.
+- Born / LSRTM: `Acoustic` → `AcousticBorn`; `Acoustic3D` → `AcousticBorn3D`; `AcousticTTI` → `AcousticTTIBorn`; `AcousticVTI` → `AcousticVTIBorn`; `Elastic` → `ElasticBorn`.
+- `BoundarySaving()` on `impl='eager'`: all except `AcousticTTI`, `AcousticTTIBorn`, `AcousticVTI`, `AcousticVTIBorn`, `Biot`, `PseudoelasticP`, `ViscoAcoustic`.
+- Per-shot models: `Acoustic`, `Biot`, `Elastic`, `ElasticBorn`, `ViscoAcoustic` only.
 
 ### Acoustic
 
-| Equation | Dim | Model parameters | Compiled version (`impl='c'`) | Free surface | Topography with `impl='eager'` | Topography with `impl='c'` | `BoundarySaving()` with `impl='eager'` | Different model per shot | Born / LSRTM version |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Acoustic` | 2D | `vp` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | `AcousticBorn` |
-| `Acoustic1st` | 2D | `vp`, `rho` | ❌ | ❌ | ❌ | – | ✅ | ❌ | – |
-| `Acoustic3D` | 3D | `vp` | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | `AcousticBorn3D` |
-| `AcousticBorn` | 2D | `vp`, `mp` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `AcousticBorn3D` | 3D | `vp`, `mp` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `AcousticCurvilinear` | 2D | `vp` | ❌ | ✅ | ✅ (curved grid) | – | ✅ | ❌ | – |
-| `AcousticVRR` | 2D | `vp`, `rx`, `rz` | ❌ | ✅ | ❌ | – | ✅ | ❌ | – |
-| `AcousticVRZ` | 2D | `vp`, `z` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `AcousticVRZ3D` | 3D | `vp`, `z` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `PseudoelasticP` | 2D | `vp`, `vs`, `rho` | ❌ | ✅ | ❌ | – | ❌ | ❌ | – |
-| `ViscoAcoustic` | 2D | `vp`, `Q`, `omega` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | – |
+| Equation | Models | Compiled | Free surface | Topography |
+| --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">Acoustic</code> | `vp` | ✅ | ✅ | ✅ |
+| <code style="white-space: nowrap">Acoustic1st</code> | `vp`, `rho` | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">Acoustic3D</code> | `vp` | ✅ | ✅ | ✅ |
+| <code style="white-space: nowrap">AcousticBorn</code> | `vp`, `mp` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticBorn3D</code> | `vp`, `mp` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticCurvilinear</code> | `vp` | ❌ | ✅ | ✅ curved grid |
+| <code style="white-space: nowrap">AcousticVRR</code> | `vp`, `rx`, `rz` | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticVRZ</code> | `vp`, `z` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticVRZ3D</code> | `vp`, `z` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">PseudoelasticP</code> | `vp`, `vs`, `rho` | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">ViscoAcoustic</code> | `vp`, `Q`, `omega` | ✅ | ✅ | ⚠️ eager only |
 
 ### Anisotropic acoustic
 
-| Equation | Dim | Model parameters | Compiled version (`impl='c'`) | Free surface | Topography with `impl='eager'` | Topography with `impl='c'` | `BoundarySaving()` with `impl='eager'` | Different model per shot | Born / LSRTM version |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `AcousticTTI` | 2D | `vp`, `epsilon`, `delta`, `theta` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | `AcousticTTIBorn` |
-| `AcousticTTIBorn` | 2D | `vp`, `epsilon`, `delta`, `theta`, `mp` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | – |
-| `AcousticTariq` | 2D | `vv`, `v`, `eta` | ❌ | ❌ | ❌ | – | ✅ | ❌ | – |
-| `AcousticVTI` | 2D | `vp`, `epsilon`, `delta` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | `AcousticVTIBorn` |
-| `AcousticVTI1st` | 2D | `vp`, `epsilon`, `delta`, `rho` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
-| `AcousticVTI1st3D` | 3D | `vp`, `epsilon`, `delta`, `rho` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
-| `AcousticVTIBorn` | 2D | `vp`, `epsilon`, `delta`, `mp` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | – |
+| Equation | Models | Compiled | Free surface | Topography |
+| --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">AcousticTTI</code> | `vp`, `epsilon`, `delta`, `theta` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticTTIBorn</code> | `vp`, `epsilon`, `delta`, `theta`, `mp` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticTariq</code> | `vv`, `v`, `eta` | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticVTI</code> | `vp`, `epsilon`, `delta` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticVTI1st</code> | `vp`, `epsilon`, `delta`, `rho` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticVTI1st3D</code> | `vp`, `epsilon`, `delta`, `rho` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticVTIBorn</code> | `vp`, `epsilon`, `delta`, `mp` | ✅ | ❌ | ❌ |
 
 ### Elastic, visco-elastic and poroelastic
 
-| Equation | Dim | Model parameters | Compiled version (`impl='c'`) | Free surface | Topography with `impl='eager'` | Topography with `impl='c'` | `BoundarySaving()` with `impl='eager'` | Different model per shot | Born / LSRTM version |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Biot` | 2D | `H`, `mu`, `C`, `M`, `rho`, `rho_f`, `m`, `b` | ❌ | ✅ | ❌ | – | ❌ | ✅ | – |
-| `Elastic` | 2D | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | `ElasticBorn` |
-| `Elastic3D` | 3D | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `ElasticBorn` | 2D | `vp`, `vs`, `rho`, `dvp`, `dvs`, `drho` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | – |
-| `ElasticCurvilinear` | 2D | `vp`, `vs`, `rho` | ❌ | ✅ | ✅ (curved grid) | – | ✅ | ❌ | – |
-| `ElasticTTI` | 2D | `vp0`, `vs0`, `rho`, `epsilon`, `delta`, `gamma`, `theta`, `phi` | ❌ | ❌ | ❌ | – | ✅ | ❌ | – |
-| `ElasticTTI2nd` | 2D | `vh`, `vs`, `rho`, `epsilon`, `eta`, `theta` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
-| `ElasticTTISG` | 2D | `vp0`, `vs0`, `rho`, `epsilon`, `delta`, `gamma`, `theta`, `phi` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
-| `ElasticTTISG3D` | 3D | `vp0`, `vs0`, `rho`, `epsilon`, `delta`, `gamma`, `theta`, `phi` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
-| `ElasticVRR` | 2D | `vp`, `vs`, `Rp_x`, `Rp_z`, `Rs_x`, `Rs_z` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `ViscoElastic` | 2D | `vp`, `vs`, `rho`, `Qp`, `Qs` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
+| Equation | Models | Compiled | Free surface | Topography |
+| --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">Biot</code> | `H`, `mu`, `C`, `M`, `rho`, `rho_f`, `m`, `b` | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">Elastic</code> | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">Elastic3D</code> | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">ElasticBorn</code> | `vp`, `vs`, `rho`, `dvp`, `dvs`, `drho` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">ElasticCurvilinear</code> | `vp`, `vs`, `rho` | ❌ | ✅ | ✅ curved grid |
+| <code style="white-space: nowrap">ElasticTTI</code> | `vp0`, `vs0`, `rho`, `epsilon`, `delta`, `gamma`, `theta`, `phi` | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">ElasticTTI2nd</code> | `vh`, `vs`, `rho`, `epsilon`, `eta`, `theta` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">ElasticTTISG</code> | `vp0`, `vs0`, `rho`, `epsilon`, `delta`, `gamma`, `theta`, `phi` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">ElasticTTISG3D</code> | `vp0`, `vs0`, `rho`, `epsilon`, `delta`, `gamma`, `theta`, `phi` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">ElasticVRR</code> | `vp`, `vs`, `Rp_x`, `Rp_z`, `Rs_x`, `Rs_z` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">ViscoElastic</code> | `vp`, `vs`, `rho`, `Qp`, `Qs` | ✅ | ✅ | ❌ |
 
 ### DAS
 
-| Equation | Dim | Model parameters | Compiled version (`impl='c'`) | Free surface | Topography with `impl='eager'` | Topography with `impl='c'` | `BoundarySaving()` with `impl='eager'` | Different model per shot | Born / LSRTM version |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `DASMu` | 2D | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `DASMu3D` | 3D | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | – |
-| `DASZhao` | 2D | `vp`, `vs`, `rho` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
-| `DASZhao3D` | 3D | `vp`, `vs`, `rho` | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | – |
+| Equation | Models | Compiled | Free surface | Topography |
+| --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">DASMu</code> | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">DASMu3D</code> | `vp`, `vs`, `rho` | ✅ | ✅ | ❌ |
+| <code style="white-space: nowrap">DASZhao</code> | `vp`, `vs`, `rho` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">DASZhao3D</code> | `vp`, `vs`, `rho` | ✅ | ❌ | ❌ |
 
 ## Gradient memory on `impl='c'`
 
-How the forward wavefield is kept for the gradient. Each strategy trades
-memory against time.
+How the forward wavefield is kept for the gradient.
 
-| Option | What it does |
+| Column | Meaning |
 | --- | --- |
-| `Full()` | stores every time step: most memory, no recomputation |
-| `BoundarySaving()` | stores only the boundaries and rebuilds the wavefield backwards: least memory (the default) |
-| `compress=` | also compresses the stored boundaries (CUDA only) |
-| `tail_steps=` | back-propagates through the last N steps only |
-| `Ckpt(mode='chunk')` | stores a snapshot every few steps and recomputes in between |
-| `Ckpt(mode='recursive')` | fewer snapshots, more recomputation |
-| Source wavelet gradient | the gradient with respect to the source wavelet is returned |
-| Model gradients | which model parameters get a gradient |
+| Boundary saving | `BoundarySaving()`, the default: least memory; "no int8" excludes int8 storage |
+| Compress | `compress=`: compressed boundaries (CUDA only) |
+| Tail steps | `tail_steps=`: gradient from the last N steps only |
+| Ckpt | `Ckpt`: snapshots plus recomputation; "chunk only" excludes `mode='recursive'` |
+| Wavelet gradient | gradient of the source wavelet |
 
-With `topography=` on `impl='c'`, use `Full()` or `Ckpt`. On `impl='eager'`
-every class returns every gradient with `Full()` and `Ckpt(mode='chunk')`.
+`Full()` stores every step and works for every class. With `topography=`, use
+`Full()` or `Ckpt`.
 
-| Equation | `Full()` | `BoundarySaving()` | `compress=` | `tail_steps=` | `Ckpt(mode='chunk')` | `Ckpt(mode='recursive')` | Source wavelet gradient | Model gradients | Free surface on side / bottom faces |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Acoustic` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | all | ✅ |
-| `Acoustic3D` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | all | ❌ |
-| `AcousticBorn` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | all; with `Ckpt`: `mp` only | ❌ |
-| `AcousticBorn3D` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | all; with `Ckpt`: `mp` only | ❌ |
-| `AcousticTTI` | ✅ | ✅ (not with int8 storage) | ✅ | ❌ | ❌ | ❌ | ✅ | all | ❌ |
-| `AcousticTTIBorn` | ✅ | ✅ (not with int8 storage) | ❌ | ❌ | ❌ | ❌ | ❌ | `mp` only | ❌ |
-| `AcousticVRZ` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `AcousticVRZ3D` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `AcousticVTI` | ✅ | ✅ (not with int8 storage) | ✅ | ❌ | ❌ | ❌ | ✅ | all | ❌ |
-| `AcousticVTI1st` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | all | ❌ |
-| `AcousticVTI1st3D` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | all | ❌ |
-| `AcousticVTIBorn` | ✅ | ✅ (not with int8 storage) | ❌ | ❌ | ❌ | ❌ | ❌ | `mp` only | ❌ |
-| `DASMu` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `DASMu3D` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `DASZhao` | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `DASZhao3D` | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `Elastic` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | all | ✅ |
-| `Elastic3D` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `ElasticBorn` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | `dvp`, `dvs`, `drho` only | ✅ |
-| `ElasticTTI2nd` | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | all | ❌ |
-| `ElasticTTISG` | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | all | ❌ |
-| `ElasticTTISG3D` | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | all | ❌ |
-| `ElasticVRR` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | all | ❌ |
-| `ViscoAcoustic` | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | all | ✅ |
-| `ViscoElastic` | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | all | ✅ |
+| Equation | Boundary saving | Compress | Tail steps | Ckpt | Wavelet gradient |
+| --- | --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">Acoustic</code> | ✅ | ✅ | ✅ | ✅ | ✅ |
+| <code style="white-space: nowrap">Acoustic3D</code> | ✅ | ✅ | ✅ | ✅ | ✅ |
+| <code style="white-space: nowrap">AcousticBorn</code> | ✅ | ❌ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticBorn3D</code> | ✅ | ❌ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticTTI</code> | ⚠️ no int8 | ✅ | ❌ | ❌ | ✅ |
+| <code style="white-space: nowrap">AcousticTTIBorn</code> | ⚠️ no int8 | ❌ | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">AcousticVRZ</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticVRZ3D</code> | ✅ | ❌ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">AcousticVTI</code> | ⚠️ no int8 | ✅ | ❌ | ❌ | ✅ |
+| <code style="white-space: nowrap">AcousticVTI1st</code> | ✅ | ❌ | ❌ | ⚠️ chunk only | ❌ |
+| <code style="white-space: nowrap">AcousticVTI1st3D</code> | ✅ | ❌ | ❌ | ⚠️ chunk only | ❌ |
+| <code style="white-space: nowrap">AcousticVTIBorn</code> | ⚠️ no int8 | ❌ | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">DASMu</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">DASMu3D</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">DASZhao</code> | ✅ | ❌ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">DASZhao3D</code> | ❌ | ❌ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">Elastic</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">Elastic3D</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">ElasticBorn</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">ElasticTTI2nd</code> | ✅ | ❌ | ❌ | ⚠️ chunk only | ❌ |
+| <code style="white-space: nowrap">ElasticTTISG</code> | ✅ | ✅ | ❌ | ⚠️ chunk only | ❌ |
+| <code style="white-space: nowrap">ElasticTTISG3D</code> | ✅ | ✅ | ❌ | ⚠️ chunk only | ❌ |
+| <code style="white-space: nowrap">ElasticVRR</code> | ✅ | ✅ | ❌ | ✅ | ❌ |
+| <code style="white-space: nowrap">ViscoAcoustic</code> | ❌ | ❌ | ❌ | ✅ | ✅ |
+| <code style="white-space: nowrap">ViscoElastic</code> | ❌ | ❌ | ❌ | ✅ | ❌ |
+
+**Model gradients:** all parameters, except:
+
+- `AcousticBorn`: all; with `Ckpt`: `mp` only
+- `AcousticBorn3D`: all; with `Ckpt`: `mp` only
+- `AcousticTTIBorn`: `mp` only
+- `AcousticVTIBorn`: `mp` only
+- `ElasticBorn`: `dvp`, `dvs`, `drho` only
+
+**Free surface on side or bottom faces:** `Acoustic`, `Elastic`, `ElasticBorn`, `ViscoAcoustic`, `ViscoElastic` only.
 
 ## Multi-GPU
 
 One model split over several GPUs with `ModelParallel(prop, topo)`
-([Domain decomposition](parallel.md)). `impl='c'` is faster; `impl='eager'`
-covers more classes.
+([Domain decomposition](parallel.md)).
 
-| | with `impl='c'` | with `impl='eager'` |
+| | Compiled | Eager |
 | --- | --- | --- |
 | Gradient memory | `BoundarySaving()` | `Full()`, `Ckpt` |
-| Source wavelet gradient | ❌ | ✅ |
+| Wavelet gradient | ❌ | ✅ |
 | Free surface | top only | top only |
 | `topography=` | ❌ | ✅ |
-| 3-D | ✅ | ✅ with `cpml_strips=False` |
+| 3-D | ✅ | ⚠️ `cpml_strips=False` |
 
-| Equation | Dim | Multi-GPU with `impl='c'` | Multi-GPU with `impl='eager'` |
-| --- | --- | --- | --- |
-| `Acoustic` | 2D | ✅ | ✅ |
-| `Acoustic1st` | 2D | – | ✅ |
-| `Acoustic3D` | 3D | ✅ | ✅ |
-| `AcousticBorn` | 2D | ✅ | ✅ |
-| `AcousticBorn3D` | 3D | ✅ | ✅ |
-| `AcousticCurvilinear` | 2D | – | ✅ |
-| `AcousticTTI` | 2D | ❌ use `impl='eager'` | ⚠️ set `s_gradient='frozen'` or `'exact'` |
-| `AcousticTTIBorn` | 2D | ❌ use `impl='eager'` | ⚠️ set `s_gradient='frozen'` or `'exact'` |
-| `AcousticTariq` | 2D | – | ✅ |
-| `AcousticVRR` | 2D | – | ✅ |
-| `AcousticVRZ` | 2D | ❌ use `impl='eager'` | ✅ |
-| `AcousticVRZ3D` | 3D | ✅ | ✅ |
-| `AcousticVTI` | 2D | ❌ use `impl='eager'` | ⚠️ set `s_gradient='frozen'` or `'exact'` |
-| `AcousticVTI1st` | 2D | ❌ use `impl='eager'` | ✅ |
-| `AcousticVTI1st3D` | 3D | ❌ use `impl='eager'` | ✅ |
-| `AcousticVTIBorn` | 2D | ❌ use `impl='eager'` | ⚠️ set `s_gradient='frozen'` or `'exact'` |
-| `Biot` | 2D | – | ✅ |
-| `DASMu` | 2D | ❌ use `impl='eager'` | ✅ |
-| `DASMu3D` | 3D | ❌ use `impl='eager'` | ✅ |
-| `DASZhao` | 2D | ❌ use `impl='eager'` | ✅ |
-| `DASZhao3D` | 3D | ❌ use `impl='eager'` | ✅ |
-| `Elastic` | 2D | ✅ | ✅ |
-| `Elastic3D` | 3D | ✅ | ✅ |
-| `ElasticBorn` | 2D | ❌ use `impl='eager'` | ✅ |
-| `ElasticCurvilinear` | 2D | – | ✅ |
-| `ElasticTTI` | 2D | – | ✅ |
-| `ElasticTTI2nd` | 2D | ❌ use `impl='eager'` | ✅ |
-| `ElasticTTISG` | 2D | ❌ use `impl='eager'` | ✅ |
-| `ElasticTTISG3D` | 3D | ❌ use `impl='eager'` | ✅ |
-| `ElasticVRR` | 2D | ❌ use `impl='eager'` | ✅ |
-| `PseudoelasticP` | 2D | – | ❌ each step uses the whole grid |
-| `ViscoAcoustic` | 2D | ❌ use `impl='eager'` | ❌ each step uses the whole grid |
-| `ViscoElastic` | 2D | ❌ use `impl='eager'` | ✅ |
+| Equation | Compiled | Eager |
+| --- | --- | --- |
+| <code style="white-space: nowrap">Acoustic</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">Acoustic1st</code> | – | ✅ |
+| <code style="white-space: nowrap">Acoustic3D</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">AcousticBorn</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">AcousticBorn3D</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">AcousticCurvilinear</code> | – | ✅ |
+| <code style="white-space: nowrap">AcousticTTI</code> | ❌ | ⚠️ |
+| <code style="white-space: nowrap">AcousticTTIBorn</code> | ❌ | ⚠️ |
+| <code style="white-space: nowrap">AcousticTariq</code> | – | ✅ |
+| <code style="white-space: nowrap">AcousticVRR</code> | – | ✅ |
+| <code style="white-space: nowrap">AcousticVRZ</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">AcousticVRZ3D</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">AcousticVTI</code> | ❌ | ⚠️ |
+| <code style="white-space: nowrap">AcousticVTI1st</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">AcousticVTI1st3D</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">AcousticVTIBorn</code> | ❌ | ⚠️ |
+| <code style="white-space: nowrap">Biot</code> | – | ✅ |
+| <code style="white-space: nowrap">DASMu</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">DASMu3D</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">DASZhao</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">DASZhao3D</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">Elastic</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">Elastic3D</code> | ✅ | ✅ |
+| <code style="white-space: nowrap">ElasticBorn</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">ElasticCurvilinear</code> | – | ✅ |
+| <code style="white-space: nowrap">ElasticTTI</code> | – | ✅ |
+| <code style="white-space: nowrap">ElasticTTI2nd</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">ElasticTTISG</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">ElasticTTISG3D</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">ElasticVRR</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">PseudoelasticP</code> | – | ❌ |
+| <code style="white-space: nowrap">ViscoAcoustic</code> | ❌ | ❌ |
+| <code style="white-space: nowrap">ViscoElastic</code> | ❌ | ✅ |
+
+Eager ⚠️: set `s_gradient='frozen'` or `'exact'`. Eager ❌: each step uses the whole grid.
 
 ## Spectral elements
 
-Classes of `sweep.sem.equations`, used with [`PropSEM`](sem.md). For the model
-parameters of each class see [Equations](equations.md#sem-family-spectral-elements).
+Classes of `sweep.sem.equations`, used with [`PropSEM`](sem.md). Model
+parameters: see [Equations](equations.md#sem-family-spectral-elements).
 
-| Equation | Dim | Element | Topography | Absorbing boundary (C-PML) | Compiled version (`impl='c'`) | `BoundarySaving()` with `impl='c'` | `Ckpt` with `impl='c'` | Multi-GPU |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `AcousticElasticSEM2D` | 2D | quad9 | ✅ | ✅ | ✅ | ✅ (needs the absorbing boundary) | ❌ | ✅ |
-| `AcousticPotentialSEM2D` | 2D | quad9 | ✅ | ✅ | ✅ | ✅ (needs the absorbing boundary) | ❌ | ✅ |
-| `AcousticSEM2D` | 2D | quad4 | ❌ | ✅ | ❌ | – | – | – |
-| `AcousticSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ❌ | – | – | – |
-| `AcousticSEM3D` | 3D | hex8 | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
-| `AcousticSEM3DDeformed` | 3D | hex27 | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
-| `BiotAnisoPermSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `BiotVSSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `BiotVSSEM3DDeformed` | 3D | hex27 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticSEM2D` | 2D | quad4 | ❌ | ❌ | ❌ | – | – | – |
-| `ElasticSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ✅ (needs the absorbing boundary) | ❌ | ✅ |
-| `ElasticSEM3D` | 3D | hex8 | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
-| `ElasticSEM3DDeformed` | 3D | hex27 | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ |
-| `ElasticSHSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ❌ | – | – | – |
-| `ElasticTTISEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticTTISEM3D` | 3D | hex8 | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticTTISEM3DDeformed` | 3D | hex27 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticVSSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticVSSEM3D` | 3D | hex8 | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticVSSEM3DDeformed` | 3D | hex27 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticVTISEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticVTISEM3D` | 3D | hex8 | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ElasticVTISEM3DDeformed` | 3D | hex27 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ViscoAcousticPotentialSEM2D` | 2D | quad9 | ✅ | ✅ | ❌ | – | – | – |
-| `ViscoBiotVSSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ViscoElasticSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ❌ | – | – | – |
-| `ViscoElasticVSSEM2DDeformed` | 2D | quad9 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ViscoElasticVSSEM3D` | 3D | hex8 | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| `ViscoElasticVSSEM3DDeformed` | 3D | hex27 | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
+| Column | Meaning |
+| --- | --- |
+| Topography | uneven surface (curved elements quad9 / hex27; otherwise quad4 / hex8) |
+| C-PML | absorbing boundary |
+| Low-memory gradient | on `impl='c'`, besides `Full()`; ⚠️ needs C-PML; ❌ is `Full()` only |
+| Multi-GPU | on `impl='c'` |
+
+No compiled version (–): `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ElasticSHSEM2DDeformed`, `ViscoAcousticPotentialSEM2D`, `ViscoElasticSEM2DDeformed`.
+
+### 2-D
+
+| Equation | Topography | C-PML | Low-memory gradient | Multi-GPU |
+| --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">AcousticElasticSEM2D</code> | ✅ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> ⚠️ | ✅ |
+| <code style="white-space: nowrap">AcousticPotentialSEM2D</code> | ✅ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> ⚠️ | ✅ |
+| <code style="white-space: nowrap">AcousticSEM2D</code> | ❌ | ✅ | – | – |
+| <code style="white-space: nowrap">AcousticSEM2DDeformed</code> | ✅ | ✅ | – | – |
+| <code style="white-space: nowrap">BiotAnisoPermSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">BiotVSSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticSEM2D</code> | ❌ | ❌ | – | – |
+| <code style="white-space: nowrap">ElasticSEM2DDeformed</code> | ✅ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> ⚠️ | ✅ |
+| <code style="white-space: nowrap">ElasticSHSEM2DDeformed</code> | ✅ | ✅ | – | – |
+| <code style="white-space: nowrap">ElasticTTISEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticVSSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticVTISEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ViscoAcousticPotentialSEM2D</code> | ✅ | ✅ | – | – |
+| <code style="white-space: nowrap">ViscoBiotVSSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ViscoElasticSEM2DDeformed</code> | ✅ | ✅ | – | – |
+| <code style="white-space: nowrap">ViscoElasticVSSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+
+### 3-D
+
+| Equation | Topography | C-PML | Low-memory gradient | Multi-GPU |
+| --- | --- | --- | --- | --- |
+| <code style="white-space: nowrap">AcousticSEM3D</code> | ❌ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> | ✅ |
+| <code style="white-space: nowrap">AcousticSEM3DDeformed</code> | ✅ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> | ✅ |
+| <code style="white-space: nowrap">BiotVSSEM3DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticSEM3D</code> | ❌ | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">ElasticSEM3DDeformed</code> | ✅ | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">ElasticTTISEM3D</code> | ❌ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticTTISEM3DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticVSSEM3D</code> | ❌ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticVSSEM3DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticVTISEM3D</code> | ❌ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ElasticVTISEM3DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ViscoElasticVSSEM3D</code> | ❌ | ✅ | `Ckpt` | ❌ |
+| <code style="white-space: nowrap">ViscoElasticVSSEM3DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
 
 ## Other names for the same class
 
@@ -241,22 +268,21 @@ for you.
 
 | Class | Also available as |
 | --- | --- |
-| `AcousticTTI` | `AcousticTTILiang` |
-| `AcousticTariq` | `AcousticVTIAlkhalifah` |
-| `AcousticVTI` | `AcousticVTIDefault`, `AcousticVTILiang` |
-| `AcousticVTI1st` | `AcousticVTIDuveneck` |
-| `AcousticVTI1st3D` | `AcousticVTIDefault3D`, `AcousticVTIDuveneck3D` |
-| `DASZhao` | `DASElastic` |
-| `DASZhao3D` | `DASElastic3D` |
-| `PseudoelasticP` | `PureP` |
+| <code style="white-space: nowrap">AcousticTTI</code> | `AcousticTTILiang` |
+| <code style="white-space: nowrap">AcousticTariq</code> | `AcousticVTIAlkhalifah` |
+| <code style="white-space: nowrap">AcousticVTI</code> | `AcousticVTIDefault`, `AcousticVTILiang` |
+| <code style="white-space: nowrap">AcousticVTI1st</code> | `AcousticVTIDuveneck` |
+| <code style="white-space: nowrap">AcousticVTI1st3D</code> | `AcousticVTIDefault3D`, `AcousticVTIDuveneck3D` |
+| <code style="white-space: nowrap">DASZhao</code> | `DASElastic` |
+| <code style="white-space: nowrap">DASZhao3D</code> | `DASElastic3D` |
+| <code style="white-space: nowrap">PseudoelasticP</code> | `PureP` |
 
 ## Entries kept by hand
 
-The script cannot read these from the code; they are listed in
-`utils/gen_capabilities.py`.
+Not readable from the code; listed in `utils/gen_capabilities.py`.
 
 | Entry | Classes | Why |
 | --- | --- | --- |
-| `Ckpt` ❌ on `impl='c'` | `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`, `AcousticTTIBorn` | the compiled code refuses it when the run starts |
-| Multi-GPU with `impl='eager'` | `ViscoAcoustic`, `PseudoelasticP`, `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`, `AcousticTTIBorn` | decided by a check at the first call, see [Domain decomposition](parallel.md#the-eager-propagator) |
-| Born / LSRTM version | all | matched by class name (`X` and `XBorn`) |
+| `Ckpt` ❌ on `impl='c'` | `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`, `AcousticTTIBorn` | refused when the run starts |
+| Multi-GPU, eager | `ViscoAcoustic`, `PseudoelasticP`, `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`, `AcousticTTIBorn` | checked at the first call ([details](parallel.md#the-eager-propagator)) |
+| Born / LSRTM | all | matched by name (`X` → `XBorn`) |
