@@ -9,6 +9,8 @@
 
 <p align="center">
   <a href="https://sweepx.deepwave.group/solver/"><img alt="Docs" src="https://img.shields.io/badge/docs-online-blue?logo=readthedocs&logoColor=white"></a>
+  <a href="https://pypi.org/project/sweepx/"><img alt="PyPI" src="https://img.shields.io/pypi/v/sweepx?logo=pypi&logoColor=white"></a>
+  <a href="https://pypi.org/project/sweepx/"><img alt="Python" src="https://img.shields.io/pypi/pyversions/sweepx?logo=python&logoColor=white"></a>
   <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
   <a href="https://pytorch.org"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
   <a href="https://doi.org/10.5281/zenodo.24745403"><img alt="DOI" src="https://zenodo.org/badge/DOI/10.5281/zenodo.24745403.svg"></a>
@@ -42,43 +44,46 @@ python -m sweep.build   # 可选:现在就编,而不是等第一次调用 impl='
 
 ## Hello SWEEP
 
-一炮、一道、一次 `.backward()` —— 就能读出单道对应的速度模型梯度:
+把波动方程按 PDE 写出来就能直接正演，每个模型参数的梯度都由 autograd 给出。下面写一个带阻尼的声波方程，同时对速度和阻尼求梯度:
 
 ```python
 import numpy as np
 import torch
-from sweep.equations import Acoustic
-from sweep.propagator.options import Full
 from sweep.propagator.torch import PropTorch
 from sweep.signal import ricker
+from sweep.symbolic import PDE, Eq, Field, Model, laplace
 
-shape = (96, 128)
-dh, dt, nt = 10.0, 0.002, 800
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# 1. Write the PDE: a damped acoustic wave, p_tt + eta p_t = vp^2 lap(p)
+vp, eta = Model("vp", unit="m/s"), Model("eta", unit="1/s")
+p = Field("p", source=True, receiver=True)
+DampedAcoustic = PDE([Eq(p.dt2 + eta * p.dt, vp**2 * laplace(p))],
+                     name="DampedAcoustic").build(ndim=2)
 
-vp_true = np.full(shape, 1500.0, dtype=np.float32)
-vp_true[shape[0] // 2:, :] = 2500.0
-vp_init = np.full(shape, 1500.0, dtype=np.float32)
+# 2. Run it like any shipped equation
+shape, dh, dt, nt = (96, 128), 10.0, 0.002, 800
+device = "cuda" if torch.cuda.is_available() else "cpu"
+solver = PropTorch(DampedAcoustic(spatial_order=8, device=device), shape=shape,
+                   dh=dh, dt=dt, nt=nt, dev=device, impl="eager")
 
-solver = PropTorch(Acoustic(device=device), shape=shape, dh=dh, dt=dt,
-                   device=device, memory=Full())
+wavelet = ricker(np.arange(nt) * dt - 0.14, f=10.0).astype(np.float32)
+sources = np.array([[shape[1] // 4, shape[0] // 2]])
+receivers = np.array([[[3 * shape[1] // 4, shape[0] // 2]]])
 
-t = np.arange(nt) * dt
-wavelet = ricker(t - 0.14, f=10.0).astype(np.float32)
-sources   = np.array([[shape[1] // 4, shape[0] // 2]], dtype=np.int64)
-receivers = np.array([[[3 * shape[1] // 4, shape[0] // 2]]], dtype=np.int64)
-
+vp_true = torch.full(shape, 1500.0, device=device)
+vp_true[shape[0] // 2:] = 2500.0
+eta_true = torch.full(shape, 2.0, device=device)
 with torch.no_grad():
-    obs = solver(wavelet, sources, receivers, models=[torch.tensor(vp_true, device=device)])
+    obs = solver(wavelet, sources, receivers, models=[vp_true, eta_true])
 
-vp_t = torch.tensor(vp_init, device=device, requires_grad=True)
-pred = solver(wavelet, sources, receivers, models=[vp_t])
+# 3. Gradients for every model parameter come from autograd
+vp_t = torch.full(shape, 1500.0, device=device, requires_grad=True)
+eta_t = torch.zeros(shape, device=device, requires_grad=True)
+pred = solver(wavelet, sources, receivers, models=[vp_t, eta_t])
 (0.5 * (pred - obs).pow(2).sum()).backward()
-
-print("vp gradient shape:", tuple(vp_t.grad.shape))
+print("vp grad:", tuple(vp_t.grad.shape), "eta grad:", tuple(eta_t.grad.shape))
 ```
 
-把 `Acoustic` 换成 `Elastic`、`AcousticVTI`、`ElasticTTI`…… —— 周围的代码完全不变。
+生成的方程类和内置方程走同一个传播器(`impl="eager"`,CPU、CUDA、MPS 都能跑);一阶方程组、多场耦合、模型导数等写法见 [Symbolic PDEs 指南](https://sweepx.deepwave.group/solver/user-guide/symbolic/)。要用内置方程和编译的 CUDA 路径，把 `DampedAcoustic` 换成 `sweep.equations` 里的 `Acoustic`、`Elastic`、`AcousticVTI`、`ElasticTTI`…… 即可。
 
 ## Notebooks 与示例
 
