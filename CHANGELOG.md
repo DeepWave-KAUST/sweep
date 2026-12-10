@@ -64,14 +64,19 @@ and this project adheres to
   depth of the call chain in between.
 
 ### Fixed
-- A whole-index source or receiver beyond the runtime grid (the model, its
-  absorbing pad and the stencil halo) ran on `impl='c'` without a word: its
-  kernels skip a cell off the grid, so the source injected nothing and the
-  receiver recorded zeros. `impl='eager'` refused the source with its padded
-  indices. Every impl now raises the same `ValueError` before running, with the
-  point's own coordinates and the range of the offending axis, for one source
-  per shot, an encoded super-shot, receivers and per-shot models, in 2-D and
-  3-D. Points on the runtime grid run as before.
+- A source or receiver outside the model ran without a word, and what it gave
+  depended on where it sat and on the impl. In the absorbing pad it was damped
+  (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);
+  in the last few pad cells and in the stencil halo `impl='c'` and
+  `impl='eager'` disagreed by 30% to 100% (a halo receiver recorded zeros on
+  `impl='c'`); beyond the runtime grid `impl='eager'` refused the source with
+  its padded indices while `impl='c'` skipped the cell and returned a zero
+  record. Every impl now raises the same `ValueError` before running for a
+  point outside `0 <= c <= n - 1` on any axis, with the point's own
+  coordinates: one source per shot, an encoded super-shot, receivers,
+  per-shot models, `location_interp` (the point itself; its weights may still
+  reach into the pad), 2-D and 3-D. A geometry that extends past the model
+  now needs a larger model.
 - `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,
   so `Acoustic1st(device=...)` raised `ModuleNotFoundError: No module named
   'jax'` where jax is not installed. It now defaults to `'torch'` like every

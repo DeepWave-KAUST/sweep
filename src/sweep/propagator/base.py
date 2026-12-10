@@ -893,41 +893,33 @@ class PropBase:
                     f"{where} is not on a grid point, and this entry point does not apply "
                     f"location_interp={self.location_interp!r}: only PropTorch.forward does "
                     "(not imaging, domain decomposition or the backends called directly).")
-            self._refuse_points_off_runtime_grid(sources, receivers)
+            if not getattr(self, "_multipoint_shots", False):
+                # the whole-index points location_interp spreads a point over
+                # may reach into the pad; the plan checked them and the point
+                self._refuse_points_outside_model(sources, receivers)
         return out
 
-    def _runtime_coord_box(self):
-        """``(lo, hi)``, per coordinate in ``(x, [y,] z)`` order: the lowest and
-        highest physical grid index that still lands on the runtime grid (the
-        model, its absorbing pad and the stencil halo)."""
-        halo = self._runtime_fd_halo()
-        lo, hi = [], []
-        for c in range(self.ndim):                 # (x, [y,] z) -> axis-major
-            ax = self.ndim - 1 - c
-            lo.append(-self.pad[2 * ax] - halo)
-            hi.append(self._shape_phys[ax] - 1 + self.pad[2 * ax + 1] + halo)
-        return lo, hi
+    def _refuse_points_outside_model(self, sources, receivers):
+        """Raise for a source or receiver outside the model, ``0 <= c <= n - 1``
+        on every axis (fractional points too, within ``offgrid.EPS``).
 
-    def _refuse_points_off_runtime_grid(self, sources, receivers):
-        """Raise for a whole-index source or receiver beyond the runtime grid.
-
-        Checked here, before any backend shifts the coordinates, so every impl
-        refuses the same points: impl='eager' used to refuse them only when it
-        built its injection, and impl='c' never did -- its kernels skip a cell
-        off the grid, so such a source injected nothing and such a receiver
-        recorded zeros, without a word. A curvilinear grid places its points
+        Checked before any backend shifts the coordinates, so every impl
+        refuses the same points. They used to run: a point in the absorbing pad
+        is damped (ten cells in, a 2-D acoustic record had lost a quarter of its
+        amplitude) and near the pad's outer edge and in the stencil halo
+        impl='c' and impl='eager' disagree (by 30% to 100%); beyond the runtime
+        grid impl='eager' refused a source while impl='c' skipped the cell and
+        returned zeros, without a word. A curvilinear grid places its points
         itself (``_place_on_curvilinear`` refuses those outside the model), and
         a domain-decomposed run hands each tile its own points.
         """
         if self.model_parallel is not None:
             return
-        lo, hi = self._runtime_coord_box()
         names = "xyz" if self.ndim == 3 else "xz"
+        hi = [self._shape_phys[self.ndim - 1 - a] - 1 for a in range(self.ndim)]
         for role, coords in (("source", sources), ("receiver", receivers)):
             c = np.asarray(offgrid._as_numpy(coords))
-            if np.issubdtype(c.dtype, np.floating):
-                c = np.rint(c)          # off-grid points were refused above
-            bad = (c < lo) | (c > hi)
+            bad = (c < -offgrid.EPS) | (c > np.asarray(hi) + offgrid.EPS)
             if not bad.any():
                 continue
             where = tuple(int(i) for i in np.argwhere(bad.any(axis=-1))[0])
@@ -936,10 +928,9 @@ class PropBase:
             point = ", ".join(f"{v:g}" for v in c[where].tolist())
             raise ValueError(
                 f"{role} {i} of shot {shot} at ({', '.join(names)}) = ({point}) lies "
-                f"outside the runtime grid along {names[a]}: the model spans "
-                f"{names[a]} = 0..{self._shape_phys[self.ndim - 1 - a] - 1}, and with its "
-                f"absorbing pad and stencil halo the grid spans {lo[a]}..{hi[a]}. "
-                "Coordinates are physical grid indices.")
+                f"outside the model along {names[a]}, which spans {names[a]} = 0..{hi[a]}. "
+                "Coordinates are physical grid indices; a point in the absorbing pad "
+                "is refused, as its record would be damped and differ between impls.")
 
     def _location_plan(self, sources, receivers):
         """``(plan, sources, receivers)`` for a call: ``plan`` a
@@ -956,6 +947,7 @@ class PropBase:
                     sources if off else offgrid.round_to_grid(sources),
                     receivers if off else offgrid.round_to_grid(receivers))
         validation.normalize_io(np.zeros(1), sources, receivers, self.ndim)  # shapes only
+        self._refuse_points_outside_model(sources, receivers)   # the points, not their taps
         lo, hi, fs = [], [], []
         for c in range(self.ndim):                 # (x, [y,] z) -> axis-major
             ax = self.ndim - 1 - c
