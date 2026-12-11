@@ -107,22 +107,21 @@ topography and interfaces; the other 3-D classes mesh flat Hex8 boxes. `VS` is
 the first-order velocity-stress form, `Potential` SPECFEM's potential form of the
 acoustic wave equation.
 
-Every class runs on `impl='eager'`. What runs on `impl='c'` (the columns after
-the first are for runs with a C-PML):
+Every class runs on `impl='eager'`. On `impl='c'` (the first three rows with a
+C-PML):
 
-| | `impl='c'` | boundary saving | shot batch | per-shot models in the batch | domain decomposition | illumination |
-| --- | --- | --- | --- | --- | --- | --- |
-| `AcousticPotentialSEM2D` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `AcousticElasticSEM2D` | ✅ | ✅ | ✅ | — | ✅ | ✅ |
-| `ElasticSEM2DDeformed` | ✅ | ✅ | ✅ | — | ✅ | ✅ |
-| `AcousticSEM3D`, `AcousticSEM3DDeformed` | ✅ | ✅ | — | — | ✅ | — |
-| the velocity-stress classes (elastic, VTI, TTI, visco-elastic; 2-D and 3-D) and the Biot classes | ✅ | — (checkpoints) | — | — | — | — |
-| `ElasticSEM3D`, `ElasticSEM3DDeformed` (no C-PML) | ✅ | — | — | — | — | — |
-| `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ElasticSHSEM2DDeformed`, `ViscoElasticSEM2DDeformed`, `ViscoAcousticPotentialSEM2D` | — | — | — | — | — | — |
+| On `impl='c'` | Classes |
+| --- | --- |
+| boundary saving, domain decomposition | `AcousticPotentialSEM2D`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed`, `AcousticSEM3D`, `AcousticSEM3DDeformed` |
+| shot batching, illumination | `AcousticPotentialSEM2D`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed` |
+| a different model for each shot of a batch | `AcousticPotentialSEM2D` |
+| forward and gradient, with checkpoints in place of boundary saving | the velocity-stress classes (elastic, VTI, TTI, visco-elastic; 2-D and 3-D) and the Biot classes |
+| forward and gradient, without a C-PML | `ElasticSEM3D`, `ElasticSEM3DDeformed` |
+| not available | `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ElasticSHSEM2DDeformed`, `ViscoElasticSEM2DDeformed`, `ViscoAcousticPotentialSEM2D` |
 
 On `impl='eager'` boundary saving takes every class but the dissipative ones
 (visco-elastic, visco-acoustic, Biot), and illumination every class but Biot;
-eager has no domain decomposition. The conditions of each column are in its
+eager has no domain decomposition. The conditions of each feature are in its
 section: [Boundary saving](sem-memory.md#boundary-saving),
 [Shot batching](sem-memory.md#shot-batching-on-implc),
 [Domain decomposition](sem-parallel.md), [Illumination](#illumination).
@@ -326,7 +325,7 @@ under every memory mode, and the gradient reaches the model through it:
 | `rot_y` (3-D `rot_x`, `rot_y`, `rot_z`) | the elastic classes | the rotation `curl(u) / 2`, in the solver's axes (z down); in 2-D SPECFEM2D's curl seismogram |
 | the same with `_t` | the elastic classes | their rates (DAS records the strain rate `exx_t` along a horizontal fibre) |
 | `p` | the isotropic elastic classes | the pressure `-kappa div u`, `kappa = lambda + 2 mu / 3` at the receiver, as SPECFEM takes it (plane strain in 2-D) |
-| `ux`, `uz`; `vx`, `vz`; `ax`, `az` | `AcousticPotentialSEM2D` | the particle displacement `grad(chi) / rho`, its velocity and acceleration |
+| `ux`, `uz`; `vx`, `vz`; `ax`, `az` | the potential form | the particle displacement `grad(chi) / rho` of `AcousticPotentialSEM2D`, its velocity and acceleration |
 
 On the velocity-stress classes, whose fields are the velocity, the strain is
 the running sum of its rate times `dt` -- the displacement their leapfrog

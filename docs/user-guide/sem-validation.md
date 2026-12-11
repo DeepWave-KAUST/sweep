@@ -20,21 +20,21 @@ The box has no absorbing layer, so the two codes solve the same problem. Our ste
 fp64, and no shift or scale is fitted. The records agree as follows (relative L2 over all
 receivers):
 
-| Class | Case | Agreement |
-| --- | --- | --- |
-| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`, `ElasticSEM2D` | rock, a force and an explosion | 1e-13 |
-| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed` | an explosion under a 100 m Gaussian hill | 3e-12 |
-| `ElasticVTISEM2DDeformed`, `ElasticTTISEM2DDeformed` | a VTI shale with a vertical and a 30° axis, a force and an explosion | 1e-13 |
-| `AcousticPotentialSEM2D`, `AcousticSEM2D` | water, a pressure source, the pressure | 1e-12 |
-| `AcousticElasticSEM2D` | 600 m of water over the rock: hydrophones and geophones | 2e-12 |
-| `AcousticElasticSEM2D`, with `interfaces` | the same over a curved sea floor (a 150 m seamount) | 4e-12 |
-| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`, with `interfaces` | the rock over a stiffer one across a sinusoidal interface | 2e-12 |
-| `ElasticSHSEM2DDeformed` | SH, a force along y, flat and under the hill | 1e-13, 2e-12 |
-| `ViscoElasticVSSEM2DDeformed` | the rock with Q = 30, SPECFEM2D's conventions | 2e-4 |
-| `ViscoElasticSEM2DDeformed` | the rock with Qkappa = Qmu = 30 read at 15 Hz, an explosion; with Qkappa = 60, Qmu = 20 read as unrelaxed, a force | 7e-14 |
-| `ViscoElasticSEM2DDeformed`, `fit="nonlinear"` | Qkappa = 30, Qmu = 10 with SPECFEM2D's `USE_SOLVOPT`, a force | 2e-5; 6e-14 on SPECFEM2D's own mechanisms |
-| `ViscoAcousticPotentialSEM2D` | the water with Qkappa = 30, SPECFEM2D's conventions | 3e-2; 8e-13 with SPECFEM2D's memory-update line |
-| `ElasticSEM2DDeformed`, `ElasticSHSEM2DDeformed`, a `PlaneWave` | plane P, SV and SH waves and an SV wave under a soft basin, SPECFEM2D's `initialfield` far from its Stacey edges | 1.3e-4 to 2.5e-4, each run's own error (see [Plane waves](#plane-waves)) |
+| Class and case | Agreement |
+| --- | --- |
+| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`, `ElasticSEM2D`<br>rock, a force and an explosion | 1e-13 |
+| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`<br>an explosion under a 100 m Gaussian hill | 3e-12 |
+| `ElasticVTISEM2DDeformed`, `ElasticTTISEM2DDeformed`<br>a VTI shale with a vertical and a 30° axis, a force and an explosion | 1e-13 |
+| `AcousticPotentialSEM2D`, `AcousticSEM2D`<br>water, a pressure source, the pressure | 1e-12 |
+| `AcousticElasticSEM2D`<br>600 m of water over the rock: hydrophones and geophones | 2e-12 |
+| `AcousticElasticSEM2D`, with `interfaces`<br>the same over a curved sea floor (a 150 m seamount) | 4e-12 |
+| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`, with `interfaces`<br>the rock over a stiffer one across a sinusoidal interface | 2e-12 |
+| `ElasticSHSEM2DDeformed`<br>SH, a force along y, flat and under the hill | 1e-13, 2e-12 |
+| `ViscoElasticVSSEM2DDeformed`<br>the rock with Q = 30, SPECFEM2D's conventions | 2e-4 |
+| `ViscoElasticSEM2DDeformed`<br>the rock with Qkappa = Qmu = 30 read at 15 Hz, an explosion; with Qkappa = 60, Qmu = 20 read as unrelaxed, a force | 7e-14 |
+| `ViscoElasticSEM2DDeformed`, `fit="nonlinear"`<br>Qkappa = 30, Qmu = 10 with SPECFEM2D's `USE_SOLVOPT`, a force | 2e-5; 6e-14 on SPECFEM2D's own mechanisms |
+| `ViscoAcousticPotentialSEM2D`<br>the water with Qkappa = 30, SPECFEM2D's conventions | 3e-2; 8e-13 with SPECFEM2D's memory-update line |
+| `ElasticSEM2DDeformed`, `ElasticSHSEM2DDeformed`, a `PlaneWave`<br>plane P, SV and SH waves and an SV wave under a soft basin, SPECFEM2D's `initialfield` far from its Stacey edges | 1.3e-4 to 2.5e-4, each run's own error (see [Plane waves](#plane-waves)) |
 
 Matching the two codes takes these conventions on our side:
 
@@ -94,15 +94,15 @@ The Biot classes discretize the poroelastic equations differently from SPECFEM2D
 As against SPECFEM2D, our step runs in fp64 and no shift or scale is fitted. The records agree
 as follows (relative L2 over all traces, each component scaled by its peak):
 
-| Class | Case | Agreement |
-| --- | --- | --- |
-| `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed` (flat), `ElasticSEM3D` | the elastic rock | 5e-14, 5e-14, 8e-14 |
-| `ViscoElasticVSSEM3D` | Qkappa = Qmu = 30, SPECFEM3D's band (2.5 to 250 Hz, three mechanisms), the velocities read at 25 Hz (`velocities="real_modulus"`) | 3.8e-3 |
-| `ViscoElasticVSSEM3D` on SPECFEM3D's mechanisms | the same; Qkappa = 60, Qmu = 20 | 3.6e-3, 4.4e-3; 1.3e-14 with SPECFEM3D's memory update |
-| `ElasticVTISEM3D`, `ElasticVTISEM3DDeformed` (flat) | the rock transversely isotropic (`epsilon = 0.25`, `delta = 0.1`, `gamma = 0.15`), a vertical axis | 5e-14 |
-| `ElasticTTISEM3D`, `ElasticTTISEM3DDeformed` (flat) | the same medium, its axis tilted by 30° toward the azimuth 40° | 5e-14 |
-| `ElasticVSSEM3DDeformed`, with `interfaces` | the rock over a stiffer one (vp 3000, vs 1700 m/s) across an interface 160 m deep with 20 m of relief | 3e-14 on SPECFEM3D's straight-sided elements; 9e-3 on ours, whose faces follow the interface |
-| `BiotVSSEM3DDeformed`, fluid and dry elastic regions | 80 m of water over the rock, the force in the rock: the pressure and the fluid velocity in the water, the velocity in the rock | 2e-12; 2e-3 to 5e-3 for the fluid velocity across the element faces a station sits on |
+| Class and case | Agreement |
+| --- | --- |
+| `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed` (flat), `ElasticSEM3D`<br>the elastic rock | 5e-14, 5e-14, 8e-14 |
+| `ViscoElasticVSSEM3D`<br>Qkappa = Qmu = 30, SPECFEM3D's band (2.5 to 250 Hz, three mechanisms), the velocities read at 25 Hz (`velocities="real_modulus"`) | 3.8e-3 |
+| `ViscoElasticVSSEM3D` on SPECFEM3D's mechanisms<br>the same; Qkappa = 60, Qmu = 20 | 3.6e-3, 4.4e-3; 1.3e-14 with SPECFEM3D's memory update |
+| `ElasticVTISEM3D`, `ElasticVTISEM3DDeformed` (flat)<br>the rock transversely isotropic (`epsilon = 0.25`, `delta = 0.1`, `gamma = 0.15`), a vertical axis | 5e-14 |
+| `ElasticTTISEM3D`, `ElasticTTISEM3DDeformed` (flat)<br>the same medium, its axis tilted by 30° toward the azimuth 40° | 5e-14 |
+| `ElasticVSSEM3DDeformed`, with `interfaces`<br>the rock over a stiffer one (vp 3000, vs 1700 m/s) across an interface 160 m deep with 20 m of relief | 3e-14 on SPECFEM3D's straight-sided elements; 9e-3 on ours, whose faces follow the interface |
+| `BiotVSSEM3DDeformed`, fluid and dry elastic regions<br>80 m of water over the rock, the force in the rock: the pressure and the fluid velocity in the water, the velocity in the rock | 2e-12; 2e-3 to 5e-3 for the fluid velocity across the element faces a station sits on |
 
 On SPECFEM3D's mechanisms our class takes its relaxation times, its strengths (its simplex
 fit of the strain relaxation times, read from its `attenuation.bin`) and its unrelaxed moduli.

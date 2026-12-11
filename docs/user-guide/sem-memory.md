@@ -178,10 +178,12 @@ solver = PropSEM(..., memory=BoundarySaving(storage_dtype="int8"))   # 4× small
 Coverage differs by backend — the [equation table](equations.md#sem-family-spectral-elements)
 carries the per-equation column:
 
-| Backend | Coverage |
-| --- | --- |
-| `impl='eager'` | every equation but the dissipative ones (visco-elastic, visco-acoustic, Biot), which refuse it: stepping their attenuation or drag back amplifies the round-off |
-| `impl='c'` | the five C-PML paths: `AcousticPotentialSEM2D`, `ElasticSEM2DDeformed`, `AcousticElasticSEM2D` (each requiring their C-PML), `AcousticSEM3D`, `AcousticSEM3DDeformed` |
+- **`impl='eager'`**: every equation but the dissipative ones (visco-elastic,
+  visco-acoustic, Biot), which refuse it: stepping their attenuation or drag
+  back amplifies the round-off.
+- **`impl='c'`**: the five C-PML paths, `AcousticPotentialSEM2D`,
+  `ElasticSEM2DDeformed`, `AcousticElasticSEM2D` (each requiring their C-PML),
+  `AcousticSEM3D` and `AcousticSEM3DDeformed`.
 
 Elsewhere `impl=None` runs the equation on eager, and `impl='c'` raises
 `NotImplementedError` when the `PropSEM` is built.
