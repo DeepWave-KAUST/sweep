@@ -2,17 +2,18 @@
 
 ``SEMCudaPropagator`` used to pick its forward method by ``isinstance`` over
 ``_C_ROUTES``, so a class that subclasses a row without having one of its own --
-ElasticSHSEM2DDeformed and ViscoAcousticPotentialSEM2D (row AcousticPotentialSEM2D),
-ViscoElasticSEM2DDeformed (row ElasticSEM2DDeformed) -- ran its parent's kernels when
-the propagator was called directly, and the records came back without an error: the
-two visco classes' without their attenuation, 0.30 and 0.55 relative L2 from eager on
-an A100 (PropSEM gates on the exact class and never went there). The lookup is by the exact
-class now, in the dispatch and in the shot-batch, CUDA-graph, boundary-saving,
-checkpoint and ``impl='auto'`` predicates; the refusals come before anything runs,
-so they are checked here without a GPU. The classes with a row of their own (the
-3-D VTI / TTI and visco-elastic ones among them) keep their kernels: their records
-against eager are in test_sem_tti3d.py, test_sem_c_visco3d.py and
-test_sem_backend_parity.py.
+ViscoAcousticPotentialSEM2D (row AcousticPotentialSEM2D), ViscoElasticSEM2DDeformed
+(row ElasticSEM2DDeformed) -- ran its parent's kernels when the propagator was called
+directly, and the records came back without an error and without their attenuation,
+0.30 and 0.55 relative L2 from eager on an A100 (PropSEM gates on the exact class and
+never went there). The lookup is by the exact class now, in the dispatch and in the
+shot-batch, CUDA-graph, boundary-saving, checkpoint and ``impl='auto'`` predicates;
+the refusals come before anything runs, so they are checked here without a GPU. The
+classes with a row of their own (the 3-D VTI / TTI and visco-elastic ones among them)
+keep their kernels: their records against eager are in test_sem_tti3d.py,
+test_sem_c_visco3d.py and test_sem_backend_parity.py. ElasticSHSEM2DDeformed, the
+potential form on other numbers, has its parent's pair as its own row; its records,
+gradients, batches and boundary saving against eager are in test_sem_sh.py.
 """
 import importlib
 import inspect
@@ -37,8 +38,7 @@ from sweep.sem.prop_c import (C_SUPPORTED, SEMCudaPropagator, _C_ROUTES,
 from sweep.sem.propagator import SEMPropagator
 
 # the subclasses without a row, and the row isinstance took them to
-ORPHANS = {S.ElasticSHSEM2DDeformed: S.AcousticPotentialSEM2D,
-           S.ViscoAcousticPotentialSEM2D: S.AcousticPotentialSEM2D,
+ORPHANS = {S.ViscoAcousticPotentialSEM2D: S.AcousticPotentialSEM2D,
            S.ViscoElasticSEM2DDeformed: S.ElasticSEM2DDeformed}
 # subclasses of a row WITH a row of their own: they keep their kernels
 OWN_ROW_3D = (S.ElasticTTISEM3D, S.ElasticVTISEM3D, S.ViscoElasticVSSEM3D,
@@ -89,7 +89,7 @@ def _kw():
 
 def test_a_subclass_without_a_row_has_no_route():
     """Every class that subclasses a row but has none: no route either way, and no
-    boundary saving or checkpointing on impl='c'. The three known ones must be among
+    boundary saving or checkpointing on impl='c'. The two known ones must be among
     them, so the scan cannot pass by finding nothing."""
     orphans = {cls for cls in _equation_classes() if cls not in C_SUPPORTED
                and any(issubclass(cls, k) for k in C_SUPPORTED)}
@@ -107,6 +107,26 @@ def test_a_row_is_found_by_its_exact_class():
         assert (c_route(kind, True), c_route(kind, False)) == (with_cpml, bare), kind.__name__
     for cls in OWN_ROW_3D:          # the GSLS / Voigt kernels, not ElasticVSSEM3D's
         assert cls in C_SUPPORTED and c_route(cls, True) == "_forward_elastic_vs3d"
+
+
+def test_the_sh_form_has_the_potential_forms_row():
+    """ElasticSHSEM2DDeformed is the potential form built with vp = vs and the density
+    1 / (rho vs^2), so its own row is its parent's pair, and the shot-batch, per-shot model
+    and boundary-saving predicates take it as they take the potential form (the graphed
+    gradient needs CUDA: test_sem_sh.py)."""
+    sh = S.ElasticSHSEM2DDeformed
+    assert sh in C_SUPPORTED
+    pair = ("_forward_acoustic_cpml", "_forward_acoustic")
+    assert (c_route(sh, True), c_route(sh, False)) == pair
+    assert (c_route(S.AcousticPotentialSEM2D, True),
+            c_route(S.AcousticPotentialSEM2D, False)) == pair
+    assert c_boundary_saving_supported(sh, True)
+    assert not c_boundary_saving_supported(sh, False)    # the ring is the C-PML band
+    assert not c_checkpoint_supported(sh)
+    eq = _eq(sh)
+    assert sem_c_shot_batchable(eq) and sem_c_model_batchable(eq)
+    bare = _eq(sh, cpml=False)
+    assert not sem_c_shot_batchable(bare) and not sem_c_model_batchable(bare)
 
 
 @pytest.mark.parametrize("cpml", [True, False], ids=["cpml", "bare"])

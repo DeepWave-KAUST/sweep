@@ -10,7 +10,8 @@ with ``vp = vs`` and the density ``1 / (rho vs^2)``, so it shares its operators,
 (double convolution) and its boundary-saving hooks. The surface is traction-free, the weak
 form's natural condition, so it has no Dirichlet nodes: the sides PropSEM leaves without an
 absorbing layer are free. Models ``vs, rho``; the source is a force along y (``u_y``), and the
-receivers record ``u_y`` or its velocity ``vy``. Eager.
+receivers record ``u_y`` or its velocity ``vy``. Eager, and impl='c' on the potential form's
+CUDA kernels (sweep.sem.prop_c._POTENTIAL_2D).
 """
 
 from __future__ import annotations

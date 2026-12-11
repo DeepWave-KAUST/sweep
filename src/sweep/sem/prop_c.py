@@ -27,6 +27,7 @@ from .equations.acoustic3d import AcousticSEM3D
 from .equations.acoustic3d_deformed import AcousticSEM3DDeformed
 from .equations.elastic3d import ElasticSEM3D
 from .equations.elastic3d_deformed import ElasticSEM3DDeformed
+from .equations.elastic_sh2d import ElasticSHSEM2DDeformed
 from .equations.elastic_vs3d import ElasticVSSEM3D
 from .equations.elastic_vs3d_deformed import ElasticVSSEM3DDeformed
 from .equations.elastic_tti_vs3d import (_CIJ, _VTI, ElasticTTISEM3D,
@@ -76,19 +77,28 @@ def sem_c_available() -> bool:
         return False
 
 
+# The classes the 2-D acoustic-potential kernels run: the potential form and the
+# SH form, which is that equation built with vp = vs and the density
+# 1 / (rho vs^2) -- the same operators, C-PML and boundary hooks on other
+# numbers (sweep.sem.equations.elastic_sh2d). The dispatch, the shot batch,
+# the per-shot models, boundary saving and the graphed gradient take both;
+# any other subclass of the potential form is refused there.
+_POTENTIAL_2D = (AcousticPotentialSEM2D, ElasticSHSEM2DDeformed)
+
+
 def sem_c_shot_batchable(eq) -> bool:
     """Equations whose impl='c' kernels take the shot-batch axis (B > 1).
 
     Today: the three 2-D C-PML paths -- acoustic-potential (the FWI
-    workhorse), the coupled fluid-solid (the OBN workhorse -- ~15-20 launches
-    per step made its per-shot loop the most launch-bound of all) and the
-    standalone elastic. The other paths keep the per-shot loop, which is
-    correct, just unamortised. The exact classes only, as in the dispatch: the
-    kernels are checked against these, not against their subclasses (the SH
-    and visco-acoustic potentials, the visco-elastic class).
+    workhorse, and the SH form on its kernels), the coupled fluid-solid (the
+    OBN workhorse -- ~15-20 launches per step made its per-shot loop the most
+    launch-bound of all) and the standalone elastic. The other paths keep the
+    per-shot loop, which is correct, just unamortised. The exact classes
+    only, as in the dispatch: the kernels are checked against these, not
+    against their subclasses (the visco-acoustic potential, the visco-elastic
+    class).
     """
-    return (type(eq) in (AcousticPotentialSEM2D, AcousticElasticSEM2D,
-                         ElasticSEM2DDeformed)
+    return (type(eq) in (*_POTENTIAL_2D, AcousticElasticSEM2D, ElasticSEM2DDeformed)
             and getattr(eq, "cpml", None) is not None)
 
 
@@ -99,7 +109,7 @@ def sem_c_model_batchable(eq) -> bool:
     so it is shot-batchable but not model-batchable -- per-shot models there
     fall back to the per-shot loop.
     """
-    return (type(eq) is AcousticPotentialSEM2D
+    return (type(eq) in _POTENTIAL_2D
             and getattr(eq, "cpml", None) is not None)
 
 
@@ -148,8 +158,8 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
     if not sem_c_shot_batchable(eq):
         raise NotImplementedError(
             f"{type(eq).__name__} has no shot-batched impl='c' kernel (only "
-            "AcousticPotentialSEM2D, AcousticElasticSEM2D and ElasticSEM2DDeformed "
-            "with a C-PML do); use impl='eager'.")
+            "AcousticPotentialSEM2D, ElasticSHSEM2DDeformed, AcousticElasticSEM2D and "
+            "ElasticSEM2DDeformed with a C-PML do); use impl='eager'.")
     B = len(props)
     t = lambda x: x.to("cuda", torch.float32)
     wav = wavelet.to("cuda", torch.float32)
@@ -395,10 +405,13 @@ def _elem_thread_slice(t, name, m):
 # isinstance sent the ones without a row of their own through their parent's
 # kernels without a word (the 2-D visco-acoustic and visco-elastic records
 # lost their attenuation). So a class runs on impl='c' only through its own
-# row. ``None`` means the pair does not exist yet and the lookup raises.
+# row. ``None`` means the pair does not exist yet and the lookup raises. The
+# SH form's row is its parent's pair: it is that equation on other numbers
+# (_POTENTIAL_2D).
 _C_ROUTES = (
     #  equation                with C-PML                      bare
     (AcousticPotentialSEM2D, "_forward_acoustic_cpml",   "_forward_acoustic"),
+    (ElasticSHSEM2DDeformed, "_forward_acoustic_cpml",   "_forward_acoustic"),
     (ElasticSEM2DDeformed,   "_forward_elastic_cpml",    "_forward_elastic"),
     (AcousticElasticSEM2D,   "_forward_fluid_solid",     "_forward_fluid_solid"),
     (BiotVSSEM3DDeformed,    "_forward_biot3d",          "_forward_biot3d"),
@@ -747,7 +760,7 @@ class _ConstsBase:
 # The impl='c' forward paths that consume memory='boundary' (see
 # _SEMCudaPropagator._assert_memory_supported); the 2-D ones only with their C-PML.
 _BS_ANY_CPML = (AcousticSEM3D, AcousticSEM3DDeformed)
-_BS_NEEDS_CPML = (AcousticPotentialSEM2D, ElasticSEM2DDeformed, AcousticElasticSEM2D)
+_BS_NEEDS_CPML = (*_POTENTIAL_2D, ElasticSEM2DDeformed, AcousticElasticSEM2D)
 
 
 # The forward methods whose drivers checkpoint in chunks (sweep.sem.drivers.vs_chunks),

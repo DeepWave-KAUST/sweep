@@ -10,9 +10,10 @@ PropTorch's pair, and SPECFEM2D's first approximate Hessian for the source one.
   one the wavelet gradient gives (``dL/dw[n] = dt^2 lambda^{n+1}`` there) and
   the source term the one a receiver on that node records; a grid model takes
   the transpose of its interpolation, which keeps the sum; refusals;
-* CUDA: the three 2-D C-PML paths against eager, in a shot batch and under
-  boundary saving, the gradient unmoved beyond the run-to-run floor of the
-  atomic assembly; the paths without the accumulation refuse.
+* CUDA: the three 2-D C-PML paths (and the SH form on the potential's) against
+  eager, in a shot batch and under boundary saving, the gradient unmoved beyond
+  the run-to-run floor of the atomic assembly; the paths without the
+  accumulation refuse.
 """
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ import torch
 
 from sweep.propagator.options import BoundarySaving, Full
 from sweep.sem import (AcousticElasticSEM2D, AcousticPotentialSEM2D, BiotVSSEM2DDeformed,
-                       ElasticSEM2DDeformed, ElasticVSSEM2DDeformed, PropSEM)
+                       ElasticSEM2DDeformed, ElasticSHSEM2DDeformed, ElasticVSSEM2DDeformed,
+                       PropSEM)
 from sweep.sem.illumination import element_weights
 from sweep.sem.prop_c import sem_c_available
 
@@ -47,6 +49,8 @@ def _models(kind, dtype, prop=None):
     vp[20:] = 2500.0
     if kind == "potential":
         return [vp]
+    if kind == "sh":
+        return [vp * 0.6, np.full(SHAPE, 2000.0)]
     if kind == "fluid_solid":
         # GLL-native, each element wholly water or rock (the coupled form's rule)
         m = prop.mesh
@@ -67,7 +71,8 @@ def _shape(kind, prop):
 EQ = {"potential": (AcousticPotentialSEM2D, ["chi"]),
       "elastic": (ElasticSEM2DDeformed, ["vz"]),
       "fluid_solid": (AcousticElasticSEM2D, ["chi"]),
-      "vs": (ElasticVSSEM2DDeformed, ["vz"])}
+      "vs": (ElasticVSSEM2DDeformed, ["vz"]),
+      "sh": (ElasticSHSEM2DDeformed, ["u_y"])}
 
 
 def _run(kind, *, illum=True, impl="eager", dev="cpu", dtype=torch.float64, memory=None,
@@ -188,7 +193,7 @@ def test_refusals():
 # CUDA against eager
 # --------------------------------------------------------------------------- #
 @needs_c
-@pytest.mark.parametrize("kind", ["potential", "elastic", "fluid_solid"])
+@pytest.mark.parametrize("kind", ["potential", "elastic", "fluid_solid", "sh"])
 @pytest.mark.parametrize("memory,shots", [(None, 1), (None, 2), ("bs", 1)],
                          ids=["tape", "batch", "bs"])
 def test_c_matches_eager(kind, memory, shots):

@@ -204,10 +204,9 @@ def _graphable_call(prop, memory=None, batch=None):
     coupled path practical (per-shot graphs would pin one memory pool each).
     """
     from .equations.acoustic_elastic2d import AcousticElasticSEM2D
-    from .equations.acoustic_potential2d import AcousticPotentialSEM2D
     from .equations.elastic2d_deformed import ElasticSEM2DDeformed
     from .cdrive import apply_recorded
-    from .prop_c import _SEMAcousticCpmlC, _SEMElasticCpmlC
+    from .prop_c import _POTENTIAL_2D, _SEMAcousticCpmlC, _SEMElasticCpmlC
 
     eq = prop.eq
     if getattr(eq, "cpml", None) is None:
@@ -215,8 +214,8 @@ def _graphable_call(prop, memory=None, batch=None):
             "graphed gradients are wired for the C-PML paths; the bare paths are "
             "cheap enough that the dispatch cost is not the bottleneck.")
     # the exact classes, as in prop_c's dispatch: the kernels are checked against
-    # these, not their subclasses (the SH and visco-acoustic potentials, the
-    # visco-elastic class)
+    # these (the potential's pair includes the SH form, which runs on them), not
+    # their subclasses (the visco-acoustic potential, the visco-elastic class)
     kind = type(eq)
     if batch is not None and kind is not AcousticElasticSEM2D:
         raise NotImplementedError(
@@ -255,7 +254,7 @@ def _graphable_call(prop, memory=None, batch=None):
 
         return call, leaf_fn, ("u_x", "u_z")
 
-    if kind is AcousticPotentialSEM2D:
+    if kind in _POTENTIAL_2D:
         c = prop._cpml_consts()
         c["bs"] = memory == "boundary"
         f32 = lambda t: t.to(device="cuda", dtype=torch.float32)
