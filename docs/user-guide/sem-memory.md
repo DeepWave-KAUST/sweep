@@ -121,10 +121,9 @@ the SM occupancy.)
 The batch engages when all of these hold — otherwise the call falls back to
 the per-shot loop, which is equally correct, just unamortised:
 
-- the equation's CUDA path is batch-capable (today: the three 2-D C-PML
-  paths — acoustic-potential, the coupled fluid-solid `AcousticElasticSEM2D`
-  whose ~15–20 launches per step made its per-shot loop the most launch-bound
-  of all, and the standalone elastic `ElasticSEM2DDeformed`);
+- the equation's CUDA path takes a shot batch: `AcousticPotentialSEM2D`,
+  `AcousticElasticSEM2D` and `ElasticSEM2DDeformed`, with their C-PML (see
+  [Choosing an equation](sem.md#choosing-an-equation));
 - every shot has the **same receiver rows** (a fixed spread, or a streamer in
   window-local coordinates);
 - `memory` is `None` or `'boundary'`;
@@ -185,8 +184,7 @@ carries the per-equation column:
 | `impl='c'` | the five C-PML paths: `AcousticPotentialSEM2D`, `ElasticSEM2DDeformed`, `AcousticElasticSEM2D` (each requiring their C-PML), `AcousticSEM3D`, `AcousticSEM3DDeformed` |
 
 Elsewhere `impl=None` runs the equation on eager, and `impl='c'` raises
-`NotImplementedError` when the `PropSEM` is built — the kernels once accepted
-it and silently ran the full tape, which looked like it worked.
+`NotImplementedError` when the `PropSEM` is built.
 
 Knobs:
 
@@ -255,28 +253,27 @@ Measured on one shot 300 m from the left edge of a 97×193 grid (2-D, `abcn=20`,
 whole model (fluid-solid: element-local models, over the elements inside the
 model):
 
-| path | peak MB: `Full()` / full band / rim (old rim) | `1 - cos`, rim (old rim) |
+| path | peak MB: `Full()` / full band / rim | `1 - cos`, rim |
 |---|---|---|
-| 2-D acoustic potential, `impl='c'` | 755 / 553 / 114 (50) | 1e-11 (0.35) |
-| 2-D acoustic potential, eager | 403 / 555 / 116 (52) | 1e-11 (0.82) |
-| 2-D acoustic potential, DD px=2 | 766 / 556 / 121 (56) | 5e-11 (0.35) |
-| 2-D elastic, `impl='c'` | 4155 / 1773 / 1525 (1471) | 5e-13 (2e-5) |
-| 2-D elastic, eager | 4370 / 7140 / 6893 (6838) | 3e-12 (0.11) |
-| 2-D elastic, DD px=2 | 4198 / 1784 / 1532 (1477) | 3e-12 (4e-3) |
-| fluid-solid, `impl='c'` | 5107 / 1892 / 1235 (1177) | 2e-11 (7e-8) |
-| fluid-solid, DD px=2 | 5135 / 1927 / 1263 (1213) | 1e-11 (4e-8) |
-| 3-D `AcousticSEM3D`, `impl='c'` | 2103 / 5875 / 1330 (312) | 2e-16 (2e-5) |
-| 3-D `AcousticSEM3D`, eager | 2363 / 6123 / 1561 (544) | 9e-15 (2e-4) |
-| 3-D `AcousticSEM3D`, DD px=2 | 2199 / 6012 / 1418 (388) | 2e-15 (5e-5) |
-| 3-D `AcousticSEM3DDeformed`, `impl='c'` | 2459 / 6291 / 1723 (656) | 8e-16 (2e-5) |
-| 3-D `AcousticSEM3DDeformed`, eager | 4316 / 2065 / 758 (551) | 8e-13 (5e-4) |
+| 2-D acoustic potential, `impl='c'` | 755 / 553 / 114 | 1e-11 |
+| 2-D acoustic potential, eager | 403 / 555 / 116 | 1e-11 |
+| 2-D acoustic potential, DD px=2 | 766 / 556 / 121 | 5e-11 |
+| 2-D elastic, `impl='c'` | 4155 / 1773 / 1525 | 5e-13 |
+| 2-D elastic, eager | 4370 / 7140 / 6893 | 3e-12 |
+| 2-D elastic, DD px=2 | 4198 / 1784 / 1532 | 3e-12 |
+| fluid-solid, `impl='c'` | 5107 / 1892 / 1235 | 2e-11 |
+| fluid-solid, DD px=2 | 5135 / 1927 / 1263 | 1e-11 |
+| 3-D `AcousticSEM3D`, `impl='c'` | 2103 / 5875 / 1330 | 2e-16 |
+| 3-D `AcousticSEM3D`, eager | 2363 / 6123 / 1561 | 9e-15 |
+| 3-D `AcousticSEM3D`, DD px=2 | 2199 / 6012 / 1418 | 2e-15 |
+| 3-D `AcousticSEM3DDeformed`, `impl='c'` | 2459 / 6291 / 1723 | 8e-16 |
+| 3-D `AcousticSEM3DDeformed`, eager | 4316 / 2065 / 758 | 8e-13 |
 
-The full band is the same at round-off on every row. The rim stores about
-twice what the old one did (the band's first element layer and its C-PML
-memories, where the old one stored four node lines and no memory) and still
-4-5x less than the full band on the acoustic paths. On these small test grids
-the 3-D full band is most of the mesh, so boundary saving there costs more
-than the tape; that is unrelated to rim.
+The full band is the same at round-off on every row. The rim keeps the band's
+first element layer and its C-PML memories, 2.7-4.9x less than the full band on
+the acoustic paths. On these small test grids the 3-D full band is most of the
+mesh, so boundary saving there costs more than the tape; that is unrelated to
+rim.
 
 **Element rings are exempt** and always cover the whole band. The elastic C-PML
 memory fields live only inside it, and zeroing them corrupts the adjoint

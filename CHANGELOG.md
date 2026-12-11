@@ -123,9 +123,12 @@ and this project adheres to
   boundary-saving and multi-GPU measurements and backend parity. The
   implementation notes (ring and tape layout, the CUDA driver modules, how the
   domain decomposition matches the single-domain adjoint, the attenuation
-  memory updates and the nonlinear fit) move to the new developer page
-  `dev/sem_internals.md`. Links into the old page's sections point to their
-  new pages.
+  memory updates and the nonlinear fit, the sea-floor coupling in the C-PML,
+  the plane-wave loads, the Biot discretisation and its CUDA kernels) move to
+  the new developer page `dev/sem_internals.md`. `sem.md` gains a "Choosing an
+  equation" section with a table of what each class runs on `impl='c'` (boundary
+  saving, shot batch, domain decomposition, illumination). Links into the old
+  page's sections point to their new pages.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class

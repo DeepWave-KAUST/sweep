@@ -32,11 +32,8 @@ free = prop.free_field(wavelet, wave, receivers[0], [vp, vs, rho])   # the plane
 The wave enters through a band of elements one element thick around a box: the domain
 reduction method (Bielak et al., 2003). Inside the box the run carries the whole field, the
 plane wave of the background and what the medium in the box scatters. From the band out it
-carries only the scattered field, which the C-PML absorbs. With `u0` the plane wave, `b` the
-box's boundary nodes and `e` the band's other nodes, the band's elements are loaded with
-`P_b = -K_be u0_e` and `P_e = K_eb u0_b`, `K` their stiffness; the mass is diagonal, so no
-mass term enters. SPECFEM2D starts its run with the plane wave in the mesh and feeds it
-through its Stacey edges instead (Bielak's conditions, which its code ties to Stacey).
+carries only the scattered field, which the C-PML absorbs. How the band is loaded is in
+[SEM internals](../dev/sem_internals.md#plane-wave-loads).
 
 Inside the box the medium is free: a topography, layers, a basin, attenuation. Outside it --
 the band, any margin and the absorbing layer -- it must be the uniform elastic background
@@ -45,12 +42,8 @@ that reaches into the absorbing layer.
 
 - **The plane wave.** With a free top it carries the half-space's reflected and converted
   waves; under an absorbing top, the incident wave alone. It is computed in the frequency
-  domain from the wavelet's samples, so a delay is the band-limited one. One traction-free
-  solve gives the reflections at any angle: past the critical angle the reflected P wave is
-  evanescent, and a Rayleigh wave is two evanescent waves, each decaying with depth at a rate
-  set by the frequency. Below the critical angle it is SPECFEM2D's formulas to 2e-14
-  (`test/sem/test_sem_plane_wave.py`); past it, and as a Rayleigh wave, it solves the wave
-  equation with a free surface, and its Rayleigh speed is SPECFEM2D's to 1e-15.
+  domain from the wavelet's samples, so a delay is the band-limited one, and it holds past
+  the critical angle, where the reflected P wave is evanescent, and for a Rayleigh wave.
 - **`origin`** (model grid units, x first) is where the wavelet is the incident displacement.
   The default is the band's node the wave reaches first, so a wavelet that starts at rest
   starts the run at rest. A run must start at rest: a wave already on the band at the first
@@ -103,12 +96,7 @@ The fastest wave is not `vp`: along the plane of isotropy the P velocity is
 `vp sqrt(1 + 2 epsilon)`, and the time step has to allow for it.
 
 Both classes agree with SPECFEM2D's anisotropic elastic medium to 1e-13 (see
-[Against SPECFEM2D](sem-validation.md#against-specfem2d)). That medium is SPECFEM2D's material type 2,
-`c11 c13 c15 c33 c35 c55`; in its z-up axes `c15` and `c35` change sign. The cases are a VTI
-shale (`epsilon = 0.25`, `delta = 0.10`) with a vertical and a 30° axis, each with a point
-force and with an explosion. They need the box with free sides, because SPECFEM2D's C-PML
-and Stacey conditions use isotropic moduli in anisotropic elements. Against SPECFEM2D in its
-default single precision the records agree to 3-5e-5, the round-off of a 6000-step fp32 run.
+[Against SPECFEM2D](sem-validation.md#against-specfem2d)).
 
 ### Anisotropy in 3-D
 
@@ -140,26 +128,19 @@ class switches to the VTI entries there, which removes that gradient. The time s
 allow for the fastest wave, `vp sqrt(1 + 2 epsilon)` along the plane of isotropy for a
 positive `epsilon`.
 
-`test/sem/test_sem_tti3d.py` checks the isotropic limit on both meshes and the TTI class
-without tilt against the VTI class, bit for bit. It also checks an axis tilted by 90 degrees
-toward x and toward y against the VTI problem turned by the same rotation, which the cubic
-mesh maps onto itself; the records agree to round-off, which checks all 21 stiffnesses in the
-step. Further checks: the stiffnesses against `ElasticTTISG3D`'s, the gradient in the tilt at
-zero tilt against central differences, boundary saving against the full tape in a box
-without absorbing layers, a flat Hex27 mesh against Hex8, and a tilted medium in the C-PML
-over 2 s. The C-PML stretches the coordinates as for an isotropic medium; in a strongly
+The C-PML stretches the coordinates as for an isotropic medium; in a strongly
 anisotropic medium such a layer can become unstable, as any perfectly matched layer can, so
 long runs in such media need checking. Against SPECFEM3D's anisotropic medium, given the same
 21 stiffnesses, the records agree to 5e-14 for a vertical and for a tilted axis (see
-[Against SPECFEM3D](sem-validation.md#against-specfem3d)). Notebook 60 shows the wavefronts and shear-wave
-splitting.
+[Against SPECFEM3D](sem-validation.md#against-specfem3d)); the other checks are in
+[Validation](sem-validation.md#anisotropy-in-3-d). Notebook 60 shows the wavefronts and
+shear-wave splitting.
 
-All four classes run on `impl='c'`: the CUDA kernels of `ElasticVSSEM3D` (and of
-`ElasticVSSEM3DDeformed` on Hex27) with the nine or 21 stiffnesses in the stress update, and
-the stiffness gradients go on to the Thomsen parameters, the tilt and the azimuth through the
-same `thomsen_to_cij3d` as on eager. The records and the gradients in every model agree with
-eager to 2e-7 to 2e-6 in relative L2, with the C-PML, on Hex8 and on a curved Hex27
-(`test/sem/test_sem_c_tti3d.py`). On an A100 (16³ elements, order 4, 400 steps, forward and
+All four classes run on `impl='c'`, on the CUDA kernels of `ElasticVSSEM3D` (and of
+`ElasticVSSEM3DDeformed` on Hex27) with the nine or 21 stiffnesses in the stress update. The
+records and the gradients in every model, the Thomsen parameters, the tilt and the azimuth
+included, agree with eager to 2e-7 to 2e-6 in relative L2, with the C-PML, on Hex8 and on a
+curved Hex27 (`test/sem/test_sem_c_tti3d.py`). On an A100 (16³ elements, order 4, 400 steps, forward and
 backward) the VTI classes took 1.1× and the TTI classes 1.4× the time of the isotropic
 kernels on the same mesh.
 
@@ -229,14 +210,13 @@ seis = solver(wavelet, sources, receivers, models=[vp, vs, rho, qp, qs])
 The records match the visco-elastic Green's function to about 1e-3 and SPECFEM3D to 3.6e-3
 on its own mechanisms (see [Validation](sem-validation.md#attenuation)).
 
-Both classes run on `impl='c'`: the CUDA kernels of the elastic classes with the unrelaxed
-moduli, the memories advancing in the stress kernel and their adjoint in its transpose (the
-adjoint needs no history of the memories, only the saved strain rates). The records and the
+Both classes run on `impl='c'`, on the CUDA kernels of the elastic classes with the
+unrelaxed moduli and the memories in the stress kernel; the adjoint needs no history of the
+memories, only the saved strain rates. The records and the
 gradients in all five models agree with eager to 2e-7 to 4e-6 in relative L2, with the C-PML,
 on Hex8 and on a curved Hex27, and `Q = inf` gives the elastic kernels' records
 (`test/sem/test_sem_c_visco3d.py`). With three mechanisms a forward and backward call took
-1.55–1.6× the elastic time on an A100 (16³ elements, 400 steps). Boundary saving stays
-refused on both backends.
+1.55–1.6× the elastic time on an A100 (16³ elements, 400 steps).
 
 ### SPECFEM2D's displacement scheme
 
@@ -316,10 +296,8 @@ It runs on eager, flat or under a `topography`, and takes `interfaces`.
 `ViscoAcousticPotentialSEM2D` is `AcousticPotentialSEM2D` with SPECFEM2D's
 `ATTENUATION_VISCOACOUSTIC`: its weak form and its Newmark update of the memory variables.
 `n_sls` standard linear solids relax the bulk modulus, with relaxation times fixed over
-`f_band` and strengths fitted for a constant `Qkappa`. The memories are node fields, as
-SPECFEM2D's are. At every step, with `d = M_geo^-1 (-K chi)` (the stiffness over the
-geometric mass), each memory takes `e = A^2 e + B (d + A d_prev)`, with
-`A = exp(-dt / (2 tau_sigma))`, and the potential's load gains `M_geo sum(e)`. The models are
+`f_band` and strengths fitted for a constant `Qkappa` (the memory update is in
+[SEM internals](../dev/sem_internals.md#the-visco-acoustic-memories)). The models are
 `vp` and `Qk`, and the density is `density=`, as for the potential form:
 
 ```python
@@ -383,25 +361,12 @@ Receivers take `vx`, `vz`, `p`, `qx`, `qz`, `sxx`, `szz` and `sxz` (default
 `["vx", "vz"]`); the flux and the stresses are read from the receiver's
 element.
 
-The solid is discretised as the velocity-stress elastic equation is:
-velocity on the continuous nodes, total stress in the elements, momentum in
-weak form with a lumped mass. The pore fluid is the pressure form of the
-acoustic SEM: `p` lives on the continuous nodes with its equation in weak
-form, and the Darcy flux in the elements, driven by the gradient of `p`. On
-its own (`rho_f = C = 0`) the fluid is exactly the acoustic pressure SEM.
-The other placement -- the flux continuous and `p` in the elements, as in
-SPECFEM2D's poroelastic solver -- leaves the relative flow, which has no
-shear stiffness, on a continuous field. A point source then excites
-grid-scale modes along the grid lines through it. On those lines the pore
-pressure came out 4 to 14 times the analytic one and grew like `1 / dh`
-under refinement, while the solid velocity was off by a few percent.
-
-Where an element node is shared, the solid momentum (one value) and the
-flux copies of the elements there are coupled through the fluid's inertia.
-Per node they leave `A dq/dt + W_b q = r` over the copies. This is
-integrated exactly over the step (one small matrix exponential per node,
-computed once per run), so any permeability is stable. The time step is
-that of the inviscid fast P wave
+The solid velocity and the pore pressure live on the continuous nodes, the total
+stress and the Darcy flux in the elements; on its own (`rho_f = C = 0`) the fluid
+is exactly the acoustic pressure SEM. The drag is integrated exactly over the
+step, so any permeability is stable. Why the fields sit where they do, and how
+the drag is stepped, is in [SEM internals](../dev/sem_internals.md#biot-poroelastic).
+The time step is that of the inviscid fast P wave
 (`sweep.equations.biot.biot_fast_p_velocity`), which is also the speed the
 C-PML is designed for. A `free_surface` side is open-pore: traction-free
 with `p = 0` on its nodes. A `topography` gives a curved one. Without an
@@ -410,9 +375,7 @@ surface's drainage layer `sqrt(2 D / omega)` is thinner than the mesh (the
 Darcy regime), its first nodes are fully drained. This is about 1% on
 surface records on 8 m elements, which is the FD `Biot`'s figure on 2 m
 cells. The undrained limit (`b` → ∞) agrees with `ElasticVSSEM2DDeformed`
-(`vp = sqrt(H / rho)`, `vs = sqrt(mu / rho)`) to the discretisation: the
-volumetric `alpha^2 M` part of the modulus there passes through the
-continuous `p`.
+(`vp = sqrt(H / rho)`, `vs = sqrt(mu / rho)`) to the discretisation.
 
 ### Anisotropic permeability and viscous attenuation
 
@@ -443,20 +406,8 @@ does not relax, and `viscous_q` attenuates the drag as before. The memories ente
 part of the total stress only. In a dry solid (`M = 0`) the class gives the records of
 `ViscoElasticVSSEM2DDeformed` to round-off, and element arrays of `Q = inf` give those of
 `BiotVSSEM2DDeformed` bit for bit (`test/sem/test_sem_visco_biot.py`, with the gradients
-in `Qp` and `Qs` against central differences).
-
-`test/sem/specfem_compare/run_compare_visco_biot.py` compares the frame attenuation with
-SPECFEM2D's on its `poroelastic_acoustic` example with `ATTENUATION_VISCOELASTIC`
-(SPECFEM2D attenuates a porous frame only next to a fluid region). SPECFEM2D attenuates the
-shear modulus only, so there `Qp` makes the drained P modulus relax as `mu` does.
-SPECFEM2D 8.1.0 updates its poroelastic memory variables four times per step and drops the
-previous step's term from their recursive convolution, so its frame Q is about 115 where
-50 is requested; its fluid routine also has `mu` for `lambda` in the attenuated stress.
-With those three fixed and SPECFEM2D's own mechanisms, the attenuation changes the records
-by 7.1% in both codes, and its effect agrees to 0.5% in relative L2. Our fit over the same
-band gives an effect 8% larger, because SPECFEM2D's poroelastic routine scales its
-memories by the relaxed shear modulus where its elastic routine uses the unrelaxed one,
-which raises its Q by about 10%.
+in `Qp` and `Qs` against central differences). The comparison with SPECFEM2D's frame
+attenuation is in [Validation](sem-validation.md#biot-poroelastic).
 
 ### Fluid and dry elastic regions
 
@@ -498,26 +449,17 @@ turns a coefficient gradient into a family's kernels by the exact chain rule
 
 ### On CUDA
 
-`BiotVSSEM2DDeformed`, `BiotAnisoPermSEM2DDeformed` and `ViscoBiotVSSEM2DDeformed` (its GSLS
-frame memories in the stress kernel, as for the visco-elastic classes) run on `impl='c'` (two
-core entries,
-`sem2d_biot_forward` / `_backward`): the same step as eager in one kernel per sub-step --
-the injected pressure and its pin, the strong pressure gradient, the stress divergence, the
-flux copies of every node advanced together with the drag's exact step (the eager class's
-`drag_operators`, whose matrix exponentials autograd differentiates), the frame stress and the
-weak flux divergence, the fluid-solid interface, the viscous memory and the C-PML on every
-derivative -- and the transposes of each. Records of all eight receiver fields and the
+`BiotVSSEM2DDeformed`, `BiotAnisoPermSEM2DDeformed`, `ViscoBiotVSSEM2DDeformed` and
+`BiotVSSEM3DDeformed` run on `impl='c'`. Records of all eight receiver fields and the
 gradients in every coefficient agree with eager to the two backends' run-to-run rounding,
 for every kind of source, with the C-PML or an open-pore surface, through water, porous and
 dry regions, with the viscous memory and with a drag tensor
-(`test/sem/test_sem_c_biot2d.py`). The adjoint checkpoints in chunks, PropSEM's default there,
-as for the velocity-stress classes. On an A100, a layered porous rock on 201 × 401 for 2000
-steps (order 4, forward and backward) took 1.58 s and 6.1 GB, against 7.00 s and 5.7 GB with
-eager's defaults. `BiotVSSEM3DDeformed` runs the same step with y (`sem3d_biot_forward` /
-`_backward`); its flux copies go in groups of their number (1 inside an element, 2 on a face,
-4 on an edge, 8 at a corner), one launch per group, with the eager class's blocks of the drag
-step. It agrees with eager the same way (`test/sem/test_sem_c_biot3d.py`, the fluid-solid faces
-included); on 41³ for 600 steps it took 1.04 s and 2.4 GB against 4.20 s and 4.5 GB.
+(`test/sem/test_sem_c_biot2d.py`, `test/sem/test_sem_c_biot3d.py`). The adjoint checkpoints
+in chunks, PropSEM's default there, as for the velocity-stress classes. On an A100, a layered
+porous rock on 201 × 401 for 2000 steps (order 4, forward and backward) took 1.58 s and
+6.1 GB, against 7.00 s and 5.7 GB with eager's defaults; the 3-D class on 41³ for 600 steps
+took 1.04 s and 2.4 GB against 4.20 s and 4.5 GB. How the kernels divide the step is in
+[SEM internals](../dev/sem_internals.md#biot-on-cuda).
 
 Boundary saving is refused on both backends because the viscous drag is
 dissipative everywhere, so the field cannot be stepped back; use `Full()` or
@@ -541,9 +483,8 @@ solver = PropSEM(BiotVSSEM3DDeformed, shape=(nz, ny, nx), dh=4.0, dt=2e-4,
 seis = solver(wavelet, sources, receivers, models=[H, mu, C, M, rho, rho_f, m, b])
 ```
 
-The flux copies at a node, one per element that shares it (1, 2, 4 or 8), are
-grouped by their number, and the drag's exponentials are stored per group:
-about 2.7 kB per element in float32 at `n_order=4`. A compiled step costs about
+The drag's exponentials take about 2.7 kB per element in float32 at
+`n_order=4`. A compiled step costs about
 2.5 times one of `ElasticVSSEM3DDeformed` on the same mesh and 1.4 times its
 memory (7.4 against 2.9 ms on 27k elements, float32, RTX 6000 Ada).
 
@@ -561,16 +502,5 @@ not: an anisotropic drag, and an attenuating frame
 (`ViscoBiotVSSEM2DDeformed` is 2-D).
 
 With fluid and dry elastic regions it agrees with SPECFEM3D's acoustic-elastic coupling to
-round-off (see [Against SPECFEM3D](sem-validation.md#against-specfem3d)).
-
-`test/sem/test_biot_sem3d.py` checks that a dry solid is
-`ElasticVSSEM3DDeformed` to round-off and the undrained limit to 3e-3 on 40 m
-elements (the continuous pore pressure averages div v at the nodes, as in 2-D). It also
-checks the drag's operators node by node in a medium that changes from
-element to element, the flux divergence as the transpose of the pressure
-gradient on a curved mesh, the three axes against each other, the gradient in
-`mu`, `M`, `m` and `b` against central differences (with `viscous_q` and the
-open-pore surface), shots and checkpointing. On CUDA it compares a point
-pore-pressure injection in Dai's medium with the analytic solution (the fast
-and the slow P wave): the solid velocity and the pressure agree to 0.3-0.8%,
-inviscid and with a propagating but attenuated slow wave.
+round-off (see [Against SPECFEM3D](sem-validation.md#against-specfem3d)); the other checks
+are in [Validation](sem-validation.md#biot-poroelastic).

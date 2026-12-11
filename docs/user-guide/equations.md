@@ -93,7 +93,9 @@ the CUDA kernels; every class runs on `impl="eager"`. The
 [boundary saving](sem-memory.md#boundary-saving) -- on `impl="eager"` it works for
 every class but the dissipative ones (Biot, visco-elastic, visco-acoustic); ✅ = both backends,
 "eager" = eager only (`impl=None` runs those on eager with `BoundarySaving()`), and the C-PML
-is required wherever the ring IS the C-PML band.
+is required wherever the ring IS the C-PML band. Which classes take the shot batch, domain
+decomposition and illumination on `impl='c'` is in
+[Choosing an equation](sem.md#choosing-an-equation).
 
 | Equation | Models | Mesh | Dim | Notes | `impl="c"` | `BoundarySaving()` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -103,7 +105,7 @@ is required wherever the ring IS the C-PML band.
 | `AcousticSEM3D` | `['vp']` | hex8 | 3D | 3-D acoustic, flat mesh | ✅ | ✅ (fp32/bf16/int8) |
 | `AcousticSEM3DDeformed` | `['vp']` | hex27 | 3D | 3-D acoustic with topography | ✅ | ✅ (fp32/bf16/int8) |
 | `ElasticSEM2D` | `['vp', 'vs', 'rho']` | quad4 | 2D | 2nd-order displacement (Newmark), flat; **no C-PML** — superseded by the Deformed form | ❌ | eager |
-| `ElasticSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | SPECFEM2D-style displacement elastic: topography + C-PML | ✅ | ✅ (C-PML; fp32) |
+| `ElasticSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | SPECFEM2D-style displacement elastic: topography + C-PML | ✅ | ✅ (C-PML; fp32/bf16/int8) |
 | `ElasticSEM3D` | `['vp', 'vs', 'rho']` | hex8 | 3D | 3-D displacement elastic; **no C-PML** (3-D displacement C-PML is not modelled) | ✅ | eager |
 | `ElasticSEM3DDeformed` | `['vp', 'vs', 'rho']` | hex27 | 3D | 3-D displacement elastic with topography; **no C-PML** | ✅ | eager |
 | `ElasticVSSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | 1st-order velocity–stress elastic: topography + C-PML | ✅ | eager |
@@ -121,7 +123,7 @@ is required wherever the ring IS the C-PML band.
 | `ViscoElasticVSSEM3DDeformed` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | hex27 | 3D | [Visco-elastic](sem-physics.md#visco-elastic-in-3-d) velocity–stress in 3-D with topography + C-PML (`ElasticVSSEM3DDeformed`'s geometry) | ✅ | ❌ (dissipative) |
 | `ViscoElasticSEM2DDeformed` | `['vp', 'vs', 'rho', 'Qk', 'Qmu']` | quad9 | 2D | [Visco-elastic](sem-physics.md#specfem2ds-displacement-scheme) displacement form: SPECFEM2D's `ATTENUATION_VISCOELASTIC` (element memories, Newmark update; `Qkappa`, `Qmu`; its defaults, `vp`, `vs` unrelaxed): topography + C-PML (no attenuation in the layer); `f_ref`, `f_band`, `n_sls`, `n_fit`, `velocities` through `equation_options` | ❌ | ❌ (dissipative) |
 | `ViscoAcousticPotentialSEM2D` | `['vp', 'Qk']` | quad9 | 2D | [Visco-acoustic](sem-physics.md#visco-acoustic-attenuation) potential form: SPECFEM2D's `ATTENUATION_VISCOACOUSTIC` (weak form, node memories), the density from `density=`; `f_ref`, `f_band`, `n_sls`, `n_fit`, `velocities` through `equation_options` | ❌ | ❌ (dissipative) |
-| `AcousticElasticSEM2D` | `['vp', 'vs', 'rho']` | quad9 | 2D | Coupled fluid–solid (ocean over seabed): split acoustic + elastic C-PML, records `p, vx, vz` by default under PropSEM (also `chi, u_x, u_z`) | ✅ | ✅ (C-PML; fp32; +anchors) |
+| `AcousticElasticSEM2D` | `['vp', 'vs', 'rho']` | quad9 | 2D | Coupled fluid–solid (ocean over seabed): split acoustic + elastic C-PML, records `p, vx, vz` by default under PropSEM (also `chi, u_x, u_z`) | ✅ | ✅ (C-PML; fp32/bf16/int8; +anchors) |
 | `BiotVSSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b']` | quad9 | 2D | [Biot poroelastic](sem-physics.md#poroelastic-waves-biot) velocity–stress with Darcy flux, the FD `Biot`'s equations and names (pore pressure continuous, flux element-local): topography + C-PML, open-pore surface, fluid (`rho = 0`) and dry elastic (`M = 0`) regions, viscous attenuation (`viscous_q`), records `vx, vz, p, qx, qz, sxx, szz, sxz` | ✅ | ❌ (dissipative) |
 | `BiotAnisoPermSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b_xx', 'b_xz', 'b_zz']` | quad9 | 2D | `BiotVSSEM2DDeformed` with an [anisotropic permeability](sem-physics.md#anisotropic-permeability-and-viscous-attenuation) (drag tensor) | ✅ | ❌ (dissipative) |
 | `ViscoBiotVSSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b', 'Qp', 'Qs']` | quad9 | 2D | `BiotVSSEM2DDeformed` with a [GSLS frame](sem-physics.md#frame-attenuation): `Qp` on the drained P modulus, `Qs` on the shear modulus | ✅ | ❌ (dissipative) |

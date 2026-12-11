@@ -1,8 +1,9 @@
 # SEM: validation
 
 The checks behind the [SEM propagator](sem.md) guide: the records against SPECFEM2D
-and SPECFEM3D, the Biot classes against analytic solutions, SPECFEM2D and the FD
-`Biot`, the reconstruction error of boundary saving, the multi-GPU decomposition,
+and SPECFEM3D, the plane waves, the 3-D anisotropic and the attenuating classes, the Biot
+classes against analytic solutions, SPECFEM2D and the FD `Biot`, the sea floor in the
+absorbing layer, the reconstruction error of boundary saving, the multi-GPU decomposition,
 and the parity of the two backends. The scripts named here are in `test/sem/`.
 
 ## Against SPECFEM2D
@@ -49,6 +50,12 @@ Matching the two codes takes these conventions on our side:
   pressure is the trace's second difference. Driving the field with the second difference of
   the source instead would start it with a step, because SPECFEM2D's Ricker is not zero at
   its first sample.
+- **The anisotropic medium.** It is SPECFEM2D's material type 2, `c11 c13 c15 c33 c35 c55`;
+  in its z-up axes `c15` and `c35` change sign. The VTI shale has `epsilon = 0.25` and
+  `delta = 0.10`. The anisotropic cases need the box with free
+  sides, because SPECFEM2D's C-PML and Stacey conditions use isotropic moduli in anisotropic
+  elements. Against SPECFEM2D in its default single precision the records agree to 3-5e-5,
+  the round-off of a 6000-step fp32 run.
 
 The remaining differences are round-off, except for two classes:
 
@@ -140,7 +147,14 @@ numpy Bond rotation, and the comparison first checks that the classes build the 
 ## Plane waves
 
 For a `PlaneWave` source ([Plane-wave incidence](sem-physics.md#plane-wave-incidence)) the
-run's error inside the box is the leapfrog's error in time. In a flat half-space (an SV
+plane wave itself comes from one traction-free solve in the frequency domain, which gives the
+reflections at any angle: past the critical angle the reflected P wave is evanescent, and a
+Rayleigh wave is two evanescent waves, each decaying with depth at a rate set by the
+frequency. Below the critical angle it is SPECFEM2D's formulas to 2e-14
+(`test/sem/test_sem_plane_wave.py`); past it, and as a Rayleigh wave, it solves the wave
+equation with a free surface, and its Rayleigh speed is SPECFEM2D's to 1e-15.
+
+The run's error inside the box is the leapfrog's error in time. In a flat half-space (an SV
 wave at 20 degrees, 10 Hz, 20 m elements: 8 points per wavelength at 25 Hz) it is 1.4e-3 of the
 peak with a 0.4 ms step and 4.1e-4 with 0.2 ms, the leak outside the band falling from 1.6e-4
 to 3.9e-5; halving the elements then moves it to 3.5e-4.
@@ -182,6 +196,18 @@ all receivers and components:
 - SPECFEM2D computes its frequency-domain field point by point, at 32768 frequencies in the
   large domain, which made those cases too slow to run (under 500 of 460000 points in ten
   minutes). The past-critical and Rayleigh cases are compared in the small domain only.
+
+## Anisotropy in 3-D
+
+`test/sem/test_sem_tti3d.py` checks the 3-D transversely isotropic classes
+([Anisotropy in 3-D](sem-physics.md#anisotropy-in-3-d)): the isotropic limit on both meshes
+and the TTI class without tilt against the VTI class, bit for bit. It also checks an axis
+tilted by 90 degrees toward x and toward y against the VTI problem turned by the same
+rotation, which the cubic mesh maps onto itself; the records agree to round-off, which checks
+all 21 stiffnesses in the step. Further checks: the stiffnesses against `ElasticTTISG3D`'s,
+the gradient in the tilt at zero tilt against central differences, boundary saving against
+the full tape in a box without absorbing layers, a flat Hex27 mesh against Hex8, and a tilted
+medium in the C-PML over 2 s.
 
 ## Attenuation
 
@@ -312,6 +338,51 @@ element's own `phi / T` and `rho_f / rho_bar` (its masses
 `rho_bar - phi rho_f / T` and `m - rho_f^2 / rho_bar`), and then assembles. On
 an interface node shared by elements whose ratios differ, that is not the
 assembled system.
+
+`test/sem/specfem_compare/run_compare_visco_biot.py` compares the frame attenuation of
+`ViscoBiotVSSEM2DDeformed` ([Frame attenuation](sem-physics.md#frame-attenuation)) with
+SPECFEM2D's on its `poroelastic_acoustic` example with `ATTENUATION_VISCOELASTIC`
+(SPECFEM2D attenuates a porous frame only next to a fluid region). SPECFEM2D attenuates the
+shear modulus only, so there `Qp` makes the drained P modulus relax as `mu` does.
+SPECFEM2D 8.1.0 updates its poroelastic memory variables four times per step and drops the
+previous step's term from their recursive convolution, so its frame Q is about 115 where
+50 is requested; its fluid routine also has `mu` for `lambda` in the attenuated stress.
+With those three fixed and SPECFEM2D's own mechanisms, the attenuation changes the records
+by 7.1% in both codes, and its effect agrees to 0.5% in relative L2. Our fit over the same
+band gives an effect 8% larger, because SPECFEM2D's poroelastic routine scales its
+memories by the relaxed shear modulus where its elastic routine uses the unrelaxed one,
+which raises its Q by about 10%.
+
+In 3-D, `test/sem/test_biot_sem3d.py` checks that a dry solid is
+`ElasticVSSEM3DDeformed` to round-off and the undrained limit to 3e-3 on 40 m
+elements (the continuous pore pressure averages div v at the nodes, as in 2-D). It also
+checks the drag's operators node by node in a medium that changes from
+element to element, the flux divergence as the transpose of the pressure
+gradient on a curved mesh, the three axes against each other, the gradient in
+`mu`, `M`, `m` and `b` against central differences (with `viscous_q` and the
+open-pore surface), shots and checkpointing. On CUDA it compares a point
+pore-pressure injection in Dai's medium with the analytic solution (the fast
+and the slow P wave): the solid velocity and the pressure agree to 0.3-0.8%,
+inviscid and with a propagating but attenuated slow wave.
+
+## A sea floor through the absorbing layer
+
+On `AcousticElasticSEM2D` a sea floor through the side bands of the C-PML
+([SEM propagator](sem.md#a-sea-floor-through-the-absorbing-layer)) takes the stretched
+coupling terms of [SEM internals](../dev/sem_internals.md#a-sea-floor-in-the-c-pml). With the
+plain terms the floor reflected several times what the layer does on the rock alone. With
+200 m of water over rock, a 10 Hz source 20 m above the floor, 20 m elements and a
+ten-element layer, against a box with no boundary within reach (relative L2 per receiver,
+the largest):
+
+| Receivers | Plain terms | Stretched | The rock alone |
+| --- | --- | --- | --- |
+| 10 m above the floor | 9.0e-3 | 1.3e-3 | 2.4e-3 |
+| 10 m below the floor | 7.8e-3 | 2.2e-3 | 2.3e-3 |
+| 300 m below the floor | 3.9e-2 | 3.8e-3 | 3.8e-3 |
+
+SPECFEM2D stretches both loads by `s_x`; on ours the `s_x` on the fluid load brings the
+largest error back to 1.3e-2.
 
 ## Boundary-saving reconstruction
 

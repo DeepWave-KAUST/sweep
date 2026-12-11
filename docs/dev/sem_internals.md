@@ -1,9 +1,12 @@
 # SEM internals
 
 How the SEM `impl='c'` paths store what boundary saving needs, where their CUDA
-drivers live, and why the domain decomposition reproduces the single-domain
-adjoint. The user-facing pages are [Speed and memory](../user-guide/sem-memory.md)
-and [Domain decomposition](../user-guide/sem-parallel.md); the measurements are in
+drivers live, why the domain decomposition reproduces the single-domain
+adjoint, and how the sea floor in the C-PML, the plane-wave loads, the
+attenuation schemes and the Biot classes are discretised. The user-facing pages
+are [Speed and memory](../user-guide/sem-memory.md),
+[Domain decomposition](../user-guide/sem-parallel.md) and
+[Physics](../user-guide/sem-physics.md); the measurements are in
 [Validation](../user-guide/sem-validation.md).
 
 ## Boundary-saving storage
@@ -323,6 +326,33 @@ widening the row axis to `nz_g * ny_g`. Same four dedup rules, same
 sliced-profile assertion, same bars (measured: forward and both gradients
 5–6e-7 against a fused floor of 2.5e-7–1.1e-6 at px=1/2/3).
 
+## A sea floor in the C-PML
+
+On `AcousticElasticSEM2D`
+([SEM propagator](../user-guide/sem.md#a-sea-floor-through-the-absorbing-layer)) each
+domain's absorbing form carries its stretching into the interface terms. The solid's
+form (SPECFEM2D's) is scaled by `s_x s_z`, so its load from the water is
+`(s_z*p n_x, s_x*p n_z)`. The fluid's double-convolution form is not scaled, and its load
+from the rock is `(1/s_x)*u_x n_x + (1/s_z)*u_z n_z`. On a horizontal floor through a side
+band that is `s_x*p` on the solid and the plain term on the fluid. The interface points
+inside a band carry the four convolution memories (`sweep.sem.coupling.InterfaceCPML`); a
+sloped floor, through the low-level `AcousticElasticSEM2D.build`, takes all four terms.
+
+SPECFEM2D stretches both loads by `s_x` (`compute_coupling_viscoelastic_ac`,
+`compute_coupling_acoustic_el`). That is right for its fluid, whose form it scales too, but
+not for ours (see
+[Validation](../user-guide/sem-validation.md#a-sea-floor-through-the-absorbing-layer)).
+
+## Plane-wave loads
+
+A `PlaneWave` source
+([Physics](../user-guide/sem-physics.md#plane-wave-incidence)) enters through the band of
+elements around the box. With `u0` the plane wave, `b` the box's boundary nodes and `e` the
+band's other nodes, the band's elements are loaded with `P_b = -K_be u0_e` and
+`P_e = K_eb u0_b`, `K` their stiffness; the mass is diagonal, so no mass term enters.
+SPECFEM2D starts its run with the plane wave in the mesh and feeds it through its Stacey
+edges instead (Bielak's conditions, which its code ties to Stacey).
+
 ## Attenuation schemes
 
 ### SPECFEM2D's displacement scheme
@@ -362,3 +392,55 @@ SolvOpt from the linear fit at every GLL point and stops at about four significa
 here Levenberg-Marquardt runs to full precision at the Chebyshev nodes of `1 / Q` in
 `[0, 1]`, once per number of mechanisms, band ratio and number of frequencies (a fraction of a
 second), and a model's Q maps to its mechanisms through the Chebyshev series.
+
+### The visco-acoustic memories
+
+`ViscoAcousticPotentialSEM2D`
+([Physics](../user-guide/sem-physics.md#visco-acoustic-attenuation)) keeps its memories as
+node fields, as SPECFEM2D does. At every step, with `d = M_geo^-1 (-K chi)` (the stiffness
+over the geometric mass), each memory takes `e = A^2 e + B (d + A d_prev)`, with
+`A = exp(-dt / (2 tau_sigma))`, and the potential's load gains `M_geo sum(e)`.
+
+## Biot poroelastic
+
+### Where the fields live
+
+The solid of `BiotVSSEM2DDeformed`
+([Physics](../user-guide/sem-physics.md#poroelastic-waves-biot)) is discretised as the
+velocity-stress elastic equation is: velocity on the continuous nodes, total stress in the
+elements, momentum in weak form with a lumped mass. The pore fluid is the pressure form of
+the acoustic SEM: `p` lives on the continuous nodes with its equation in weak form, and the
+Darcy flux in the elements, driven by the gradient of `p`. The other placement -- the flux
+continuous and `p` in the elements, as in SPECFEM2D's poroelastic solver -- leaves the
+relative flow, which has no shear stiffness, on a continuous field. A point source then
+excites grid-scale modes along the grid lines through it. On those lines the pore pressure
+came out 4 to 14 times the analytic one and grew like `1 / dh` under refinement, while the
+solid velocity was off by a few percent.
+
+In the undrained limit (`b` → ∞) the volumetric `alpha^2 M` part of the modulus passes
+through the continuous `p`, which is why that limit agrees with `ElasticVSSEM2DDeformed`
+only to the discretisation.
+
+### The exact drag step
+
+Where an element node is shared, the solid momentum (one value) and the flux copies of the
+elements there are coupled through the fluid's inertia. Per node they leave
+`A dq/dt + W_b q = r` over the copies. This is integrated exactly over the step (one small
+matrix exponential per node, computed once per run), so any permeability is stable. In 3-D
+the flux copies at a node, one per element that shares it (1, 2, 4 or 8), are grouped by
+their number, and the drag's exponentials are stored per group.
+
+### Biot on CUDA
+
+The 2-D classes run on two core entries, `sem2d_biot_forward` / `_backward`, with the GSLS
+frame memories of `ViscoBiotVSSEM2DDeformed` in the stress kernel, as for the visco-elastic
+classes. They take the same step as eager in one kernel per sub-step -- the injected
+pressure and its pin, the strong pressure gradient, the stress divergence, the flux copies
+of every node advanced together with the drag's exact step (the eager class's
+`drag_operators`, whose matrix exponentials autograd differentiates), the frame stress and
+the weak flux divergence, the fluid-solid interface, the viscous memory and the C-PML on
+every derivative -- and the transposes of each. `BiotVSSEM3DDeformed` runs the same step
+with y (`sem3d_biot_forward` / `_backward`); its flux copies go in groups of their number
+(1 inside an element, 2 on a face, 4 on an edge, 8 at a corner), one launch per group, with
+the eager class's blocks of the drag step. Its comparison with eager includes the
+fluid-solid faces.

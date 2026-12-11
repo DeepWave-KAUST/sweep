@@ -74,16 +74,6 @@ Two SEM-specific constraints to know up front:
 - the absorbing layer is whole elements: `abcn` is a multiple of `n_order`
   (the default, `None`, is ten elements).
 
-Equations are discovered automatically — `sweep.sem.equations.describe()`
-prints the full table (physics, symmetry, attenuation, formulation, mesh
-family, C-PML support, fields, receiver components) for every equation class,
-and `sweep.sem.equations.find(...)` the rows that meet conditions on those
-columns (see [Equations](equations.md#sem-family-spectral-elements)).
-`sweep list equations` lists them
-next to the finite-difference ones, `sweep show <Equation>` prints one's
-fields, source and receiver types and the `models=` it takes (see
-[CLI](cli.md)), and the API is in the [SEM reference](../api/sem/index.md).
-
 The SEM guide has five pages. This one covers the solver call, meshes, models,
 sources, receivers and snapshots; the others are
 
@@ -94,6 +84,57 @@ sources, receivers and snapshots; the others are
 - [Domain decomposition](sem-parallel.md) — one model over several GPUs;
 - [Validation](sem-validation.md) — against SPECFEM2D and SPECFEM3D, the Biot
   checks, the boundary-saving and multi-GPU measurements, backend parity.
+
+## Choosing an equation
+
+| To model | Use |
+| --- | --- |
+| acoustic waves in 2-D, for FWI | `AcousticPotentialSEM2D` |
+| water over an elastic sea floor (OBN, OBS) | `AcousticElasticSEM2D` |
+| elastic waves in 2-D | `ElasticSEM2DDeformed` (displacement, SPECFEM2D's scheme) or `ElasticVSSEM2DDeformed` (velocity-stress) |
+| anisotropy in 2-D | `ElasticVTISEM2DDeformed`, `ElasticTTISEM2DDeformed` |
+| attenuation in 2-D | `ViscoElasticVSSEM2DDeformed`; `ViscoElasticSEM2DDeformed` (SPECFEM2D's scheme); `ViscoAcousticPotentialSEM2D` |
+| SH waves | `ElasticSHSEM2DDeformed` |
+| poroelastic waves | `BiotVSSEM2DDeformed`, `BiotAnisoPermSEM2DDeformed`, `ViscoBiotVSSEM2DDeformed`; `BiotVSSEM3DDeformed` |
+| acoustic waves in 3-D | `AcousticSEM3D`; `AcousticSEM3DDeformed` under a topography |
+| elastic waves in 3-D | `ElasticVSSEM3D`; `ElasticVSSEM3DDeformed` under a topography |
+| anisotropy or attenuation in 3-D | `ElasticVTISEM3D`, `ElasticTTISEM3D`, `ViscoElasticVSSEM3D`, each with a `...Deformed` twin |
+
+The 2-D classes mesh with Quad9 elements, curved where a topography or an
+interface asks for it, except the flat Quad4 forms `AcousticSEM2D` and
+`ElasticSEM2D`. In 3-D, `Deformed` marks the Hex27 mesh that follows a
+topography and interfaces; the other 3-D classes mesh flat Hex8 boxes. `VS` is
+the first-order velocity-stress form, `Potential` SPECFEM's potential form of the
+acoustic wave equation.
+
+Every class runs on `impl='eager'`. What runs on `impl='c'` (the columns after
+the first are for runs with a C-PML):
+
+| | `impl='c'` | boundary saving | shot batch | per-shot models in the batch | domain decomposition | illumination |
+| --- | --- | --- | --- | --- | --- | --- |
+| `AcousticPotentialSEM2D` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `AcousticElasticSEM2D` | ✅ | ✅ | ✅ | — | ✅ | ✅ |
+| `ElasticSEM2DDeformed` | ✅ | ✅ | ✅ | — | ✅ | ✅ |
+| `AcousticSEM3D`, `AcousticSEM3DDeformed` | ✅ | ✅ | — | — | ✅ | — |
+| the velocity-stress classes (elastic, VTI, TTI, visco-elastic; 2-D and 3-D) and the Biot classes | ✅ | — (checkpoints) | — | — | — | — |
+| `ElasticSEM3D`, `ElasticSEM3DDeformed` (no C-PML) | ✅ | — | — | — | — | — |
+| `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ElasticSHSEM2DDeformed`, `ViscoElasticSEM2DDeformed`, `ViscoAcousticPotentialSEM2D` | — | — | — | — | — | — |
+
+On `impl='eager'` boundary saving takes every class but the dissipative ones
+(visco-elastic, visco-acoustic, Biot), and illumination every class but Biot;
+eager has no domain decomposition. The conditions of each column are in its
+section: [Boundary saving](sem-memory.md#boundary-saving),
+[Shot batching](sem-memory.md#shot-batching-on-implc),
+[Domain decomposition](sem-parallel.md), [Illumination](#illumination).
+
+`sweep.sem.equations.describe()` prints the full table (physics, symmetry,
+attenuation, formulation, mesh family, C-PML support, fields, receiver
+components) for every equation class, and `sweep.sem.equations.find(...)` the
+rows that meet conditions on those columns (see
+[Equations](equations.md#sem-family-spectral-elements)). `sweep list equations`
+lists them next to the finite-difference ones, `sweep show <Equation>` prints
+one's fields, source and receiver types and the `models=` it takes (see
+[CLI](cli.md)), and the API is in the [SEM reference](../api/sem/index.md).
 
 ## Curved interfaces
 
@@ -430,39 +471,21 @@ do the Biot classes, whose solid and fluid velocities share a 2x2 mass
 
 The absorbing layer reads the model's edge values, as FD's edge padding
 does, and like FD the gradient stops at the model edge: the layer's material
-is a constant of the model. Before, the clamped interpolation
-was differentiated, and the whole C-PML band's sensitivity landed on the
-outermost ring of cells -- the strip around the edge of every SEM gradient.
-On the notebook-36 model the ring carried 24% of the gradient's L2; it now
-carries 4.3%, against FD's 4.2%. A node on the model edge counts as inside, on
+is a constant of the model, so the band's sensitivity does not pile up on the
+outermost ring of cells. On the notebook-36 model that ring carries 4.3% of the
+gradient's L2, against FD's 4.2%. A node on the model edge counts as inside, on
 both elements that share it, which is what keeps the eager and `impl='c'`
 gradients equal.
 
 ## A sea floor through the absorbing layer
 
-On `AcousticElasticSEM2D` a sea floor runs through the side bands of the C-PML, where
-each domain's absorbing form carries its stretching into the interface terms. The solid's
-form (SPECFEM2D's) is scaled by `s_x s_z`, so its load from the water is
-`(s_z*p n_x, s_x*p n_z)`. The fluid's double-convolution form is not scaled, and its load
-from the rock is `(1/s_x)*u_x n_x + (1/s_z)*u_z n_z`. On a horizontal floor through a side
-band that is `s_x*p` on the solid and the plain term on the fluid. The interface points
-inside a band carry the four convolution memories (`sweep.sem.coupling.InterfaceCPML`), on
-both backends, in the shot batch, under boundary saving and on domain decomposition.
-
-With the plain terms the floor reflected several times what the layer does on the rock
-alone. With 200 m of water over rock, a 10 Hz source 20 m above the floor, 20 m elements and
-a ten-element layer, against a box with no boundary within reach (relative L2 per receiver,
-the largest):
-
-| Receivers | Plain terms | Stretched | The rock alone |
-| --- | --- | --- | --- |
-| 10 m above the floor | 9.0e-3 | 1.3e-3 | 2.4e-3 |
-| 10 m below the floor | 7.8e-3 | 2.2e-3 | 2.3e-3 |
-| 300 m below the floor | 3.9e-2 | 3.8e-3 | 3.8e-3 |
-
-SPECFEM2D stretches both loads by `s_x` (`compute_coupling_viscoelastic_ac`,
-`compute_coupling_acoustic_el`). That is right for its fluid, whose form it scales too, but
-on ours the `s_x` on the fluid load brings the largest error back to 1.3e-2.
-`PropSEM` extends the interfaces flat across the lateral pads, so its floor is horizontal
-in the bands. A sloped one, through the low-level `AcousticElasticSEM2D.build`, takes all
-four terms. A band corner on the interface is still refused, as in SPECFEM2D.
+On `AcousticElasticSEM2D` a sea floor may run through the side bands of the C-PML: the
+interface points inside a band carry the stretching of both domains' absorbing forms
+(`sweep.sem.coupling.InterfaceCPML`), on both backends, in the shot batch, under boundary
+saving and on domain decomposition, and the floor there reflects no more than the layer does
+on the rock alone. `PropSEM` extends the interfaces flat across the lateral pads, so its
+floor is horizontal in the bands; a sloped one, through the low-level
+`AcousticElasticSEM2D.build`, works too. A band corner on the interface is refused, as in
+SPECFEM2D. The coupling terms are in
+[SEM internals](../dev/sem_internals.md#a-sea-floor-in-the-c-pml), the measurements in
+[Validation](sem-validation.md#a-sea-floor-through-the-absorbing-layer).
