@@ -200,6 +200,7 @@ nav:
               - Anisotropy · VTI and TTI in 3-D: notebooks/sem/60_sem_tti3d.ipynb
               - Interfaces · a curved sea floor in 3-D: notebooks/sem/61_sem_seafloor3d.ipynb
               - Graded mesh · taller rows where the rock is faster: notebooks/sem/62_sem_graded_mesh.ipynb
+              - Doubling layers · wider elements where the rock is faster: notebooks/sem/63_sem_doubling_layers.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/imaging/08_rtm_acoustic_marmousi.ipynb

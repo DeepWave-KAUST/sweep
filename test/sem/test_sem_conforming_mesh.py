@@ -17,7 +17,10 @@ import pytest
 import torch
 
 from sweep.propagator import EagerOptions
-from sweep.sem import AcousticSEM2DDeformed, ElasticVSSEM2DDeformed, PropSEM
+from sweep.equations.biot import biot_from_rock
+from sweep.sem import (AcousticElasticSEM2D, AcousticPotentialSEM2D, AcousticSEM2DDeformed,
+                       ElasticVSSEM2DDeformed, PropSEM)
+from sweep.sem.equations import find
 from sweep.sem.mesh.conforming import (StructuredMeshRequired, as_conforming,
                                        conforming_quad9, is_conforming)
 from sweep.sem.mesh.quad9 import boundary_element_edges, build_topography_quad9
@@ -42,8 +45,9 @@ def _shuffled(mesh, seed=0):
     """The structured ``mesh``'s elements in a random order, numbered as a
     conforming mesh."""
     perm = torch.randperm(mesh.n_elements, generator=torch.Generator().manual_seed(seed))
-    return conforming_quad9(mesh.control_xy[perm], n_order=mesh.n_order,
-                            dx_band=mesh.dx_e, dz_band=mesh.dz_e, dtype=mesh.xi.dtype)
+    c = mesh.control_xy
+    return conforming_quad9(c[perm.to(c.device)], n_order=mesh.n_order, dx_band=mesh.dx_e,
+                            dz_band=mesh.dz_e, dtype=mesh.xi.dtype, device=c.device)
 
 
 def _shot(prop, models, src, nt=300):
@@ -117,6 +121,89 @@ def test_shuffled_conforming_mesh_gives_the_structured_records_and_gradient(case
     assert float((d1 - d0).norm() / d0.norm()) < 1e-12
     for a, b in zip(g1, g0):
         assert float((a - b).norm() / b.norm()) < 1e-10
+
+
+def _grid_models(prop):
+    """Grid models of every parameter ``prop`` takes, by name; a Biot rock (two layers)
+    from :func:`biot_from_rock`."""
+    vals = {"vp": VP, "vs": VS, "rho": RHO, "epsilon": 0.12, "delta": 0.05, "theta": 0.3,
+            "Qk": 60.0, "Qmu": 40.0, "Qp": 60.0, "Qs": 40.0}
+    if "H" in prop.model_names:
+        deep = (ROWS > 12).to(F64)
+        biot = biot_from_rock(k_s=36e9, rho_s=2650.0, k_f=2.25e9, rho_f=1000.0, eta=1e-3,
+                              k_d=8e9 + 6e9 * deep, mu=6e9 + 5e9 * deep, phi=0.25 - 0.1 * deep,
+                              kappa=1e-13, tortuosity=2.0)
+        vals.update(zip(["H", "mu", "C", "M", "rho", "rho_f", "m", "b"], biot))
+        vals.update(b_xx=vals["b"], b_xz=0.2 * vals["b"], b_zz=1.5 * vals["b"])
+    return [torch.as_tensor(vals[n], dtype=F64).expand(SHAPE).contiguous()
+            for n in prop.model_names]
+
+
+@pytest.mark.parametrize("eq", [c for c in find(ndim=2, mesh="curved")
+                                if c is not AcousticElasticSEM2D], ids=lambda c: c.__name__)
+def test_every_curved_2d_class_runs_on_a_shuffled_mesh(eq):
+    """Each 2-D class that takes a curved mesh builds and steps on one with explicit
+    connectivity: the structured mesh's elements, shuffled, give its records. (The
+    fluid-solid class sources and records in its water, which a grid model cannot hand
+    it element by element; it has a test of its own below.)"""
+    p0, p1 = _prop(eq, topography=HILL), _prop(eq, topography=HILL)
+    p1.mesh = _shuffled(p0.mesh)
+    models = _grid_models(p0)
+    a, b = (_shot(p, models, [21.0, 12.0], nt=150) for p in (p0, p1))
+    assert float(a.abs().max()) > 0
+    assert float((b - a).norm() / a.norm()) < 1e-12     # measured 6e-16 to 6e-15
+
+
+def test_a_shuffled_mesh_couples_fluid_and_solid_as_the_structured_one():
+    """The fluid-solid faces are found through the neighbours, not the rows: the same
+    records, and the same gradient at every node (an element-wise model: the fluid
+    elements are those above 80 m, as the class takes them)."""
+    p0 = _prop(AcousticElasticSEM2D, topography=HILL)
+    m0 = p0.mesh
+    fl = (m0.z_e.flatten(1).mean(1) < 8 * DH).reshape(-1, 1, 1).expand(m0.x_e.shape)
+    vals = [torch.where(fl, 1500.0, p0._interp_to_gll(VP).detach()),
+            torch.where(fl, 0.0, p0._interp_to_gll(VS).detach()),
+            torch.where(fl, 1000.0, p0._interp_to_gll(RHO).detach())]
+    perm = torch.randperm(m0.n_elements, generator=torch.Generator().manual_seed(0))
+    p1 = _prop(AcousticElasticSEM2D, topography=HILL)
+    p1.mesh = conforming_quad9(m0.control_xy[perm], n_order=N, dx_band=m0.dx_e,
+                               dz_band=m0.dz_e, dtype=F64)
+    out = []
+    for p, ms in ((p0, vals), (p1, [v[perm] for v in vals])):
+        ms = [v.clone().requires_grad_(True) for v in ms]
+        d = _shot(p, ms, [21.0, 12.0])
+        (d ** 2).sum().backward()
+        node = [torch.zeros(p.mesh.n_global, dtype=F64).index_add_(
+            0, p.mesh.ibool.reshape(-1), v.grad.reshape(-1)) for v in ms]
+        out.append((d.detach(), node))
+    to_c = torch.full((m0.n_global,), -1, dtype=torch.long)
+    to_c[m0.ibool[perm].reshape(-1)] = p1.mesh.ibool.reshape(-1)
+    (d0, g0), (d1, g1) = out
+    assert float((d1 - d0).norm() / d0.norm()) < 1e-12
+    for a, b in zip(g0, g1):
+        assert float((b[to_c] - a).norm() / a.norm()) < 1e-10
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA kernels")
+@pytest.mark.parametrize("eq", [AcousticPotentialSEM2D, ElasticVSSEM2DDeformed],
+                         ids=lambda c: c.__name__)
+def test_cuda_runs_a_shuffled_mesh_as_the_structured_one(eq):
+    """impl='c' reads the mesh through its connectivity only: the structured mesh's
+    elements in a random order give its records and gradient."""
+    out = []
+    for shuffle in (False, True):
+        p = PropSEM(eq, shape=SHAPE, dh=DH, n_order=N, dev="cuda", impl="c", abcn=8,
+                    free_surface=True, dt=8e-4, f_dominant=12.0, topography=HILL)
+        if shuffle:
+            p.mesh = _shuffled(p.mesh)
+        ms = [m.float().cuda().requires_grad_(True) for m in (VP, VS, RHO)][:len(p.model_names)]
+        d = _shot(p, ms, [21.0, 12.0])
+        d.square().sum().backward()
+        out.append((d.detach(), [m.grad for m in ms]))
+    (d0, g0), (d1, g1) = out
+    assert float((d1 - d0).norm() / d0.norm()) < 2e-5          # measured 1.2e-6, 3.9e-7
+    for a, b in zip(g1, g0):
+        assert float((a - b).norm() / b.norm()) < 2e-5         # 2.9e-6, 1.1e-6
 
 
 def test_a_mesh_that_does_not_conform_is_refused():

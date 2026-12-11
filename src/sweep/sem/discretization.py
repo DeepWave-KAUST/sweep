@@ -139,10 +139,11 @@ class SEMGrading:
     """Flat layers whose element rows grow with the velocity, for :class:`PropSEM`.
 
     ``interfaces`` and ``interface_elements`` go to PropSEM as they are (``**kwargs``
-    passes both); ``heights`` is each layer's element height and ``rows`` its model
-    rows ``(top, bottom)``. ``n_rows`` counts the graded mesh's element rows in the
-    model, ``n_rows_uniform`` those of the model at its own element height
-    ``n_order * dh``."""
+    passes both, and ``interface_coarsening`` when the layers are widened too);
+    ``heights`` is each layer's element height, ``widths`` its element width in the
+    model's elements (all 1 unless ``coarsen``) and ``rows`` its model rows
+    ``(top, bottom)``. ``n_rows`` counts the graded mesh's element rows in the model,
+    ``n_rows_uniform`` those of the model at its own element height ``n_order * dh``."""
 
     interfaces: list | None
     interface_elements: list | None
@@ -150,22 +151,30 @@ class SEMGrading:
     rows: list
     n_rows: int
     n_rows_uniform: int
+    widths: list | None = None
 
     @property
     def kwargs(self) -> dict:
-        """``interfaces=`` and ``interface_elements=`` for PropSEM (empty: no grading)."""
+        """``interfaces=``, ``interface_elements=`` and, with wider layers,
+        ``interface_coarsening=`` for PropSEM (empty: no grading)."""
         if self.interfaces is None:
             return {}
-        return dict(interfaces=self.interfaces, interface_elements=self.interface_elements)
+        out = dict(interfaces=self.interfaces, interface_elements=self.interface_elements)
+        if self.widths is not None and any(w != 1 for w in self.widths):
+            out["interface_coarsening"] = list(self.widths)
+        return out
 
     def __repr__(self) -> str:
-        lay = ", ".join(f"rows {a}-{b}: {h:.0f} m" for (a, b), h in zip(self.rows, self.heights))
+        widths = self.widths or [1] * len(self.heights)
+        lay = ", ".join(f"rows {a}-{b}: {h:.0f} m" + (f" x {w}" if w != 1 else "")
+                        for (a, b), h, w in zip(self.rows, self.heights, widths))
         return (f"SEMGrading({self.n_rows} element rows instead of {self.n_rows_uniform}; "
                 f"{lay})")
 
 
 def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: float = 5.0,
-                    n_order: int = 4, growth: float = 2.0, topography=None) -> SEMGrading:
+                    n_order: int = 4, growth: float = 2.0, topography=None,
+                    coarsen: bool = False) -> SEMGrading:
     """Grade a PropSEM mesh's element rows with depth, to the slowest wave speed of each row.
 
     ``velocity`` is the slowest wave speed on the model grid, ``(nz, nx)`` or
@@ -186,6 +195,12 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
     Only the element count changes: the time step is set by the smallest GLL spacing,
     which stays the lateral one. With a ``topography`` (rows, as PropSEM takes it) the
     first layer reaches below its deepest point.
+
+    ``coarsen=True`` (2-D, ``growth=2``) widens each layer's elements as it heightens
+    them, ``2**k`` of the model's for rows ``2**k`` times taller, through doubling layers
+    (PropSEM's ``interface_coarsening``): fewer elements again, and a layer wider than
+    both its neighbours gets two rows at least, one for each doubling. PropSEM checks
+    that the mesh's width with its absorbing layers takes the doublings.
     """
     import warnings
     import numpy as np
@@ -199,6 +214,11 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
                          "vs in a solid and vp in a fluid")
     if dh <= 0 or ppw <= 0 or (f_max is not None and f_max <= 0) or growth <= 1.0:
         raise ValueError("dh, f_max and ppw must be positive and growth above 1")
+    if coarsen and growth != 2.0:
+        raise ValueError(f"coarsen=True doubles the element width layer by layer; it needs "
+                         f"growth=2, got {growth}")
+    if coarsen and v.ndim != 2:
+        raise NotImplementedError("coarsen=True (doubling layers) is 2-D only so far")
     nz = v.shape[0]
     if (nz - 1) % n_order:
         raise ValueError(f"(nz - 1) = {nz - 1} must be a multiple of n_order = {n_order}, as "
@@ -238,17 +258,25 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
             h0 = n_order * dh
             return SEMGrading(None, None, [h0], [(0, nz - 1)], n_blocks, n_blocks)
         a, b, lev = groups[0]                    # one layer needs an interface: split off a row
-        groups = [[a, a + 1, 0], [a + 1, b, lev]]
+        # (one row of the model's height; widened alike, as the widths may differ by 2 only)
+        groups = [[a, a + 1, lev if coarsen else 0], [a + 1, b, lev]]
     elements, heights, rows = [], [], []
-    for a, b, lev in groups:
+    for k, (a, b, lev) in enumerate(groups):
         q = b - a
         p = max(1, int(np.ceil(q / growth ** lev - 1e-9)))
+        if coarsen:                              # a doubling at the top and at the bottom
+            above = groups[k - 1][2] if k else lev
+            below = groups[k + 1][2] if k + 1 < len(groups) else lev
+            if lev > above and lev > below:
+                p = max(p, min(2, q))
         elements.append(p)
         heights.append(q * n_order * dh / p)
         rows.append((a * n_order, b * n_order))
     lateral = v.shape[1:]
     interfaces = [np.full(lateral, float(r0)) for r0, _ in rows[1:]]
-    return SEMGrading(interfaces, elements, heights, rows, int(sum(elements)), n_blocks)
+    widths = [2 ** lev for _, _, lev in groups] if coarsen else None
+    return SEMGrading(interfaces, elements, heights, rows, int(sum(elements)), n_blocks,
+                      widths)
 
 
 # ---------------------------------------------------------------------- #

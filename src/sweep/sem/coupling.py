@@ -28,7 +28,11 @@ Interface detection exploits our structured ``(nez, nex)`` element grid: a
 fluid–solid face is just a domain change between neighbours, and the two sides'
 GLL rows pair up identically and in the same order. SPECFEM needs a whole
 ``ivalue``/``ivalue_inverse`` reversed-traversal machinery here only because its
-mesher hands over unstructured CCW-numbered element pairs; we do not.
+mesher hands over unstructured CCW-numbered element pairs; we do not. A mesh with
+explicit connectivity (doubling layers) names each element's neighbours instead,
+and there a face may meet another side of its neighbour (a doubling brick's
+slanted faces), in the opposite direction: the pair is found by the face's
+corners and checked node for node either way round.
 """
 
 from __future__ import annotations
@@ -62,6 +66,8 @@ class FluidSolidInterface:
     @classmethod
     def detect(cls, mesh, domain) -> "FluidSolidInterface":
         """Find every fluid–solid face by scanning structured-grid neighbours."""
+        if not getattr(type(mesh), "structured", True):
+            return cls._detect_conforming(mesh, domain)
         nex, nez = mesh.nex, mesh.nez
         dev = mesh.ibool.device
         ids = torch.arange(mesh.n_elements, device=dev).reshape(nez, nex)
@@ -105,13 +111,61 @@ class FluidSolidInterface:
             idx.append(em.node_idx); w.append(em.weight)
             nx.append(em.nx); nz.append(em.nz)
 
+        return cls._collect(mesh, idx, w, nx, nz)
+
+    @classmethod
+    def _collect(cls, mesh, idx, w, nx, nz) -> "FluidSolidInterface":
         if not idx:
             ng = mesh.ngll
+            dev = mesh.ibool.device
             empty = torch.zeros((0, ng), dtype=torch.long, device=dev)
             z = torch.zeros((0, ng), dtype=mesh.x_e.dtype, device=dev)
             return cls(empty, z, z, z, mesh.n_global)
         return cls(torch.cat(idx), torch.cat(w), torch.cat(nx), torch.cat(nz),
                    mesh.n_global)
+
+    @classmethod
+    def _detect_conforming(cls, mesh, domain) -> "FluidSolidInterface":
+        """:meth:`detect` on a mesh with explicit connectivity: each fluid element's
+        faces whose neighbour (``mesh.neighbors``) is solid, paired with the solid
+        side that has the same two corners."""
+        from .mesh.conforming import FACES, _FACE_CORNERS
+        ac = domain.is_acoustic.reshape(-1)
+        nb, corners = mesh.neighbors, mesh.corners
+        idx, w, nx, nz = [], [], [], []
+        for f, side in enumerate(FACES):
+            n = nb[:, f]
+            fluid = torch.nonzero((n >= 0) & ac & ~ac[n.clamp(min=0)]).reshape(-1)
+            if fluid.numel() == 0:
+                continue
+            solid = n[fluid]
+            a, b = _FACE_CORNERS[f]
+            ca, cb = corners[fluid, a], corners[fluid, b]
+            matched = torch.zeros_like(fluid, dtype=torch.bool)
+            for g, other in enumerate(FACES):
+                a2, b2 = _FACE_CORNERS[g]
+                sa, sb = corners[solid, a2], corners[solid, b2]
+                same, flipped = (sa == ca) & (sb == cb), (sa == cb) & (sb == ca)
+                for sel, rev in ((same, False), (flipped, True)):
+                    if not bool(sel.any()):
+                        continue
+                    fe, se = fluid[sel], solid[sel]
+                    matched |= sel
+                    em = orient_normal(edge_metric(mesh, fe, side), mesh, fe, se)
+                    em_s = edge_metric(mesh, se, other)
+                    s_idx, s_jac = ((em_s.node_idx.flip(1), em_s.jac1d.flip(1)) if rev
+                                    else (em_s.node_idx, em_s.jac1d))
+                    if not torch.equal(em.node_idx, s_idx):
+                        raise ValueError("fluid/solid faces do not pair node-for-node")
+                    rtol = max(1e-10, 1e3 * float(torch.finfo(em.jac1d.dtype).eps))
+                    if not torch.allclose(em.jac1d, s_jac, rtol=rtol, atol=0):
+                        raise ValueError("fluid/solid faces disagree on jac1d "
+                                         "(non-conforming)")
+                    idx.append(em.node_idx); w.append(em.weight)
+                    nx.append(em.nx); nz.append(em.nz)
+            if not bool(matched.all()):
+                raise ValueError("a fluid face's neighbour has no side with its corners")
+        return cls._collect(mesh, idx, w, nx, nz)
 
     # ------------------------------------------------------------------ #
     @property

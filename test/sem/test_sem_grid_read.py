@@ -108,6 +108,18 @@ def test_every_sample_collects_its_share(case):
     assert float((inner - 1.0).abs().max()) < 1e-12
 
 
+def test_a_doubling_brick_row_collects_close_to_its_share():
+    """Where a doubling brick's elements slant, boxes along the axes only approximate
+    the nodes' shares: 0.89 to 1.09 in the brick row, exactly 1 elsewhere."""
+    p = _prop(AcousticSEM2DDeformed, (49, 65), abcn=0, interfaces=[np.full(65, 16.0)],
+              interface_elements=[4, 4], interface_coarsening=[1, 2])
+    g = _sample_weights(p)[8:-8, 8:-8]                   # rows 8 to 40, away from the edge
+    brick = g[16 - 8:24 - 8 + 1]                         # the brick row: 160 m to 240 m
+    assert 0.85 < float(brick.min()) and float(brick.max()) < 1.12
+    rest = torch.cat([g[:16 - 8], g[24 - 8 + 1:]])
+    assert float((rest - 1.0).abs().max()) < 1e-12
+
+
 def test_the_surface_reads_at_the_node():
     """Above a topography the grid holds air; down the column the surface's nodes
     read the model at the node, no mean that would reach above it."""

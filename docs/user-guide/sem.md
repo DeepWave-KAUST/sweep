@@ -149,7 +149,7 @@ the model's edges the model is its edge value, as the absorbing layer reads it (
 
 - **The gradient** reaches the grid through the transpose of the read, and on a flat mesh every
   grid sample collects exactly its share of the quadrature weight, whatever the size of the
-  elements. Read at
+  elements; in a doubling brick, whose elements slant, 0.89 to 1.09 times its share. Read at
   the nodes themselves, which crowd towards the element faces, the sample in the middle of an
   element collected 1.42 times its share along each axis and its two neighbours 0.75 times
   (0.57 to 2.0 in 2-D): a checkerboard of the element size in every gradient. In a waveform
@@ -293,6 +293,86 @@ extrapolation, and the CUDA kernels match eager on a graded mesh
 Hex27), as interfaces do. The 3-D acoustic classes run `impl='c'` on one GPU through one strip
 of the multi-GPU decomposition, which takes a graded mesh; cutting it into strips
 (`sweep.sem.dd` with more than one) does not yet.
+
+## Doubling layers
+
+A graded mesh makes the rows taller where the rock is faster, but its columns stay as narrow as
+the model's. `interface_coarsening` widens them too: it gives each layer's element width in
+model elements, top-down, 1, 2, 4 and so on. Where a layer is twice as wide as the one above,
+its first row is a row of doubling bricks, the 2-D section of SPECFEM3D's superbrick: under
+every four narrow elements, six elements in two half rows end on two wide ones. Where a layer
+is half as wide as the one above, the wider layer's last row holds the brick upside down.
+Every node is shared by all the elements that touch it, so no node is left hanging and the
+fields are continuous across the doubling without constraints.
+
+`suggest_grading(coarsen=True)` widens a layer as much as it makes its rows taller, so the
+elements keep their shape (it needs `growth=2`, the default):
+
+```python
+from sweep.sem import AcousticSEM2DDeformed, PropSEM, suggest_grading
+
+g = suggest_grading(vp, dh, coarsen=True)
+# SEMGrading(16 element rows instead of 20; rows 0-44: 40 m, rows 44-80: 72 m x 2)
+solver = PropSEM(AcousticSEM2DDeformed, shape=vp.shape, dh=dh, dt=dt, free_surface=True,
+                 **g.kwargs)   # interfaces, interface_elements, interface_coarsening
+```
+
+The widths are checked when the solver is built:
+
+- They are powers of two, and neighbouring layers are equal or a factor of two apart.
+- The element columns across the padded model (the model's and the absorbing pads') are a
+  multiple of four times the narrower width at every doubling, and of the widest width. When
+  they are not, the error says which; change `nx` or `abcn`.
+- A layer wider than both its neighbours has bricks at both ends and needs two rows or more.
+
+What changes, and what does not:
+
+- **The element count.** In the three layers below, 602 elements instead of 1568; taller rows
+  alone give 1064.
+- **The time step, if the rows stay short.** A brick's half rows are half as tall as its
+  layer's rows. In a layer that keeps the model's row height they halve the stable time step
+  (0.43 ms instead of 0.86 ms below). In a layer whose rows are twice as tall, as
+  `suggest_grading(coarsen=True)` makes them, they are as tall as the rows above, and the
+  time step stays. `check_discretization` reports the limit.
+- **The model read** is the mean over each node's share, as on every mesh. In the brick rows,
+  whose elements slant, boxes along the axes give each grid sample 0.89 to 1.09 times its share
+  of the gradient, and exactly its share elsewhere. `element_layer` and `layered_model` give
+  each element its layer, bricks included.
+- **The absorbing layers** are as thick in metres as on the uniform mesh. The bottom pad keeps
+  the model's element height and takes the last layer's width; a side pad takes the width of
+  the layer it joins, so it has fewer elements across in a wide layer.
+
+On 81 x 161 nodes of 10 m with three layers (1500, 2800 and 4800 m/s, steps at 200 and 440 m,
+a 6 Hz Ricker), widths 1, 2 and 4 with rows 40, 80 and 120 m tall run a shot in 8.5 s instead
+of 18 s (eager on a CPU, float64) at the same time step. Their records differ from the
+uniform mesh's by 1.9%. The uniform mesh's own records differ by 7.1% from a reference with
+`n_order=8` on 5 m, and the doubled mesh's by 8.2%: at contrasts this strong the error is in
+how well the layers are resolved, and the doubling adds about 1% to it. In the same box with
+one speed (3000 m/s), where a doubling is a mesh line and nothing else, the records differ from
+the uniform mesh's by 3.4e-4, and what arrives after the direct wave at the receivers within
+100 m of the source by less than 1e-4 of its peak.
+
+`test/sem/test_sem_doubling.py` checks the mesh as a discretisation: a field linear in x and z
+leaves no residual at the inner nodes (the patch test, which a hanging node fails), and the
+stiffness is symmetric with the constants in its null space. With one medium the records match
+the uniform mesh's to 1.6e-4 (acoustic), 3.5e-5 (elastic) and 8.2e-5 (velocity-stress), and to
+9.9e-5 with water over the rock and the sea floor on the bricks. The gradient matches central
+differences to 1.1e-12 after Richardson extrapolation, and boundary saving and checkpointing
+give the full-storage gradient to 1e-13.
+
+Every 2-D class that takes a curved mesh runs on a doubled one with `impl='eager'`: with
+topography, the C-PML, boundary saving and checkpointing, shot batches and per-shot models,
+illumination, strain and rotation receivers, moment-tensor sources, float32 and
+`torch.compile`. On `AcousticElasticSEM2D` and the Biot classes, a fluid-solid face may meet a
+brick's slanted side; the faces are found through each element's neighbours. The CUDA
+kernels (`impl='c'`) take the bricks as any other elements: on a doubled mesh their records
+and gradient are eager's to 1e-5 in float32, with boundary saving and checkpointing,
+illumination, strain and rotation receivers, stress sources and shot batches. The 2-D Biot
+classes are the exception: their kernels keep four copies of a node, and a brick's corners
+are in six elements, so `impl=None` runs them on eager and `impl='c'` refuses. Not yet: 3-D,
+plane-wave incidence, `return_wavefield` and the multi-GPU decomposition (`sweep.sem.dd`
+cuts the mesh into strips of element columns, which a doubled mesh does not have). They
+refuse a doubled mesh by name.
 
 ## Checking a run before it starts
 

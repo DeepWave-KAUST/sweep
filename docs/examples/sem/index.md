@@ -260,4 +260,16 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/62_sem_graded_mesh.ipynb)
 
+-   ![SEM doubling layers](../../figures/gallery/63_sem_doubling_layers.png){ loading=lazy }
+
+    **Doubling layers · wider elements where the rock is faster**
+
+    ---
+
+    `suggest_grading(coarsen=True)` widens the elements with the wave speed, joined by rows of
+    doubling bricks: the same records with fewer elements, a gradient on the model grid, and
+    the time step kept.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/63_sem_doubling_layers.ipynb)
+
 </div>

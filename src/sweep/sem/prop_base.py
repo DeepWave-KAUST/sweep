@@ -943,7 +943,10 @@ class PropSEM:
     per layer (default: by the layers' mean thicknesses), see
     :meth:`layered_model` -- counts summing to other than the model's
     ``(nz - 1) / n_order`` rows grade the mesh (taller or shorter rows than the
-    model's, see :func:`~sweep.sem.suggest_grading`); ``memory`` is ``Full()``,
+    model's, see :func:`~sweep.sem.suggest_grading`), and in 2-D
+    ``interface_coarsening`` widens a layer's elements to that many of the
+    model's (1, 2, 4, ...; neighbouring layers equal or a factor 2 apart),
+    joined through doubling layers (:mod:`sweep.sem.mesh.doubling`); ``memory`` is ``Full()``,
     ``BoundarySaving(storage_dtype=...)`` or ``Ckpt(chunks=...)``; ``impl``
     ``None`` is ``'auto'``; ``eager_options`` is an ``EagerOptions`` (or its dict)
     for ``impl='eager'``, the step compiled unless ``use_compile=False``; ``nt``
@@ -971,6 +974,7 @@ class PropSEM:
         topography=None,
         interfaces=None,
         interface_elements=None,
+        interface_coarsening=None,
         memory=None,
         f_dominant: float = 10.0,
         impl=None,
@@ -1026,6 +1030,10 @@ class PropSEM:
             raise ValueError("interface_elements gives the element rows of the layers that "
                              "interfaces cut; it needs interfaces")
         self._interface_elements = interface_elements
+        if interface_coarsening is not None and self.interfaces is None:
+            raise ValueError("interface_coarsening gives the element widths of the layers "
+                             "that interfaces cut; it needs interfaces")
+        self._interface_coarsening = interface_coarsening
         # resolved to a tuple of side names; an empty tuple is falsey, so the
         # places that ask "is there a free surface at all" keep working
         self.free_surface = _resolve_free_surface(
@@ -1036,7 +1044,8 @@ class PropSEM:
 
         from sweep.propagator.options import as_memory_strategy
         memory = as_memory_strategy(memory)
-        self._select_backend(equation, impl, self.dev, density, memory)
+        doubled = interface_coarsening is not None and len(set(interface_coarsening)) > 1
+        self._select_backend(equation, impl, self.dev, density, memory, doubled)
         self.eager_options = self._resolve_eager_options(eager_options)
         self._resolve_memory(memory, bs_store_dtype_elem)
         self._check_compile_mode()
@@ -1435,12 +1444,14 @@ class PropSEM:
             out[i] = t
         return out
 
-    def _select_backend(self, equation, impl, dev, density, memory=None):
+    def _select_backend(self, equation, impl, dev, density, memory=None, doubled=False):
         """impl=None / 'auto' / 'eager' / 'c', as on PropTorch: the CUDA
         backend serves exactly the equations its dispatch implements, read
         from prop_c.C_SUPPORTED, and 'auto' takes it wherever it can run --
         for ``memory=BoundarySaving()``, wherever its kernels save the boundary
-        (prop_c.c_boundary_saving_supported). ``self.impl`` is the one chosen."""
+        (prop_c.c_boundary_saving_supported), and on a mesh with doubling layers
+        (``doubled``), wherever its kernels take the bricks
+        (prop_c.c_doubling_supported). ``self.impl`` is the one chosen."""
         # impl='c': route through the CUDA SEM backend. It implements the 2-D
         # AcousticPotentialSEM2D (variable-density potential form); vp is the FWI
         # model and ``density`` is the fixed density. impl='eager' and impl='c'
@@ -1483,6 +1494,15 @@ class PropSEM:
                                 getattr(equation, "bs_refusal", None)
                                 or f"memory=BoundarySaving() has no impl='c' kernels for "
                                 f"{equation.__name__}{where}: use impl='eager', or "
+                                "impl=None, which runs it there.")
+                        self._use_c = False
+                    from .prop_c import BIOT2D_MAX_COPIES, c_doubling_supported
+                    if self._use_c and doubled and not c_doubling_supported(equation):
+                        if impl == "c":
+                            raise NotImplementedError(
+                                f"impl='c' has no kernels for {equation.__name__} on doubling "
+                                f"layers: a brick's corners are in six elements, the 2-D Biot "
+                                f"kernels take {BIOT2D_MAX_COPIES}. Use impl='eager', or "
                                 "impl=None, which runs it there.")
                         self._use_c = False
                 elif impl == "c":
@@ -1577,7 +1597,19 @@ class PropSEM:
                     surfaces.append(_SurfaceRows(torch.full_like(top, float(shape[0] - 1))
                                                  + z_pad, self.dh, self._pad0[1:]))
                 self._dz_band = float(n_order * self.dh)
-            if kind == "quad9":
+            widths = self._layer_widths(len(self._layer_rows), kind, elems_pad[-1],
+                                        self._layer_rows)
+            if widths is not None:
+                from .mesh.doubling import build_doubled_quad9
+                if len(rows) > len(widths):          # the bottom pad's own layer
+                    widths = widths + widths[-1:]
+                band = float(n_order * self.dh)
+                build = (build_doubled_quad9,
+                         dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
+                              surfaces=surfaces, rows=rows, factors=widths,
+                              n_order=n_order, dx_band=band, dz_band=band, dtype=dtype,
+                              device=dev))
+            elif kind == "quad9":
                 build = (build_layered_quad9,
                          dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
                               surfaces=surfaces, rows=rows, n_order=n_order, dtype=dtype,
@@ -1615,11 +1647,44 @@ class PropSEM:
         self._gll_shape = (n_el,) + (n_order + 1,) * self.ndim
         if topography is not None or self.interfaces is not None:
             self.mesh
+            # a doubled mesh's element count is its own
+            self._gll_shape = tuple(self._mesh.x_e.shape)
+
+    def _layer_widths(self, n_layers, kind, nex, rows):
+        """``interface_coarsening`` checked against the padded mesh (``nex`` model-wide
+        columns, ``rows`` per layer with the pads), or None when every layer keeps the
+        model's element width."""
+        widths = self._interface_coarsening
+        if widths is None:
+            return None
+        widths = [int(f) for f in widths]
+        if len(widths) != n_layers:
+            raise ValueError(f"interface_coarsening must give {n_layers} element widths, one "
+                             f"per layer; got {list(self._interface_coarsening)}")
+        if all(f == 1 for f in widths):
+            return None
+        if kind != "quad9":
+            raise NotImplementedError(
+                "interface_coarsening (doubling layers) is 2-D only so far: the Quad9 mesh of "
+                "the 'Deformed' 2-D classes")
+        from .mesh.doubling import check_layer_widths
+        try:
+            check_layer_widths(nex, rows, widths)
+        except ValueError as err:
+            raise ValueError(
+                f"{err}. The mesh is {nex} elements wide with its absorbing layers "
+                f"((nx - 1) / n_order + the abcn / n_order elements on each absorbing side): "
+                f"change nx or abcn") from None
+        return widths
 
     @property
     def element_layer(self):
         """``(E,)`` long: each element's layer, 0 at the top -- the layers ``interfaces``
         cut, the absorbing pads in the layer they border; all zeros without interfaces."""
+        layer = getattr(self._mesh, "layer", None)
+        if layer is not None:                         # a doubled mesh numbers its own
+            n_model = len(self._layer_rows)           # (a graded bottom pad: its last layer)
+            return layer.cpu().clamp(max=n_model - 1)
         per_layer = 1
         for n in self._elems_pad[1:]:                 # the elements of one layer: (ny,) nx
             per_layer *= n
@@ -2385,7 +2450,6 @@ class PropSEM:
         self._spatial_call = (acq.receivers, eq, pershot_eqs) if self._spatial else None
 
         if self._use_c:                                  # CUDA SEM backend
-            self._structured_only("impl='c'")
             # NOTE pml_guard is not forwarded: the C route locates its
             # stamps through build_point_stamp, which has no placement
             # guard (the eager SEMPropagator.build does). Deliberate.

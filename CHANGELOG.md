@@ -57,6 +57,24 @@ and this project adheres to
   fp32 round-off (2-D and 3-D). Notebook 62 and the user guide's *Graded meshes*. The
   multi-GPU decomposition takes a graded mesh on one strip only (the single-GPU CUDA path of
   the 3-D acoustic classes).
+- **SEM doubling layers.** `PropSEM(interface_coarsening=...)` gives each layer between
+  `interfaces` its element width in model elements, top-down (1, 2, 4, ...). Where a layer is
+  twice as wide as the one above, its first row is a row of doubling bricks, the 2-D section
+  of SPECFEM3D's superbrick (upside down where a layer is half as wide), and every node is
+  shared by the elements that touch it: no hanging nodes, no constraints.
+  `suggest_grading(coarsen=True)` widens a layer as much as it makes its rows taller, so the
+  time step stays; a brick's half rows halve it where the rows keep the model's height
+  (`check_discretization` says so). On three layers of 81 x 161 nodes of 10 m, 602 elements
+  instead of 1568 and 8.5 s instead of 18 s a shot (eager, CPU, float64); the records differ
+  from the uniform mesh's by 1.9%, and from a converged reference by 8.2% against the uniform
+  mesh's 7.1%. With one medium, 3.4e-4. The gradient matches central differences to 1.1e-12
+  (Richardson). The doubled meshes are Quad9 meshes with explicit connectivity
+  (`sweep.sem.mesh.conforming`), which every 2-D curved-mesh class runs on `impl='eager'`,
+  fluid-solid faces on the bricks' slanted sides included, and every 2-D class with CUDA
+  kernels on `impl='c'` (records and gradient eager's to 1e-5 in float32) except the Biot
+  ones, whose kernels keep four copies of a node (`impl=None` runs them on eager).
+  Plane-wave incidence, `return_wavefield`, the multi-GPU decomposition and 3-D refuse them. Notebook 63 and the
+  user guide's *Doubling layers*.
 - **`PropSEM.check_discretization(models)`** reports the fewest GLL points per shortest
   wavelength in any element and the largest Courant number, with the elements' places, and
   warns below `ppw` points or above 90% of the leapfrog's Courant limit (measured at
@@ -544,7 +562,7 @@ and this project adheres to
   interpolant over each node's share of the mesh**, not as its value at the node. Along each
   line of nodes the shares tile the line, each as wide as its node's quadrature weight, so
   through the transpose every grid sample collects exactly its share of the gradient on a flat
-  mesh, whatever the size of the elements. Read at the
+  mesh, whatever the size of the elements (0.89 to 1.09 times in a doubling brick). Read at the
   nodes, which crowd towards the element faces, the sample mid-element collected 1.42 times its
   share per axis and its neighbours 0.75 times, a checkerboard of the element size in every
   SEM gradient. A step between grid rows no longer moves its reflection with where it falls
