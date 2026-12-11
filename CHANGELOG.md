@@ -63,6 +63,17 @@ and this project adheres to
   Nothing is said when the driver cannot be probed, when torch sees a GPU, or
   when the driver supports torch's CUDA major. No change to which core loads or
   to any result.
+- SEM: `ElasticSHSEM2DDeformed` runs on `impl='c'`, on the CUDA kernels of
+  `AcousticPotentialSEM2D`: it is that equation with `vp = vs` and the density
+  `1 / (rho vs^2)`, so it has that row of the dispatch as its own, and the shot
+  batch, per-shot models, `BoundarySaving()` (with a C-PML; fp32, bf16 and int8
+  rings), `compute_illumination` and `SEMGraphGradRunner` take it too. On an
+  A100 the records (`u_y`, `vy`) and the gradients in `vs` and `rho` are
+  eager's in float64 to 2e-5 relative L2 (eager in float32 is as far), with a
+  C-PML and in the bare box. One forward and backward on a 201 x 401 model
+  (order 4, 1000 steps, one shot) takes 0.079 s with the full tape (2.0 GB) and
+  0.14 s with `BoundarySaving()` (1.0 GB), against 0.42 s on eager (compiled,
+  its default checkpointing; 0.49 GB).
 
 ### Deprecated
 - The remaining old spellings of the gradient-memory mode now emit a
@@ -94,10 +105,10 @@ and this project adheres to
 - SEM: `SEMCudaPropagator` picked its kernels by `isinstance`, so a class that
   subclasses a CUDA-routed equation without having a route of its own ran its
   parent's kernels when the propagator was called directly, without an error:
-  `ViscoAcousticPotentialSEM2D` and `ElasticSHSEM2DDeformed` on
-  `AcousticPotentialSEM2D`'s, `ViscoElasticSEM2DDeformed` on
-  `ElasticSEM2DDeformed`'s. The two visco classes lost their attenuation (on an
-  A100, 0.30 and 0.55 relative L2 from eager at Q = 20). The dispatch, the
+  `ViscoAcousticPotentialSEM2D` on `AcousticPotentialSEM2D`'s,
+  `ViscoElasticSEM2DDeformed` on `ElasticSEM2DDeformed`'s. The two lost their
+  attenuation (on an A100, 0.30 and 0.55 relative L2 from eager at Q = 20;
+  `ElasticSHSEM2DDeformed` now has a row of its own, see Added). The dispatch, the
   shot-batch and CUDA-graph paths, `make_sem_propagator(impl='auto')` and the
   boundary-saving and checkpoint predicates now match the exact class, and
   those calls raise `NotImplementedError` (use `impl='eager'`).
@@ -127,6 +138,10 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
+  now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
+  is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second
+  derivatives need `impl='eager'`, as on the other classes with CUDA kernels.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class

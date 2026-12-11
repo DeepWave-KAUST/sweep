@@ -72,9 +72,8 @@ def _wav():
     return torch.tensor(w.astype(np.float32), device="cuda")
 
 
-def _is_acoustic(cls):
-    n = cls.__name__
-    return "Acoustic" in n and "Elastic" not in n
+def _receiver_fields(cls):
+    return [s.name for s in cls.field_specs if s.supports_receiver]
 
 
 # one constant per model name: the elastic set, a moderate VTI / TTI medium and Q
@@ -262,7 +261,8 @@ def test_both_backends_produce_the_same_shape(cls):
     assert c.shape[-1] == ncomp
 
 
-_MULTI = [c for c in ROUTABLE if not _is_acoustic(c)]
+# an order to reverse takes two receiver fields: the acoustic forms and the SH form have one
+_MULTI = [c for c in ROUTABLE if len(_receiver_fields(c)) > 1]
 
 
 @pytest.mark.parametrize("cls", _MULTI, ids=[c.__name__ for c in _MULTI])
@@ -274,7 +274,7 @@ def test_receiver_type_selection_agrees_between_backends(cls):
     ndim = 3 if "3D" in cls.__name__ else 2
     shape = _grid(ndim)
     src, rec = _acq(ndim, shape)
-    names = [s.name for s in cls.field_specs if s.supports_receiver]
+    names = _receiver_fields(cls)
     reversed_names = list(reversed(names))
     assert reversed_names != names, cls.__name__
 

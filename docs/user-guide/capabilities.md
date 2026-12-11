@@ -220,7 +220,7 @@ parameters: see [Equations](equations.md#sem-family-spectral-elements).
 | Low-memory gradient | on `impl='c'`, besides `Full()`; ⚠️ needs C-PML; ❌ is `Full()` only |
 | Multi-GPU | on `impl='c'` |
 
-No compiled version (–): `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ElasticSHSEM2DDeformed`, `ViscoAcousticPotentialSEM2D`, `ViscoElasticSEM2DDeformed`.
+No compiled version (–): `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ViscoAcousticPotentialSEM2D`, `ViscoElasticSEM2DDeformed`.
 
 ### 2-D
 
@@ -234,7 +234,7 @@ No compiled version (–): `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM
 | <code style="white-space: nowrap">BiotVSSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
 | <code style="white-space: nowrap">ElasticSEM2D</code> | ❌ | ❌ | – | – |
 | <code style="white-space: nowrap">ElasticSEM2DDeformed</code> | ✅ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> ⚠️ | ✅ |
-| <code style="white-space: nowrap">ElasticSHSEM2DDeformed</code> | ✅ | ✅ | – | – |
+| <code style="white-space: nowrap">ElasticSHSEM2DDeformed</code> | ✅ | ✅ | <code style="white-space: nowrap">BoundarySaving()</code> ⚠️ | ❌ |
 | <code style="white-space: nowrap">ElasticTTISEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
 | <code style="white-space: nowrap">ElasticVSSEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |
 | <code style="white-space: nowrap">ElasticVTISEM2DDeformed</code> | ✅ | ✅ | `Ckpt` | ❌ |

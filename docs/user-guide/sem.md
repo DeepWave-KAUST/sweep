@@ -233,7 +233,7 @@ faster backend: in the table the fastest eager configuration takes 1.4–2.9× a
 long per forward step, and 1.5–2.8× as long per forward + backward step as
 `impl='c'` with `BoundarySaving()` (1.8–5.5× against `Full()`). `impl='eager'`
 runs everything else: the equations without CUDA kernels
-(`AcousticSEM2DDeformed` and `ElasticSHSEM2DDeformed`), the CPU, fp64,
+(`AcousticSEM2DDeformed`, for one), the CPU, fp64,
 [wavefield snapshots](#wavefield-snapshots) and second derivatives
 (`create_graph=True` with `Full()`). On a GPU, its defaults — the compiled
 step and `Ckpt(chunks=8)` — are its fastest configuration for single shots, at
@@ -267,7 +267,8 @@ The batch engages when all of these hold — otherwise the call falls back to
 the per-shot loop, which is equally correct, just unamortised:
 
 - the equation's CUDA path is batch-capable (today: the three 2-D C-PML
-  paths — acoustic-potential, the coupled fluid-solid `AcousticElasticSEM2D`
+  paths — acoustic-potential (with `ElasticSHSEM2DDeformed` on its kernels),
+  the coupled fluid-solid `AcousticElasticSEM2D`
   whose ~15–20 launches per step made its per-shot loop the most launch-bound
   of all, and the standalone elastic `ElasticSEM2DDeformed`);
 - every shot has the **same receiver rows** (a fixed spread, or a streamer in
@@ -1208,7 +1209,9 @@ solver = PropSEM(ElasticSHSEM2DDeformed, shape=(nz, nx), dh=5.0, dt=5e-4, free_s
 seis = solver(wavelet, sources, receivers, models=[vs, rho])
 ```
 
-It runs on eager, flat or under a `topography`, and takes `interfaces`.
+It runs flat or under a `topography`, and takes `interfaces`. On `impl='c'` it runs on the
+potential form's CUDA kernels, with their [shot batching](#shot-batching-on-implc),
+per-shot models and `BoundarySaving()`; `impl=None` takes them on a GPU.
 
 ## Visco-acoustic attenuation
 
