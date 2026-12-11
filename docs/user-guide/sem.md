@@ -246,6 +246,19 @@ issuing kernels, the graphs save little, and the recomputation can make `Ckpt`
 slower than compiled `Full()` (1.35× for 3-D acoustic at 81³ on an H100), which
 is the faster choice there where its tape fits in memory.
 
+### Gradient precision on `impl='c'`
+
+The CUDA core is built with `--use_fast_math`, which flushes float32 values below
+FLT_MIN = 1.18e-38 to zero. The gradients in the moduli are per pascal and small: under a
+unit Ricker and `sum(d**2)`, ~1e-33 for a 2-D Biot rock, and the per-step sums the adjoint
+adds up are smaller still. `PropSEM` therefore runs the backward on the incoming gradient
+times the power of two that brings its largest entry into [0.5, 1), and divides the
+gradients it returns by it. A power of two scales exactly, so nothing else changes, and
+`impl='c'` keeps eager float32's accuracy from 1e-2 to 1e15 times a unit wavelet; without
+the scaling the Biot moduli gradients were off by up to 0.75 at a unit wavelet. It costs
+0.6–1.0 ms per call. A `create_graph` backward runs unscaled. The low-level
+`SEMCudaPropagator`, `SEMGraphGradRunner` and `SEMModelParallel` are not scaled.
+
 ## Shot batching on `impl='c'`
 
 A multi-shot call — `sources` of shape `(nshots, ndim)` — executes as **one
@@ -1410,18 +1423,21 @@ the injected pressure and its pin, the strong pressure gradient, the stress dive
 flux copies of every node advanced together with the drag's exact step (the eager class's
 `drag_operators`, whose matrix exponentials autograd differentiates), the frame stress and the
 weak flux divergence, the fluid-solid interface, the viscous memory and the C-PML on every
-derivative -- and the transposes of each. Records of all eight receiver fields and the
-gradients in every coefficient agree with eager to the two backends' run-to-run rounding,
-for every kind of source, with the C-PML or an open-pore surface, through water, porous and
-dry regions, with the viscous memory and with a drag tensor
-(`test/sem/test_sem_c_biot2d.py`). The adjoint checkpoints in chunks, PropSEM's default there,
-as for the velocity-stress classes. On an A100, a layered porous rock on 201 × 401 for 2000
+derivative -- and the transposes of each. In float32, the records of all eight receiver
+fields and the gradients in every coefficient are as close to eager float64 as eager
+float32 is (relative L2 1e-5; the gradient in M 4e-4, 1.4e-3 under a pore-pressure
+injection), for every kind of source, with the C-PML or an open-pore surface, through
+water, porous and dry regions, with the viscous memory, with a drag tensor and with a unit
+wavelet (`test/sem/test_sem_c_biot2d.py`; see
+[gradient precision](#gradient-precision-on-implc)). The adjoint checkpoints in chunks,
+PropSEM's default there, as for the velocity-stress classes. On an A100, a layered porous rock on 201 × 401 for 2000
 steps (order 4, forward and backward) took 1.58 s and 6.1 GB, against 7.00 s and 5.7 GB with
 eager's defaults. `BiotVSSEM3DDeformed` runs the same step with y (`sem3d_biot_forward` /
 `_backward`); its flux copies go in groups of their number (1 inside an element, 2 on a face,
 4 on an edge, 8 at a corner), one launch per group, with the eager class's blocks of the drag
-step. It agrees with eager the same way (`test/sem/test_sem_c_biot3d.py`, the fluid-solid faces
-included); on 41³ for 600 steps it took 1.04 s and 2.4 GB against 4.20 s and 4.5 GB.
+step. Its records and gradients agree with eager float32 to a cosine of 1 - 1e-4
+(`test/sem/test_sem_c_biot3d.py`, the fluid-solid faces included); on 41³ for 600 steps it
+took 1.04 s and 2.4 GB against 4.20 s and 4.5 GB.
 
 ### Validation
 

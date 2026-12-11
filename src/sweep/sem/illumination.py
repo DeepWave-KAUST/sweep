@@ -29,7 +29,9 @@ the interpolation divided out. On a fluid-solid form the two domains'
 fields add on the nodes of the interface; their units differ, so compensate
 each domain apart.
 
-Neither feeds the gradient: turning them on does not change it.
+Neither feeds the gradient: turning them on does not change it. PropSEM runs its
+backward on a power of two times the incoming gradient (``sweep.sem.backward_scale``),
+so the adjoint wavefield arrives scaled; ``R`` takes it back out as it adds each step.
 """
 
 from __future__ import annotations
@@ -90,9 +92,10 @@ class IlluminationSink:
     takes each step's (old, new) state: it adds the source term and hooks the
     new wavefields, whose gradient in the backward is the adjoint."""
 
-    def __init__(self, eq, dt: float, like: torch.Tensor):
+    def __init__(self, eq, dt: float, like: torch.Tensor, holder=None):
         self.fields = kinematic_fields(eq)
         self.dt = float(dt)
+        self.holder = holder            # the Illumination: the backward's scale
         n = eq.mesh.n_global            # sums of squares over every step: fp64,
         from sweep._float64 import accumulate_dtype   # fp32 on MPS (no fp64)
         self.acc = accumulate_dtype(like.device)
@@ -117,7 +120,11 @@ class IlluminationSink:
     def _hook(self, inv):
         def add(g):
             with torch.no_grad():
-                self.rec += (g.detach().to(self.acc) * inv.to(self.acc)) ** 2
+                g = g.detach().to(self.acc)
+                s = None if self.holder is None else self.holder.adjoint_scale()
+                if s is not None:
+                    g = g / s.to(g)
+                self.rec += (g * inv.to(self.acc)) ** 2
             self.rec_seen = True
             return None
         return add
@@ -139,8 +146,12 @@ def to_model(acc: torch.Tensor, prop, gll_native: bool) -> torch.Tensor:
 class _Part:
     """One CUDA call's accumulators: the forward's, then the backward's."""
 
-    def __init__(self, src):
+    def __init__(self, src, holder=None):
         self.src, self.rec, self.rec_seen = src, None, False
+        self.holder = holder
+
+    def adjoint_scale(self):
+        return None if self.holder is None else self.holder.adjoint_scale()
 
 
 class Illumination:
@@ -152,16 +163,23 @@ class Illumination:
         self.sinks: list = []
         self._src: Optional[torch.Tensor] = None
         self._rec: Optional[torch.Tensor] = None
+        self.backward_scale = None      # the call's BackwardScale (PropSEM.forward)
+
+    def adjoint_scale(self):
+        """The power of two the running backward multiplies the adjoint by, or
+        None when it runs unscaled."""
+        box = self.backward_scale
+        return None if box is None else box.scale
 
     def sink(self, eq, dt, like):
-        s = IlluminationSink(eq, dt, like)
+        s = IlluminationSink(eq, dt, like, holder=self)
         self.sinks.append(s)
         return s
 
     def add_nodes(self, src):
         """A node accumulator filled elsewhere (a CUDA driver's forward);
         returns the part whose ``rec`` its backward fills."""
-        part = _Part(src)
+        part = _Part(src, holder=self)
         self.sinks.append(part)
         return part
 

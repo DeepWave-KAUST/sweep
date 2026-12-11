@@ -183,9 +183,12 @@ def illum_source(c, acc, B, ng):
 
 
 def illum_receiver(part, acc, B, ng):
-    """The backward's accumulator into the part its forward left."""
+    """The backward's accumulator into the part its forward left, with the
+    square of PropSEM's backward scale taken out of the adjoint's squares."""
     if part is not None:
-        part.rec = acc.reshape(B, ng).sum(0)
+        rec = acc.reshape(B, ng).sum(0)
+        s = part.adjoint_scale()
+        part.rec = rec if s is None else rec / s.to(rec) ** 2
         part.rec_seen = True
 
 
