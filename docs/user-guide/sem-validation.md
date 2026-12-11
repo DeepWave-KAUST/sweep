@@ -1,0 +1,358 @@
+# SEM: validation
+
+The checks behind the [SEM propagator](sem.md) guide: the records against SPECFEM2D
+and SPECFEM3D, the Biot classes against analytic solutions, SPECFEM2D and the FD
+`Biot`, the reconstruction error of boundary saving, the multi-GPU decomposition,
+and the parity of the two backends. The scripts named here are in `test/sem/`.
+
+## Against SPECFEM2D
+
+`test/sem/specfem_compare/run_compare_box.py` runs the 2-D classes against SPECFEM2D 8.1.0
+built in double precision. The cases come from `make_specfem_box_cases.py`:
+
+- a homogeneous medium in a 3000 m box of 10 m elements with all four sides free;
+- a 15 Hz Ricker inside an element;
+- receivers on a 500 m ring around the source and 10 m below the top edge;
+- 6000 steps of 0.2 ms, the edge echoes included.
+
+The box has no absorbing layer, so the two codes solve the same problem. Our step runs in
+fp64, and no shift or scale is fitted. The records agree as follows (relative L2 over all
+receivers):
+
+| Class | Case | Agreement |
+| --- | --- | --- |
+| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`, `ElasticSEM2D` | rock, a force and an explosion | 1e-13 |
+| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed` | an explosion under a 100 m Gaussian hill | 3e-12 |
+| `ElasticVTISEM2DDeformed`, `ElasticTTISEM2DDeformed` | a VTI shale with a vertical and a 30° axis, a force and an explosion | 1e-13 |
+| `AcousticPotentialSEM2D`, `AcousticSEM2D` | water, a pressure source, the pressure | 1e-12 |
+| `AcousticElasticSEM2D` | 600 m of water over the rock: hydrophones and geophones | 2e-12 |
+| `AcousticElasticSEM2D`, with `interfaces` | the same over a curved sea floor (a 150 m seamount) | 4e-12 |
+| `ElasticVSSEM2DDeformed`, `ElasticSEM2DDeformed`, with `interfaces` | the rock over a stiffer one across a sinusoidal interface | 2e-12 |
+| `ElasticSHSEM2DDeformed` | SH, a force along y, flat and under the hill | 1e-13, 2e-12 |
+| `ViscoElasticVSSEM2DDeformed` | the rock with Q = 30, SPECFEM2D's conventions | 2e-4 |
+| `ViscoElasticSEM2DDeformed` | the rock with Qkappa = Qmu = 30 read at 15 Hz, an explosion; with Qkappa = 60, Qmu = 20 read as unrelaxed, a force | 7e-14 |
+| `ViscoElasticSEM2DDeformed`, `fit="nonlinear"` | Qkappa = 30, Qmu = 10 with SPECFEM2D's `USE_SOLVOPT`, a force | 2e-5; 6e-14 on SPECFEM2D's own mechanisms |
+| `ViscoAcousticPotentialSEM2D` | the water with Qkappa = 30, SPECFEM2D's conventions | 3e-2; 8e-13 with SPECFEM2D's memory-update line |
+| `ElasticSEM2DDeformed`, `ElasticSHSEM2DDeformed`, a `PlaneWave` | plane P, SV and SH waves and an SV wave under a soft basin, SPECFEM2D's `initialfield` far from its Stacey edges | 1.3e-4 to 2.5e-4, each run's own error (see [Plane-wave incidence](sem-physics.md#plane-wave-incidence)) |
+
+Matching the two codes takes these conventions on our side:
+
+- **The velocity record.** SPECFEM2D's Newmark velocity at a step is the mean of the two
+  half-step velocities around it. On the velocity-stress classes a linear interpolation of
+  ours reproduces it. On the displacement classes it is the central difference that
+  `PropSEM` takes.
+- **The explosion's wavelet.** `PropSEM`'s stress source loads the running sum of the
+  wavelet, so the wavelet is the backward difference of SPECFEM2D's moment samples.
+- **The acoustic source.** SPECFEM2D's pressure source adds `h stf / kappa` to the
+  potential's load, so our `chi` source takes `stf / kappa`.
+- **`AcousticSEM2D`.** Its field is SPECFEM2D's potential for the wavelet `stf`, and the
+  pressure is the trace's second difference. Driving the field with the second difference of
+  the source instead would start it with a step, because SPECFEM2D's Ricker is not zero at
+  its first sample.
+
+The remaining differences are round-off, except for two classes:
+
+- **Under the hill**, the receivers next to the curved surface reach 5e-11. That comes from
+  locating them in curved elements: our Newton tolerance is about 4e-11 m there, where
+  SPECFEM2D locates them to 1e-12 m.
+- **The pressure** is a second difference of the potential, which amplifies round-off.
+- **On the curved interfaces**, two receivers differ by 2e-7 and 4e-6. SPECFEM2D locates
+  them in the element of their closest GLL point, 1% and 0.3% outside it
+  (`|gamma| = 1.010`, `1.003` in its log), and extrapolates that element's basis; ours
+  interpolates in the element that holds the point. The table leaves those two out.
+- **The velocity-stress visco-elastic records** keep the time scheme of the memory variables
+  (see [Visco-elastic attenuation](sem-physics.md#visco-elastic-attenuation)). The displacement class runs
+  SPECFEM2D's scheme and agrees to round-off.
+- **The visco-acoustic records** keep a line of SPECFEM2D's that we do not reproduce (see
+  [Visco-acoustic attenuation](sem-physics.md#visco-acoustic-attenuation)).
+
+The Biot classes discretize the poroelastic equations differently from SPECFEM2D (see
+[Biot poroelastic](#biot-poroelastic)). The 3-D classes are compared with SPECFEM3D in the next section.
+
+## Against SPECFEM3D
+
+`test/sem/specfem_compare/run_compare_box3d.py` runs the 3-D classes against SPECFEM3D
+(Cartesian) 4.1.1 built in double precision. The cases come from
+`make_specfem3d_box_cases.py`:
+
+- a homogeneous rock (vp 2000, vs 1000 m/s, rho 2000 kg/m³) in a 320 m cube of 10 m Hex8
+  elements from SPECFEM3D's internal mesher, with all six sides free; the same rock under
+  80 m of water; the rock transversely isotropic; or the rock over a stiffer one across a
+  curved interface;
+- a vertical point force inside an element, a 25 Hz Ricker that SPECFEM3D reads as an
+  external source time function;
+- ten stations inside elements, on element faces and edges, and on the free surface;
+- 1600 steps of 0.25 ms, the echoes from the six sides included.
+
+As against SPECFEM2D, our step runs in fp64 and no shift or scale is fitted. The records agree
+as follows (relative L2 over all traces, each component scaled by its peak):
+
+| Class | Case | Agreement |
+| --- | --- | --- |
+| `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed` (flat), `ElasticSEM3D` | the elastic rock | 5e-14, 5e-14, 8e-14 |
+| `ViscoElasticVSSEM3D` | Qkappa = Qmu = 30, SPECFEM3D's band (2.5 to 250 Hz, three mechanisms), the velocities read at 25 Hz (`velocities="real_modulus"`) | 3.8e-3 |
+| `ViscoElasticVSSEM3D` on SPECFEM3D's mechanisms | the same; Qkappa = 60, Qmu = 20 | 3.6e-3, 4.4e-3; 1.3e-14 with SPECFEM3D's memory update |
+| `ElasticVTISEM3D`, `ElasticVTISEM3DDeformed` (flat) | the rock transversely isotropic (`epsilon = 0.25`, `delta = 0.1`, `gamma = 0.15`), a vertical axis | 5e-14 |
+| `ElasticTTISEM3D`, `ElasticTTISEM3DDeformed` (flat) | the same medium, its axis tilted by 30° toward the azimuth 40° | 5e-14 |
+| `ElasticVSSEM3DDeformed`, with `interfaces` | the rock over a stiffer one (vp 3000, vs 1700 m/s) across an interface 160 m deep with 20 m of relief | 3e-14 on SPECFEM3D's straight-sided elements; 9e-3 on ours, whose faces follow the interface |
+| `BiotVSSEM3DDeformed`, fluid and dry elastic regions | 80 m of water over the rock, the force in the rock: the pressure and the fluid velocity in the water, the velocity in the rock | 2e-12; 2e-3 to 5e-3 for the fluid velocity across the element faces a station sits on |
+
+On SPECFEM3D's mechanisms our class takes its relaxation times, its strengths (its simplex
+fit of the strain relaxation times, read from its `attenuation.bin`) and its unrelaxed moduli.
+Its bulk and shear defects of a mechanism, `kappa_U c_kappa` and `mu_U c_mu`, are our P and
+shear ones, `kappa_U c_kappa + 4/3 mu_U c_mu` and `mu_U c_mu`, so separate Qkappa and Qmu
+are reproduced exactly.
+
+What separates those records from SPECFEM3D's is the time discretization of the memory
+variables. SPECFEM3D advances them on the strain one step ahead, extrapolated from the last
+two displacements (`2 u^n - u^(n-1)`), which overstates that strain by a factor
+`1 + (omega dt)^2`. At 25 Hz and dt = 0.25 ms its discrete complex modulus differs from the
+GSLS modulus by `-1.2e-4 + 5.5e-5 i` relative to its magnitude; ours differs by 3e-6, since
+the trapezoidal rule only warps the frequency. With SPECFEM3D's update in place of ours (the
+script's `SpecfemScheme`) the records of both cases agree to 1.3e-14, and the difference
+between the two updates falls by a factor of four each time dt is halved. Near 25 Hz,
+SPECFEM3D's error slows the waves by about as much as the leapfrog speeds them up, so against
+a reference run at dt/9 its records are the closer of the two: 7.6e-4 against our 1.7e-3 in
+a small box, where the elastic leapfrog alone is 2.0e-3 from its reference.
+
+Our own constant-Q fit over the same band gives Q = 28.6 at 25 Hz, where SPECFEM3D's gives
+28.5; both stay within 5% of 30 across the band. With that fit and our memory update the
+records differ from SPECFEM3D's by 3.8e-3.
+
+The water is SPECFEM3D's acoustic domain: its potential `chi`, the pressure `-chi''` and the
+fluid velocity `grad(chi') / rho`, coupled to the displacement of the rock, with a
+pressure-free sea surface and rigid sides. The fluid region of `BiotVSSEM3DDeformed` carries the
+pressure on the nodes and the fluid velocity per element. Eliminating the velocity leaves the
+pressure with the potential's stiffness, and SPECFEM3D's `-chi''` obeys the same leapfrog,
+coupled through the same solid velocity at the half step and the same pressure at the step,
+so the two are one scheme. The pressure, the velocity in the rock and the fluid velocity at
+stations inside elements agree to round-off. A station on an element face is the exception:
+the fluid velocity, a gradient of the pressure or potential, jumps across the face.
+SPECFEM3D takes it from the element it located the station in, and ours averages the
+elements, so the component normal to that face differs by 2e-3 to 5e-3.
+
+SPECFEM3D takes an anisotropic medium from its `model_aniso.f90`, a routine its users edit,
+by the anisotropy flag of the material. The case generator writes the 21 stiffnesses of each
+case (`sweep_aniso_cij.inc`) for that routine to include; in SPECFEM3D's z-up axes the eight
+entries with one index in `yz` or `xz` change sign. The generator computes them with its own
+numpy Bond rotation, and the comparison first checks that the classes build the same ones.
+
+## Biot poroelastic
+
+`test/sem/test_biot_sem.py` checks the analytic line source (solid velocity
+and pore pressure) from inviscid to the Darcy limit, with the viscous
+attenuation against the frequency-dependent drag, the open-pore half-space
+against wavenumber integration, the pressure-release image of a pore fluid on
+its own, the pore pressure on the source's grid line, the FD records, the
+undrained limit, the drag tensor's symmetries, the parameter families and
+the gradient (also through the drag tensor, the viscous memory and three
+media). A dry solid is `ElasticVSSEM2DDeformed` and water on a dry solid is
+`AcousticElasticSEM2D`, both to round-off; across water, porous rock and
+shale the Green's functions are reciprocal to round-off.
+`test/sem/specfem_compare/` runs SPECFEM2D (inputs from
+`make_specfem_poro_cases.py`): `run_compare_poro.py` its
+`poroelastic_semi_infinite_homogeneous` example against its reference
+seismograms (4e-4); `run_compare_poro_features.py` the point force, the
+anisotropic permeability and the viscous drag with and without attenuation
+(relative L2 0.02-0.2%; the attenuation moves the records by 0.3-1%, and
+ours by the same to 3-15% of that); `run_compare_poro_coupling.py` its
+`poroelastic_acoustic` example and porous-elastic and water-porous-elastic
+layers (0.01-0.08% in the source band; the example 0.07-0.85% on its own
+mesh, where its inviscid slow wave has about one element per wavelength,
+and 0.003-0.013% with both on elements half as large). SPECFEM2D computes
+no pressure in poroelastic media, so these compare velocities. Across a
+porosity jump (porous rock over a more porous sand, `pp_layers`), the two
+codes differ by 2-3% in the waves transmitted below the interface, on 5 m and
+on 2.5 m elements alike, whereas each layer alone agrees to 0.01-0.07%. The FD
+`Biot` on a 1.25 m grid, an independent discretisation of the same open-pore
+conditions, agrees with the SEM to 0.3% there. The difference is the same at
+normal incidence and at 75° (a line of receivers below the interface), so it
+does not come from SPECFEM2D's continuity of the tangential relative
+displacement, which normal incidence leaves inactive. It comes with the jump in
+porosity and tortuosity alone. A jump in the frame moduli and the permeability,
+with the same porosity, tortuosity and densities on both sides, agrees to
+0.02-0.08%. A jump in porosity and tortuosity alone gives 0.8-1.5%.
+SPECFEM2D eliminates the solid-fluid inertia element by element, with each
+element's own `phi / T` and `rho_f / rho_bar` (its masses
+`rho_bar - phi rho_f / T` and `m - rho_f^2 / rho_bar`), and then assembles. On
+an interface node shared by elements whose ratios differ, that is not the
+assembled system.
+
+## Boundary-saving reconstruction
+
+### Reverse-march stability
+
+Boundary saving reconstructs the forward state
+by marching it backwards, so how that march behaves decides whether anchors
+are needed. Measured (eager path, worst of the ringed fields, error normalised
+by the record's **peak** field):
+
+| equation | rate | error at 200 steps | at 600 steps |
+|---|---|---|---|
+| acoustic | ×0.9995 /step | 3e-7 | — |
+| elastic | ×1.0001 /step | 3e-8 | 1.6e-6 (flat from ~200) |
+| fluid-solid, no anchors | ×1.009 /step | 2.4e-5 | 1.8e-5 (plateau) |
+| fluid-solid, anchors | — | 9.8e-11 | 4.2e-11 |
+
+So only the coupled path needs the checkpoints, and it needs them for a
+*plateau* at ~2e-5, not for a runaway. Two earlier claims in this codebase did
+not survive re-measurement and are gone: that the coupled map compounds at
+×1.15/step and "eventually overflows", and that elastic BS degrades as the
+marched interior grows. The elastic boundary-saved gradient is cos 1.0000000
+against the full tape at nt=400 for every band fraction from 100% down to
+36.7%, on both `eager` and `c`.
+
+Both retractions trace to the same two measurement traps, which are worth
+knowing before trusting any curve of this shape:
+
+- **normalising by the instantaneous ‖truth‖** — the reverse march ends where
+  the source has not rung yet, so the denominator vanishes and manufactures a
+  clean exponential. Doing this reports ×1.04–1.09 /step for the acoustic,
+  elastic *and* coupled equations alike, including the acoustic one, whose
+  reconstruction is exact.
+- **rebuilding random models between the reference run and the test run**
+  without a fixed seed — that compares the gradients of two different media,
+  which lands at cos 0.3–0.9 and drifts with configuration, looking exactly
+  like accuracy falling off with some parameter.
+
+### Ring precision measurements
+
+`BoundarySaving(storage_dtype=...)` picks how the ring is
+stored — `'fp32'`, `'bf16'` (2× smaller) or `'int8'` (4×) — on the strips as
+on the single domain:
+
+```python
+prop = PropSEM(..., memory=BoundarySaving(storage_dtype="int8"))
+```
+
+The decomposition adds nothing here: DD's degradation matches the fused
+single-domain driver's to three digits on the same problem, which is what
+the tests assert. What *does* decide whether int8 is usable is one property
+of the setup — **is the source cell inside the band?** "Band" here is the
+saved set, not the absorbing layer: every node of every element that touches
+a node with a non-zero C-PML coefficient, i.e. the rim widened by one
+element. int8 keeps a single amax per (field, step) over that whole set, so
+a source inside it makes the amax the source's near-field spike and
+quantises every other node toward zero (the band's amax/median runs 1e6 to
+1e9 there). Measured on the 2-D acoustic path, same code, same bars:
+
+| source | bf16 | int8 |
+|---|---|---|
+| inside the band (small test grid, band 90%) | 1.3e+01 | 1.3e+03 |
+| outside the band (24×12 elements, band 57%) | 6.2e-06 | 3.5e-06 |
+
+The regimes line up conveniently: a band big enough to swallow the source
+is a band that is most of the domain, and there the ring is barely smaller
+than the tape — so the configurations where int8 fails are the ones where
+boundary saving was not worth enabling anyway (band 100% → 0% saved → int8
+L2 ~1e0; band 57% → 43% saved → 3.5e-06). Low-precision rings are for
+production geometries, where the rim is a rim and sources sit in the
+interior; on a domain small enough for the band to reach the source, keep
+fp32 — and expect little memory back either way.
+
+**The coupled fluid-solid ring takes it too**, and takes it well: three ring
+families (five fluid node rings + two solid node rings on one amax table, six
+solid ELEMENT rings on their own) all reach the fp32 ring's *own*
+reconstruction error — measured on a 24×12-element grid, fp32-vs-tape
+1.4–8.3e-06 against bf16 1.2–8.3e-06 and int8 1.5–9.6e-06. The march seeds
+and re-anchor checkpoints stay fp32 by design; they are what the march
+restarts from.
+
+**The elastic ring is coarser.** It is two rings — `u` on band nodes and six
+element-local history buffers on band ELEMENTS — and int8 keeps one amax per
+(field, step) for the first and per (field, step, *element*) for the second.
+Even so int8 lands about 8× above bf16 on the gradient (measured on a
+32×16-element model with a 5-element C-PML rim added outside it, band 59% of
+the nodes, source outside it: bf16 L2 0.9–2.6e-04 at cos 1.000000, int8
+1.0–2.0e-03 at cos 0.999998–0.999999).
+**Prefer `bfloat16` on the elastic path**, or better, split the two ring
+families — see below.
+
+Where that cost sits is worth knowing, because it is not spread evenly.
+Quantising one ring family at a time to int8, the other kept fp32, gives:
+
+| family quantised | vp | vs | rho |
+|---|---|---|---|
+| the two `u` NODE rings | 2.0e-03 | 1.4e-03 | 1.0e-03 |
+| all six ELEMENT rings | 2.3e-04 | 5.5e-05 | 1.1e-04 |
+| everything | 2.0e-03 | 1.4e-03 | 1.0e-03 |
+
+These are model gradients. Most of the `u` rings' error never reaches them:
+it lands on the gradient of the absorbing layer, which sits outside the
+model and is not returned. Over the whole mesh, layer included, all-int8
+sits ~120× above element-only int8 (2.9e-02 / 4.7e-02 / 1.7e-02 against
+3.9e-04 / 1.6e-04 / 2.9e-04), not ~9×.
+
+So the whole cost is the `u` rings — which are only **18%** of the ring
+memory, the six element rings being the other 82%. That is what
+`bs_store_dtype_elem` is for: it overrides the store dtype for the ELEMENT
+rings only, so the bulk can go to int8 while `u` stays exact.
+
+```python
+prop = PropSEM(..., impl="c", memory=BoundarySaving(storage_dtype="bf16"),
+               bs_store_dtype_elem="int8")
+```
+
+Measured on the same grid (peak of the whole propagation, and the worst of
+the three material gradients against the fp32 ring):
+
+| store | peak | gradient |
+|---|---|---|
+| save-all tape | 681 MB | — |
+| fp32 ring | 411 MB | — |
+| all bf16 | 224 MB | 2.6e-04 |
+| all int8 | 143 MB | 2.0e-03 |
+| nodes fp32, elements int8 | 194 MB | 2.3e-04 |
+| **nodes bf16, elements int8** | **160 MB** | **3.4e-04** |
+
+The last row is the one to use on this path: 12% more memory than all-int8
+for 6× the accuracy, and 29% less than all-bf16 at 1.3× its error. The
+flag is refused on paths that ring nodes only, rather than silently doing
+nothing. Read the split as `u` being inside the
+march recursion (`march_fin` injects it, `march_asm` reads it back to
+rebuild the histories and the acceleration) while the element histories only
+feed the imaging transpose. That reading is not established: the coupled
+path has the same `u` rings and shows none of the cost, and neither the
+checkpoints (disabling them changes nothing) nor march length (the ratio is
+flat in nt) account for the difference. The elastic and fluid-solid
+paths are fp32-only regardless — `SemElasticCpml*Input` carries no
+`band_kind`/`band_scale` — and say so rather than silently storing fp32.
+
+One 3-D caveat worth knowing before reaching for it: a C-PML rim is a shell
+on five of six faces, so the band is a much larger fraction of the volume
+than in 2-D. On a 25×49×129 grid with a 1-element rim the band is still 65%
+of the nodes, and the measured saving (151 MB of a predicted 156 MB, tape
+616 MB → ring 466 MB) tracks that fraction. The 3-D memory win is real but
+only becomes large on production-sized domains.
+
+## Domain decomposition
+
+Verified on 2–3× H100 (NCCL): forward and gradients match the fused
+single-domain driver at its own run-to-run floor (grad rel ~1.5e-6, and the
+cut columns are the *cleanest* part of the field, 1.7e-8 at px=3). Under
+boundary saving the DD gradient stays as close to fused-BS as DD-save-all
+is to fused-save-all — the decomposition adds nothing on top of the
+reconstruction's own approximation.
+
+Comm/compute overlap was **measured and rejected**, not skipped: after
+batching the interface indexing into whole-parent `block()` exchanges
+(1.9–4.3× cumulative, which also flipped 4-GPU scaling from slower- to
+faster-than-2), the residual ~113 µs per exchange is local kernels and call
+overhead against a bare-P2P floor of 36 µs — an async microbenchmark came
+out *slower* than serial. The next lever, if one is needed, is fusing
+gather+add+scatter into a single kernel, not FD-style phase splitting.
+
+Distributed checks (multi-GPU box):
+`torchrun --nproc_per_node=P test/sem/dd_api_check_sem.py` and
+`test/sem/dd_grad_compare.py` (saves single-vs-multi gradients for
+plotting).
+
+## Backend parity
+
+"Same solver call, same arguments → same numbers" is the standing contract
+between `impl='eager'` and `impl='c'` — forward and gradients, shared and
+per-shot models, with and without boundary saving. Neither backend is
+bit-reproducible on CUDA (both scatter with atomics), so the parity suites
+(`test/sem/test_sem_backend_parity.py`, `test/sem/test_sem_shot_batch.py`)
+measure the run-to-run noise floor in-session and hold the backend difference
+to it, rather than to a fixed tolerance.

@@ -105,7 +105,12 @@ nav:
           - Memory-saving features: user-guide/memory.md
           - Derivative products: user-guide/derivatives.md
           - Tuning the eager step: user-guide/eager-tuning.md
-          - Spectral elements (SEM): user-guide/sem.md
+          - Spectral elements (SEM):
+              - SEM propagator: user-guide/sem.md
+              - Speed and memory: user-guide/sem-memory.md
+              - Physics: user-guide/sem-physics.md
+              - Domain decomposition: user-guide/sem-parallel.md
+              - Validation: user-guide/sem-validation.md
           - Domain decomposition: user-guide/parallel.md
       - Data and tools:
           - Datasets: user-guide/datasets.md

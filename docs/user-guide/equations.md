@@ -90,14 +90,14 @@ flat Quad4 / Hex8 forms trade that for a cheaper constant-Jacobian stencil).
 The `impl="c"` column says whether `PropSEM(impl='c')` can route the class to
 the CUDA kernels; every class runs on `impl="eager"`. The
 `BoundarySaving()` column is the CUDA-side coverage of
-[boundary saving](sem.md#boundary-saving) -- on `impl="eager"` it works for
+[boundary saving](sem-memory.md#boundary-saving) -- on `impl="eager"` it works for
 every class but the dissipative ones (Biot, visco-elastic, visco-acoustic); ✅ = both backends,
 "eager" = eager only (`impl=None` runs those on eager with `BoundarySaving()`), and the C-PML
 is required wherever the ring IS the C-PML band.
 
 | Equation | Models | Mesh | Dim | Notes | `impl="c"` | `BoundarySaving()` |
 | --- | --- | --- | --- | --- | --- | --- |
-| `AcousticPotentialSEM2D` | `['vp']` | quad9 | 2D | Potential form (SPECFEM), the density from `density=`; the FWI workhorse — [shot batching](sem.md#shot-batching-on-implc), per-shot models and batched boundary saving live here | ✅ | ✅ (C-PML; fp32/bf16/int8; batched) |
+| `AcousticPotentialSEM2D` | `['vp']` | quad9 | 2D | Potential form (SPECFEM), the density from `density=`; the FWI workhorse — [shot batching](sem-memory.md#shot-batching-on-implc), per-shot models and batched boundary saving live here | ✅ | ✅ (C-PML; fp32/bf16/int8; batched) |
 | `AcousticSEM2D` | `['vp']` | quad4 | 2D | Constant-density displacement form, flat mesh | ❌ | eager |
 | `AcousticSEM2DDeformed` | `['vp']` | quad9 | 2D | Topography-capable variant of `AcousticSEM2D` | ❌ | eager |
 | `AcousticSEM3D` | `['vp']` | hex8 | 3D | 3-D acoustic, flat mesh | ✅ | ✅ (fp32/bf16/int8) |
@@ -107,25 +107,25 @@ is required wherever the ring IS the C-PML band.
 | `ElasticSEM3D` | `['vp', 'vs', 'rho']` | hex8 | 3D | 3-D displacement elastic; **no C-PML** (3-D displacement C-PML is not modelled) | ✅ | eager |
 | `ElasticSEM3DDeformed` | `['vp', 'vs', 'rho']` | hex27 | 3D | 3-D displacement elastic with topography; **no C-PML** | ✅ | eager |
 | `ElasticVSSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | 1st-order velocity–stress elastic: topography + C-PML | ✅ | eager |
-| `ElasticSHSEM2DDeformed` | `['vs', 'rho']` | quad9 | 2D | [SH waves](sem.md#sh-waves) (`u_y`, SPECFEM2D's `P_SV = .false.`): the potential form's operators, traction-free surface, topography + C-PML; records `u_y`, `vy` | ❌ | eager |
+| `ElasticSHSEM2DDeformed` | `['vs', 'rho']` | quad9 | 2D | [SH waves](sem-physics.md#sh-waves) (`u_y`, SPECFEM2D's `P_SV = .false.`): the potential form's operators, traction-free surface, topography + C-PML; records `u_y`, `vy` | ❌ | eager |
 | `ElasticVSSEM3D` | `['vp', 'vs', 'rho']` | hex8 | 3D | 3-D velocity–stress elastic with C-PML, flat mesh | ✅ | eager |
 | `ElasticVSSEM3DDeformed` | `['vp', 'vs', 'rho']` | hex27 | 3D | 3-D elastic with **both** topography and absorbing boundaries (the velocity–stress family is where 3-D C-PML exists) | ✅ | eager |
 | `ElasticVTISEM2DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta']` | quad9 | 2D | VTI anisotropic velocity–stress: topography + C-PML | ✅ | eager |
-| `ElasticTTISEM2DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'theta']` | quad9 | 2D | [TTI](sem.md#anisotropic-media): the VTI medium with its symmetry axis tilted by `theta` (radians, the FD `ElasticTTI2nd`'s tilt): topography + C-PML | ✅ | eager |
-| `ElasticVTISEM3D` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma']` | hex8 | 3D | [VTI](sem.md#anisotropy-in-3-d) velocity–stress in 3-D (Thomsen `epsilon`, `delta`, `gamma`): C-PML, flat mesh | ✅ | eager |
-| `ElasticVTISEM3DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma']` | hex27 | 3D | [VTI](sem.md#anisotropy-in-3-d) in 3-D with topography + C-PML | ✅ | eager |
-| `ElasticTTISEM3D` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | hex8 | 3D | [TTI](sem.md#anisotropy-in-3-d) in 3-D: the axis tilted by `theta` toward the azimuth `phi` (radians), all 21 stiffnesses (the FD `ElasticTTISG3D`'s parameters and rotation): C-PML, flat mesh | ✅ | eager |
-| `ElasticTTISEM3DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | hex27 | 3D | [TTI](sem.md#anisotropy-in-3-d) in 3-D with topography + C-PML | ✅ | eager |
-| `ViscoElasticVSSEM2DDeformed` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | quad9 | 2D | [Visco-elastic](sem.md#visco-elastic-attenuation) velocity–stress, the GSLS of the FD `ViscoElastic` and of SPECFEM2D (`vp`, `vs` at `f_ref`): topography + C-PML; `f_ref`, `f_band`, `n_sls` through `equation_options` | ✅ | ❌ (dissipative) |
-| `ViscoElasticVSSEM3D` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | hex8 | 3D | [Visco-elastic](sem.md#visco-elastic-in-3-d) velocity–stress in 3-D, the 2-D class's GSLS on `ElasticVSSEM3D`: C-PML, flat mesh | ✅ | ❌ (dissipative) |
-| `ViscoElasticVSSEM3DDeformed` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | hex27 | 3D | [Visco-elastic](sem.md#visco-elastic-in-3-d) velocity–stress in 3-D with topography + C-PML (`ElasticVSSEM3DDeformed`'s geometry) | ✅ | ❌ (dissipative) |
-| `ViscoElasticSEM2DDeformed` | `['vp', 'vs', 'rho', 'Qk', 'Qmu']` | quad9 | 2D | [Visco-elastic](sem.md#specfem2ds-displacement-scheme) displacement form: SPECFEM2D's `ATTENUATION_VISCOELASTIC` (element memories, Newmark update; `Qkappa`, `Qmu`; its defaults, `vp`, `vs` unrelaxed): topography + C-PML (no attenuation in the layer); `f_ref`, `f_band`, `n_sls`, `n_fit`, `velocities` through `equation_options` | ❌ | ❌ (dissipative) |
-| `ViscoAcousticPotentialSEM2D` | `['vp', 'Qk']` | quad9 | 2D | [Visco-acoustic](sem.md#visco-acoustic-attenuation) potential form: SPECFEM2D's `ATTENUATION_VISCOACOUSTIC` (weak form, node memories), the density from `density=`; `f_ref`, `f_band`, `n_sls`, `n_fit`, `velocities` through `equation_options` | ❌ | ❌ (dissipative) |
+| `ElasticTTISEM2DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'theta']` | quad9 | 2D | [TTI](sem-physics.md#anisotropic-media): the VTI medium with its symmetry axis tilted by `theta` (radians, the FD `ElasticTTI2nd`'s tilt): topography + C-PML | ✅ | eager |
+| `ElasticVTISEM3D` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma']` | hex8 | 3D | [VTI](sem-physics.md#anisotropy-in-3-d) velocity–stress in 3-D (Thomsen `epsilon`, `delta`, `gamma`): C-PML, flat mesh | ✅ | eager |
+| `ElasticVTISEM3DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma']` | hex27 | 3D | [VTI](sem-physics.md#anisotropy-in-3-d) in 3-D with topography + C-PML | ✅ | eager |
+| `ElasticTTISEM3D` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | hex8 | 3D | [TTI](sem-physics.md#anisotropy-in-3-d) in 3-D: the axis tilted by `theta` toward the azimuth `phi` (radians), all 21 stiffnesses (the FD `ElasticTTISG3D`'s parameters and rotation): C-PML, flat mesh | ✅ | eager |
+| `ElasticTTISEM3DDeformed` | `['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']` | hex27 | 3D | [TTI](sem-physics.md#anisotropy-in-3-d) in 3-D with topography + C-PML | ✅ | eager |
+| `ViscoElasticVSSEM2DDeformed` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | quad9 | 2D | [Visco-elastic](sem-physics.md#visco-elastic-attenuation) velocity–stress, the GSLS of the FD `ViscoElastic` and of SPECFEM2D (`vp`, `vs` at `f_ref`): topography + C-PML; `f_ref`, `f_band`, `n_sls` through `equation_options` | ✅ | ❌ (dissipative) |
+| `ViscoElasticVSSEM3D` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | hex8 | 3D | [Visco-elastic](sem-physics.md#visco-elastic-in-3-d) velocity–stress in 3-D, the 2-D class's GSLS on `ElasticVSSEM3D`: C-PML, flat mesh | ✅ | ❌ (dissipative) |
+| `ViscoElasticVSSEM3DDeformed` | `['vp', 'vs', 'rho', 'Qp', 'Qs']` | hex27 | 3D | [Visco-elastic](sem-physics.md#visco-elastic-in-3-d) velocity–stress in 3-D with topography + C-PML (`ElasticVSSEM3DDeformed`'s geometry) | ✅ | ❌ (dissipative) |
+| `ViscoElasticSEM2DDeformed` | `['vp', 'vs', 'rho', 'Qk', 'Qmu']` | quad9 | 2D | [Visco-elastic](sem-physics.md#specfem2ds-displacement-scheme) displacement form: SPECFEM2D's `ATTENUATION_VISCOELASTIC` (element memories, Newmark update; `Qkappa`, `Qmu`; its defaults, `vp`, `vs` unrelaxed): topography + C-PML (no attenuation in the layer); `f_ref`, `f_band`, `n_sls`, `n_fit`, `velocities` through `equation_options` | ❌ | ❌ (dissipative) |
+| `ViscoAcousticPotentialSEM2D` | `['vp', 'Qk']` | quad9 | 2D | [Visco-acoustic](sem-physics.md#visco-acoustic-attenuation) potential form: SPECFEM2D's `ATTENUATION_VISCOACOUSTIC` (weak form, node memories), the density from `density=`; `f_ref`, `f_band`, `n_sls`, `n_fit`, `velocities` through `equation_options` | ❌ | ❌ (dissipative) |
 | `AcousticElasticSEM2D` | `['vp', 'vs', 'rho']` | quad9 | 2D | Coupled fluid–solid (ocean over seabed): split acoustic + elastic C-PML, records `p, vx, vz` by default under PropSEM (also `chi, u_x, u_z`) | ✅ | ✅ (C-PML; fp32; +anchors) |
-| `BiotVSSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b']` | quad9 | 2D | [Biot poroelastic](sem.md#poroelastic-waves-biot) velocity–stress with Darcy flux, the FD `Biot`'s equations and names (pore pressure continuous, flux element-local): topography + C-PML, open-pore surface, fluid (`rho = 0`) and dry elastic (`M = 0`) regions, viscous attenuation (`viscous_q`), records `vx, vz, p, qx, qz, sxx, szz, sxz` | ✅ | ❌ (dissipative) |
-| `BiotAnisoPermSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b_xx', 'b_xz', 'b_zz']` | quad9 | 2D | `BiotVSSEM2DDeformed` with an [anisotropic permeability](sem.md#anisotropic-permeability-and-viscous-attenuation) (drag tensor) | ✅ | ❌ (dissipative) |
-| `ViscoBiotVSSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b', 'Qp', 'Qs']` | quad9 | 2D | `BiotVSSEM2DDeformed` with a [GSLS frame](sem.md#frame-attenuation): `Qp` on the drained P modulus, `Qs` on the shear modulus | ✅ | ❌ (dissipative) |
-| `BiotVSSEM3DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b']` | hex27 | 3D | `BiotVSSEM2DDeformed` [in 3-D](sem.md#in-3-d): topography + C-PML, open-pore surface, fluid and dry elastic regions (water over an elastic rock: SPECFEM3D's acoustic-elastic coupling to round-off), viscous attenuation (`viscous_q`), an isotropic drag; moment-tensor sources `sxx` ... `syz` | ✅ | ❌ (dissipative) |
+| `BiotVSSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b']` | quad9 | 2D | [Biot poroelastic](sem-physics.md#poroelastic-waves-biot) velocity–stress with Darcy flux, the FD `Biot`'s equations and names (pore pressure continuous, flux element-local): topography + C-PML, open-pore surface, fluid (`rho = 0`) and dry elastic (`M = 0`) regions, viscous attenuation (`viscous_q`), records `vx, vz, p, qx, qz, sxx, szz, sxz` | ✅ | ❌ (dissipative) |
+| `BiotAnisoPermSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b_xx', 'b_xz', 'b_zz']` | quad9 | 2D | `BiotVSSEM2DDeformed` with an [anisotropic permeability](sem-physics.md#anisotropic-permeability-and-viscous-attenuation) (drag tensor) | ✅ | ❌ (dissipative) |
+| `ViscoBiotVSSEM2DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b', 'Qp', 'Qs']` | quad9 | 2D | `BiotVSSEM2DDeformed` with a [GSLS frame](sem-physics.md#frame-attenuation): `Qp` on the drained P modulus, `Qs` on the shear modulus | ✅ | ❌ (dissipative) |
+| `BiotVSSEM3DDeformed` | `['H', 'mu', 'C', 'M', 'rho', 'rho_f', 'm', 'b']` | hex27 | 3D | `BiotVSSEM2DDeformed` [in 3-D](sem-physics.md#in-3-d): topography + C-PML, open-pore surface, fluid and dry elastic regions (water over an elastic rock: SPECFEM3D's acoustic-elastic coupling to round-off), viscous attenuation (`viscous_q`), an isotropic drag; moment-tensor sources `sxx` ... `syz` | ✅ | ❌ (dissipative) |
 
 For the authoritative list of equations exported by your installation,
 with their models and compiled-binding support, use the CLI:
@@ -206,7 +206,7 @@ Five SEM classes additionally run **multi-GPU model decomposition** on
 `impl='c'` (x strips; the 3-D cut is a YZ plane) — `AcousticPotentialSEM2D`,
 `ElasticSEM2DDeformed`, `AcousticElasticSEM2D`, `AcousticSEM3D` and
 `AcousticSEM3DDeformed`; the first two also compose it with boundary saving.
-See [Domain decomposition](sem.md#domain-decomposition-multi-gpu-phase-1).
+See [Domain decomposition](sem-parallel.md#domain-decomposition-multi-gpu-phase-1).
 The whitelist is exact, so any other class, a subclass of one of these
 included, raises rather than falling through to a sibling's path.
 

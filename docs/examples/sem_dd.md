@@ -13,7 +13,7 @@ It is not a notebook, because each rank is a process of its own, started by
 Five equations run this way, all with their C-PML: `AcousticPotentialSEM2D`,
 `ElasticSEM2DDeformed`, `AcousticElasticSEM2D`, `AcousticSEM3D` and
 `AcousticSEM3DDeformed`. How the strips are built and what they exchange is in
-[Domain decomposition](../user-guide/sem.md#domain-decomposition-multi-gpu-phase-1)
+[Domain decomposition](../user-guide/sem-parallel.md#domain-decomposition-multi-gpu-phase-1)
 of the SEM user guide.
 
 ## Launch

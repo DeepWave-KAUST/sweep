@@ -4,7 +4,7 @@
 backend, the SEM mirror of the FD [`ModelParallel`](../parallel.md): a built
 `PropSEM` carries the configuration, global coordinates go in and
 `gather_record` assembles the record. Usage and scope are in
-[Domain decomposition](../../user-guide/sem.md#domain-decomposition-multi-gpu-phase-1).
+[Domain decomposition](../../user-guide/sem-parallel.md#domain-decomposition-multi-gpu-phase-1).
 
 ```python
 from sweep.sem.dd import SEMModelParallel, StripTopology
