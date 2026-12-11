@@ -70,7 +70,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import itertools
 import math
 import numbers
 
@@ -125,6 +124,133 @@ def _outside_model(raw, n):
     """
     tol = 1e-3
     return (raw < -tol) | (raw > (n - 1) + tol)
+
+
+# ---------------------------------------------------------------------------- #
+# Grid model -> GLL nodes. Each node takes the mean of the grid's multilinear
+# interpolant over a box around it -- its share of the mesh along each axis --
+# rather than the interpolant's value at the node. The GLL nodes crowd towards
+# the element faces, so the point read weights the grid samples there ~40% more
+# than those mid-element (n_order 4), and the gradient, its transpose, comes
+# back with a checkerboard of the element size; the mean spreads each node over
+# the samples its share covers. The box is symmetric about the node, so a model
+# that is linear along each axis is still read exactly. The map is separable on
+# the structured meshes (their nodes move in z only): 1-D tables per axis, the
+# z ones per column of nodes where the mesh is curved.
+# ---------------------------------------------------------------------------- #
+def _share_half_widths(coords):
+    """Half the width of each node's share of its line of nodes, along dim 0 of
+    ``coords`` (``(m,)``, or ``(m, ncol)``, one line per column): a quarter of the
+    distance between its two neighbours, 0 at the line's ends."""
+    half = torch.zeros_like(coords)
+    if coords.shape[0] > 2:
+        half[1:-1] = 0.25 * (coords[2:] - coords[:-2])
+    return half
+
+
+def _interval_taps(c, d, n):
+    """The mean of the linear interpolant of a line of ``n`` grid samples over
+    ``[c - d, c + d]`` (grid units, inside ``[0, n - 1]``) as weights on the
+    samples: ``(rows, w)``, both ``(K,) + c.shape``, ``rows`` clamped to ``n - 1``
+    (a row past it has weight 0). An empty interval reads the interpolant at
+    ``c``. float64 in, float64 out."""
+    lo, hi = c - d, c + d
+    row0 = lo.floor().long().clamp(0, max(n - 2, 0))
+    K = max(int((hi.ceil().long().clamp(max=n - 1) - row0).max()) + 1, 2)
+    k = torch.arange(K).reshape((K,) + (1,) * c.dim())
+    rows = row0[None] + k
+    r = rows.double()
+    a, b = lo[None], hi[None]
+    # the hat of row r rises on [r - 1, r] and falls on [r, r + 1]: over each
+    # piece its integral is the overlap's length times the hat at the overlap's
+    # midpoint (no difference of squares to cancel on a short interval)
+    x0, x1 = torch.maximum(a, r - 1.0), torch.minimum(b, r)
+    up = (x1 - x0).clamp(min=0.0) * (0.5 * (x0 + x1) - (r - 1.0))
+    x0, x1 = torch.maximum(a, r), torch.minimum(b, r + 1.0)
+    down = (x1 - x0).clamp(min=0.0) * ((r + 1.0) - 0.5 * (x0 + x1))
+    width = hi - lo
+    point = width < 1e-12
+    w = (up + down) / torch.where(point, torch.ones_like(width), width)[None]
+    f = (c - row0.double())[None]            # the point read: rows row0, row0 + 1
+    wp = torch.where(k == 0, 1.0 - f, torch.where(k == 1, f, torch.zeros_like(r)))
+    w = torch.where(point[None], wp, w)
+    w = torch.where(rows <= n - 1, w, torch.zeros_like(w))
+    return rows.clamp(max=n - 1), w
+
+
+def _axis_taps(coords, dh, origin, n, dev, dtype):
+    """One axis of the grid -> node map: ``(rows, w, outside)`` for nodes at
+    ``coords`` (metres along that axis, laid out along dim 0: ``(m,)``, or
+    ``(m, ncol)`` for the z of a curved mesh's columns). A node reads the mean
+    over ``[c - d, c + d]``: ``c`` the node in grid units, ``d`` the half width
+    of its share (:func:`_share_half_widths`), shrunk to keep the interval inside
+    the model and inside its line of nodes -- the free surface's nodes, a
+    topography's included, read at the node, not above it. A node outside the
+    model reads the clamped edge, as the absorbing pad always has; ``outside``
+    marks those (:func:`_outside_model`). The tables are built in float64 on the
+    host: the same coordinates give the same tables on every caller."""
+    p = coords.detach().double().cpu()
+    raw = p / dh - origin
+    outside = _outside_model(raw, n)
+    c = raw.clamp(0.0, n - 1)
+    d = _share_half_widths(p) / dh
+    d = torch.minimum(d, torch.minimum(c, (n - 1) - c))
+    d = torch.minimum(d, torch.minimum(p - p[:1], p[-1:] - p) / dh).clamp(min=0.0)
+    rows, w = _interval_taps(c, d, n)
+    return rows.to(dev), w.to(device=dev, dtype=dtype), outside.to(dev)
+
+
+def _apply_taps(t, dim, rows, w):
+    """``sum_k w[k] * t.index_select(dim, rows[k])`` for 1-D tables ``(K, m)``
+    (broadcast along ``dim``); for ``(K, m, ncol)`` tables (``dim`` 0) each column
+    of ``t.reshape(n, ncol)`` has its own rows and weights."""
+    out = None
+    if rows.dim() == 2:
+        shape = [1] * t.dim()
+        shape[dim] = -1
+        for k in range(rows.shape[0]):
+            term = w[k].reshape(shape) * t.index_select(dim, rows[k])
+            out = term if out is None else out + term
+        return out
+    tf = t.reshape(t.shape[0], -1)
+    for k in range(rows.shape[0]):
+        term = w[k] * torch.gather(tf, 0, rows[k])
+        out = term if out is None else out + term
+    return out.reshape(rows.shape[1], *t.shape[1:])
+
+
+def _grid_to_nodes(grid, taps):
+    """The grid model on a structured mesh's node grid ``(nz_g, [ny_g,] nx_g)``:
+    the axis tables ``taps`` (z, [y,] x order, :func:`_axis_taps`) applied x
+    first, then y, then z. Elementwise in a fixed order, so a slice of the x
+    tables gives that slice of the result bitwise -- the DD strips' material
+    (dd.py) is the propagator's."""
+    t = grid
+    for ax in range(grid.dim() - 1, -1, -1):
+        rows, w = taps[ax]
+        t = _apply_taps(t, ax, rows, w)
+    return t
+
+
+def _node_axes(mesh, ndim):
+    """A structured mesh's node coordinates per axis, z, [y,] x. The lateral ones
+    are 1-D -- the meshes move nodes in z only -- and so is z where every column
+    of nodes is the same (a flat mesh, graded or not); a curved mesh's z is
+    ``(nz_g, ncol)``. The flat hex8 mesh answers from its layout's axes, which is
+    what the DD strips read."""
+    lay = getattr(mesh, "layout", None)
+    if lay is not None:
+        return [lay.z_axis, lay.y_axis, lay.x_axis]
+    no = mesh.n_order
+    dims = ([mesh.nez * no + 1] + ([mesh.ney * no + 1] if ndim == 3 else [])
+            + [mesh.nex * no + 1])
+    axes = [mesh.x_global.reshape(dims)[(0,) * (ndim - 1)]]
+    if ndim == 3:
+        axes.insert(0, mesh.y_global.reshape(dims)[0, :, 0])
+    z = mesh.z_global.reshape(dims[0], -1)
+    if bool((z == z[:, :1]).all()):
+        z = z[:, 0]
+    return [z] + axes
 
 
 def propsem_models(equation) -> list:
@@ -1398,9 +1524,9 @@ class PropSEM:
         self._mesh_build = build
         self._mesh = None
         self._layout = None
-        # interpolation tables are built on first use (see _interp_to_gll);
+        # the grid -> GLL tables are built on first use (see _interp_to_gll);
         # the GLL shape is free and some callers read it directly
-        self._g_i0 = None
+        self._g_map = None
         n_el = 1
         for e in [sum(self._layer_rows), *elems_pad[1:]]:   # a graded mesh has its own rows
             n_el *= e
@@ -1448,6 +1574,7 @@ class PropSEM:
     def mesh(self, m):
         self._mesh = m
         self._layout = None          # the layout follows the mesh (below)
+        self._g_map = None           # and so do the grid -> GLL tables
 
     def hex8_layout(self):
         """The mesh's O(nx + ny + nz) description -- axes and scalars, no
@@ -1481,92 +1608,32 @@ class PropSEM:
         return lay
 
     # ------------------------------------------------------------------ #
-    # Differentiable grid -> GLL multilinear interpolation (2-D bilinear /
-    # 3-D trilinear, dispatched generically over ``ndim``).
+    # Differentiable grid -> GLL map: each node reads the mean of the grid's
+    # multilinear interpolant over its share of the mesh (see _axis_taps).
     # ------------------------------------------------------------------ #
     def _build_grid_to_gll(self):
-        # Per shape-axis GLL physical coords (order z, [y,] x), mapped to INTERIOR
-        # grid coords: subtract the interior origin, clamp to [0, n-1] so pad nodes
-        # read the nearest model boundary (velocity edge-extended into the PML).
-        coords_e = ([self.mesh.z_e, self.mesh.x_e] if self.ndim == 2
-                    else [self.mesh.z_e, self.mesh.y_e, self.mesh.x_e])
-        self._g_i0, self._g_f = [], []
+        mesh = self.mesh
+        # The pad's element-nodes, which _interp_to_gll cuts out of the
+        # gradient; None when there is no pad (abcn=0, or no absorbing side).
+        # By position, per axis, on the element copies themselves.
+        coords_e = ([mesh.z_e, mesh.x_e] if self.ndim == 2
+                    else [mesh.z_e, mesh.y_e, mesh.x_e])
         outside = None
         for ax, ce in enumerate(coords_e):
-            n = self.shape[ax]
-            raw = ce.reshape(-1) / self.dh - self._pad0[ax]
-            off = _outside_model(raw, n)
+            off = _outside_model(ce.reshape(-1) / self.dh - self._pad0[ax],
+                                 self.shape[ax])
             outside = off if outside is None else outside | off
-            c = raw.clamp(0, n - 1)
-            i0 = c.floor().long().clamp(0, n - 2)
-            self._g_i0.append(i0)
-            self._g_f.append((c - i0).to(self.dtype))
-        # the pad's element-nodes, which _interp_to_gll cuts out of the
-        # gradient; None when there is no pad (abcn=0, or no absorbing side)
         self._g_pad = outside if bool(outside.any()) else None
-        self._gll_shape = self.mesh.x_e.shape
-        self._g_zavg = self._graded_z_average() if getattr(self, "_graded", False) else None
-
-    def _graded_z_average(self):
-        """On a graded mesh, z weights that average the model over each node's share of
-        its column instead of reading it at the node: ``(row0, w)``, ``row0`` ``(n,)`` the
-        first grid row and ``w`` ``(n, K)`` the weights of rows ``row0 .. row0 + K - 1``.
-
-        In rows thicker than the model's element height the nodes are several grid rows
-        apart, and reading the model at them would leave the rows between them out of the
-        model -- and out of its gradient, which would come back in stripes. Each node
-        instead takes the mean of the grid's linear interpolant over ``[z - d, z + d]``,
-        ``d`` a quarter of the distance between its two neighbours in the column (half the
-        gap at the column's ends), shrunk at the model's top and bottom to stay inside it:
-        symmetric, so a linear model is still read exactly."""
-        mesh, n = self.mesh, self.shape[0]
-        nz_g = mesh.nez * mesh.n_order + 1
-        zg = mesh.z_global.detach().double().cpu().reshape(nz_g, -1)
-        gap = zg[1:] - zg[:-1]                                  # (nz_g - 1, cols)
-        half = torch.empty_like(zg)
-        half[1:-1] = 0.25 * (gap[1:] + gap[:-1])
-        half[0], half[-1] = 0.5 * gap[0], 0.5 * gap[-1]
-        half = half.reshape(-1)[mesh.ibool.reshape(-1).cpu()]   # per element-node
-        z = mesh.z_e.detach().double().cpu().reshape(-1)
-        c = (z / self.dh - self._pad0[0]).clamp(0.0, n - 1)     # the node, in rows
-        d = half / self.dh
-        d = torch.minimum(d, torch.minimum(c, (n - 1) - c))     # symmetric inside the model
-        lo, hi = c - d, c + d
-        row0 = (lo.floor().long() - 1).clamp(0, n - 1)
-        K = int(((hi.ceil().long() + 1).clamp(max=n - 1) - row0).max()) + 1
-        rows = row0[:, None] + torch.arange(K)[None, :]          # (n, K), may run past n - 1
-        r = rows.double()
-        width = hi - lo
-        point = width < 1e-9                                    # a clamped, empty interval
-        a, b = lo[:, None], hi[:, None]
-
-        def ramp(u0, u1, t0, t1):
-            # integral of the hat over [max(a, u0), min(b, u1)], with the hat linear in
-            # u from value t0 at u0 to t1 at u1
-            x0, x1 = torch.maximum(a, u0), torch.minimum(b, u1)
-            ok = x1 > x0
-            slope = (t1 - t0) / (u1 - u0)
-            v = t0 * (x1 - x0) + 0.5 * slope * ((x1 - u0) ** 2 - (x0 - u0) ** 2)
-            return torch.where(ok, v, torch.zeros_like(v))
-
-        w = ramp(r - 1.0, r, 0.0, 1.0) + ramp(r, r + 1.0, 1.0, 0.0)
-        w = w / torch.where(point, torch.ones_like(width), width)[:, None]
-        # an empty interval reads its point by linear interpolation, as a uniform mesh does
-        pi0 = lo.floor().clamp(0, n - 2)
-        pf = lo - pi0
-        wp = torch.where(rows == pi0.long()[:, None], 1.0 - pf[:, None],
-                         torch.where(rows == pi0.long()[:, None] + 1, pf[:, None],
-                                     torch.zeros_like(r)))
-        w = torch.where(point[:, None], wp, w)
-        w = torch.where(rows <= n - 1, w, torch.zeros_like(w))   # past the last row: nothing
-        return (row0.to(self.dev), w.to(device=self.dev, dtype=self.dtype))
+        self._gll_shape = mesh.x_e.shape
+        self._g_map = [_axis_taps(c, self.dh, self._pad0[ax], self.shape[ax],
+                                  self.dev, self.dtype)[:2]
+                       for ax, c in enumerate(_node_axes(mesh, self.ndim))]
 
     def _interp_to_gll(self, grid: torch.Tensor) -> torch.Tensor:
-        # Lazy: the tables are (E*ngll^dim) x 3 axes of int64 + float32 --
-        # measured 70 B/node, more than the mesh itself -- and the DD path
-        # interpolates per strip and never calls this, so a rank that only
-        # runs DD never pays for them.
-        if getattr(self, "_g_i0", None) is None:
+        # Lazy, though the tables are small now: per axis O(n) numbers, and
+        # K x n_global for the z of a curved mesh. The DD path maps per strip
+        # (dd.py) and never calls this.
+        if getattr(self, "_g_map", None) is None:
             self._build_grid_to_gll()
         ng = self.mesh.ngll
         gll_native = (self.mesh.n_elements,) + (ng,) * self.ndim
@@ -1576,34 +1643,12 @@ class PropSEM:
             raise ValueError(
                 f"model shape {tuple(grid.shape)} is neither the grid "
                 f"{self.shape} nor the GLL shape {gll_native}.")
-        out = None
-        if self._g_zavg is None:
-            for corner in itertools.product((0, 1), repeat=self.ndim):
-                w, idx = 1.0, []
-                for ax, c in enumerate(corner):
-                    f = self._g_f[ax]
-                    w = w * ((1.0 - f) if c == 0 else f)
-                    idx.append(self._g_i0[ax] + c)
-                term = w * grid[tuple(idx)]
-                out = term if out is None else out + term
-        else:
-            # graded: the z axis averages over each node's share of its column
-            row0, wz = self._g_zavg
-            last = self.shape[0] - 1
-            for k in range(wz.shape[1]):
-                rk = (row0 + k).clamp(max=last)
-                for corner in itertools.product((0, 1), repeat=self.ndim - 1):
-                    w, idx = wz[:, k], [rk]
-                    for ax, c in enumerate(corner, start=1):
-                        f = self._g_f[ax]
-                        w = w * ((1.0 - f) if c == 0 else f)
-                        idx.append(self._g_i0[ax] + c)
-                    term = w * grid[tuple(idx)]
-                    out = term if out is None else out + term
+        nodes = _grid_to_nodes(grid, self._g_map)
+        out = nodes.reshape(-1).index_select(0, self.mesh.ibool.reshape(-1))
         if self._g_pad is not None and out.requires_grad:
-            # The pad reads the clamped model edge, so through the interpolant
-            # the whole C-PML band's sensitivity would land on the outermost
-            # ring of cells -- measured 24% of the gradient's L2 there, against
+            # The pad reads the clamped model edge, so through the map the
+            # whole C-PML band's sensitivity would land on the outermost ring
+            # of cells -- measured 24% of the gradient's L2 there, against
             # 4.2% for FD, whose EdgePadding backward drops the pad instead.
             # Same here: the pad's values are a constant of the model. The
             # forward values are untouched.

@@ -136,9 +136,36 @@ lists them next to the finite-difference ones, `sweep show <Equation>` prints
 one's fields, source and receiver types and the `models=` it takes (see
 [CLI](cli.md)), and the API is in the [SEM reference](../api/sem/index.md).
 
+## Reading a grid model
+
+A model on the grid, `(nz, nx)` (3-D `(nz, ny, nx)`), is read onto the GLL nodes as the mean
+of its bilinear interpolant (trilinear in 3-D) over a box around each node: along each axis
+the box is as wide as the node's share of the mesh, halfway to its two neighbours, and it is
+centred on the node. At the model's edges and at the free surface, a topography's included,
+it shrinks to stay inside. A model that is linear along each axis is read exactly, and the
+absorbing layer reads the model's edge values (see [The model edge](#the-model-edge)). A
+GLL-native model, `(E, ngll, ngll)` (3-D `(E, ngll, ngll, ngll)`), is taken as it is.
+
+- **The gradient** reaches the grid through the transpose of the read. The GLL nodes crowd
+  towards the element faces, and read at the nodes themselves the grid sample in the middle
+  of an element collected 1.42 times its share of the quadrature weight along each axis and
+  its two neighbours 0.75 times (0.57 to 2.0 in 2-D): a checkerboard of the element size in
+  every gradient. Read as the mean, every sample collects 0.96 to 1.09 times its share in 2-D.
+  In a waveform gradient on an 81 x 161 model of 10 m at 8 Hz, the part a five-point smoothing
+  removes was 17.6% of the L2 norm and is now 4.0%.
+- **The records** move little on a smooth model: by 4.5e-5 (acoustic) and 1e-5 (elastic)
+  against the read at the nodes, on a model of that size with a linear gradient and a Gaussian
+  anomaly. A step between two grid rows is a ramp one cell
+  wide, and read at the nodes its reflection moved with where the step fell between them:
+  against a converged reference (a 5 m mesh whose rows meet the step), 6.0%, 9.2% and 23.4%
+  off for steps at three depths 10 m apart on a 10 m grid, arriving up to 3.4 ms late. Read
+  as the mean, 5.7%, 3.0% and 6.2%, within 0.6 ms, at 2-3% lower amplitude.
+- **A step that has to be exact** needs the mesh to follow it: see the next section.
+
 ## Curved interfaces
 
-A grid model is interpolated to the GLL nodes, so a material step that does not fall on
+A grid model is read onto the GLL nodes as a smooth function (see
+[Reading a grid model](#reading-a-grid-model)), so a material step that does not fall on
 element boundaries is smeared over the elements it crosses. With `interfaces`, the mesh follows
 internal interfaces instead, as SPECFEM2D's internal mesher follows those of its
 `interfaces.dat`.
@@ -234,11 +261,11 @@ What changes, and what does not:
   68 of the 90 rows (61 with `growth=1.5`). Each step costs in proportion to the elements.
 - **The time step does not.** The smallest GLL spacing is still the lateral one, the model's,
   so `dt` stays where it was; only the element count drops.
-- **The model transfer.** A grid model is read at the GLL nodes, which in a tall row are
-  several grid rows apart. On a graded mesh each node therefore takes the mean of the model
-  over its share of the column (from halfway to the node above to halfway to the node below,
-  kept symmetric at the model's top and bottom): a linear model is read exactly, and every
-  grid row is in the gradient, which would otherwise come back in stripes.
+- **The model read.** In a tall row the GLL nodes are several grid rows apart. Each node
+  reads the model's mean over its share of the column, as on every mesh (see
+  [Reading a grid model](#reading-a-grid-model)), so every grid row is in the model and in the
+  gradient; read at the nodes, the rows between them would drop out, and the gradient would
+  come back in stripes.
 - **The absorbing layers** keep the model's element height (the bottom pad becomes a layer of
   its own), so the C-PML is as thick, in metres and in elements, as on the uniform mesh.
 
@@ -246,7 +273,7 @@ On a gradient from 1500 to 3500 m/s on 161 x 321 nodes of 5 m (an 8 Hz Ricker), 
 with 15 rows instead of 25 in its lower 100 model rows changes the records by 2.6e-7
 (float64); on 81 x 161 nodes of 10 m (1500 to 3000 m/s, 5 Hz), whose taller rows still get 9
 GLL points per wavelength, by 5.2e-6. The gradient of a misfit
-with respect to the grid model matches central differences to 4.8e-8 after Richardson
+with respect to the grid model matches central differences to 8e-11 after Richardson
 extrapolation, and the CUDA kernels match eager on a graded mesh
 (`test/sem/test_sem_graded_mesh.py`). Graded meshes need the curved-element classes (Quad9,
 Hex27), as interfaces do. The 3-D acoustic classes run `impl='c'` on one GPU through one strip
@@ -516,9 +543,9 @@ solver.receiver_illumination           # after the backward
 
 Both come out shaped like the call's models, the way the gradient does. Each
 element's GLL nodes take their node's value times `w |J|`, the factor every
-model value's gradient carries, and a grid model takes the transpose of its
-interpolation. So `grad / illumination` divides out the quadrature and the
-interpolation.
+model value's gradient carries, and a grid model takes the transpose of its read
+(see [Reading a grid model](#reading-a-grid-model)). So `grad / illumination` divides out
+the quadrature and the read.
 
 On `AcousticElasticSEM2D` the fluid's and the solid's fields add on the
 interface nodes. Their units differ there, so compensate each domain apart. The

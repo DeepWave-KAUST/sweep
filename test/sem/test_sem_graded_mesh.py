@@ -119,7 +119,10 @@ def test_the_graded_gradient_matches_finite_differences():
     geom = (np.array([[40.0, 4.0]]), np.stack([rx, np.full_like(rx, 2.0)], 1)[None])
     obs = p(w, *geom, models=[vp0 * 1.01])
     zz, xx = np.meshgrid(np.arange(shape[0]), np.arange(shape[1]), indexing="ij")
-    blob = torch.from_numpy(np.exp(-(((zz - 30.0) / 4.0) ** 2 + ((xx - 40.0) / 8.0) ** 2)))
+    # in the coarse rows and clear of the model's edge: the absorbing layer reads the edge
+    # row, a dependence the gradient leaves out by design (test_sem_pad_gradient), so a blob
+    # whose tail reaches it (row 30 here) parts from central differences by 4e-7
+    blob = torch.from_numpy(np.exp(-(((zz - 25.0) / 4.0) ** 2 + ((xx - 40.0) / 8.0) ** 2)))
     loss = lambda vp: 0.5 * ((p(w, *geom, models=[vp]) - obs) ** 2).sum()
     vp = vp0.clone().requires_grad_(True)
     loss(vp).backward()
@@ -128,7 +131,7 @@ def test_the_graded_gradient_matches_finite_differences():
     f2, f1 = fd(2.0), fd(1.0)                                  # m/s at the blob's peak
     assert abs(f1 - ad) < 0.3 * abs(f2 - ad)                   # the O(h^2) truncation
     rich = (4.0 * f1 - f2) / 3.0                               # Richardson: O(h^4)
-    assert abs(rich - ad) < 1e-6 * abs(ad), (f2, f1, rich, ad)
+    assert abs(rich - ad) < 1e-8 * abs(ad), (f2, f1, rich, ad)   # 7.7e-11 measured
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA kernels")

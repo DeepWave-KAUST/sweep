@@ -223,7 +223,7 @@ def test_3d_strip_tables_cut_the_same_nodes():
         dh, pad0, grid_shape, mesh = DH, prop._pad0, prop.shape, lay
         dtype = torch.float32
 
-    _, _, offs = _strip_interp_tables(_Src, 0, len(lay.x_axis) - 1)
+    _, offs = _strip_interp_tables(_Src, 0, len(lay.x_axis) - 1)
     oz, oy, ox = offs
     node_pad = (oz[:, None, None] | oy[None, :, None] | ox[None, None, :])
     # the element path's cut, scattered to the global node grid

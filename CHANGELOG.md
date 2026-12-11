@@ -49,10 +49,10 @@ and this project adheres to
   from layer to layer, keeping the resolution the model's rows give at the slowest speed (or,
   with `f_max`, `ppw` GLL points per wavelength). A linear gradient from 1500 to 4500 m/s keeps
   68 of 90 rows; the time step is unchanged, as the smallest GLL spacing stays the lateral one.
-  On a graded mesh each GLL node reads the grid model averaged over its share of the column
-  (a linear model exactly), so every grid row is in the gradient; the absorbing layers keep
-  the model's element height. Records against the uniform mesh 2.6e-7 (float64, a resolved
-  case), the gradient against central differences 4.8e-8 (Richardson), CUDA against eager to
+  The grid model's mean over each node's share (below) keeps every grid row in the model and
+  in the gradient; the absorbing layers keep the model's element height. Records against the
+  uniform mesh 2.6e-7 (float64, a resolved case), the gradient against central differences
+  8e-11 (Richardson), CUDA against eager to
   fp32 round-off (2-D and 3-D). Notebook 62 and the user guide's *Graded meshes*. The
   multi-GPU decomposition takes a graded mesh on one strip only (the single-GPU CUDA path of
   the 3-D acoustic classes).
@@ -539,6 +539,16 @@ and this project adheres to
   equation" section with a table of what each class runs on `impl='c'` (boundary
   saving, shot batch, domain decomposition, illumination). Links into the old
   page's sections point to their new pages.
+- **SEM: a grid model is read onto the GLL nodes as the mean of its bilinear (3-D trilinear)
+  interpolant over each node's share of the mesh**, not as its value at the node. Read at the
+  nodes, which crowd towards the element faces, the grid sample mid-element collected 1.42
+  times its share of the gradient per axis and its neighbours 0.75 times, a checkerboard of
+  the element size in every SEM gradient; now 0.96 to 1.09 times in 2-D. A step between grid
+  rows no longer moves its reflection with where it falls between the nodes (against a
+  converged reference, 6-23% off and up to 3.4 ms late before, 3-6% within 0.6 ms now).
+  Records on smooth models move by about 5e-5; a model linear along each axis is read as
+  before, exactly, and GLL-native models are untouched. The multi-GPU strips read through the
+  same tables, bitwise. User guide: *Reading a grid model*.
 - `PropSEM(interface_elements=...)` without `interfaces` is refused; it was ignored. Counts
   that do not sum to the model's rows are no longer refused: they grade the mesh.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide

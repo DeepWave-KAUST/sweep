@@ -376,9 +376,9 @@ class _CompactEq3D:
     50.7 B/node: `ibool` 15.1, `x_e/y_e/z_e` 22.8, `x/y/z_global` 12).
     Everything a strip needs is produced per strip inside `_parts3d`:
 
-    * material -- a strip-local trilinear interpolation on coordinates read
-      from the layout's axes through the strip's own connectivity (the global
-      `x_e` is `x_axis[ibool % nx]`, exactly), one value per node;
+    * material -- the propagator's grid -> node map on the layout's axes,
+      sliced to the strip (the global `x_e` is `x_axis[ibool % nx]`,
+      exactly), one value per node;
     * `c_max` -- each strip's max of its interpolant, max-reduced (exact);
     * inverse mass -- the repeated addition of one value per node, which is
       what `index_add_` does on this mesh because the GLL weights are
@@ -555,70 +555,54 @@ def _strip_source_pattern(src_node, nxg, nxl, x0, x1c, n_rows, dev):
 
 
 def _strip_interp_tables(src, x0, x1c):
-    """Index/fraction tables for THIS strip's NODE GRID -- 1-D, per axis.
+    """The grid -> node tables of THIS strip's NODE GRID -- 1-D, per axis.
 
-    The trilinear interpolant is separable and the strip's nodes are a regular
-    (nz_g, ny_g, nx_l) grid, so the tables carry ``nz_g + ny_g + nx_l``
-    numbers, not ``E * ngll^3`` of them. Per element-node they were the
-    largest single term a rank held: **70 B per global node** in three int64
-    index arrays and three float32 fraction arrays, the same tables the
-    propagator used to hold globally.
-
-    The coordinates are the global layout's own axes -- the mesh's ``x_e`` is
-    ``x_global[ibool]`` and ``x_global`` is a meshgrid of ``x_axis``, so a
-    node's coordinate IS its axis entry, bitwise -- and the clamp / floor /
-    fraction arithmetic is the propagator's ``_build_grid_to_gll``, unchanged.
-    So is its pad rule: the third table is, per axis, which nodes lie outside
-    the model, whose gradient ``_strip_interp_c2`` drops.
+    The map is separable and the strip's nodes are a regular (nz_g, ny_g,
+    nx_l) grid, so the tables are O(nz_g + ny_g + nx_l) numbers: per axis,
+    ``(rows, w)`` of the propagator's own ``_axis_taps`` on the layout's axes
+    (the mesh's ``x_e`` is ``x_global[ibool]`` and ``x_global`` a meshgrid of
+    ``x_axis``, so a node's coordinate IS its axis entry, bitwise). They are
+    built for the whole axis -- a node's share reaches across the cut to its
+    neighbour -- and the x ones sliced to the strip's columns, so the strip's
+    values are the propagator's, bitwise (``_grid_to_nodes``). With them, per
+    axis, which nodes lie outside the model, whose gradient
+    ``_strip_interp_c2`` drops (the propagator's pad rule).
     """
-    from .prop_base import _outside_model
+    from .prop_base import _axis_taps
     dh, pad0, shape = src.dh, src.pad0, src.grid_shape
     lay = src.mesh
-    coords = [lay.z_axis, lay.y_axis, lay.x_axis[x0:x1c + 1]]   # z, y, x
-    i0s, fs, offs = [], [], []
-    for ax, ce in enumerate(coords):
-        n = shape[ax]
-        raw = ce.reshape(-1) / dh - pad0[ax]
-        offs.append(_outside_model(raw, n))
-        c = raw.clamp(0, n - 1)
-        i0 = c.floor().long().clamp(0, n - 2)
-        i0s.append(i0)
-        fs.append((c - i0).to(src.dtype))
+    dev = lay.x_axis.device
+    taps, offs = [], []
+    for ax, ce in enumerate((lay.z_axis, lay.y_axis, lay.x_axis)):   # z, y, x
+        rows, w, out = _axis_taps(ce, dh, pad0[ax], shape[ax], dev, src.dtype)
+        if ax == 2:
+            rows, w, out = rows[:, x0:x1c + 1], w[:, x0:x1c + 1], out[x0:x1c + 1]
+        taps.append((rows, w))
+        offs.append(out)
     # resolved here, where the tables are cached, so a call never syncs on it
-    return i0s, fs, (offs if any(bool(o.any()) for o in offs) else None)
+    return taps, (offs if any(bool(o.any()) for o in offs) else None)
 
 
 def _strip_interp_c2(src, tables, dims_l):
-    """Interpolate the grid model onto THIS strip's nodes, once per node.
+    """The grid model on THIS strip's nodes, once per node.
 
-    Bitwise what the per-element-node path produced. Every node's value is
-    the same eight products accumulated in the same corner order, and the
-    weight is the same ``(w_z * w_y) * w_x`` association -- the factors depend
-    on one axis each, so broadcasting them multiplies the identical floats.
-    The old path then read one element copy of each node; all ``k`` copies
-    carry the same value, so the node grid needs no copies at all.
+    Bitwise what the propagator's ``_interp_to_gll`` gives these nodes: the
+    same tables applied in the same order (``_grid_to_nodes``, x first, then
+    y, then z), elementwise, so the strip's slice of the x tables yields its
+    slice of the values. Every element copy of a node carries the same value,
+    so the node grid needs no copies at all.
 
-    The corner gather narrows the STRIP axis first
-    (``index_select(2, ix)`` before dim 1 and dim 0). That is not a style
-    choice: selecting z first would make the intermediate the full domain's
-    (nz_l, ny_m, nx_m), a px-invariant transient, and the whole saving of
-    this function would go with it.
+    The x axis goes first for memory too: it narrows the full model to the
+    STRIP's columns (``index_select(2, ...)``) before y and z, so no
+    intermediate is the full domain's, a px-invariant transient that would
+    take the whole saving of this function with it.
 
     Returns ``(vp2 on the strip's local nodes, this strip's max of vp)``.
     """
+    from .prop_base import _grid_to_nodes
     grid = src.model.to(device=src._prop.dev, dtype=src.dtype)
-    (iz, iy, ix), (fz, fy, fx), offs = tables
-    import itertools
-    out = None
-    for cz, cy, cx in itertools.product((0, 1), repeat=3):
-        wz = (1.0 - fz) if cz == 0 else fz
-        wy = (1.0 - fy) if cy == 0 else fy
-        wx = (1.0 - fx) if cx == 0 else fx
-        w = (wz[:, None, None] * wy[None, :, None]) * wx[None, None, :]
-        term = w * (grid.index_select(2, ix + cx)
-                        .index_select(1, iy + cy)
-                        .index_select(0, iz + cz))
-        out = term if out is None else out + term
+    taps, offs = tables
+    out = _grid_to_nodes(grid, taps)
     if offs is not None and out.requires_grad:
         # the pad is a constant of the model, as in PropSEM._interp_to_gll
         oz, oy, ox = offs
