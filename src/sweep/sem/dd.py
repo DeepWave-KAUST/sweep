@@ -574,7 +574,7 @@ def _strip_interp_tables(src, x0, x1c):
     dev = lay.x_axis.device
     taps, offs = [], []
     for ax, ce in enumerate((lay.z_axis, lay.y_axis, lay.x_axis)):   # z, y, x
-        rows, w, out = _axis_taps(ce, dh, pad0[ax], shape[ax], dev, src.dtype)
+        rows, w, out = _axis_taps(ce, dh, pad0[ax], shape[ax], dev, src.dtype, lay.n_order)
         if ax == 2:
             rows, w, out = rows[:, x0:x1c + 1], w[:, x0:x1c + 1], out[x0:x1c + 1]
         taps.append((rows, w))

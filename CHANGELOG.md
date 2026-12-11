@@ -51,7 +51,8 @@ and this project adheres to
   68 of 90 rows; the time step is unchanged, as the smallest GLL spacing stays the lateral one.
   The grid model's mean over each node's share (below) keeps every grid row in the model and
   in the gradient; the absorbing layers keep the model's element height. Records against the
-  uniform mesh 2.6e-7 (float64, a resolved case), the gradient against central differences
+  uniform mesh 3.7e-7 with the model given at the GLL nodes, 3.4e-5 read from the grid
+  (float64, a resolved case), the gradient against central differences
   8e-11 (Richardson), CUDA against eager to
   fp32 round-off (2-D and 3-D). Notebook 62 and the user guide's *Graded meshes*. The
   multi-GPU decomposition takes a graded mesh on one strip only (the single-GPU CUDA path of
@@ -540,15 +541,19 @@ and this project adheres to
   saving, shot batch, domain decomposition, illumination). Links into the old
   page's sections point to their new pages.
 - **SEM: a grid model is read onto the GLL nodes as the mean of its bilinear (3-D trilinear)
-  interpolant over each node's share of the mesh**, not as its value at the node. Read at the
-  nodes, which crowd towards the element faces, the grid sample mid-element collected 1.42
-  times its share of the gradient per axis and its neighbours 0.75 times, a checkerboard of
-  the element size in every SEM gradient; now 0.96 to 1.09 times in 2-D. A step between grid
-  rows no longer moves its reflection with where it falls between the nodes (against a
-  converged reference, 6-23% off and up to 3.4 ms late before, 3-6% within 0.6 ms now).
-  Records on smooth models move by about 5e-5; a model linear along each axis is read as
-  before, exactly, and GLL-native models are untouched. The multi-GPU strips read through the
-  same tables, bitwise. User guide: *Reading a grid model*.
+  interpolant over each node's share of the mesh**, not as its value at the node. Along each
+  line of nodes the shares tile the line, each as wide as its node's quadrature weight, so
+  through the transpose every grid sample collects exactly its share of the gradient on a flat
+  mesh, whatever the size of the elements. Read at the
+  nodes, which crowd towards the element faces, the sample mid-element collected 1.42 times its
+  share per axis and its neighbours 0.75 times, a checkerboard of the element size in every
+  SEM gradient. A step between grid rows no longer moves its reflection with where it falls
+  between the nodes (against a converged reference, 6-22% off and up to 3.2 ms late before,
+  4-6% within 0.4 ms now). The shares are not centred on their nodes (by up to 0.0134 of the
+  element at `n_order=4`), so a smooth model's records move by 1e-4 (acoustic) to 5e-4
+  (elastic) against the same model given at the GLL nodes, more on taller elements.
+  GLL-native models are untouched. The multi-GPU strips read through the same tables,
+  bitwise. User guide: *Reading a grid model*.
 - `PropSEM(interface_elements=...)` without `interfaces` is refused; it was ignored. Counts
   that do not sum to the model's rows are no longer refused: they grade the mesh.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide

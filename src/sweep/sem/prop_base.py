@@ -130,31 +130,55 @@ def _outside_model(raw, n):
 # ---------------------------------------------------------------------------- #
 # Grid model -> GLL nodes. Each node takes the mean of the grid's multilinear
 # interpolant over a box around it -- its share of the mesh along each axis --
-# rather than the interpolant's value at the node. The GLL nodes crowd towards
-# the element faces, so the point read weights the grid samples there ~40% more
-# than those mid-element (n_order 4), and the gradient, its transpose, comes
-# back with a checkerboard of the element size; the mean spreads each node over
-# the samples its share covers. The box is symmetric about the node, so a model
-# that is linear along each axis is still read exactly. The map is separable on
-# the structured meshes (their nodes move in z only): 1-D tables per axis, the
-# z ones per column of nodes where the mesh is curved.
+# rather than the interpolant's value at the node. Along a line of nodes the
+# boxes tile the line, each as wide as its node's quadrature weight: two
+# neighbours' boxes meet where the weight summed from the element's start
+# reaches the first one's. Through the transpose, the gradient's route back to
+# the grid, every grid sample then collects its share of the quadrature weight
+# exactly on a flat mesh, whatever the size of the elements. The point read
+# weighted the samples where the nodes crowd, towards the element faces, ~40%
+# more than those mid-element (n_order 4): a checkerboard of the element size in
+# the gradient; boxes centred on their nodes, halfway to the neighbours, still
+# did on elements several cells wide (0.52 to 1.24 at sixteen cells), stripes
+# in the gradient on a graded or doubled mesh. The price: a box is not centred
+# on its node (off by up to 0.0134 of the element at n_order 4), so a model
+# linear along an axis is read at the boxes' centres. The two ends of a line --
+# the free surface, a topography's included -- read at the node. The map is
+# separable on the structured meshes (their nodes move in z only): 1-D tables
+# per axis, the z ones per column of nodes where the mesh is curved.
 # ---------------------------------------------------------------------------- #
-def _share_half_widths(coords):
-    """Half the width of each node's share of its line of nodes, along dim 0 of
-    ``coords`` (``(m,)``, or ``(m, ncol)``, one line per column): a quarter of the
-    distance between its two neighbours, 0 at the line's ends."""
-    half = torch.zeros_like(coords)
-    if coords.shape[0] > 2:
-        half[1:-1] = 0.25 * (coords[2:] - coords[:-2])
-    return half
+def _box_fractions(n_order):
+    """Where the boxes of an element's GLL nodes ``j`` and ``j + 1`` meet, as a fraction
+    of the way from ``j`` to ``j + 1``: the point where the quadrature weight summed from
+    the element's start reaches node ``j``'s. ``(n_order,)``, float64; the separation
+    property of the Gauss-Lobatto weights keeps each strictly between 0 and 1."""
+    from .basis.gll import gll_nodes_weights
+    xi, w = gll_nodes_weights(n_order, dtype=torch.float64)
+    meet = -1.0 + torch.cumsum(w, 0)[:-1]
+    return (meet - xi[:-1]) / (xi[1:] - xi[:-1])
+
+
+def _line_boxes(p, n_order):
+    """Each node's box ``(lo, hi)`` on a line of GLL nodes ``p`` along dim 0 (``(m,)``,
+    or ``(m, ncol)``, one line per column; ``m = elements * n_order + 1``): from where
+    it meets its neighbour before to where it meets the one after
+    (:func:`_box_fractions`). The line's two end nodes read at the node (``lo = hi``)."""
+    m = p.shape[0]
+    s = _box_fractions(n_order)[torch.arange(m - 1) % n_order]
+    s = s.reshape((m - 1,) + (1,) * (p.dim() - 1))
+    meet = p[:-1] + s * (p[1:] - p[:-1])
+    lo, hi = p.clone(), p.clone()
+    lo[1:-1], hi[1:-1] = meet[:-1], meet[1:]
+    return torch.minimum(lo, hi), torch.maximum(lo, hi)
 
 
 def _interval_taps(c, d, n):
     """The mean of the linear interpolant of a line of ``n`` grid samples over
-    ``[c - d, c + d]`` (grid units, inside ``[0, n - 1]``) as weights on the
-    samples: ``(rows, w)``, both ``(K,) + c.shape``, ``rows`` clamped to ``n - 1``
-    (a row past it has weight 0). An empty interval reads the interpolant at
-    ``c``. float64 in, float64 out."""
+    ``[c - d, c + d]`` (grid units) as weights on the samples: ``(rows, w)``, both
+    ``(K,) + c.shape``, ``rows`` clamped to ``n - 1`` (a row past it has weight 0).
+    Past ``[0, n - 1]`` the interpolant is its edge value, as the absorbing pad
+    reads it. An empty interval reads the interpolant at ``c``, which must then be
+    inside. float64 in, float64 out."""
     lo, hi = c - d, c + d
     row0 = lo.floor().long().clamp(0, max(n - 2, 0))
     K = max(int((hi.ceil().long().clamp(max=n - 1) - row0).max()) + 1, 2)
@@ -164,11 +188,14 @@ def _interval_taps(c, d, n):
     a, b = lo[None], hi[None]
     # the hat of row r rises on [r - 1, r] and falls on [r, r + 1]: over each
     # piece its integral is the overlap's length times the hat at the overlap's
-    # midpoint (no difference of squares to cancel on a short interval)
-    x0, x1 = torch.maximum(a, r - 1.0), torch.minimum(b, r)
-    up = (x1 - x0).clamp(min=0.0) * (0.5 * (x0 + x1) - (r - 1.0))
-    x0, x1 = torch.maximum(a, r), torch.minimum(b, r + 1.0)
-    down = (x1 - x0).clamp(min=0.0) * ((r + 1.0) - 0.5 * (x0 + x1))
+    # midpoint (no difference of squares to cancel on a short interval). The
+    # first row's hat is 1 all the way below it and the last's all the way
+    # above: nothing on an interval inside [0, n - 1]
+    first, last = rows == 0, rows == n - 1
+    x0, x1 = torch.where(first, a, torch.maximum(a, r - 1.0)), torch.minimum(b, r)
+    up = (x1 - x0).clamp(min=0.0) * torch.where(first, 1.0, 0.5 * (x0 + x1) - (r - 1.0))
+    x0, x1 = torch.maximum(a, r), torch.where(last, b, torch.minimum(b, r + 1.0))
+    down = (x1 - x0).clamp(min=0.0) * torch.where(last, 1.0, (r + 1.0) - 0.5 * (x0 + x1))
     width = hi - lo
     point = width < 1e-12
     w = (up + down) / torch.where(point, torch.ones_like(width), width)[None]
@@ -179,26 +206,31 @@ def _interval_taps(c, d, n):
     return rows.clamp(max=n - 1), w
 
 
-def _axis_taps(coords, dh, origin, n, dev, dtype):
+def _box_taps(lo, hi, dh, origin, n, dev, dtype):
+    """The read's weights for boxes ``[lo, hi]`` (metres along one axis, any shape):
+    ``(rows, w)``, each ``(K,) + lo.shape``. Past the model's edge the model is its edge
+    value, as the absorbing pad reads it: the part of a box outside weighs on the edge
+    sample, and a box wholly outside reads the edge."""
+    a, b = lo / dh - origin, hi / dh - origin
+    c = 0.5 * (a + b)
+    c = torch.where(b - a < 1e-12, c.clamp(0.0, n - 1), c)    # a point reads inside
+    rows, w = _interval_taps(c, 0.5 * (b - a), n)
+    return rows.to(dev), w.to(device=dev, dtype=dtype)
+
+
+def _axis_taps(coords, dh, origin, n, dev, dtype, n_order):
     """One axis of the grid -> node map: ``(rows, w, outside)`` for nodes at
     ``coords`` (metres along that axis, laid out along dim 0: ``(m,)``, or
-    ``(m, ncol)`` for the z of a curved mesh's columns). A node reads the mean
-    over ``[c - d, c + d]``: ``c`` the node in grid units, ``d`` the half width
-    of its share (:func:`_share_half_widths`), shrunk to keep the interval inside
-    the model and inside its line of nodes -- the free surface's nodes, a
-    topography's included, read at the node, not above it. A node outside the
-    model reads the clamped edge, as the absorbing pad always has; ``outside``
-    marks those (:func:`_outside_model`). The tables are built in float64 on the
-    host: the same coordinates give the same tables on every caller."""
+    ``(m, ncol)`` for the z of a curved mesh's columns), each reading the mean
+    over its box (:func:`_line_boxes`, :func:`_box_taps`). ``outside`` marks the
+    nodes outside the model (:func:`_outside_model`). The tables are built in
+    float64 on the host: the same coordinates give the same tables on every
+    caller."""
     p = coords.detach().double().cpu()
-    raw = p / dh - origin
-    outside = _outside_model(raw, n)
-    c = raw.clamp(0.0, n - 1)
-    d = _share_half_widths(p) / dh
-    d = torch.minimum(d, torch.minimum(c, (n - 1) - c))
-    d = torch.minimum(d, torch.minimum(p - p[:1], p[-1:] - p) / dh).clamp(min=0.0)
-    rows, w = _interval_taps(c, d, n)
-    return rows.to(dev), w.to(device=dev, dtype=dtype), outside.to(dev)
+    outside = _outside_model(p / dh - origin, n)
+    lo, hi = _line_boxes(p, n_order)
+    rows, w = _box_taps(lo, hi, dh, origin, n, dev, dtype)
+    return rows, w, outside.to(dev)
 
 
 def _apply_taps(t, dim, rows, w):
@@ -256,42 +288,37 @@ def _node_axes(mesh, ndim):
 
 def _node_share_boxes(mesh, ndim):
     """A conforming mesh's nodes, no lines of nodes to share along: per axis
-    (z, [y,] x), each global node's coordinate and the half width of its share
-    box -- a quarter of the spread of the node and its neighbours on the element
-    GLL lines through it along that axis (η lines for z, ξ lines for x), in every
-    element it belongs to, and no more than its distance to either end of that
-    spread (0 on the mesh's boundary). On a structured mesh this is
-    :func:`_axis_taps`' share: a quarter of the distance between the two
-    neighbours. float64 on the host."""
+    (z, [y,] x), each global node's box ``(lo, hi)``, the union of its boxes on the
+    element GLL lines through it along that axis (η lines for z, ξ lines for x), each
+    made on the element's own line as :func:`_line_boxes` makes it on a line of the
+    structured mesh. A node with a box on one side only -- on the mesh's boundary
+    along that axis -- reads at the node. On a structured mesh these are
+    :func:`_axis_taps`' boxes, bitwise. float64 on the host."""
     ib = mesh.ibool.detach().cpu()
     ng = ib.shape[1]
     names = ["z_global", "x_global"] if ndim == 2 else ["z_global", "y_global", "x_global"]
     out = []
     for ax, name in enumerate(names):
         c = getattr(mesh, name).detach().double().cpu()
-        a = ib.narrow(1 + ax, 0, ng - 1).reshape(-1)
-        b = ib.narrow(1 + ax, 1, ng - 1).reshape(-1)
-        lo, hi = c.clone(), c.clone()
-        for i, j in ((a, b), (b, a)):
-            lo.scatter_reduce_(0, i, c[j], "amin")
-            hi.scatter_reduce_(0, i, c[j], "amax")
-        half = torch.minimum(0.25 * (hi - lo), torch.minimum(c - lo, hi - c)).clamp(min=0.0)
-        out.append((c, half))
+        p = c[ib]                                    # each element's nodes
+        shape = [1] * p.dim()
+        shape[1 + ax] = ng - 1
+        a, b = p.narrow(1 + ax, 0, ng - 1), p.narrow(1 + ax, 1, ng - 1)
+        meet = a + _box_fractions(ng - 1).reshape(shape) * (b - a)
+        lo, hi = p.clone(), p.clone()                # an element's end nodes: up to the node
+        lo.narrow(1 + ax, 1, ng - 1).copy_(meet)
+        hi.narrow(1 + ax, 0, ng - 1).copy_(meet)
+        lo, hi = torch.minimum(lo, hi).reshape(-1), torch.maximum(lo, hi).reshape(-1)
+        lo = c.clone().scatter_reduce_(0, ib.reshape(-1), lo, "amin")
+        hi = c.clone().scatter_reduce_(0, ib.reshape(-1), hi, "amax")
+        end = (lo == c) | (hi == c)
+        out.append((torch.where(end, c, lo), torch.where(end, c, hi)))
     return out
-
-
-def _point_taps(p, half, dh, origin, n, dev, dtype):
-    """:func:`_axis_taps` for points that each carry their own share half width
-    ``half`` (metres): ``(rows, w)``, each ``(K, P)``."""
-    c = (p / dh - origin).clamp(0.0, n - 1)
-    d = torch.minimum(half / dh, torch.minimum(c, (n - 1) - c)).clamp(min=0.0)
-    rows, w = _interval_taps(c, d, n)
-    return rows.to(dev), w.to(device=dev, dtype=dtype)
 
 
 def _grid_to_points(grid, taps):
     """The grid model at points with their own boxes: ``taps`` (z, [y,] x order,
-    :func:`_point_taps`) as a product of the axes' weights over the box's grid
+    :func:`_box_taps`) as a product of the axes' weights over the box's grid
     samples, ``(P,)``."""
     flat = grid.reshape(-1)
     strides = [1] * grid.dim()
@@ -1683,12 +1710,12 @@ class PropSEM:
         if is_conforming(mesh):
             # no lines of nodes: each node carries its own box ("points")
             self._g_map = ("points", [
-                _point_taps(c, half, self.dh, self._pad0[ax], self.shape[ax],
-                            self.dev, self.dtype)
-                for ax, (c, half) in enumerate(_node_share_boxes(mesh, self.ndim))])
+                _box_taps(lo, hi, self.dh, self._pad0[ax], self.shape[ax],
+                          self.dev, self.dtype)
+                for ax, (lo, hi) in enumerate(_node_share_boxes(mesh, self.ndim))])
             return
         self._g_map = [_axis_taps(c, self.dh, self._pad0[ax], self.shape[ax],
-                                  self.dev, self.dtype)[:2]
+                                  self.dev, self.dtype, mesh.n_order)[:2]
                        for ax, c in enumerate(_node_axes(mesh, self.ndim))]
 
     def _interp_to_gll(self, grid: torch.Tensor) -> torch.Tensor:

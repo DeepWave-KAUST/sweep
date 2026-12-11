@@ -139,27 +139,38 @@ one's fields, source and receiver types and the `models=` it takes (see
 ## Reading a grid model
 
 A model on the grid, `(nz, nx)` (3-D `(nz, ny, nx)`), is read onto the GLL nodes as the mean
-of its bilinear interpolant (trilinear in 3-D) over a box around each node: along each axis
-the box is as wide as the node's share of the mesh, halfway to its two neighbours, and it is
-centred on the node. At the model's edges and at the free surface, a topography's included,
-it shrinks to stay inside. A model that is linear along each axis is read exactly, and the
-absorbing layer reads the model's edge values (see [The model edge](#the-model-edge)). A
-GLL-native model, `(E, ngll, ngll)` (3-D `(E, ngll, ngll, ngll)`), is taken as it is.
+of its bilinear interpolant (trilinear in 3-D) over a box around each node. Along each line of
+nodes the boxes tile the line, each as wide as its node's quadrature weight: two neighbours'
+boxes meet where the weight summed from the element's start reaches the first one's. The two
+ends of a line, the free surface among them (a topography's included), read at the node. Past
+the model's edges the model is its edge value, as the absorbing layer reads it (see
+[The model edge](#the-model-edge)). A GLL-native model, `(E, ngll, ngll)` (3-D
+`(E, ngll, ngll, ngll)`), is taken as it is.
 
-- **The gradient** reaches the grid through the transpose of the read. The GLL nodes crowd
-  towards the element faces, and read at the nodes themselves the grid sample in the middle
-  of an element collected 1.42 times its share of the quadrature weight along each axis and
-  its two neighbours 0.75 times (0.57 to 2.0 in 2-D): a checkerboard of the element size in
-  every gradient. Read as the mean, every sample collects 0.96 to 1.09 times its share in 2-D.
-  In a waveform gradient on an 81 x 161 model of 10 m at 8 Hz, the part a five-point smoothing
-  removes was 17.6% of the L2 norm and is now 4.0%.
-- **The records** move little on a smooth model: by 4.5e-5 (acoustic) and 1e-5 (elastic)
-  against the read at the nodes, on a model of that size with a linear gradient and a Gaussian
-  anomaly. A step between two grid rows is a ramp one cell
-  wide, and read at the nodes its reflection moved with where the step fell between them:
-  against a converged reference (a 5 m mesh whose rows meet the step), 6.0%, 9.2% and 23.4%
-  off for steps at three depths 10 m apart on a 10 m grid, arriving up to 3.4 ms late. Read
-  as the mean, 5.7%, 3.0% and 6.2%, within 0.6 ms, at 2-3% lower amplitude.
+- **The gradient** reaches the grid through the transpose of the read, and on a flat mesh every
+  grid sample collects exactly its share of the quadrature weight, whatever the size of the
+  elements. Read at
+  the nodes themselves, which crowd towards the element faces, the sample in the middle of an
+  element collected 1.42 times its share along each axis and its two neighbours 0.75 times
+  (0.57 to 2.0 in 2-D): a checkerboard of the element size in every gradient. In a waveform
+  gradient on an 81 x 161 model of 10 m at 8 Hz, the part a five-point smoothing removes was
+  17.6% of the L2 norm and is now 3.6%. Boxes centred on their nodes would read a linear model
+  exactly, but give 0.96 to 1.09 times the share on elements four cells wide and 0.52 to 1.24
+  on elements sixteen cells wide (along one axis): stripes in the gradient of a graded or
+  doubled mesh.
+- **The price** is that a box is not centred on its node. The centres are off by up to 0.0134
+  of the element along each axis (`n_order=4`), so a model linear along an axis is read at the
+  box centres, a small zig-zag about its values at the nodes. On a smooth model (a linear
+  gradient and a Gaussian anomaly, 40 m elements on a 10 m grid, 8 Hz), the records moved by
+  1.0e-4 (acoustic) and 5.4e-4 (elastic) against the same model given at the GLL nodes; read at
+  the nodes, by 3.4e-5 and 1.2e-5. The offset grows with the element: a mesh whose lower rows
+  are twice as tall differs from the uniform one by 2.1e-4, where the model given at the nodes
+  gives 5.2e-6. For a comparison at that level, give the model at the GLL nodes.
+- **A step between two grid rows** is a ramp one cell wide, and read at the nodes its
+  reflection moved with where the step fell between them: against a converged reference (a
+  5 m mesh whose rows meet the step), 5.6%, 8.6% and 22.3% off for steps at three depths 10 m
+  apart on a 10 m grid, arriving up to 3.2 ms late. Read as the mean, 4.1%, 3.6% and 6.0%,
+  within 0.4 ms, at 3-5% lower amplitude.
 - **A step that has to be exact** needs the mesh to follow it: see the next section.
 
 ## Curved interfaces
@@ -263,16 +274,19 @@ What changes, and what does not:
   so `dt` stays where it was; only the element count drops.
 - **The model read.** In a tall row the GLL nodes are several grid rows apart. Each node
   reads the model's mean over its share of the column, as on every mesh (see
-  [Reading a grid model](#reading-a-grid-model)), so every grid row is in the model and in the
-  gradient; read at the nodes, the rows between them would drop out, and the gradient would
-  come back in stripes.
+  [Reading a grid model](#reading-a-grid-model)): every grid row is in the model and collects
+  exactly its share of the gradient, however tall the rows. Read at the nodes, the rows between
+  them would drop out and the gradient would come back in stripes. The boxes' offset from the
+  nodes grows with the row height, so a grid model moves the records a little more on a graded
+  mesh than on the uniform one.
 - **The absorbing layers** keep the model's element height (the bottom pad becomes a layer of
   its own), so the C-PML is as thick, in metres and in elements, as on the uniform mesh.
 
 On a gradient from 1500 to 3500 m/s on 161 x 321 nodes of 5 m (an 8 Hz Ricker), a graded mesh
-with 15 rows instead of 25 in its lower 100 model rows changes the records by 2.6e-7
-(float64); on 81 x 161 nodes of 10 m (1500 to 3000 m/s, 5 Hz), whose taller rows still get 9
-GLL points per wavelength, by 5.2e-6. The gradient of a misfit
+with 15 rows instead of 25 in its lower 100 model rows changes the records by 3.7e-7 with the
+model given at the GLL nodes (float64), and by 3.4e-5 with the model read from the grid; on
+81 x 161 nodes of 10 m (1500 to 3000 m/s, 5 Hz), whose taller rows still get 9 GLL points per
+wavelength, by 5.2e-6 and 2.1e-4. The gradient of a misfit
 with respect to the grid model matches central differences to 8e-11 after Richardson
 extrapolation, and the CUDA kernels match eager on a graded mesh
 (`test/sem/test_sem_graded_mesh.py`). Graded meshes need the curved-element classes (Quad9,

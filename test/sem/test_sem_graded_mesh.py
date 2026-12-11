@@ -4,8 +4,8 @@ summing to other than the model's rows, :func:`suggest_grading` and
 
 The mesh is checked as a mesh (positive Jacobians, the absorbing layer at the model's element
 height, a linear field's derivative exact), the operator as an operator (symmetric stiffness
-with constants in its null space), the model transfer (a linear model read exactly, every model
-row in the gradient), and the physics against the uniform mesh (records, a finite-difference
+with constants in its null space), the model transfer (a linear model read at the share boxes'
+centres, every model row in the gradient), and the physics against the uniform mesh (records, a finite-difference
 gradient); the CUDA kernels against eager where there is a GPU.
 """
 import math
@@ -93,17 +93,31 @@ def test_the_model_is_read_without_gaps():
     g = p._interp_to_gll(vp)
     z = (p.mesh.z_e.reshape(-1) / DH - p._pad0[0]).clamp(0, SHAPE[0] - 1)
     exact = 1500.0 + 1500.0 * z / (SHAPE[0] - 1)
-    assert float((g.detach().reshape(-1) - exact).abs().max()) < 1e-9   # a linear model, exactly
+    # a linear model, at the share boxes' centres: within 0.01344 of the tallest rows,
+    # 80 m, of the node, where the box is inside the model
+    inside = z < SHAPE[0] - 2
+    err = (g.detach().reshape(-1) - exact).abs()
+    assert float(err[inside].max()) < 0.0135 * 8 * 1500.0 / (SHAPE[0] - 1)
     g.sum().backward()
     assert bool((vp.grad.sum(1) > 0).all())                  # every model row is in the gradient
+
+
+def _linear_at_nodes(p):
+    """VP, the linear model, at the mesh's GLL nodes: a GLL-native model, read by neither."""
+    z = (p.mesh.z_e / DH - p._pad0[0]).clamp(0, SHAPE[0] - 1)
+    return 1500.0 + 1500.0 * z / (SHAPE[0] - 1)
 
 
 def test_graded_records_match_the_uniform_mesh():
     # 5 Hz: the coarse rows still get 9 GLL points per wavelength (5.2e-6 measured; at
     # 8 Hz, 5.6 points, the difference is 2.3e-4 -- the coarse rows' discretization error)
-    d_u = _shot(_prop(f_dominant=5.0), [VP])
-    d_g = _shot(_prop(f_dominant=5.0, **GRADED), [VP])
+    u, g = _prop(f_dominant=5.0), _prop(f_dominant=5.0, **GRADED)
+    d_u, d_g = _shot(u, [_linear_at_nodes(u)]), _shot(g, [_linear_at_nodes(g)])
     assert float((d_g - d_u).norm() / d_u.norm()) < 2e-5
+    # read from the grid, each mesh reads the model at its boxes' centres, up to 0.0134 of
+    # its rows off the nodes: 0.5 m in the 40 m rows, 1.1 m in the 80 m ones (2.1e-4)
+    d_u, d_g = _shot(u, [VP]), _shot(g, [VP])
+    assert float((d_g - d_u).norm() / d_u.norm()) < 4e-4
 
 
 def test_the_graded_gradient_matches_finite_differences():
