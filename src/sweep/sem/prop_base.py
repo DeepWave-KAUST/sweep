@@ -229,13 +229,15 @@ def _resolve_interfaces(interfaces, shape, topography):
 def _layer_elements(bounds, total, given):
     """Element rows per layer, top-down: ``given`` checked, or ``total`` shared by the
     layers' mean thicknesses (``bounds``: the surface, the interfaces and the last row, in
-    rows), at least one each, by largest remainders."""
+    rows), at least one each, by largest remainders. ``given`` may sum to other than
+    ``total``: then the rows are thicker or thinner than the model's element height, a
+    graded mesh."""
     n_layers = len(bounds) - 1
     if given is not None:
         given = [int(n) for n in given]
-        if len(given) != n_layers or min(given) < 1 or sum(given) != total:
+        if len(given) != n_layers or min(given) < 1:
             raise ValueError(f"interface_elements must give {n_layers} positive element-row "
-                             f"counts summing to the model's {total}; got {given}")
+                             f"counts, one per layer; got {given}")
         return given
     thick = [float((bounds[k + 1] - bounds[k]).mean()) for k in range(n_layers)]
     if total < n_layers:
@@ -731,7 +733,9 @@ class PropSEM:
     interfaces given the same way, top-down, which the curved mesh (Quad9 in
     2-D, Hex27 in 3-D) follows in ``interface_elements`` element rows (layers)
     per layer (default: by the layers' mean thicknesses), see
-    :meth:`layered_model`; ``memory`` is ``Full()``,
+    :meth:`layered_model` -- counts summing to other than the model's
+    ``(nz - 1) / n_order`` rows grade the mesh (taller or shorter rows than the
+    model's, see :func:`~sweep.sem.suggest_grading`); ``memory`` is ``Full()``,
     ``BoundarySaving(storage_dtype=...)`` or ``Ckpt(chunks=...)``; ``impl``
     ``None`` is ``'auto'``; ``eager_options`` is an ``EagerOptions`` (or its dict)
     for ``impl='eager'``, the step compiled unless ``use_compile=False``; ``nt``
@@ -810,6 +814,9 @@ class PropSEM:
         self.nt = self._nt_given
         self.topography = _resolve_topography(topography, shape)
         self.interfaces = _resolve_interfaces(interfaces, shape, self.topography)
+        if interface_elements is not None and self.interfaces is None:
+            raise ValueError("interface_elements gives the element rows of the layers that "
+                             "interfaces cut; it needs interfaces")
         self._interface_elements = interface_elements
         # resolved to a tuple of side names; an empty tuple is falsey, so the
         # places that ask "is there a free surface at all" keep working
@@ -1325,6 +1332,8 @@ class PropSEM:
         if self.ndim == 3:
             common.update(ney=elems_pad[1], y_max=maxes[1])
         self._layer_rows = [elems_pad[0]]
+        self._graded = False                     # element rows of different heights
+        self._dz_band = None                     # their absorbing layers' element height
         if self.interfaces is not None:
             if kind not in ("quad9", "hex27"):
                 raise ValueError(
@@ -1337,6 +1346,7 @@ class PropSEM:
                    else torch.zeros(tuple(shape[1:]), dtype=torch.float64))
             bounds = [top, *self.interfaces, torch.full_like(top, float(shape[0] - 1))]
             rows = _layer_elements(bounds, elems_int[0], self._interface_elements)
+            self._graded = sum(rows) != elems_int[0]
             rows[0] += low_pad[0]                 # the layers take the pads at their sides
             rows[-1] += high_pad[0]
             self._layer_rows = rows
@@ -1347,6 +1357,18 @@ class PropSEM:
                         else _FlatTop()]
             surfaces += [_SurfaceRows(r + z_pad, self.dh, self._pad0[1:])
                          for r in self.interfaces]
+            if self._graded:
+                # The absorbing layers keep the model's element height: the bottom pad
+                # becomes a layer of its own below the model's last row (the top pad stays
+                # in the first layer, as the C-PML is laid out by distance), and the C-PML
+                # builders read that height as the mesh's dz_e.
+                rows = list(rows)
+                if high_pad[0]:
+                    rows[-1] -= high_pad[0]
+                    rows.append(high_pad[0])
+                    surfaces.append(_SurfaceRows(torch.full_like(top, float(shape[0] - 1))
+                                                 + z_pad, self.dh, self._pad0[1:]))
+                self._dz_band = float(n_order * self.dh)
             if kind == "quad9":
                 build = (build_layered_quad9,
                          dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
@@ -1380,7 +1402,7 @@ class PropSEM:
         # the GLL shape is free and some callers read it directly
         self._g_i0 = None
         n_el = 1
-        for e in elems_pad:
+        for e in [sum(self._layer_rows), *elems_pad[1:]]:   # a graded mesh has its own rows
             n_el *= e
         self._gll_shape = (n_el,) + (n_order + 1,) * self.ndim
         if topography is not None or self.interfaces is not None:
@@ -1418,6 +1440,8 @@ class PropSEM:
         if m is None:
             builder, kw = self._mesh_build
             m = self._mesh = builder(**kw)
+            if getattr(self, "_dz_band", None) is not None:
+                m.dz_band = self._dz_band
         return m
 
     @mesh.setter
@@ -1481,6 +1505,61 @@ class PropSEM:
         # gradient; None when there is no pad (abcn=0, or no absorbing side)
         self._g_pad = outside if bool(outside.any()) else None
         self._gll_shape = self.mesh.x_e.shape
+        self._g_zavg = self._graded_z_average() if getattr(self, "_graded", False) else None
+
+    def _graded_z_average(self):
+        """On a graded mesh, z weights that average the model over each node's share of
+        its column instead of reading it at the node: ``(row0, w)``, ``row0`` ``(n,)`` the
+        first grid row and ``w`` ``(n, K)`` the weights of rows ``row0 .. row0 + K - 1``.
+
+        In rows thicker than the model's element height the nodes are several grid rows
+        apart, and reading the model at them would leave the rows between them out of the
+        model -- and out of its gradient, which would come back in stripes. Each node
+        instead takes the mean of the grid's linear interpolant over ``[z - d, z + d]``,
+        ``d`` a quarter of the distance between its two neighbours in the column (half the
+        gap at the column's ends), shrunk at the model's top and bottom to stay inside it:
+        symmetric, so a linear model is still read exactly."""
+        mesh, n = self.mesh, self.shape[0]
+        nz_g = mesh.nez * mesh.n_order + 1
+        zg = mesh.z_global.detach().double().cpu().reshape(nz_g, -1)
+        gap = zg[1:] - zg[:-1]                                  # (nz_g - 1, cols)
+        half = torch.empty_like(zg)
+        half[1:-1] = 0.25 * (gap[1:] + gap[:-1])
+        half[0], half[-1] = 0.5 * gap[0], 0.5 * gap[-1]
+        half = half.reshape(-1)[mesh.ibool.reshape(-1).cpu()]   # per element-node
+        z = mesh.z_e.detach().double().cpu().reshape(-1)
+        c = (z / self.dh - self._pad0[0]).clamp(0.0, n - 1)     # the node, in rows
+        d = half / self.dh
+        d = torch.minimum(d, torch.minimum(c, (n - 1) - c))     # symmetric inside the model
+        lo, hi = c - d, c + d
+        row0 = (lo.floor().long() - 1).clamp(0, n - 1)
+        K = int(((hi.ceil().long() + 1).clamp(max=n - 1) - row0).max()) + 1
+        rows = row0[:, None] + torch.arange(K)[None, :]          # (n, K), may run past n - 1
+        r = rows.double()
+        width = hi - lo
+        point = width < 1e-9                                    # a clamped, empty interval
+        a, b = lo[:, None], hi[:, None]
+
+        def ramp(u0, u1, t0, t1):
+            # integral of the hat over [max(a, u0), min(b, u1)], with the hat linear in
+            # u from value t0 at u0 to t1 at u1
+            x0, x1 = torch.maximum(a, u0), torch.minimum(b, u1)
+            ok = x1 > x0
+            slope = (t1 - t0) / (u1 - u0)
+            v = t0 * (x1 - x0) + 0.5 * slope * ((x1 - u0) ** 2 - (x0 - u0) ** 2)
+            return torch.where(ok, v, torch.zeros_like(v))
+
+        w = ramp(r - 1.0, r, 0.0, 1.0) + ramp(r, r + 1.0, 1.0, 0.0)
+        w = w / torch.where(point, torch.ones_like(width), width)[:, None]
+        # an empty interval reads its point by linear interpolation, as a uniform mesh does
+        pi0 = lo.floor().clamp(0, n - 2)
+        pf = lo - pi0
+        wp = torch.where(rows == pi0.long()[:, None], 1.0 - pf[:, None],
+                         torch.where(rows == pi0.long()[:, None] + 1, pf[:, None],
+                                     torch.zeros_like(r)))
+        w = torch.where(point[:, None], wp, w)
+        w = torch.where(rows <= n - 1, w, torch.zeros_like(w))   # past the last row: nothing
+        return (row0.to(self.dev), w.to(device=self.dev, dtype=self.dtype))
 
     def _interp_to_gll(self, grid: torch.Tensor) -> torch.Tensor:
         # Lazy: the tables are (E*ngll^dim) x 3 axes of int64 + float32 --
@@ -1498,14 +1577,29 @@ class PropSEM:
                 f"model shape {tuple(grid.shape)} is neither the grid "
                 f"{self.shape} nor the GLL shape {gll_native}.")
         out = None
-        for corner in itertools.product((0, 1), repeat=self.ndim):
-            w, idx = 1.0, []
-            for ax, c in enumerate(corner):
-                f = self._g_f[ax]
-                w = w * ((1.0 - f) if c == 0 else f)
-                idx.append(self._g_i0[ax] + c)
-            term = w * grid[tuple(idx)]
-            out = term if out is None else out + term
+        if self._g_zavg is None:
+            for corner in itertools.product((0, 1), repeat=self.ndim):
+                w, idx = 1.0, []
+                for ax, c in enumerate(corner):
+                    f = self._g_f[ax]
+                    w = w * ((1.0 - f) if c == 0 else f)
+                    idx.append(self._g_i0[ax] + c)
+                term = w * grid[tuple(idx)]
+                out = term if out is None else out + term
+        else:
+            # graded: the z axis averages over each node's share of its column
+            row0, wz = self._g_zavg
+            last = self.shape[0] - 1
+            for k in range(wz.shape[1]):
+                rk = (row0 + k).clamp(max=last)
+                for corner in itertools.product((0, 1), repeat=self.ndim - 1):
+                    w, idx = wz[:, k], [rk]
+                    for ax, c in enumerate(corner, start=1):
+                        f = self._g_f[ax]
+                        w = w * ((1.0 - f) if c == 0 else f)
+                        idx.append(self._g_i0[ax] + c)
+                    term = w * grid[tuple(idx)]
+                    out = term if out is None else out + term
         if self._g_pad is not None and out.requires_grad:
             # The pad reads the clamped model edge, so through the interpolant
             # the whole C-PML band's sensitivity would land on the outermost
@@ -1515,6 +1609,46 @@ class PropSEM:
             # forward values are untouched.
             out = torch.where(self._g_pad, out.detach(), out)
         return out.reshape(self._gll_shape)
+
+    def check_discretization(self, models, *, f_max=None, ppw=5.0):
+        """Check the mesh and ``dt`` against ``models`` before a run: the fewest GLL
+        points per shortest wavelength in any element (at ``f_max``, default
+        ``2.5 * f_dominant``, the Ricker's band; fewer than ``ppw`` warns) and the
+        largest Courant number on an element's smallest GLL spacing (above 90% of the
+        leapfrog's measured limit warns). The slowest speed is ``vs``, or ``vp`` where
+        there is no ``vs`` or it is zero (a fluid); the fastest is ``vp``, the horizontal
+        P speed ``vp sqrt(1 + 2 epsilon)`` on the VTI / TTI classes. Returns a
+        :class:`~sweep.sem.discretization.SEMCheck` and issues its warnings."""
+        import warnings
+        from .discretization import check_discretization
+        names = list(self.model_names)
+        if "vp" not in names:
+            raise NotImplementedError(
+                f"check_discretization reads the vp (and vs) models; {self.equation.__name__} "
+                f"takes {names}")
+        if torch.is_tensor(models):
+            models = [models]
+        if len(models) != len(names):
+            raise ValueError(f"this equation needs models={names}.")
+        with torch.no_grad():
+            g = {n: self._interp_to_gll(torch.as_tensor(m).to(device=self.dev, dtype=self.dtype))
+                 for n, m in zip(names, models)}
+            v_fast = g["vp"]
+            if "epsilon" in g:
+                v_fast = v_fast * torch.sqrt(1.0 + 2.0 * g["epsilon"].clamp(min=0.0))
+            v_slow = g["vp"]
+            if "vs" in g:
+                v_slow = torch.where(g["vs"] > 0, torch.minimum(g["vs"], g["vp"]), g["vp"])
+            mesh = self.mesh
+            coords = ([mesh.z_e, mesh.x_e] if self.ndim == 2
+                      else [mesh.z_e, mesh.y_e, mesh.x_e])
+            report = check_discretization(
+                coords, v_slow, v_fast, n_order=self.n_order, dt=self.dt,
+                f_max=float(f_max if f_max is not None else 2.5 * self.f_dominant),
+                ppw=float(ppw), origin=list(self._pad0), dh=self.dh)
+        for msg in report.warnings:
+            warnings.warn(msg, stacklevel=2)
+        return report
 
     def _absorbing_sides(self):
         return tuple(nm for nm, _, _ in _SIDES[self.ndim]
@@ -2451,7 +2585,7 @@ class PropSEM:
         n_lat = 1
         for e in self._elems_pad[1:]:
             n_lat *= e
-        nez = self._elems_pad[0]
+        nez = mesh.nez                    # the mesh's rows (a graded mesh has its own)
         z_e = mesh.z_e.detach().cpu().double().reshape(mesh.n_elements, ng, -1)
         top, bot = z_e[:, 0], z_e[:, -1]                       # (E, ng_lat)
         z0 = torch.stack([(top[ez * n_lat + col_e] * col_w).sum(-1)

@@ -1409,6 +1409,12 @@ class SEMModelParallel:
         if prop.abcn_elements <= 0:
             raise NotImplementedError("SEM DD phase 1 expects a C-PML rim "
                                       "(abcn > 0)")
+        if getattr(prop, "_graded", False) and topo.px > 1:
+            # one strip (the single-GPU impl='c' path of the 3-D acoustic classes) slices
+            # the global mesh and is checked against eager; cut strips are not yet
+            raise NotImplementedError(
+                "SEM DD on a graded mesh (interface_elements summing to other than the "
+                "model's rows) runs one strip only; px > 1 is not supported yet")
         if not torch.cuda.is_available():
             raise RuntimeError("SEM DD runs the impl='c' stepped loop: CUDA "
                                "is required")

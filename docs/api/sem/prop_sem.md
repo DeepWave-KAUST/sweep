@@ -34,3 +34,18 @@ source frequency.
 ::: sweep.sem.suggest_discretization
 
 ::: sweep.sem.SEMDiscretization
+
+## Graded meshes and the pre-run check
+
+`suggest_grading` grows the element rows with the slowest wave speed, for PropSEM's
+`interfaces` and `interface_elements`; `PropSEM.check_discretization` reports the points per
+wavelength and the Courant number before a run (see the
+[user guide](../../user-guide/sem.md#graded-meshes)).
+
+::: sweep.sem.suggest_grading
+
+::: sweep.sem.SEMGrading
+
+::: sweep.sem.prop_base.PropSEM.check_discretization
+
+::: sweep.sem.discretization.SEMCheck

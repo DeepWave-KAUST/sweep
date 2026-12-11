@@ -6,8 +6,8 @@ forward and one gradient, then eight short notebooks, each on
 one part of the API, from the mesh to 3-D and to anisotropic and porous rocks.
 The examples after them compare topography against the finite-difference
 solvers, run FWI on Marmousi (one model and every shot's window in one batched
-call), and then turn to marine receivers, illumination, attenuation and plane
-waves. A model larger than one GPU holds runs across several with
+call), and then turn to marine receivers, illumination, attenuation, plane
+waves and a mesh graded with depth. A model larger than one GPU holds runs across several with
 `sweep.sem.dd`; the script page
 [SEM · multi-GPU domain decomposition](../sem_dd.md) runs one 3-D shot that way.
 The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
@@ -248,5 +248,16 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     hydrophones and sea-floor geophones.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/61_sem_seafloor3d.ipynb)
+
+-   ![SEM graded mesh](../../figures/gallery/62_sem_graded_mesh.png){ loading=lazy }
+
+    **Graded mesh · taller element rows where the rock is faster**
+
+    ---
+
+    `suggest_grading` grows the element rows with the wave speed: the same records and a
+    gradient on the model grid with fewer elements, and `check_discretization` before the run.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/62_sem_graded_mesh.ipynb)
 
 </div>

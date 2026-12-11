@@ -62,6 +62,11 @@ class Quad9Mesh:
     x_e: torch.Tensor                 # (E, ngll, ngll)
     z_e: torch.Tensor                 # (E, ngll, ngll)
 
+    # A graded mesh (element rows of different heights, PropSEM's ``interface_elements``)
+    # sets this to the absorbing layers' element height, which the C-PML builders read
+    # as ``dz_e`` for the layers' thickness; ``None``: the uniform ``z_max / nez``.
+    dz_band: float | None = None
+
     @property
     def ngll(self) -> int:
         return self.n_order + 1
@@ -79,7 +84,7 @@ class Quad9Mesh:
 
     @property
     def dz_e(self) -> float:
-        return self.z_max / self.nez
+        return self.dz_band if self.dz_band is not None else self.z_max / self.nez
 
 
 def _build_ibool_for_axis_grid(nex: int, nez: int, ngll: int) -> tuple[torch.Tensor, int]:

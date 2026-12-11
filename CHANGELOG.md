@@ -42,6 +42,24 @@ and this project adheres to
   gives a value that follows the PML width, for use with `max_vel` = the
   model's maximum velocity; on Acoustic and Elastic from 20 cells on it
   reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- **SEM meshes graded with depth.** `PropSEM(interfaces=..., interface_elements=...)` takes
+  element-row counts that sum to other than the model's `(nz - 1) / n_order`: the rows of a
+  layer are then taller (or shorter) than the model's. `sweep.sem.suggest_grading(velocity,
+  dh)` picks flat layers whose rows grow with the slowest wave speed, at most `growth` times
+  from layer to layer, keeping the resolution the model's rows give at the slowest speed (or,
+  with `f_max`, `ppw` GLL points per wavelength). A linear gradient from 1500 to 4500 m/s keeps
+  68 of 90 rows; the time step is unchanged, as the smallest GLL spacing stays the lateral one.
+  On a graded mesh each GLL node reads the grid model averaged over its share of the column
+  (a linear model exactly), so every grid row is in the gradient; the absorbing layers keep
+  the model's element height. Records against the uniform mesh 2.6e-7 (float64, a resolved
+  case), the gradient against central differences 4.8e-8 (Richardson), CUDA against eager to
+  fp32 round-off (2-D and 3-D). Notebook 62 and the user guide's *Graded meshes*. The
+  multi-GPU decomposition takes a graded mesh on one strip only (the single-GPU CUDA path of
+  the 3-D acoustic classes).
+- **`PropSEM.check_discretization(models)`** reports the fewest GLL points per shortest
+  wavelength in any element and the largest Courant number, with the elements' places, and
+  warns below `ppw` points or above 90% of the leapfrog's Courant limit (measured at
+  `n_order=4`: 0.6 in 2-D, 0.45 in 3-D).
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,
   `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
@@ -521,6 +539,8 @@ and this project adheres to
   equation" section with a table of what each class runs on `impl='c'` (boundary
   saving, shot batch, domain decomposition, illumination). Links into the old
   page's sections point to their new pages.
+- `PropSEM(interface_elements=...)` without `interfaces` is refused; it was ignored. Counts
+  that do not sum to the model's rows are no longer refused: they grade the mesh.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class

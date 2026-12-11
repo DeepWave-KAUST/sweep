@@ -147,9 +147,10 @@ internal interfaces instead, as SPECFEM2D's internal mesher follows those of its
   2-D and `(ny, nx)` in 3-D, fractional rows allowed, top-down.
 - **The layers.** The surface (or the topography), the interfaces and the model's last row
   bound the layers, and each layer gets whole element rows. `interface_elements` sets them,
-  top-down and summing to `(nz - 1) / n_order`; by default the layers share them by their mean
-  thicknesses. In every column of control nodes, a layer's rows are graded linearly between its
-  two interfaces.
+  top-down; by default the layers share the model's `(nz - 1) / n_order` rows by their mean
+  thicknesses. Counts summing to another total make the rows taller or shorter than the
+  model's, a graded mesh (see [Graded meshes](#graded-meshes)). In every column of control
+  nodes, a layer's rows are graded linearly between its two interfaces.
 - **The absorbing pads** join the layers next to them, and the interfaces stay flat across the
   lateral pads.
 
@@ -199,6 +200,77 @@ mesh, whose faces follow the interface, the records differ from SPECFEM3D's by 9
 the difference between the two meshes (a 10 m element's straight face departs from the curve
 by up to 0.1 m there). See [Against SPECFEM3D](sem-validation.md#against-specfem3d). Notebook 61 shows a
 seamount in 3-D.
+
+## Graded meshes
+
+The model's element rows are all `n_order * dh` tall, set by the slowest speed the grid has
+to resolve. Where the rock is faster, rows that tall carry more GLL points per wavelength than
+the run needs. With flat `interfaces` and `interface_elements` that sum to fewer rows than the
+model's, the rows below an interface get taller: a layer of `q` model rows meshed in `p`
+elements has rows `q / p` times the model's height.
+
+`suggest_grading` picks the layers from the slowest wave speed on the grid (`vs` in a solid,
+`vp` in a fluid or an acoustic model):
+
+```python
+from sweep.sem import ElasticVSSEM2DDeformed, PropSEM, suggest_grading
+
+g = suggest_grading(vs, dh)          # SEMGrading(68 element rows instead of 90; ...)
+solver = PropSEM(ElasticVSSEM2DDeformed, shape=vs.shape, dh=dh, dt=dt, free_surface=True,
+                 **g.kwargs)          # interfaces=..., interface_elements=...
+```
+
+By default a row may be as tall as keeps the resolution the model's own rows give at the
+slowest speed: the slowest rows keep the model's height, and a row whose slowest speed is `r`
+times that is up to `r` times taller. With `f_max`, a row is instead as tall as `ppw` GLL
+points per shortest wavelength allow (`n_order * v_min / (f_max * ppw)`), and the function
+warns where `dh` itself gives fewer. Each layer is at most `growth` (default 2) times taller
+than the one above, the layers start and end on the model's rows, a low-velocity zone gets
+the shorter rows back, and with a `topography` the first layer reaches below its deepest point.
+
+What changes, and what does not:
+
+- **The element count.** A linear gradient from 1500 to 4500 m/s over 360 rows of 5 m keeps
+  68 of the 90 rows (61 with `growth=1.5`). Each step costs in proportion to the elements.
+- **The time step does not.** The smallest GLL spacing is still the lateral one, the model's,
+  so `dt` stays where it was; only the element count drops.
+- **The model transfer.** A grid model is read at the GLL nodes, which in a tall row are
+  several grid rows apart. On a graded mesh each node therefore takes the mean of the model
+  over its share of the column (from halfway to the node above to halfway to the node below,
+  kept symmetric at the model's top and bottom): a linear model is read exactly, and every
+  grid row is in the gradient, which would otherwise come back in stripes.
+- **The absorbing layers** keep the model's element height (the bottom pad becomes a layer of
+  its own), so the C-PML is as thick, in metres and in elements, as on the uniform mesh.
+
+On a gradient from 1500 to 3500 m/s on 161 x 321 nodes of 5 m (an 8 Hz Ricker), a graded mesh
+with 15 rows instead of 25 in its lower 100 model rows changes the records by 2.6e-7
+(float64); on 81 x 161 nodes of 10 m (1500 to 3000 m/s, 5 Hz), whose taller rows still get 9
+GLL points per wavelength, by 5.2e-6. The gradient of a misfit
+with respect to the grid model matches central differences to 4.8e-8 after Richardson
+extrapolation, and the CUDA kernels match eager on a graded mesh
+(`test/sem/test_sem_graded_mesh.py`). Graded meshes need the curved-element classes (Quad9,
+Hex27), as interfaces do. The 3-D acoustic classes run `impl='c'` on one GPU through one strip
+of the multi-GPU decomposition, which takes a graded mesh; cutting it into strips
+(`sweep.sem.dd` with more than one) does not yet.
+
+## Checking a run before it starts
+
+`solver.check_discretization(models)` reads the mesh, `dt` and the models and reports the
+fewest GLL points per shortest wavelength in any element and the largest Courant number on an
+element's smallest GLL spacing, each with that element's place in grid indices:
+
+```python
+report = solver.check_discretization([vp, vs, rho])        # f_max = 2.5 * f_dominant
+# SEMCheck(15.0 points per wavelength at 20 Hz, fewest at (194, 2); Courant 0.41 (limit 0.6)
+#          at (242, 162), dt 0.0004 s, stable up to 0.000592 s; 0 warning(s))
+```
+
+The slowest speed is `vs`, or `vp` where there is no `vs` or it is zero (a fluid); the fastest
+is `vp` (on the VTI and TTI classes the horizontal P speed, `vp * sqrt(1 + 2 epsilon)`). It
+warns below `ppw` points (default 5) and above 90% of the leapfrog's Courant limit, which at
+`n_order=4` was measured on a homogeneous model over 4000 steps: 2-D acoustic stable at 0.60
+and not at 0.65, 2-D elastic at 0.65, 3-D acoustic stable at 0.45 and not at 0.50. The Biot
+classes, whose speeds follow from their coefficients, are not covered.
 
 ## Per-shot models
 
