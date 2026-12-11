@@ -18,6 +18,7 @@ import torch
 
 from .quad4 import boundary_element_edges as _edges_2d
 from .hex8 import boundary_element_faces as _faces_3d
+from .conforming import is_conforming
 
 # side -> (ibool axis to slice, take the FIRST or the LAST GLL index on it).
 # ``ibool`` is (element, z, [y,] x): axis 0 is z, and in 3-D axis 1 is y.
@@ -36,7 +37,10 @@ def mesh_ndim(mesh) -> int:
 
 
 def boundary_elements(mesh):
-    """Element indices touching each boundary — edges in 2-D, faces in 3-D."""
+    """Element indices touching each boundary — edges in 2-D, faces in 3-D. A
+    mesh with explicit connectivity carries its own (:mod:`.conforming`)."""
+    if is_conforming(mesh):
+        return mesh.boundary
     return _edges_2d(mesh) if mesh_ndim(mesh) == 2 else _faces_3d(mesh)
 
 

@@ -79,6 +79,7 @@ import torch.utils.checkpoint
 from .._compile import SettledSteps, compile_or_fallback, init_cuda_before_checkpoint
 from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
+from .mesh.conforming import is_conforming
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
 from .backward_scale import BackwardScale, scaled_above
@@ -251,6 +252,60 @@ def _node_axes(mesh, ndim):
     if bool((z == z[:, :1]).all()):
         z = z[:, 0]
     return [z] + axes
+
+
+def _node_share_boxes(mesh, ndim):
+    """A conforming mesh's nodes, no lines of nodes to share along: per axis
+    (z, [y,] x), each global node's coordinate and the half width of its share
+    box -- a quarter of the spread of the node and its neighbours on the element
+    GLL lines through it along that axis (η lines for z, ξ lines for x), in every
+    element it belongs to, and no more than its distance to either end of that
+    spread (0 on the mesh's boundary). On a structured mesh this is
+    :func:`_axis_taps`' share: a quarter of the distance between the two
+    neighbours. float64 on the host."""
+    ib = mesh.ibool.detach().cpu()
+    ng = ib.shape[1]
+    names = ["z_global", "x_global"] if ndim == 2 else ["z_global", "y_global", "x_global"]
+    out = []
+    for ax, name in enumerate(names):
+        c = getattr(mesh, name).detach().double().cpu()
+        a = ib.narrow(1 + ax, 0, ng - 1).reshape(-1)
+        b = ib.narrow(1 + ax, 1, ng - 1).reshape(-1)
+        lo, hi = c.clone(), c.clone()
+        for i, j in ((a, b), (b, a)):
+            lo.scatter_reduce_(0, i, c[j], "amin")
+            hi.scatter_reduce_(0, i, c[j], "amax")
+        half = torch.minimum(0.25 * (hi - lo), torch.minimum(c - lo, hi - c)).clamp(min=0.0)
+        out.append((c, half))
+    return out
+
+
+def _point_taps(p, half, dh, origin, n, dev, dtype):
+    """:func:`_axis_taps` for points that each carry their own share half width
+    ``half`` (metres): ``(rows, w)``, each ``(K, P)``."""
+    c = (p / dh - origin).clamp(0.0, n - 1)
+    d = torch.minimum(half / dh, torch.minimum(c, (n - 1) - c)).clamp(min=0.0)
+    rows, w = _interval_taps(c, d, n)
+    return rows.to(dev), w.to(device=dev, dtype=dtype)
+
+
+def _grid_to_points(grid, taps):
+    """The grid model at points with their own boxes: ``taps`` (z, [y,] x order,
+    :func:`_point_taps`) as a product of the axes' weights over the box's grid
+    samples, ``(P,)``."""
+    flat = grid.reshape(-1)
+    strides = [1] * grid.dim()
+    for ax in range(grid.dim() - 2, -1, -1):
+        strides[ax] = strides[ax + 1] * grid.shape[ax + 1]
+    terms = [(0, None)]                       # (flat index, weight) over the taps so far
+    for ax, (rows, w) in enumerate(taps):
+        terms = [(idx + rows[k] * strides[ax], w[k] if wt is None else wt * w[k])
+                 for idx, wt in terms for k in range(rows.shape[0])]
+    out = None
+    for idx, wt in terms:
+        term = wt * flat.index_select(0, idx)
+        out = term if out is None else out + term
+    return out
 
 
 def propsem_models(equation) -> list:
@@ -1625,6 +1680,13 @@ class PropSEM:
             outside = off if outside is None else outside | off
         self._g_pad = outside if bool(outside.any()) else None
         self._gll_shape = mesh.x_e.shape
+        if is_conforming(mesh):
+            # no lines of nodes: each node carries its own box ("points")
+            self._g_map = ("points", [
+                _point_taps(c, half, self.dh, self._pad0[ax], self.shape[ax],
+                            self.dev, self.dtype)
+                for ax, (c, half) in enumerate(_node_share_boxes(mesh, self.ndim))])
+            return
         self._g_map = [_axis_taps(c, self.dh, self._pad0[ax], self.shape[ax],
                                   self.dev, self.dtype)[:2]
                        for ax, c in enumerate(_node_axes(mesh, self.ndim))]
@@ -1643,7 +1705,10 @@ class PropSEM:
             raise ValueError(
                 f"model shape {tuple(grid.shape)} is neither the grid "
                 f"{self.shape} nor the GLL shape {gll_native}.")
-        nodes = _grid_to_nodes(grid, self._g_map)
+        if isinstance(self._g_map, tuple):            # a conforming mesh's own boxes
+            nodes = _grid_to_points(grid, self._g_map[1])
+        else:
+            nodes = _grid_to_nodes(grid, self._g_map)
         out = nodes.reshape(-1).index_select(0, self.mesh.ibool.reshape(-1))
         if self._g_pad is not None and out.requires_grad:
             # The pad reads the clamped model edge, so through the map the
@@ -2293,6 +2358,7 @@ class PropSEM:
         self._spatial_call = (acq.receivers, eq, pershot_eqs) if self._spatial else None
 
         if self._use_c:                                  # CUDA SEM backend
+            self._structured_only("impl='c'")
             # NOTE pml_guard is not forwarded: the C route locates its
             # stamps through build_point_stamp, which has no placement
             # guard (the eager SEMPropagator.build does). Deliberate.
@@ -2320,6 +2386,16 @@ class PropSEM:
                                    records=backward_will_run(
                                        models, acq.wav_per_shot, acq.sv))
 
+    def _structured_only(self, what):
+        """Refuse ``what`` on a mesh with explicit connectivity (doubling layers):
+        it reads the mesh by element rows and columns, or is not checked there yet."""
+        # a conforming mesh is always built (set, or built at construction); the
+        # structured ones may not be yet, and need not be for this test
+        if self._mesh is not None and is_conforming(self._mesh):
+            raise NotImplementedError(
+                f"{what} is not available on a mesh with explicit connectivity (doubling "
+                f"layers) yet; it runs on the structured meshes")
+
     # ------------------------------------------------------------------ #
     # Plane-wave incidence (sweep.sem.plane_wave): one shot whose source is the
     # band's nodal loads, a time series per node and component
@@ -2331,6 +2407,7 @@ class PropSEM:
         from .plane_wave import injection_band
         if self.ndim != 2:
             raise NotImplementedError("plane-wave incidence is wired for the 2-D SEM")
+        self._structured_only("plane-wave incidence")
         no, (pz, px), (nz, nx) = self.n_order, self._pad0, self.shape
         # the top is free unless an absorbing layer sits on it (abcn=0: every side is)
         top_free = "top" in self.free_surface or self.abcn_elements == 0
@@ -2572,6 +2649,7 @@ class PropSEM:
         not for speed. The seismogram is the same number either way (the loop
         and the vmap are bit-identical; see _run_batched).
         """
+        self._structured_only("return_wavefield (snapshots on the grid)")
         seis, snaps = [], []
         for b in range(acq.nshots):
             s, w = props[b].forward(acq.wav_per_shot[b],
