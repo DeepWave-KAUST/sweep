@@ -196,8 +196,9 @@ def test_every_cuda_route_names_a_method_that_exists():
     """What a dispatch TABLE can get wrong that an isinstance chain could not:
     a method name that is a string, so a typo or a rename survives import and
     fails only when that one equation is run. Both entries of every row, and
-    the order (most derived first) that keeps a deformed equation off its flat
-    twin's row."""
+    one row per class: the rows are looked up by the exact class (the order
+    no longer matters; a subclass without a row is refused,
+    test_sem_c_exact_routes.py), so a second row would replace the first."""
     from sweep.sem.prop_c import SEMCudaPropagator, _C_ROUTES
     for kind, with_cpml, bare in _C_ROUTES:
         for name in (with_cpml, bare):
@@ -205,12 +206,8 @@ def test_every_cuda_route_names_a_method_that_exists():
                 assert callable(getattr(SEMCudaPropagator, name, None)), (
                     f"{kind.__name__} routes to {name!r}, which is not a "
                     "method of SEMCudaPropagator")
-    seen = []
-    for kind, _, _ in _C_ROUTES:
-        assert not any(issubclass(kind, e) for e in seen), (
-            f"{kind.__name__} is a subclass of an EARLIER row, so it can "
-            "never be reached; move it up")
-        seen.append(kind)
+    kinds = [kind for kind, _, _ in _C_ROUTES]
+    assert len(set(kinds)) == len(kinds), [k.__name__ for k in kinds]
 
 
 def test_more_than_the_three_acoustic_equations_are_routable():

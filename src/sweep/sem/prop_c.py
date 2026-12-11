@@ -83,10 +83,12 @@ def sem_c_shot_batchable(eq) -> bool:
     workhorse), the coupled fluid-solid (the OBN workhorse -- ~15-20 launches
     per step made its per-shot loop the most launch-bound of all) and the
     standalone elastic. The other paths keep the per-shot loop, which is
-    correct, just unamortised.
+    correct, just unamortised. The exact classes only, as in the dispatch: the
+    kernels are checked against these, not against their subclasses (the SH
+    and visco-acoustic potentials, the visco-elastic class).
     """
-    return (isinstance(eq, (AcousticPotentialSEM2D, AcousticElasticSEM2D,
-                            ElasticSEM2DDeformed))
+    return (type(eq) in (AcousticPotentialSEM2D, AcousticElasticSEM2D,
+                         ElasticSEM2DDeformed)
             and getattr(eq, "cpml", None) is not None)
 
 
@@ -97,7 +99,7 @@ def sem_c_model_batchable(eq) -> bool:
     so it is shot-batchable but not model-batchable -- per-shot models there
     fall back to the per-shot loop.
     """
-    return (isinstance(eq, AcousticPotentialSEM2D)
+    return (type(eq) is AcousticPotentialSEM2D
             and getattr(eq, "cpml", None) is not None)
 
 
@@ -143,6 +145,11 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
     """
     p0 = props[0]
     eq = p0.eq
+    if not sem_c_shot_batchable(eq):
+        raise NotImplementedError(
+            f"{type(eq).__name__} has no shot-batched impl='c' kernel (only "
+            "AcousticPotentialSEM2D, AcousticElasticSEM2D and ElasticSEM2DDeformed "
+            "with a C-PML do); use impl='eager'.")
     B = len(props)
     t = lambda x: x.to("cuda", torch.float32)
     wav = wavelet.to("cuda", torch.float32)
@@ -246,7 +253,7 @@ def _has_element_rings(eq):
     and is refused instead.
     """
     from .equations import AcousticElasticSEM2D, ElasticSEM2DDeformed
-    return isinstance(eq, (ElasticSEM2DDeformed, AcousticElasticSEM2D))
+    return type(eq) in (ElasticSEM2DDeformed, AcousticElasticSEM2D)
 
 
 def _band_store(store):
@@ -381,10 +388,14 @@ def _elem_thread_slice(t, name, m):
     return head.contiguous()
 
 
-# Which forward method runs an equation, with and without a C-PML. MOST
-# DERIVED FIRST -- the deformed classes subclass their flat twins, so the row
-# order is what keeps a Hex27 mesh off the Hex8 path. ``None`` means the pair
-# does not exist yet and the lookup raises.
+# Which forward method runs an equation, with and without a C-PML, looked up
+# by the equation's EXACT class (_C_ROW). Many classes subclass a row -- the
+# deformed twins their flat ones, the SH and visco classes the potential and
+# elastic ones -- and a subclass's physics is not its parent's in general:
+# isinstance sent the ones without a row of their own through their parent's
+# kernels without a word (the 2-D visco-acoustic and visco-elastic records
+# lost their attenuation). So a class runs on impl='c' only through its own
+# row. ``None`` means the pair does not exist yet and the lookup raises.
 _C_ROUTES = (
     #  equation                with C-PML                      bare
     (AcousticPotentialSEM2D, "_forward_acoustic_cpml",   "_forward_acoustic"),
@@ -423,15 +434,26 @@ _ILLUM_ROUTES = ("_forward_acoustic_cpml", "_forward_elastic_cpml", "_forward_fl
 # for `isinstance(eq, X)`; there is only one list now, so drift is not a thing
 # that can happen rather than a thing that is checked.
 C_SUPPORTED = tuple(kind for kind, _, _ in _C_ROUTES)
+_C_ROW = {kind: (with_cpml, bare) for kind, with_cpml, bare in _C_ROUTES}
 
 
 def c_route(equation, cpml: bool):
-    """The forward method ``equation`` takes with / without a C-PML, or None
-    when that pair has no kernel (the first matching row, as in dispatch)."""
-    for kind, with_cpml, bare in _C_ROUTES:
-        if issubclass(equation, kind):
-            return with_cpml if cpml else bare
-    return None
+    """The forward method ``equation`` (a class) takes with / without a C-PML,
+    or None when that pair has no kernel or the class has no row of its own
+    (a subclass of a row is not run on its parent's kernels)."""
+    row = _C_ROW.get(equation)
+    if row is None:
+        return None
+    return row[0] if cpml else row[1]
+
+
+def _no_c_kernel(equation) -> str:
+    """The refusal for a class without a row: names the parent whose kernels
+    an isinstance dispatch would have run."""
+    parent = next((k for k, _, _ in _C_ROUTES if issubclass(equation, k)), None)
+    via = (f" It subclasses {parent.__name__}, but only the exact classes in "
+           f"sweep.sem.prop_c.C_SUPPORTED run on impl='c'." if parent is not None else "")
+    return f"{equation.__name__} has no impl='c' kernel.{via} Use impl='eager'."
 
 
 # --------------------------------------------------------------------------- #
@@ -743,9 +765,10 @@ def c_checkpoint_supported(equation) -> bool:
 
 
 def c_boundary_saving_supported(equation, has_cpml) -> bool:
-    """Do the CUDA kernels run boundary saving for ``equation`` (a class)?"""
-    return (issubclass(equation, _BS_ANY_CPML)
-            or (issubclass(equation, _BS_NEEDS_CPML) and has_cpml))
+    """Do the CUDA kernels run boundary saving for ``equation`` (a class)?
+    The exact classes only, as in the dispatch."""
+    return (equation in _BS_ANY_CPML
+            or (equation in _BS_NEEDS_CPML and has_cpml))
 
 class SEMCudaPropagator(SEMPropagator):
     """``impl='c'`` propagator (acoustic-potential + elastic; forward + adjoint)."""
@@ -832,7 +855,7 @@ class SEMCudaPropagator(SEMPropagator):
         if c_boundary_saving_supported(type(eq), has_cpml):
             return
         why = ("without a C-PML (the bare path never wires the flag)"
-               if issubclass(type(eq), self._BS_NEEDS_CPML) else "at all")
+               if type(eq) in self._BS_NEEDS_CPML else "at all")
         raise NotImplementedError(
             f"memory='boundary' is not implemented for {type(eq).__name__} on "
             f"impl='c' {why}. It used to be accepted and ignored, which looked "
@@ -877,36 +900,35 @@ class SEMCudaPropagator(SEMPropagator):
                             bs_store_dtype=None, bs_store_dtype_elem=None,
                             ckpt_chunk=None, **kwargs):
         """One shot through the family's forward method -- the (C-PML, bare)
-        pair of the FIRST row of ``_C_ROUTES`` the equation is an instance of.
-        The rows are ordered most-derived first, so a deformed equation never
-        reaches its flat twin's row."""
+        pair of the ``_C_ROUTES`` row of the equation's EXACT class. A class
+        without a row of its own is refused before anything runs, even when it
+        subclasses a row: its physics is not its parent's in general (the
+        visco classes would lose their attenuation there)."""
+        row = _C_ROW.get(type(self.eq))
+        if row is None:
+            raise NotImplementedError(_no_c_kernel(type(self.eq)))
         wav = self._check_forward(source_wavelet, memory, bs_store_dtype,
                                   bs_store_dtype_elem)
         cpml = getattr(self.eq, "cpml", None)
-        for kind, with_cpml, bare in _C_ROUTES:
-            if isinstance(self.eq, kind):
-                name = with_cpml if cpml is not None else bare
-                if name is None:
-                    raise NotImplementedError(
-                        f"{type(self.eq).__name__} "
-                        f"{'with' if cpml is not None else 'without'} a C-PML "
-                        f"has no impl='c' kernel; use impl='eager'.")
-                if ckpt_chunk is not None and name not in _CKPT_ROUTES:
-                    raise NotImplementedError(
-                        f"ckpt_chunk: {type(self.eq).__name__} keeps the whole history "
-                        "on impl='c' (only the velocity-stress classes checkpoint).")
-                # the chunk the velocity-stress drivers checkpoint in (None: save-all)
-                self._c_ckpt = None if ckpt_chunk is None else int(ckpt_chunk)
-                if self.illumination is not None and name not in _ILLUM_ROUTES:
-                    raise NotImplementedError(
-                        f"compute_illumination is not wired on impl='c' for "
-                        f"{type(self.eq).__name__} "
-                        f"{'with' if cpml is not None else 'without'} a C-PML; "
-                        "use impl='eager'.")
-                return getattr(self, name)(wav)
-        raise NotImplementedError(
-            f"SEM impl='c' supports acoustic-potential, elastic, coupled "
-            f"fluid-solid and 3-D acoustic (got {type(self.eq).__name__}).")
+        name = row[0] if cpml is not None else row[1]
+        if name is None:
+            raise NotImplementedError(
+                f"{type(self.eq).__name__} "
+                f"{'with' if cpml is not None else 'without'} a C-PML "
+                f"has no impl='c' kernel; use impl='eager'.")
+        if ckpt_chunk is not None and name not in _CKPT_ROUTES:
+            raise NotImplementedError(
+                f"ckpt_chunk: {type(self.eq).__name__} keeps the whole history "
+                "on impl='c' (only the velocity-stress classes checkpoint).")
+        # the chunk the velocity-stress drivers checkpoint in (None: save-all)
+        self._c_ckpt = None if ckpt_chunk is None else int(ckpt_chunk)
+        if self.illumination is not None and name not in _ILLUM_ROUTES:
+            raise NotImplementedError(
+                f"compute_illumination is not wired on impl='c' for "
+                f"{type(self.eq).__name__} "
+                f"{'with' if cpml is not None else 'without'} a C-PML; "
+                "use impl='eager'.")
+        return getattr(self, name)(wav)
 
     @_memo_consts
     def _cpml_consts(self):
@@ -1535,7 +1557,7 @@ def make_sem_propagator(eq, *, impl: str = "eager", **build_kwargs) -> SEMPropag
             raise RuntimeError("impl='c' needs the compiled sweep._C SEM binding.")
         cls = SEMCudaPropagator
     elif impl == "auto":
-        supported = isinstance(eq, (AcousticPotentialSEM2D, ElasticSEM2DDeformed))
+        supported = type(eq) in (AcousticPotentialSEM2D, ElasticSEM2DDeformed)
         if sem_c_available() and supported:      # bare + CPML both implemented
             cls = SEMCudaPropagator
     elif impl != "eager":

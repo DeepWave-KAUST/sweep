@@ -1223,7 +1223,7 @@ class PropSEM:
                         # first call
                         if impl == "c":
                             where = (" without a C-PML"
-                                     if issubclass(equation, _BS_NEEDS_CPML) else "")
+                                     if equation in _BS_NEEDS_CPML else "")
                             raise NotImplementedError(
                                 getattr(equation, "bs_refusal", None)
                                 or f"memory=BoundarySaving() has no impl='c' kernels for "

@@ -493,7 +493,7 @@ def test_pressure_flux_and_stress_receivers_on_shots_and_snapshots():
 
 def test_boundary_saving_is_refused_and_cuda_routes():
     from sweep.propagator.options import BoundarySaving
-    from sweep.sem.prop_c import C_SUPPORTED, _C_ROUTES
+    from sweep.sem.prop_c import C_SUPPORTED
     with pytest.raises(NotImplementedError, match="no boundary saving"):
         _small(memory=BoundarySaving())
     # each 2-D Biot class has its own row on the CUDA dispatch (impl='c' against eager:
@@ -501,7 +501,6 @@ def test_boundary_saving_is_refused_and_cuda_routes():
     from sweep.sem import ViscoBiotVSSEM2DDeformed
     for cls in (BiotVSSEM2DDeformed, BiotAnisoPermSEM2DDeformed, ViscoBiotVSSEM2DDeformed):
         assert cls in C_SUPPORTED
-        assert next(k for k, _, _ in _C_ROUTES if issubclass(cls, k)) is cls
 
 
 def test_source_vector_takes_one_entry_per_source_field():
