@@ -91,6 +91,19 @@ and this project adheres to
   per-shot models, `location_interp` (the point itself; its weights may still
   reach into the pad), 2-D and 3-D. A geometry that extends past the model
   now needs a larger model.
+- SEM: `SEMCudaPropagator` picked its kernels by `isinstance`, so a class that
+  subclasses a CUDA-routed equation without having a route of its own ran its
+  parent's kernels when the propagator was called directly, without an error:
+  `ViscoAcousticPotentialSEM2D` and `ElasticSHSEM2DDeformed` on
+  `AcousticPotentialSEM2D`'s, `ViscoElasticSEM2DDeformed` on
+  `ElasticSEM2DDeformed`'s. The two visco classes lost their attenuation (on an
+  A100, 0.30 and 0.55 relative L2 from eager at Q = 20). The dispatch, the
+  shot-batch and CUDA-graph paths, `make_sem_propagator(impl='auto')` and the
+  boundary-saving and checkpoint predicates now match the exact class, and
+  those calls raise `NotImplementedError` (use `impl='eager'`).
+  `SEMGraphGradRunner(...)(wavelet, eq=...)` refuses an equation of another
+  class than the one it graphed. `PropSEM` already checked the exact class and
+  is unchanged.
 - `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,
   so `Acoustic1st(device=...)` raised `ModuleNotFoundError: No module named
   'jax'` where jax is not installed. It now defaults to `'torch'` like every

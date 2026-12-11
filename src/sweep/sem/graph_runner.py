@@ -214,13 +214,17 @@ def _graphable_call(prop, memory=None, batch=None):
         raise NotImplementedError(
             "graphed gradients are wired for the C-PML paths; the bare paths are "
             "cheap enough that the dispatch cost is not the bottleneck.")
-    if batch is not None and not isinstance(eq, AcousticElasticSEM2D):
+    # the exact classes, as in prop_c's dispatch: the kernels are checked against
+    # these, not their subclasses (the SH and visco-acoustic potentials, the
+    # visco-elastic class)
+    kind = type(eq)
+    if batch is not None and kind is not AcousticElasticSEM2D:
         raise NotImplementedError(
             "batch= is wired for the coupled fluid-solid path; the acoustic "
             "batch already runs unamortised dispatch low enough that graphing "
             "has not been needed there.")
 
-    if isinstance(eq, AcousticElasticSEM2D):
+    if kind is AcousticElasticSEM2D:
         from .prop_c import _SEMFluidSolidC, _fs_batch_consts
         c = _fs_batch_consts(list(batch) if batch else [prop], memory)
         f32 = lambda t: t.to(device="cuda", dtype=torch.float32)
@@ -236,7 +240,7 @@ def _graphable_call(prop, memory=None, batch=None):
 
         return call, leaf_fn, ("chi", "u_x", "u_z")
 
-    if isinstance(eq, ElasticSEM2DDeformed):
+    if kind is ElasticSEM2DDeformed:
         c = prop._elastic_cpml_consts()
         c["bs"] = memory == "boundary"
         f32 = lambda t: t.to(device="cuda", dtype=torch.float32)
@@ -251,7 +255,7 @@ def _graphable_call(prop, memory=None, batch=None):
 
         return call, leaf_fn, ("u_x", "u_z")
 
-    if isinstance(eq, AcousticPotentialSEM2D):
+    if kind is AcousticPotentialSEM2D:
         c = prop._cpml_consts()
         c["bs"] = memory == "boundary"
         f32 = lambda t: t.to(device="cuda", dtype=torch.float32)
@@ -350,6 +354,10 @@ class SEMGraphGradRunner:
         since ``build()`` computes lam/mu from vp/vs/rho eagerly and the first
         backward frees that part of the graph.
         """
+        if eq is not None and type(eq) is not type(self.prop.eq):
+            raise ValueError(
+                f"the runner graphs {type(self.prop.eq).__name__}'s kernels; a "
+                f"{type(eq).__name__} equation cannot run on them")
         wav = wavelet.to(device="cuda", dtype=torch.float32)
         out = self._graphed(*self._leaf_fn(eq if eq is not None else self.prop.eq, wav))
         # (nrec, nt) per receiver field, in _recv_names order. Honour the
