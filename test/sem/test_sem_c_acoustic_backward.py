@@ -4,7 +4,10 @@ For a weighted-sum loss on the seismogram, dL/dvp_e, dL/drho_e, dL/dwavelet from
 CUDA adjoint Function must match eager PyTorch autograd. The CUDA backward returns
 grads w.r.t. inv_M/inv_rho/wavelet; PyTorch chains inv_M/inv_rho through build() to
 vp_e/rho_e. Heterogeneous rho + topography + free-surface exercise every grad path.
-fp32 bar: cos >= 0.999.
+
+impl='c' in float32 against eager in float64, by the relative L2 error of every
+gradient (bounds and measured values at ``GRAD_TOL`` / ``WAVELET_TOL``). The float64
+reference runs the float32 models, cast, on a float64 mesh.
 """
 from __future__ import annotations
 
@@ -27,17 +30,30 @@ VP0, RHO0 = 2000.0, 1000.0
 SRC = (XMAX * 0.44, 110.0)
 REC = [(float(x), 55.0) for x in np.linspace(130.0, XMAX - 130.0, 14)]
 
+# Bounds on the relative L2 error of impl='c' (float32) against eager float64, about 3x
+# the largest of five c runs (not bit-reproducible: the assembly adds atomically) over
+# the four cases, on an RTX 6000 Ada and an A100; eager float32 against float64 -- the
+# float32 floor -- in brackets:
+#
+#                     RTX 6000 Ada        A100
+#   dL/dvp, dL/drho   5.3e-6 (5.1e-6)     5.6e-6 (5.1e-6)
+#   dL/dwavelet       1.1e-6 (1.1e-6)     1.4e-6 (1.1e-6)
+#
+# The wavelet scaled by 2**-20 and 2**20 moves neither c nor eager float32.
+GRAD_TOL = 2e-5
+WAVELET_TOL = 5e-6
+
 
 def _hill(x):
     return 50.0 * (1.0 - torch.exp(-((x - XMAX / 2) ** 2) / (2 * 130.0 ** 2)))
 
 
-def _mesh(kind):
+def _mesh(kind, dtype=torch.float32):
     if kind == "flat":
         return build_axis_aligned_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_max=ZMAX,
-                                        n_order=4, dtype=torch.float32)
+                                        n_order=4, dtype=dtype)
     return build_topography_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_bottom=ZMAX,
-                                  z_top_fn=_hill, n_order=4, dtype=torch.float32)
+                                  z_top_fn=_hill, n_order=4, dtype=dtype)
 
 
 def _wavelet():
@@ -46,22 +62,29 @@ def _wavelet():
     return torch.tensor((1 - 2 * a) * np.exp(-a), dtype=torch.float32)
 
 
-def _cos(a, b):
-    a, b = a.reshape(-1).double(), b.reshape(-1).double()
-    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
 
 
-def _grads(kind, fs, use_cuda):
-    mesh = _mesh(kind)
+def _grads(kind, fs, use_cuda, dtype=torch.float32):
+    """dL/d(vp, rho, wavelet) on a mesh in ``dtype``, with the float32 mesh's models
+    (cast), so that a float64 reference runs the same model."""
+    m32 = _mesh(kind)
+    mesh = m32 if dtype == torch.float32 else _mesh(kind, dtype)
     shp = (mesh.n_elements, mesh.ngll, mesh.ngll)
-    vp = torch.full(shp, VP0, dtype=torch.float32).requires_grad_(True)
-    rho = (RHO0 * (1.0 + 0.4 * (mesh.z_e / ZMAX))).to(torch.float32).requires_grad_(True)
-    wav = _wavelet().requires_grad_(True)
+    vp = torch.full(shp, VP0, dtype=dtype).requires_grad_(True)
+    rho = (RHO0 * (1.0 + 0.4 * (m32.z_e / ZMAX))).to(torch.float32).to(dtype)
+    rho = rho.requires_grad_(True)
+    wav = _wavelet().to(dtype).requires_grad_(True)
     eq = AcousticPotentialSEM2D.build(mesh, vp, rho, dirichlet=("top",) if fs else ())
     prop = (SEMCudaPropagator if use_cuda else SEMPropagator).build(
         eq, dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC)
     seis = prop.forward(wav)[..., 0].T
-    W = torch.linspace(0.3, 1.7, seis.numel(), device=seis.device).reshape(seis.shape)
+    W = torch.linspace(0.3, 1.7, seis.numel(), dtype=dtype,
+                       device=seis.device).reshape(seis.shape)
     (W * seis).sum().backward()
     return vp.grad.cpu(), rho.grad.cpu(), wav.grad.cpu()
 
@@ -69,8 +92,8 @@ def _grads(kind, fs, use_cuda):
 @pytest.mark.parametrize("mesh_kind", ["flat", "topo"])
 @pytest.mark.parametrize("fs", [True, False])
 def test_acoustic_grads_match_eager(mesh_kind, fs):
-    gvp_e, grho_e, gwav_e = _grads(mesh_kind, fs, use_cuda=False)
-    gvp_c, grho_c, gwav_c = _grads(mesh_kind, fs, use_cuda=True)
-    assert _cos(gvp_c, gvp_e) >= 0.999, f"grad vp cos={_cos(gvp_c, gvp_e):.6f}"
-    assert _cos(grho_c, grho_e) >= 0.999, f"grad rho cos={_cos(grho_c, grho_e):.6f}"
-    assert _cos(gwav_c, gwav_e) >= 0.999, f"grad wav cos={_cos(gwav_c, gwav_e):.6f}"
+    ge = _grads(mesh_kind, fs, use_cuda=False, dtype=torch.float64)
+    gc = _grads(mesh_kind, fs, use_cuda=True)
+    for name, c, e, tol in zip(("vp", "rho", "wavelet"), gc, ge,
+                               (GRAD_TOL, GRAD_TOL, WAVELET_TOL)):
+        assert _rel(c, e) <= tol, f"grad {name} rel {_rel(c, e):.2e}"

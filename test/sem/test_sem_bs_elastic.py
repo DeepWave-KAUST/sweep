@@ -11,8 +11,10 @@ each is regression-tested here:
   it (the ``boundary_related`` default) is fine while the band is quiet but costs
   ~1% of the gradient once surface waves load the PML (cos 0.988 at nt=1200).
 
-Compared against the full autograd tape: cos >= 1-1e-4 on the forward and on
-dL/d{vp, vs, rho}, with and without topography.
+Compared against the full tape of the same impl by the relative L2 error of the
+records and of dL/d{vp, vs, rho}, with and without topography; impl='c' (float32) also
+against eager in float64 (bounds and measured values at the ``*_TOL`` below). The
+float64 reference runs the float32 models, cast, on a float64 mesh.
 """
 from __future__ import annotations
 
@@ -41,6 +43,46 @@ SRC = (XMAX / 2, 80.0)
 REC = [(float(x), 120.0) for x in np.linspace(280.0, XMAX - 280.0, 18)]
 
 
+# Bounds on the relative L2 error of the records (REC) and of every model's gradient.
+#   EAGER_BS_*   eager boundary saving against the eager full tape (float32 both)
+#   C_*          impl='c' (float32) against eager float64
+#   C_BS_*       impl='c' boundary saving against impl='c' save-all
+# and *_LONG_* the same on the long records (nt = 1000 eager, 900 impl='c'). About 3x
+# the largest of five c runs and of eleven eager runs (four on the long record; one on
+# the A100), flat and on the topography, on an RTX 6000 Ada and an A100 -- neither impl
+# is bit-reproducible, both assemble atomically; eager float32 against float64 -- the
+# float32 floor -- in brackets:
+#
+#                                  RTX 6000 Ada        A100
+#   nt = 400   eager BS, records   6.5e-6              4.4e-6
+#              eager BS, gradient  1.5e-4              5.9e-5
+#              c, records          5.2e-6 (3.6e-6)     5.1e-6 (3.8e-6)
+#              c, gradient         1.9e-4 (1.1e-4)     1.5e-4 (1.2e-4)
+#              c BS, records       5.1e-6              5.3e-6
+#              c BS, gradient      2.9e-4              1.6e-4
+#   long       eager BS, records   1.1e-5              8.4e-6
+#              eager BS, gradient  3.4e-3              2.1e-3
+#              c BS, records       6.9e-6              1.1e-5
+#              c BS, gradient      2.2e-3              2.1e-3
+#
+# The gradient of this case sits at 1e-4 from float64 in float32 whichever impl runs
+# it. On the long records boundary saving adds 2e-3 to 3e-3, eager and c alike, and
+# it is round-off, not a bias: in float64 eager's boundary saving is 6e-12 from its
+# full tape at nt = 1000 (up to 3e-13 at nt = 400), the float32 figure times the ratio
+# of the two epsilons -- the reverse march amplifies the round-off as the record
+# grows. The wavelet scaled by 2**-20 and 2**20 moves neither c nor eager float32.
+EAGER_BS_REC_TOL = 2e-5
+EAGER_BS_GRAD_TOL = 5e-4
+EAGER_BS_LONG_REC_TOL = 4e-5
+EAGER_BS_LONG_GRAD_TOL = 1e-2
+C_REC_TOL = 2e-5
+C_GRAD_TOL = 6e-4
+C_BS_REC_TOL = 2e-5
+C_BS_GRAD_TOL = 1e-3
+C_BS_LONG_REC_TOL = 4e-5
+C_BS_LONG_GRAD_TOL = 8e-3
+
+
 def _mesh(topo, dev, dt_t):
     if not topo:
         return build_axis_aligned_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_max=ZMAX,
@@ -52,56 +94,80 @@ def _mesh(topo, dev, dt_t):
                                                    / (2 * 170.0 ** 2))))
 
 
-def _cos(a, b):
-    a = a.reshape(-1).double()
-    b = b.reshape(-1).double()
-    return float((a @ b / (a.norm() * b.norm() + 1e-30)).cpu())
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm())
+
+
+def _models(m32, dtype):
+    """The models of the float32 mesh, cast to ``dtype``, as leaves."""
+    zf = m32.z_e / ZMAX
+    g = torch.exp(-(((m32.x_e - XMAX / 2) ** 2 + (m32.z_e - 430.0) ** 2)
+                    / (2 * 150.0 ** 2)))
+    return [t.to(dtype).contiguous().requires_grad_(True)
+            for t in (VP0 * (1 + 0.25 * zf) + 260.0 * g,
+                      VS0 * (1 + 0.25 * zf) + 140.0 * g,
+                      RHO0 * (1 + 0.15 * zf))]
+
+
+def _wav(nt, dtype, dev="cuda"):
+    t = np.arange(nt) * DT
+    a = (np.pi * F0 * (t - TSH)) ** 2
+    return torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32),
+                        device=dev).to(dtype)
+
+
+def _misfit(o):
+    """A linear weighted misfit: (records, its gradient in every model)."""
+    sx, sz = o[..., 0].T, o[..., 1].T
+    Wx = torch.linspace(0.4, 1.6, sx.numel(), dtype=o.dtype, device=o.device).reshape(sx.shape)
+    Wz = torch.linspace(0.6, 1.4, sz.numel(), dtype=o.dtype, device=o.device).reshape(sz.shape)
+    return (Wx * sx).sum() + (Wz * sz).sum()
 
 
 def _run(topo, nt, mem, dev="cuda", dt_t=torch.float32):
-    mesh = _mesh(topo, dev, dt_t)
-    zf = mesh.z_e / ZMAX
-    g = torch.exp(-(((mesh.x_e - XMAX / 2) ** 2 + (mesh.z_e - 430.0) ** 2)
-                    / (2 * 150.0 ** 2)))
-    vp = (VP0 * (1 + 0.25 * zf) + 260.0 * g).contiguous().requires_grad_(True)
-    vs = (VS0 * (1 + 0.25 * zf) + 140.0 * g).contiguous().requires_grad_(True)
-    rho = (RHO0 * (1 + 0.15 * zf)).contiguous().requires_grad_(True)
+    """Eager on a mesh in ``dt_t`` with the float32 mesh's models: the records and
+    dL/d(vp, vs, rho)."""
+    m32 = _mesh(topo, dev, torch.float32)
+    mesh = m32 if dt_t == torch.float32 else _mesh(topo, dev, dt_t)
+    vp, vs, rho = _models(m32, dt_t)
     cpml = build_elastic_cpml(mesh, dt=DT, sides=SIDES,
                               pml_thickness_elements=NPML, c_max=VP0 * 1.2,
                               f_dominant=F0)
     eq = ElasticSEM2DDeformed.build(mesh, vp, vs, rho, cpml=cpml)
     P = SEMPropagator.build(eq, dt=DT, nt=nt, source_xz=[SRC], receiver_xz=REC,
                             source_kinds=["moment_tensor"], source_payloads=MT)
-    t = np.arange(nt) * DT
-    a = (np.pi * F0 * (t - TSH)) ** 2
-    wav = torch.tensor((1 - 2 * a) * np.exp(-a), dtype=dt_t, device=dev)
-    o = P.forward(wav, memory=mem)
-    sx, sz = o[..., 0].T, o[..., 1].T
-    # linear weighted loss: keeps the adjoint source O(1) so the fp32 gradient
-    # stays off the noise floor (elastic data here is ~1e-7).
-    Wx = torch.linspace(0.4, 1.6, sx.numel(), dtype=dt_t, device=dev).reshape(sx.shape)
-    Wz = torch.linspace(0.6, 1.4, sz.numel(), dtype=dt_t, device=dev).reshape(sz.shape)
-    ((Wx * sx).sum() + (Wz * sz).sum()).backward()
-    return (sz.detach(), (vp.grad.detach(), vs.grad.detach(), rho.grad.detach()))
+    o = P.forward(_wav(nt, dt_t, dev), memory=mem)
+    _misfit(o).backward()
+    return (o.detach(), (vp.grad.detach(), vs.grad.detach(), rho.grad.detach()))
+
+
+def _assert_within(tag, rec, ref_rec, grads, ref_grads, rec_tol, grad_tol):
+    for j, nm in enumerate(("u_x", "u_z")):
+        r = _rel(rec[..., j], ref_rec[..., j])
+        assert r <= rec_tol, f"{tag} record {nm} rel {r:.2e}"
+    for name, g, f in zip(("vp", "vs", "rho"), grads, ref_grads):
+        r = _rel(g, f)
+        assert r <= grad_tol, f"{tag} grad {name} rel {r:.2e}"
 
 
 @pytest.mark.parametrize("topo", [False, True], ids=["flat", "topo"])
 def test_elastic_bs_matches_full_tape(topo):
     sf, gf = _run(topo, 400, None)
     sb, gb = _run(topo, 400, "boundary")
-    assert _cos(sb, sf) >= 1 - 1e-4, f"fwd cos={_cos(sb, sf):.7f}"
-    for name, f, b in zip(("vp", "vs", "rho"), gf, gb):
-        assert _cos(b, f) >= 1 - 1e-4, f"grad {name} cos={_cos(b, f):.7f}"
+    _assert_within("eager BS vs full", sb, sf, gb, gf,
+                   EAGER_BS_REC_TOL, EAGER_BS_GRAD_TOL)
 
 
 @pytest.mark.slow
 def test_elastic_bs_long_record():
     """Long record: the band is strongly loaded, so this is the case that fails
     (cos ~0.99) if the CPML memory adjoint is dropped."""
-    _, gf = _run(True, 1000, None)
-    _, gb = _run(True, 1000, "boundary")
-    for name, f, b in zip(("vp", "vs", "rho"), gf, gb):
-        assert _cos(b, f) >= 1 - 1e-4, f"grad {name} cos={_cos(b, f):.7f}"
+    sf, gf = _run(True, 1000, None)
+    sb, gb = _run(True, 1000, "boundary")
+    _assert_within("eager BS vs full", sb, sf, gb, gf,
+                   EAGER_BS_LONG_REC_TOL, EAGER_BS_LONG_GRAD_TOL)
 
 
 def test_elastic_cpml_band_is_detected():
@@ -135,12 +201,7 @@ def _run_c(topo, nt, mem, dev="cuda"):
     gc.collect(); torch.cuda.empty_cache()
     torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
     mesh = _mesh(topo, dev, torch.float32)
-    zf = mesh.z_e / ZMAX
-    g = torch.exp(-(((mesh.x_e - XMAX / 2) ** 2 + (mesh.z_e - 430.0) ** 2)
-                    / (2 * 150.0 ** 2)))
-    vp = (VP0 * (1 + 0.25 * zf) + 260.0 * g).contiguous().requires_grad_(True)
-    vs = (VS0 * (1 + 0.25 * zf) + 140.0 * g).contiguous().requires_grad_(True)
-    rho = (RHO0 * (1 + 0.15 * zf)).contiguous().requires_grad_(True)
+    vp, vs, rho = _models(mesh, torch.float32)
     cpml = build_elastic_cpml(mesh, dt=DT, sides=SIDES,
                               pml_thickness_elements=NPML, c_max=VP0 * 1.2,
                               f_dominant=F0)
@@ -148,16 +209,10 @@ def _run_c(topo, nt, mem, dev="cuda"):
     P = SEMCudaPropagator.build(eq, dt=DT, nt=nt, source_xz=[SRC],
                                 receiver_xz=REC, source_kinds=["moment_tensor"],
                                 source_payloads=MT)
-    t = np.arange(nt) * DT
-    a = (np.pi * F0 * (t - TSH)) ** 2
-    wav = torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32), device=dev)
-    o = P.forward(wav, memory=mem)
-    sx, sz = o[..., 0].T, o[..., 1].T
-    Wx = torch.linspace(0.4, 1.6, sx.numel(), device=dev).reshape(sx.shape)
-    Wz = torch.linspace(0.6, 1.4, sz.numel(), device=dev).reshape(sz.shape)
-    ((Wx * sx).sum() + (Wz * sz).sum()).backward()
+    o = P.forward(_wav(nt, torch.float32, dev), memory=mem)
+    _misfit(o).backward()
     torch.cuda.synchronize()
-    return (sz.detach(),
+    return (o.detach(),
             (vp.grad.detach(), vs.grad.detach(), rho.grad.detach()),
             torch.cuda.max_memory_allocated() / 1e6)
 
@@ -165,23 +220,22 @@ def _run_c(topo, nt, mem, dev="cuda"):
 @needs_c
 @pytest.mark.parametrize("topo", [False, True], ids=["flat", "topo"])
 def test_elastic_cuda_bs_matches_full_and_eager(topo):
-    """The three-way triangle: CUDA-BS vs CUDA save-all vs the eager full tape."""
-    _, ge = _run(topo, 400, None)                 # eager, full autograd tape
+    """The three-way triangle: CUDA-BS vs CUDA save-all vs the eager full tape
+    (float64)."""
+    se, ge = _run(topo, 400, None, dt_t=torch.float64)  # eager, full tape, float64
     sf, gf, _ = _run_c(topo, 400, None)           # CUDA save-all
     sb, gb, _ = _run_c(topo, 400, "boundary")     # CUDA boundary saving
-    assert _cos(sb, sf) >= 1 - 1e-4, f"fwd cos={_cos(sb, sf):.7f}"
-    for name, e, f, b in zip(("vp", "vs", "rho"), ge, gf, gb):
-        assert _cos(f, e) >= 1 - 1e-4, f"{name} cuda-full vs eager={_cos(f, e):.7f}"
-        assert _cos(b, f) >= 1 - 1e-4, f"{name} cuda-BS vs full={_cos(b, f):.7f}"
-        assert _cos(b, e) >= 1 - 1e-4, f"{name} cuda-BS vs eager={_cos(b, e):.7f}"
+    _assert_within("cuda-full vs eager", sf, se, gf, ge, C_REC_TOL, C_GRAD_TOL)
+    _assert_within("cuda-BS vs full", sb, sf, gb, gf, C_BS_REC_TOL, C_BS_GRAD_TOL)
+    _assert_within("cuda-BS vs eager", sb, se, gb, ge, C_REC_TOL, C_GRAD_TOL)
 
 
 @needs_c
 def test_elastic_cuda_bs_long_record():
-    _, gf, _ = _run_c(True, 900, None)
-    _, gb, _ = _run_c(True, 900, "boundary")
-    for name, f, b in zip(("vp", "vs", "rho"), gf, gb):
-        assert _cos(b, f) >= 1 - 1e-4, f"{name} cuda-BS vs full={_cos(b, f):.7f}"
+    sf, gf, _ = _run_c(True, 900, None)
+    sb, gb, _ = _run_c(True, 900, "boundary")
+    _assert_within("cuda-BS vs full", sb, sf, gb, gf, C_BS_LONG_REC_TOL,
+                   C_BS_LONG_GRAD_TOL)
 
 
 @needs_c
@@ -214,6 +268,10 @@ def test_elastic_cuda_bs_actually_saves_memory():
 # 65 x 129 nodes, the one the measurements were made on
 BF_NZ, BF_NX, BF_ABCN, BF_NT, BF_DT = 41, 105, 3, 400, 4e-4
 BF_P = BF_ABCN * 4                     # the band, in cells
+# Bound on the relative L2 error of every model's gradient, BS against the full tape:
+# about 3x the 3.2e-5 measured over five runs on an RTX 6000 Ada and an A100 (3.0e-5);
+# two save-all runs differ by up to 9.7e-6.
+BF_TOL = 1e-4
 
 
 def _band_fraction_run(memory):
@@ -252,5 +310,5 @@ def test_elastic_bs_is_exact_with_a_large_marched_interior():
         f"band is {100 * frac:.1f}% of the nodes -- this test only means "
         "something while roughly half the domain is actually marched")
     for j, name in enumerate(("vp", "vs", "rho")):
-        c = _cos(bs[j], ref[j])
-        assert c >= 1 - 1e-7, f"{name}: BS vs full tape cos={c:.8f}"
+        r = _rel(bs[j], ref[j])
+        assert r <= BF_TOL, f"{name}: BS vs full tape rel {r:.2e}"

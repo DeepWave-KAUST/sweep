@@ -26,28 +26,13 @@ RELATIVE = re.compile(r"_rel\s*\(|rel_l2|relative|\.norm\(\)\s*/|np\.linalg\.nor
                       r"|norm\(a - b\)|allclose|assert_close|isclose|max\(\)\s*/")
 
 COSINE_ONLY = {
-    "sem/test_propsem_c.py",
     "sem/test_propsem_c_3d.py",
     "sem/test_propsem_c_3d_topography.py",
-    "sem/test_sem_bs_elastic.py",
-    "sem/test_sem_bs_potential.py",
     "sem/test_sem_bs_store_dtype.py",
     "sem/test_sem_c_acoustic3d.py",
     "sem/test_sem_c_acoustic3d_deformed.py",
-    "sem/test_sem_c_acoustic_backward.py",
-    "sem/test_sem_c_acoustic_cpml.py",
     "sem/test_sem_c_biot3d.py",
-    "sem/test_sem_c_elastic.py",
     "sem/test_sem_c_elastic3d.py",
-    "sem/test_sem_c_elastic_cpml.py",
-    "sem/test_sem_c_fluid_solid.py",
-    "sem/test_sem_dd_rim.py",
-    "sem/test_sem_free_surface_sides.py",
-    "sem/test_sem_ibool_i32.py",
-    "test_boundary_disk_write_failure.py",
-    "test_boundary_dtype_env_leak.py",
-    "test_boundary_tail_truncation.py",
-    "test_dd_tail_two_tile.py",
 }
 
 

@@ -29,6 +29,10 @@ untouched, and the fs gradient test is what would catch it if they were not.
 
 Cropping is in ELEMENTS of C-PML thickness, not pixels: the fs models are
 element-local, and the band is ``abcn // n_order`` elements thick.
+
+Every gradient is compared with the save-all tape (``memory=None``) of impl='c' at the
+same ``px`` by the relative L2 error of every model's gradient (bounds and measured
+values at the ``*_TOL`` and ``*_MIN`` below).
 """
 from __future__ import annotations
 
@@ -70,9 +74,32 @@ FS_NT, FS_DT = 300, 1.2e-3
 FS_CROP_E = FS_ABCN
 
 
-def _cos(a, b):
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
     a, b = a.flatten().double(), b.flatten().double()
-    return float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-300))
+    return float((a - b).norm() / b.norm())
+
+
+# Bounds on the relative L2 error of every model's gradient against the save-all tape
+# (*_TOL), about 3x the largest of five runs of each (impl='c' is not bit-reproducible:
+# the assembly adds atomically), at px = 1 and 2, on an RTX 6000 Ada and an A100; two
+# save-all runs against each other -- the run-to-run floor -- in brackets:
+#
+#                                      RTX 6000 Ada        A100
+#   acoustic strips, rim / full band   1.1e-5 (1.0e-5)     9.4e-6 (8.1e-6)
+#     and rim px=2 against px=1
+#   fluid-solid, the band cropped      1.6e-5 (8.5e-6)     1.4e-5 (1.6e-5)
+#   elastic, the band cropped          2.3e-5 (2.7e-5)     2.3e-5 (1.9e-5)
+#
+# and the least error a rim storing too little must show (*_MIN), about a third of what
+# it shows (the same on both GPUs): 0.54 storing the acoustic edge line only; the
+# worst model of the uncropped rim 0.58 (vs) fluid-solid, 7.7 (vp) elastic.
+DD_TOL = 4e-5              # acoustic strips, over the whole model
+DISCRIM_MIN = 0.15         # acoustic strips, the edge line only
+FS_TOL = 5e-5              # fluid-solid, the band cropped
+FS_DISCRIM_MIN = 0.15      # fluid-solid rim, the band not cropped
+EL_TOL = 8e-5              # elastic, the band cropped
+EL_DISCRIM_MIN = 2.5       # elastic rim, the band not cropped
 
 
 def _wav(nt, dt, amp=1.0):
@@ -137,8 +164,8 @@ def test_dd_rim_stores_far_fewer_band_nodes(px):
 def test_dd_rim_matches_full_tape_up_to_the_model_edge(px):
     ref, _ = _dd("full", px, None)
     rim, _ = _dd("rim", px, "boundary")
-    c = _cos(rim, ref)
-    assert c >= 1 - 1e-9, f"px={px}: uncropped grad 1-cos={1 - c:.2e}"
+    r = _rel(rim, ref)
+    assert r <= DD_TOL, f"px={px}: uncropped grad rel {r:.2e}"
 
 
 @pytest.mark.parametrize("px", [1, 2])
@@ -146,8 +173,8 @@ def test_dd_full_band_mode_is_still_exact_everywhere(px):
     """The default must not have moved when rim was wired in."""
     ref, _ = _dd("full", px, None)
     full, _ = _dd("full", px, "boundary")
-    c = _cos(full, ref)
-    assert c >= 1 - 1e-9, f"px={px}: grad 1-cos={1 - c:.2e}"
+    r = _rel(full, ref)
+    assert r <= DD_TOL, f"px={px}: grad rel {r:.2e}"
 
 
 def test_dd_rim_bargain_does_not_depend_on_px():
@@ -156,8 +183,8 @@ def test_dd_rim_bargain_does_not_depend_on_px():
     the profile is sliced from one global build (see ``_band_nodes``)."""
     one, _ = _dd("rim", 1, "boundary")
     two, _ = _dd("rim", 2, "boundary")
-    c = _cos(one, two)
-    assert c >= 1 - 1e-9, f"rim px=1 vs px=2 1-cos={1 - c:.2e}"
+    r = _rel(two, one)
+    assert r <= DD_TOL, f"rim px=2 vs px=1 rel {r:.2e}"
 
 
 def _edge_line_only(monkeypatch):
@@ -182,8 +209,8 @@ def test_the_configuration_actually_discriminates(monkeypatch):
     ref, _ = _dd("full", 1, None)
     _edge_line_only(monkeypatch)
     rim, _ = _dd_run("rim", 1, "boundary")
-    c = _cos(rim, ref)
-    assert c <= 0.999, f"edge-line-only cos={c:.8f} -- band is not excited"
+    r = _rel(rim, ref)
+    assert r >= DISCRIM_MIN, f"edge-line-only rel {r:.2e} -- band is not excited"
 
 
 # ============================== fluid-solid =============================== #
@@ -263,17 +290,18 @@ def test_fs_rim_keeps_the_element_rings():
 def test_fs_rim_matches_full_tape_beyond_the_band(px):
     """The models are element-local over the whole mesh, so the band's
     elements carry model entries too; crop them and rim is the full tape.
-    Measured worst-model 1-cos 2.8e-10 at K=abcn (full-band BS 1.4e-10).
+    Measured worst-model rel 1.6e-5 at K=abcn, full-band BS the same, two save-all
+    runs up to 1.6e-5 apart.
 
-    This used to plateau at ~2e-5 however far in it was cropped, and the
+    This used to plateau at 1-cos ~2e-5 however far in it was cropped, and the
     docstring here guessed at the seabed. It was the rim itself: it stored the
     model's outermost element instead of the band's first layer."""
     ref, _, _ = _fs("full", px, None)
     rim, _, (ze, xe) = _fs("rim", px, "boundary")
     keep = _fs_interior(ze, xe)
     for j, name in enumerate(("vp", "vs", "rho")):
-        c = _cos(rim[j][keep], ref[j][keep])
-        assert c >= 1 - 1e-8, f"px={px} {name}: cropped grad 1-cos={1 - c:.2e}"
+        r = _rel(rim[j][keep], ref[j][keep])
+        assert r <= FS_TOL, f"px={px} {name}: cropped grad rel {r:.2e}"
 
 
 @pytest.mark.parametrize("px", [1, 2])
@@ -283,15 +311,15 @@ def test_fs_full_band_mode_is_exact_over_the_same_mask(px):
     full, _, (ze, xe) = _fs("full", px, "boundary")
     keep = _fs_interior(ze, xe)
     for j, name in enumerate(("vp", "vs", "rho")):
-        c = _cos(full[j][keep], ref[j][keep])
-        assert c >= 1 - 1e-8, f"px={px} {name}: cropped grad 1-cos={1 - c:.2e}"
+        r = _rel(full[j][keep], ref[j][keep])
+        assert r <= FS_TOL, f"px={px} {name}: cropped grad rel {r:.2e}"
 
 
 def test_fs_configuration_actually_discriminates():
     ref, _, _ = _fs("full", 1, None)
     rim, _, _ = _fs("rim", 1, "boundary")
-    c = min(_cos(rim[j], ref[j]) for j in range(3))
-    assert c <= 0.99, f"uncropped fs rim cos={c:.8f} -- band is not excited"
+    r = max(_rel(rim[j], ref[j]) for j in range(3))
+    assert r >= FS_DISCRIM_MIN, f"uncropped fs rim rel {r:.2e} -- band is not excited"
 
 
 # ============================== the guard ================================= #
@@ -329,8 +357,8 @@ def test_rim_is_refused_when_the_band_leaves_no_interior():
 # The elastic BS reconstruction is only exact when the band is a large enough
 # fraction of the domain and the record is long enough (a pre-existing property,
 # unrelated to rim: on 49x97 / abcn=3 / nt=300 even FULL-band BS lands at cos
-# 0.35). This configuration is the one where full-band BS is exactly 1.0, so a
-# rim failure here cannot be blamed on BS itself.
+# 0.35). This configuration is the one where full-band BS matches the save-all tape
+# to the run-to-run floor, so a rim failure here cannot be blamed on BS itself.
 EL_NZ, EL_NX, EL_ABCN = 65, 129, 5
 # the mesh, as for the coupled case; with no free surface the band sits
 # outside the model on all four sides
@@ -403,15 +431,15 @@ def test_el_rim_shrinks_node_rings_and_keeps_element_rings():
 @pytest.mark.parametrize("px", [1, 2])
 def test_el_rim_matches_full_tape_beyond_the_band(px):
     """Exact once the band (whose elements carry model entries here) is
-    cropped: measured worst-model 1-cos 1.1e-10 at K=abcn. The old rim needed
-    K=abcn+1 (cos 0.99746 at K=abcn): it got the model's outermost element
-    wrong."""
+    cropped: measured worst-model rel 2.3e-5 at K=abcn, two save-all runs up to
+    2.7e-5 apart. The old rim needed K=abcn+1 (cos 0.99746 at K=abcn): it got the
+    model's outermost element wrong."""
     ref, _, _ = _el("full", px, None)
     rim, _, (ze, xe) = _el("rim", px, "boundary")
     keep = _el_interior(ze, xe)
     for j, name in enumerate(("vp", "vs", "rho")):
-        c = _cos(rim[j][keep], ref[j][keep])
-        assert c >= 1 - 1e-8, f"px={px} {name}: cropped grad 1-cos={1 - c:.2e}"
+        r = _rel(rim[j][keep], ref[j][keep])
+        assert r <= EL_TOL, f"px={px} {name}: cropped grad rel {r:.2e}"
 
 
 @pytest.mark.parametrize("px", [1, 2])
@@ -419,13 +447,13 @@ def test_el_full_band_mode_is_exact_over_the_same_mask(px):
     ref, _, _ = _el("full", px, None)
     full, _, (ze, xe) = _el("full", px, "boundary")
     keep = _el_interior(ze, xe)
-    for j in range(3):
-        c = _cos(full[j][keep], ref[j][keep])
-        assert c >= 1 - 1e-8, f"px={px}: cropped grad cos={c:.9f}"
+    for j, name in enumerate(("vp", "vs", "rho")):
+        r = _rel(full[j][keep], ref[j][keep])
+        assert r <= EL_TOL, f"px={px} {name}: cropped grad rel {r:.2e}"
 
 
 def test_el_configuration_actually_discriminates():
     ref, _, _ = _el("full", 1, None)
     rim, _, _ = _el("rim", 1, "boundary")
-    c = min(_cos(rim[j], ref[j]) for j in range(3))
-    assert c <= 0.5, f"uncropped elastic rim cos={c:.8f} -- band is not excited"
+    r = max(_rel(rim[j], ref[j]) for j in range(3))
+    assert r >= EL_DISCRIM_MIN, f"uncropped elastic rim rel {r:.2e} -- band is not excited"
