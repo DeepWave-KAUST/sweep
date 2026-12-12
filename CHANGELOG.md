@@ -89,6 +89,55 @@ and this project adheres to
   depth of the call chain in between.
 
 ### Fixed
+- SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
+  the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
+  built with `--use_fast_math`, flushes to zero. Per pascal these gradients
+  are small -- under a unit Ricker and `sum(d**2)`, ~1e-33 for a 2-D Biot
+  rock -- so against eager float64 the 2-D Biot classes were off by 4e-3 to
+  0.75 in H, mu, C, M (`ViscoBiotVSSEM2DDeformed` by 4e-2 and 0.12 in Qp and
+  Qs), and `ElasticVSSEM2DDeformed` by 5e-5 to 1.3e-4 in vp, vs, rho under a
+  unit explosion (`source_type=["sxx", "szz"]`) and by up to 1.4e-2 under a
+  vertical force of 1e-4. `PropSEM` now runs the backward on
+  the incoming gradient times the power of two that brings its largest entry
+  into [0.5, 1), and divides the gradients it returns by it. That is exact
+  where nothing under- or overflows (eager gives the same bits, but for the
+  Biot drag gradients below), and `impl='c'` is now as close to eager float64
+  as eager float32 is, from 1e-2 to 1e15 times a unit wavelet (from 1e-6 in
+  the elastic solid); below 1e-2 the exact Biot moduli gradients are under
+  FLT_MIN themselves. A `create_graph` backward runs unscaled. It costs
+  0.6-1.0 ms per call.
+- SEM, `impl='c'`: the low-level `SEMCudaPropagator`, `SEMGraphGradRunner`
+  and `SEMModelParallel` lost the same increments. At a unit Ricker with
+  `PropSEM`'s acquisition, against eager float64, `SEMCudaPropagator` was off
+  by 6e-3 to 5e-2 in a 2-D Biot rock's H, mu, C, M and by 4e-4 to 6e-4 in
+  `ElasticVSSEM2DDeformed`'s vp, vs, rho under an explosion, and all three
+  entries by 0.88 to 0.96 in `ElasticSEM2DDeformed`'s under one. Each CUDA
+  call they make now runs its backward the same way, from its records back
+  to the arrays the kernels read (`cdrive.apply_recorded`,
+  `SEMModelParallel.run`), and they match `PropSEM` at a unit wavelet (3e-6
+  to 2e-5). The models those arrays are built from lie outside the scale:
+  with velocities, the gradients in the moduli are denormal at 1e-2 times a
+  unit wavelet, where vp, vs, rho of the displacement explosion are off by
+  about 1e-4 (`PropSEM` by 3e-6); a misfit times `2**40`, with the gradients
+  divided by it again, brings them to 3e-6 to 5e-6 down to 1e-4 times the
+  wavelet. The ranks of a domain decomposition run at
+  one scale, each rank's peak going through an all-reduce (max), one float64
+  per backward: with a scale per rank the 2-GPU gradient was off by 0.21 to
+  0.29 from the single-domain one. `SEMGraphGradRunner` picks the scale
+  inside its captured backward, again at every replay. A call inside
+  `PropSEM.forward` is not scaled a second time; the receiver term of the
+  illumination takes the call's own scale back out. It costs 0.3-1.1 ms per
+  `SEMCudaPropagator` call on an RTX 6000 Ada, about 1 % of a two-strip
+  `SEMModelParallel` call, and nothing measurable under `SEMGraphGradRunner`.
+- SEM, Biot: the gradients in rho, rho_f, m and b go through the backward of
+  the drag operators' `torch.linalg.matrix_exp`, which is the less accurate
+  the larger its cotangent (against mpmath: 3e-15 at 1, 7e-10 at 2**20, 6e-4
+  at 2**40). With `sum(d**2)` and a wavelet of 1e15 they were off by 2e-2 to
+  3e-2 on both impls, and eager float64 was off by up to 2.3e-4 in m under
+  the misfits of `test/sem/test_sem_c_biot2d.py`. The scaled backward above
+  takes them to float32's error up to 1e12 times a unit wavelet, and to
+  3e-5 to 5e-5 at 1e15, where the cotangent still carries the forward
+  wavefield's size.
 - A source or receiver outside the model ran without a word, and what it gave
   depended on where it sat and on the impl. In the absorbing pad it was damped
   (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);

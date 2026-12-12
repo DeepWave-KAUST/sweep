@@ -68,6 +68,7 @@ checkpointing supported.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import math
@@ -81,6 +82,7 @@ from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
+from .backward_scale import BackwardScale, scaled_above
 from .cdrive import backward_will_run
 from .cpml.elastic_vs import refuse_free_waveguide
 from .equations.acoustic2d import AcousticSEM2D
@@ -1923,14 +1925,30 @@ class PropSEM:
         not made: the system is linear and time-invariant, so the run driven
         by the wavelet itself records ``p`` sample for sample, and ``chi`` /
         ``u`` / ``v`` are its running integrals -- no difference of a float32
-        double integral, and no one-sided end sample."""
-        out = self._forward_fields(wavelet, sources, receivers,
-                                   models=models, **kw)
+        double integral, and no one-sided end sample.
+
+        The backward runs on the incoming gradient times a power of two, and the
+        gradients it returns are divided by it again (:mod:`.backward_scale`):
+        exact, and it keeps the float32 sums of the moduli gradients -- per
+        pascal, ~1e-34 under a unit wavelet -- above the flush to zero."""
+        scale = BackwardScale() if torch.is_grad_enabled() else None
+        if scale is not None:
+            wavelet, sources, receivers, models = (
+                scale.input(x) for x in (wavelet, sources, receivers, models))
+            kw = {k: scale.input(v) for k, v in kw.items()}
+        # the CUDA driver calls inside run at this call's scale, not at their own
+        with (scaled_above() if scale is not None else contextlib.nullcontext()):
+            out = self._forward_fields(wavelet, sources, receivers,
+                                       models=models, **kw)
+        if scale is not None and self._illumination is not None:
+            self._illumination.backward_scale = scale    # R adds the unscaled adjoint
         if isinstance(out, tuple):                       # return_wavefield
             seis, snaps = out
-            return self._apply_derived_receivers(seis), snaps
-        return self._apply_derived_receivers(
+            seis = self._apply_derived_receivers(seis)
+            return (seis if scale is None else scale.watch(seis)), snaps
+        seis = self._apply_derived_receivers(
             out, pressure_run=self._pressure_wavelet)
+        return seis if scale is None else scale.watch(seis)
 
     def _set_nt(self, wavelet):
         """This call's ``nt``: the wavelet's length, which a ``nt`` given to
