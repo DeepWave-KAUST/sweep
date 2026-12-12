@@ -991,10 +991,11 @@ class PropSEM:
     per layer (default: by the layers' mean thicknesses), see
     :meth:`layered_model` -- counts summing to other than the model's
     ``(nz - 1) / n_order`` rows grade the mesh (taller or shorter rows than the
-    model's, see :func:`~sweep.sem.suggest_grading`), and in 2-D
-    ``interface_coarsening`` widens a layer's elements to that many of the
-    model's (1, 2, 4, ...; neighbouring layers equal or a factor 2 apart),
-    joined through doubling layers (:mod:`sweep.sem.mesh.doubling`); ``memory`` is ``Full()``,
+    model's, see :func:`~sweep.sem.suggest_grading`), and
+    ``interface_coarsening`` widens a layer's elements (along x, and along y
+    in 3-D) to that many of the model's (1, 2, 4, ...; neighbouring layers
+    equal or a factor 2 apart), joined through doubling layers
+    (:mod:`sweep.sem.mesh.doubling`); ``memory`` is ``Full()``,
     ``BoundarySaving(storage_dtype=...)`` or ``Ckpt(chunks=...)``; ``impl``
     ``None`` is ``'auto'``; ``eager_options`` is an ``EagerOptions`` (or its dict)
     for ``impl='eager'``, the step compiled unless ``use_compile=False``; ``nt``
@@ -1758,14 +1759,11 @@ class PropSEM:
                                 f"{equation.__name__}{where}: use impl='eager', or "
                                 "impl=None, which runs it there.")
                         self._use_c = False
-                    from .prop_c import BIOT2D_MAX_COPIES, c_doubling_supported
-                    if self._use_c and doubled and not c_doubling_supported(equation):
+                    from .prop_c import c_doubling_refusal, c_doubling_supported
+                    if (self._use_c and doubled
+                            and not c_doubling_supported(equation, has_cpml)):
                         if impl == "c":
-                            raise NotImplementedError(
-                                f"impl='c' has no kernels for {equation.__name__} on doubling "
-                                f"layers: a brick's corners are in six elements, the 2-D Biot "
-                                f"kernels take {BIOT2D_MAX_COPIES}. Use impl='eager', or "
-                                "impl=None, which runs it there.")
+                            raise NotImplementedError(c_doubling_refusal(equation))
                         self._use_c = False
                 elif impl == "c":
                     raise RuntimeError(
@@ -1860,17 +1858,25 @@ class PropSEM:
                                                  + z_pad, self.dh, self._pad0[1:]))
                 self._dz_band = float(n_order * self.dh)
             widths = self._layer_widths(len(self._layer_rows), kind, elems_pad[-1],
-                                        self._layer_rows)
+                                        self._layer_rows,
+                                        elems_pad[1] if self.ndim == 3 else None)
             if widths is not None:
-                from .mesh.doubling import build_doubled_quad9
+                from .mesh.doubling import build_doubled_hex27, build_doubled_quad9
                 if len(rows) > len(widths):          # the bottom pad's own layer
                     widths = widths + widths[-1:]
                 band = float(n_order * self.dh)
-                build = (build_doubled_quad9,
-                         dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
-                              surfaces=surfaces, rows=rows, factors=widths,
-                              n_order=n_order, dx_band=band, dz_band=band, dtype=dtype,
-                              device=dev))
+                if kind == "quad9":
+                    build = (build_doubled_quad9,
+                             dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
+                                  surfaces=surfaces, rows=rows, factors=widths,
+                                  n_order=n_order, dx_band=band, dz_band=band, dtype=dtype,
+                                  device=dev))
+                else:
+                    build = (build_doubled_hex27,
+                             dict(nex=elems_pad[-1], ney=elems_pad[1], x_max=maxes[-1],
+                                  y_max=maxes[1], z_bottom=maxes[0], surfaces=surfaces,
+                                  rows=rows, factors=widths, n_order=n_order, dx_band=band,
+                                  dy_band=band, dz_band=band, dtype=dtype, device=dev))
             elif kind == "quad9":
                 build = (build_layered_quad9,
                          dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
@@ -1912,10 +1918,10 @@ class PropSEM:
             # a doubled mesh's element count is its own
             self._gll_shape = tuple(self._mesh.x_e.shape)
 
-    def _layer_widths(self, n_layers, kind, nex, rows):
+    def _layer_widths(self, n_layers, kind, nex, rows, ney=None):
         """``interface_coarsening`` checked against the padded mesh (``nex`` model-wide
-        columns, ``rows`` per layer with the pads), or None when every layer keeps the
-        model's element width."""
+        columns, and ``ney`` along y in 3-D, ``rows`` per layer with the pads), or None
+        when every layer keeps the model's element width."""
         widths = self._interface_coarsening
         if widths is None:
             return None
@@ -1925,18 +1931,17 @@ class PropSEM:
                              f"per layer; got {list(self._interface_coarsening)}")
         if all(f == 1 for f in widths):
             return None
-        if kind != "quad9":
-            raise NotImplementedError(
-                "interface_coarsening (doubling layers) is 2-D only so far: the Quad9 mesh of "
-                "the 'Deformed' 2-D classes")
         from .mesh.doubling import check_layer_widths
         try:
-            check_layer_widths(nex, rows, widths)
+            check_layer_widths(nex, rows, widths, ney=ney)
         except ValueError as err:
+            size = (f"{nex} elements wide" if ney is None
+                    else f"{nex} x {ney} elements (x, y)")
+            axes = "nx or abcn" if ney is None else "nx, ny or abcn"
             raise ValueError(
-                f"{err}. The mesh is {nex} elements wide with its absorbing layers "
-                f"((nx - 1) / n_order + the abcn / n_order elements on each absorbing side): "
-                f"change nx or abcn") from None
+                f"{err}. The mesh is {size} with its absorbing layers "
+                f"((n - 1) / n_order + the abcn / n_order elements on each absorbing side): "
+                f"change {axes}") from None
         return widths
 
     @property

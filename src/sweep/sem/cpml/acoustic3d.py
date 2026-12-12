@@ -30,7 +30,9 @@ import torch
 
 from ._axis import damping_profile as _damping_profile
 from ._axis import gradient_along as _gradient_along
+from ._axis import gradient_on_lines as _gradient_on_lines
 
+from ..mesh.conforming import is_conforming
 from ..mesh.hex8 import Hex8Mesh
 
 
@@ -119,6 +121,23 @@ def build_cpml3d(
     a_y, b_y = _ab_coeffs(sigma_y, alpha_y, dt)
     a_z, b_z = _ab_coeffs(sigma_z, alpha_z, dt)
 
+    to_t = lambda arr: torch.as_tensor(arr.reshape(-1), dtype=dtype, device=device)
+    if is_conforming(mesh):
+        # no grid lines: the same differences along the element GLL lines through each
+        # node (ξ lines for x, η for y, γ for z), the grid's on a structured mesh
+        ib = mesh.ibool.detach().cpu().numpy()
+        host = lambda t: t.detach().cpu().numpy()
+        return CPML3DProfile(
+            sides=tuple(sides),
+            pml_thickness=max(Lx, Ly, Lz),
+            a_x=a_x.to(dtype), b_x=b_x.to(dtype),
+            dbx_dx=to_t(_gradient_on_lines(host(b_x), host(mesh.x_global), ib, 3)),
+            a_y=a_y.to(dtype), b_y=b_y.to(dtype),
+            dby_dy=to_t(_gradient_on_lines(host(b_y), host(mesh.y_global), ib, 2)),
+            a_z=a_z.to(dtype), b_z=b_z.to(dtype),
+            dbz_dz=to_t(_gradient_on_lines(host(b_z), host(mesh.z_global), ib, 1)),
+        )
+
     # ∂b/∂* by finite differences on the structured global mesh (row-major
     # (z, y, x)), along every grid line with its own coordinates: a topography
     # mesh grades each column differently (see the 2-D builder).
@@ -130,7 +149,6 @@ def build_cpml3d(
     dbx_dx = _gradient_along(grid(b_x), grid(mesh.x_global), axis=2)
     dby_dy = _gradient_along(grid(b_y), grid(mesh.y_global), axis=1)
     dbz_dz = _gradient_along(grid(b_z), grid(mesh.z_global), axis=0)
-    to_t = lambda arr: torch.as_tensor(arr.reshape(-1), dtype=dtype, device=device)
 
     return CPML3DProfile(
         sides=tuple(sides),

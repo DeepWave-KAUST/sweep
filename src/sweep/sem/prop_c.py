@@ -858,9 +858,46 @@ BIOT2D_MAX_COPIES = 4
 _BIOT2D = (BiotVSSEM2DDeformed, BiotAnisoPermSEM2DDeformed, ViscoBiotVSSEM2DDeformed)
 
 
-def c_doubling_supported(equation) -> bool:
-    """Do the CUDA kernels run ``equation`` (a class) on a mesh with doubling bricks?"""
+# The 3-D classes whose kernels are checked against eager on doubled Hex27 meshes
+# (test_sem_doubling3d); the rest fall back to eager there. The acoustic class only
+# without a C-PML: with one, its impl='c' route is the DD strip driver, which cuts the
+# mesh into columns of elements. The 3-D Biot kernels group each node's flux copies
+# by their count, four groups (1, 2, 4, 8, a structured mesh); a doubled mesh has
+# seven (a node is in up to twelve elements).
+_DOUBLING_3D = (ElasticVSSEM3DDeformed, ElasticVTISEM3DDeformed, ElasticTTISEM3DDeformed,
+                ViscoElasticVSSEM3DDeformed, ElasticSEM3DDeformed, AcousticSEM3DDeformed)
+
+
+def c_doubling_supported(equation, has_cpml: bool = True) -> bool:
+    """Do the CUDA kernels run ``equation`` (a class) on a mesh with doubling bricks,
+    with or without a C-PML?"""
+    from .fields import mesh_kind
+    if mesh_kind(equation) == "hex27":
+        if issubclass(equation, AcousticSEM3DDeformed) and has_cpml:
+            return False
+        return equation in _DOUBLING_3D
     return not issubclass(equation, _BIOT2D)
+
+
+def c_doubling_refusal(equation) -> str:
+    """Why impl='c' does not run ``equation`` on doubling layers."""
+    from .fields import mesh_kind
+    if mesh_kind(equation) == "hex27":
+        if issubclass(equation, AcousticSEM3DDeformed):
+            why = ("with a C-PML its kernels run on the DD strip driver, which cuts the "
+                   "mesh into columns of elements, and a doubled mesh has none (without "
+                   "one, abcn=0, they run)")
+        elif issubclass(equation, BiotVSSEM3DDeformed):
+            why = ("the 3-D Biot kernels take a node's flux copies in four groups by "
+                   "their count (1, 2, 4, 8, a structured mesh), and on a doubled mesh a "
+                   "node is in up to twelve elements")
+        else:
+            why = "its impl='c' route is not checked on 3-D doubling layers yet"
+    else:
+        why = (f"a brick's corners are in six elements, the 2-D Biot kernels take "
+               f"{BIOT2D_MAX_COPIES}")
+    return (f"impl='c' has no kernels for {equation.__name__} on doubling layers: {why}. "
+            f"Use impl='eager', or impl=None, which runs it there.")
 
 
 def c_checkpoint_supported(equation) -> bool:

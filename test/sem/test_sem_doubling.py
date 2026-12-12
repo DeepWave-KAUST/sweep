@@ -18,8 +18,8 @@ import torch
 
 from sweep.propagator import BoundarySaving, Ckpt, EagerOptions
 from sweep.sem import (AcousticElasticSEM2D, AcousticPotentialSEM2D, AcousticSEM2DDeformed,
-                       AcousticSEM3DDeformed, BiotVSSEM2DDeformed, ElasticSEM2DDeformed,
-                       ElasticVSSEM2DDeformed, PropSEM, suggest_grading)
+                       BiotVSSEM2DDeformed, ElasticSEM2DDeformed, ElasticVSSEM2DDeformed,
+                       PropSEM, suggest_grading)
 from sweep.sem.equations.acoustic2d_deformed import AcousticSEM2DDeformed as _AcousticEq
 from sweep.sem.mesh.conforming import is_conforming
 from sweep.sem.mesh.doubling import build_doubled_quad9
@@ -203,10 +203,6 @@ def test_the_widths_are_checked():
         _prop([1, 2, 2], [4, 3])
     with pytest.raises(ValueError, match="needs interfaces"):
         PropSEM(AcousticSEM2DDeformed, shape=SHAPE, dh=DH, n_order=N, dt=DT,
-                interface_coarsening=[1, 2])
-    with pytest.raises(NotImplementedError, match="2-D only"):
-        PropSEM(AcousticSEM3DDeformed, shape=(17, 17, 33), dh=DH, n_order=N, dt=DT, abcn=16,
-                interfaces=[np.full((17, 33), 8.0)], interface_elements=[2, 2],
                 interface_coarsening=[1, 2])
 
 

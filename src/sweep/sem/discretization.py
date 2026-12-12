@@ -196,10 +196,11 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
     which stays the lateral one. With a ``topography`` (rows, as PropSEM takes it) the
     first layer reaches below its deepest point.
 
-    ``coarsen=True`` (2-D, ``growth=2``) widens each layer's elements as it heightens
-    them, ``2**k`` of the model's for rows ``2**k`` times taller, through doubling layers
-    (PropSEM's ``interface_coarsening``): fewer elements again, and a layer wider than
-    both its neighbours gets two rows at least, one for each doubling. PropSEM checks
+    ``coarsen=True`` (``growth=2``) widens each layer's elements as it heightens them
+    (along x, and along y in 3-D), ``2**k`` of the model's for rows ``2**k`` times
+    taller, through doubling layers (PropSEM's ``interface_coarsening``): fewer
+    elements again. A doubling takes one element row of the wider layer in 2-D and two
+    in 3-D; a layer too thin for its doublings is widened one step less. PropSEM checks
     that the mesh's width with its absorbing layers takes the doublings.
     """
     import warnings
@@ -217,8 +218,6 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
     if coarsen and growth != 2.0:
         raise ValueError(f"coarsen=True doubles the element width layer by layer; it needs "
                          f"growth=2, got {growth}")
-    if coarsen and v.ndim != 2:
-        raise NotImplementedError("coarsen=True (doubling layers) is 2-D only so far")
     nz = v.shape[0]
     if (nz - 1) % n_order:
         raise ValueError(f"(nz - 1) = {nz - 1} must be a multiple of n_order = {n_order}, as "
@@ -242,17 +241,33 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
         deepest = float(np.max(np.asarray(topography, dtype=np.float64)))
         first = min(n_blocks, int(np.ceil(deepest / n_order)) + 1)
         level[:first] = 0
-    for _ in range(2):                           # neighbours at most one level apart
-        for b in range(1, n_blocks):
-            level[b] = min(level[b], level[b - 1] + 1)
-        for b in range(n_blocks - 2, -1, -1):
-            level[b] = min(level[b], level[b + 1] + 1)
-    groups = []                                  # [first block, last block + 1, level]
-    for b in range(n_blocks):                    # (the topography's blocks are all level 0)
-        if groups and groups[-1][2] == int(level[b]):
-            groups[-1][1] = b + 1
-        else:
-            groups.append([b, b + 1, int(level[b])])
+    per = 1 if v.ndim == 2 else 2                # element rows a doubling takes
+
+    def doublings(groups, k):
+        """The element rows group ``k``'s doublings take (wider than a neighbour)."""
+        lev = groups[k][2]
+        above = groups[k - 1][2] if k else lev
+        below = groups[k + 1][2] if k + 1 < len(groups) else lev
+        return per * (int(lev > above) + int(lev > below))
+
+    while True:
+        for _ in range(2):                       # neighbours at most one level apart
+            for b in range(1, n_blocks):
+                level[b] = min(level[b], level[b - 1] + 1)
+            for b in range(n_blocks - 2, -1, -1):
+                level[b] = min(level[b], level[b + 1] + 1)
+        groups = []                              # [first block, last block + 1, level]
+        for b in range(n_blocks):                # (the topography's blocks are all level 0)
+            if groups and groups[-1][2] == int(level[b]):
+                groups[-1][1] = b + 1
+            else:
+                groups.append([b, b + 1, int(level[b])])
+        thin = [k for k in range(len(groups)) if coarsen
+                and groups[k][1] - groups[k][0] < doublings(groups, k)]
+        if not thin:
+            break
+        for k in thin:                           # too thin for its doublings: a step less
+            level[groups[k][0]:groups[k][1]] -= 1
     if len(groups) == 1:
         if groups[0][2] == 0:
             h0 = n_order * dh
@@ -264,11 +279,8 @@ def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: flo
     for k, (a, b, lev) in enumerate(groups):
         q = b - a
         p = max(1, int(np.ceil(q / growth ** lev - 1e-9)))
-        if coarsen:                              # a doubling at the top and at the bottom
-            above = groups[k - 1][2] if k else lev
-            below = groups[k + 1][2] if k + 1 < len(groups) else lev
-            if lev > above and lev > below:
-                p = max(p, min(2, q))
+        if coarsen:                              # the rows its doublings take
+            p = max(p, doublings(groups, k))
         elements.append(p)
         heights.append(q * n_order * dh / p)
         rows.append((a * n_order, b * n_order))

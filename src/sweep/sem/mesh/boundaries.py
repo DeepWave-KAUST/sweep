@@ -59,10 +59,11 @@ def free_surface_node_idx(mesh, sides, device) -> torch.Tensor:
     empty = torch.zeros(0, dtype=torch.long, device=device)
     if not sides:
         return empty
-    if is_conforming(mesh):
+    if is_conforming(mesh) and mesh_ndim(mesh) == 2:
         # by named sets of faces (sweep.sem.mesh.conforming): the sides of an upright
         # mesh, or the sets a mesh turned any way carries (a free surface read from a
-        # file); the same nodes as the sides' rows and columns below
+        # file); the same nodes as the sides' rows and columns below. A hexahedral mesh
+        # with explicit connectivity is upright and carries its sides (below).
         unknown = [s for s in sides if s not in mesh.faces]
         if unknown:
             raise ValueError(f"unknown boundary face set(s) {unknown}; this mesh has "

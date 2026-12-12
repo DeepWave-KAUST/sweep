@@ -462,21 +462,28 @@ def _locate_in_quad9(mesh: Quad9Mesh, x: float, z: float
     return int(e[0]), float(xi[0]), float(eta[0])
 
 
-def _locate_in_conforming_many(mesh, xz):
-    """``(elem_id, ξ, η)`` (each ``(P,)``) of ``P`` points ``(x, z)`` in a mesh
-    with explicit connectivity (:mod:`sweep.sem.mesh.conforming`): the
-    candidates are the elements around each point
-    (:func:`_conforming_candidates`), nearest first."""
-    xz = np.asarray(xz, dtype=np.float64).reshape(-1, 2)
+def _is_hex(mesh) -> bool:
+    """A hexahedral mesh: Hex8, Hex27, or one with explicit connectivity in 3-D."""
+    return isinstance(mesh, (Hex8Mesh, Hex27Mesh)) or (is_conforming(mesh)
+                                                       and mesh.ibool.dim() == 4)
+
+
+def _locate_in_conforming_many(mesh, pts):
+    """``(elem_id, ξ, η[, γ])`` (each ``(P,)``) of ``P`` points ``(x, z)`` (3-D
+    ``(x, y, z)``) in a mesh with explicit connectivity
+    (:mod:`sweep.sem.mesh.conforming`): the candidates are the elements around
+    each point (:func:`_conforming_candidates`), nearest first."""
+    d = mesh.ibool.dim() - 1
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, d)
     geo = _locate_geometry(mesh)
-    elem, loc, failed, best = _locate_candidates(geo, xz, _conforming_candidates(mesh, xz))
+    elem, loc, failed, best = _locate_candidates(geo, pts, _conforming_candidates(mesh, pts))
     loc = np.clip(loc, -1.0, 1.0)
     if failed.size:
         i = failed[0]
-        raise RuntimeError(
-            f"could not locate (x={xz[i, 0]}, z={xz[i, 1]}) in any element of the mesh "
-            f"(nearest overshoot {best[i]:.2e})")
-    return elem, loc[:, 0], loc[:, 1]
+        at = ", ".join(f"{n}={v}" for n, v in zip("xyz" if d == 3 else "xz", pts[i]))
+        raise RuntimeError(f"could not locate ({at}) in any element of the mesh "
+                           f"(nearest overshoot {best[i]:.2e})")
+    return (elem,) + tuple(loc[:, k] for k in range(d))
 
 
 def _locate_in_hex27_many(mesh: Hex27Mesh, xyz):
@@ -750,7 +757,7 @@ def _build_point_stamps(mesh, coords):
     """Uncached :func:`build_point_stamps`."""
     loc = np.array(locate_points(mesh, coords), dtype=np.float64)
     elem = loc[:, 0].astype(np.int64)
-    if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
+    if _is_hex(mesh):
         return _hex_stamps(mesh, elem, loc[:, 1], loc[:, 2], loc[:, 3])
     return _quad_stamps(mesh, elem, loc[:, 1], loc[:, 2])
 
@@ -1015,9 +1022,26 @@ def _build_moment_stamp3(mesh, x, y, z):
     if not any(on):
         return stamp
     snap = lambda v: max(-1.0, min(1.0, v)) if abs(v) < 1 - tol else (1.0 if v > 0 else -1.0)
+    found = []
+    if is_conforming(mesh):
+        # no columns: every candidate element around the point that holds it (a corner
+        # of a doubling brick is in more elements than the eight of a structured mesh)
+        cand = _conforming_candidates(mesh, np.array([[x, y, z]], dtype=np.float64),
+                                      k=32)[0]
+        for e in cand[cand >= 0]:
+            got = _hex_local_in(mesh, int(e), (x, y, z), (0.0, 0.0, 0.0))
+            if got is None or max(abs(v) for v in got) > 1 + 10 * tol:
+                continue
+            found.append((int(e), tuple(snap(v) for v in got)))
+        if len(found) < 2:                 # on the outer boundary, one element
+            return stamp
+        angles = [_solid_angle(mesh, e, local) for e, local in found]
+        total = sum(angles)
+        parts = _hex_stamps(mesh, [e for e, _ in found],
+                            *([local[m] for _, local in found] for m in range(3)))
+        return EdgeStamp(parts=parts, weights=[a / total for a in angles])
     nex, ney, nez = mesh.nex, mesh.ney, mesh.nez
     ex0, ey0, ez0 = e0 % nex, (e0 // nex) % ney, e0 // (nex * ney)
-    found = []
     for dz in ((-1, 0, 1) if on[2] else (0,)):
         for dy in ((-1, 0, 1) if on[1] else (0,)):
             for dx in ((-1, 0, 1) if on[0] else (0,)):
@@ -1040,7 +1064,7 @@ def _build_moment_stamp3(mesh, x, y, z):
 
 
 def _build_moment_stamp(mesh, *coords):
-    if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
+    if _is_hex(mesh):
         return _build_moment_stamp3(mesh, *coords)
     conforming = is_conforming(mesh)
     if not (conforming or isinstance(mesh, (Quad4Mesh, Quad9Mesh))):

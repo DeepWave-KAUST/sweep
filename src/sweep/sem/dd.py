@@ -1414,7 +1414,8 @@ class SEMModelParallel:
             raise NotImplementedError(
                 "SEM DD cuts the mesh into strips of element columns; a mesh with explicit "
                 "connectivity (doubling layers, interface_coarsening) has none -- run it on "
-                "one GPU")
+                "one GPU (the 3-D acoustic classes with a C-PML take impl='c' through these "
+                "strips even there: use impl='eager' for them)")
         if not torch.cuda.is_available():
             raise RuntimeError("SEM DD runs the impl='c' stepped loop: CUDA "
                                "is required")

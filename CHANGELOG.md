@@ -9,6 +9,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+- SEM: **3-D doubling layers** (`interface_coarsening` on `Hex27Mesh`; `ConformingHex27Mesh`).
+  A doubling takes two element rows, one widening the elements along x and the next along y
+  (36 elements under 4 x 4 narrow ones). Every 3-D curved-mesh class runs on it on eager; on
+  `impl='c'` the velocity-stress classes, the displacement class and the acoustic class
+  without a C-PML do, to float32 round-off of eager in float64, and the acoustic class with
+  one and the Biot class run on eager. With one medium the 3-D records match the uniform
+  mesh's to 3.4e-5 (acoustic) and 5.5e-4 (velocity-stress) at 6 Hz, and the gradient central
+  differences to 1.3e-12. On notebook 63's 3-D model, 11988 elements instead of 28512 and
+  1.1 s instead of 2.6 s a shot (CUDA), the records within 3.7e-4.
+  `suggest_grading(coarsen=True)` takes 3-D models. Plane-wave incidence, `return_wavefield`
+  and the multi-GPU decomposition still refuse doubled meshes. Notebook 63 and the user
+  guide's *Doubling layers*.
+
 ### Fixed
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of

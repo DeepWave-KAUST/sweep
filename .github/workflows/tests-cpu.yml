@@ -35,7 +35,9 @@ jobs:
     #
     # test/sem without Biot took 25 min in one job, near the timeout. It runs in
     # four shards of about 6 min each (per-file times measured 2026-11-05):
-    # sem-1..3 take the slowest files by name, `sem` everything else.
+    # sem-1..3 take the slowest files by name, `sem` everything else. (2026-12-11:
+    # `sem` 11.7 min, sem-3 3.4 min; the two 3-D mesh files, 2.5 min on four
+    # cores, went to sem-3.)
     #
     # The rest of test/ took 20 min of tests, plus ~6 min building the host
     # core when its cache misses (any change under csrc): 27 min, near the
@@ -71,7 +73,9 @@ jobs:
               test/sem/test_sem_fs_cpml_interface.py
               test/sem/test_sem_visco_elastic_displacement.py
               test/sem/test_sem_vs_bs_exact.py
-            floor: 15
+              test/sem/test_sem_doubling3d.py
+              test/sem/test_sem_conforming_hex27.py
+            floor: 30
           - name: sem
             args: >-
               test/sem --ignore=test/sem/test_biot_sem.py
@@ -85,6 +89,8 @@ jobs:
               --ignore=test/sem/test_sem_fs_cpml_interface.py
               --ignore=test/sem/test_sem_visco_elastic_displacement.py
               --ignore=test/sem/test_sem_vs_bs_exact.py
+              --ignore=test/sem/test_sem_doubling3d.py
+              --ignore=test/sem/test_sem_conforming_hex27.py
             floor: 300
           - name: rest-1
             args: >-
