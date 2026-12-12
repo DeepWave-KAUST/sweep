@@ -39,7 +39,10 @@ extreme scale: a wavelet of `2**-14` or `2**50`, or a model `2**7` times larger.
 may come on top, never alone: `cos >= 1 - 1e-4` admits a 1.4% error, and the tests that
 compared with eager float32 by a cosine, at sources of 1e10 to 1e12, missed the CUDA
 core's flush to zero for months. A disagreement that changes with the scale is a bug to
-find, not an artefact to scale away.
+find, not an artefact to scale away. Where the two backwards spend an approximation
+differently, as with a quantised boundary-saving ring (the rounding moves both gradients
+equally far, but not onto the same grid points), the test compares how far it moves each
+one's gradient from its own exact run: `test/sem/test_sem_bs_store_dtype.py`.
 
 Three tests hold this for every equation with an `impl='c'` path, read from the
 registries, so a newly wired equation is covered without editing them:

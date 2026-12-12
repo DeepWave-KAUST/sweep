@@ -28,7 +28,6 @@ RELATIVE = re.compile(r"_rel\s*\(|rel_l2|relative|\.norm\(\)\s*/|np\.linalg\.nor
 COSINE_ONLY = {
     "sem/test_propsem_c_3d.py",
     "sem/test_propsem_c_3d_topography.py",
-    "sem/test_sem_bs_store_dtype.py",
     "sem/test_sem_c_acoustic3d.py",
     "sem/test_sem_c_acoustic3d_deformed.py",
     "sem/test_sem_c_biot3d.py",
