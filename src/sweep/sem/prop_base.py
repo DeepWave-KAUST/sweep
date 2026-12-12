@@ -68,6 +68,7 @@ checkpointing supported.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import math
@@ -81,7 +82,7 @@ from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
-from .backward_scale import BackwardScale
+from .backward_scale import BackwardScale, scaled_above
 from .cdrive import backward_will_run
 from .cpml.elastic_vs import refuse_free_waveguide
 from .equations.acoustic2d import AcousticSEM2D
@@ -1935,8 +1936,10 @@ class PropSEM:
             wavelet, sources, receivers, models = (
                 scale.input(x) for x in (wavelet, sources, receivers, models))
             kw = {k: scale.input(v) for k, v in kw.items()}
-        out = self._forward_fields(wavelet, sources, receivers,
-                                   models=models, **kw)
+        # the CUDA driver calls inside run at this call's scale, not at their own
+        with (scaled_above() if scale is not None else contextlib.nullcontext()):
+            out = self._forward_fields(wavelet, sources, receivers,
+                                       models=models, **kw)
         if scale is not None and self._illumination is not None:
             self._illumination.backward_scale = scale    # R adds the unscaled adjoint
         if isinstance(out, tuple):                       # return_wavefield

@@ -94,8 +94,30 @@ and this project adheres to
   as eager float32 is, from 1e-2 to 1e15 times a unit wavelet (from 1e-6 in
   the elastic solid); below 1e-2 the exact Biot moduli gradients are under
   FLT_MIN themselves. A `create_graph` backward runs unscaled. It costs
-  0.6-1.0 ms per call. The low-level `SEMCudaPropagator`,
-  `SEMGraphGradRunner` and `SEMModelParallel` are not scaled.
+  0.6-1.0 ms per call.
+- SEM, `impl='c'`: the low-level `SEMCudaPropagator`, `SEMGraphGradRunner`
+  and `SEMModelParallel` lost the same increments. At a unit Ricker with
+  `PropSEM`'s acquisition, against eager float64, `SEMCudaPropagator` was off
+  by 6e-3 to 5e-2 in a 2-D Biot rock's H, mu, C, M and by 4e-4 to 6e-4 in
+  `ElasticVSSEM2DDeformed`'s vp, vs, rho under an explosion, and all three
+  entries by 0.88 to 0.96 in `ElasticSEM2DDeformed`'s under one. Each CUDA
+  call they make now runs its backward the same way, from its records back
+  to the arrays the kernels read (`cdrive.apply_recorded`,
+  `SEMModelParallel.run`), and they match `PropSEM` at a unit wavelet (3e-6
+  to 2e-5). The models those arrays are built from lie outside the scale:
+  with velocities, the gradients in the moduli are denormal at 1e-2 times a
+  unit wavelet, where vp, vs, rho of the displacement explosion are off by
+  about 1e-4 (`PropSEM` by 3e-6); a misfit times `2**40`, with the gradients
+  divided by it again, brings them to 3e-6 to 5e-6 down to 1e-4 times the
+  wavelet. The ranks of a domain decomposition run at
+  one scale, each rank's peak going through an all-reduce (max), one float64
+  per backward: with a scale per rank the 2-GPU gradient was off by 0.21 to
+  0.29 from the single-domain one. `SEMGraphGradRunner` picks the scale
+  inside its captured backward, again at every replay. A call inside
+  `PropSEM.forward` is not scaled a second time; the receiver term of the
+  illumination takes the call's own scale back out. It costs 0.3-1.1 ms per
+  `SEMCudaPropagator` call on an RTX 6000 Ada, about 1 % of a two-strip
+  `SEMModelParallel` call, and nothing measurable under `SEMGraphGradRunner`.
 - SEM, Biot: the gradients in rho, rho_f, m and b go through the backward of
   the drag operators' `torch.linalg.matrix_exp`, which is the less accurate
   the larger its cotangent (against mpmath: 3e-15 at 1, 7e-10 at 2**20, 6e-4

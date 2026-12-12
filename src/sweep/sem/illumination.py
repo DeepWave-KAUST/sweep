@@ -31,7 +31,8 @@ each domain apart.
 
 Neither feeds the gradient: turning them on does not change it. PropSEM runs its
 backward on a power of two times the incoming gradient (``sweep.sem.backward_scale``),
-so the adjoint wavefield arrives scaled; ``R`` takes it back out as it adds each step.
+and a CUDA driver call made without it on its own one, so the adjoint wavefield
+arrives scaled; ``R`` takes the scale back out as it adds each step.
 """
 
 from __future__ import annotations
@@ -144,14 +145,22 @@ def to_model(acc: torch.Tensor, prop, gll_native: bool) -> torch.Tensor:
 
 
 class _Part:
-    """One CUDA call's accumulators: the forward's, then the backward's."""
+    """One CUDA call's accumulators: the forward's, then the backward's. ``box``
+    is the call's own backward scale, which a driver call made outside
+    PropSEM.forward runs at (``sweep.sem.cdrive.apply_recorded``)."""
 
-    def __init__(self, src, holder=None):
+    def __init__(self, src, holder=None, box=None):
         self.src, self.rec, self.rec_seen = src, None, False
-        self.holder = holder
+        self.holder, self.box = holder, box
 
     def adjoint_scale(self):
-        return None if self.holder is None else self.holder.adjoint_scale()
+        """The power of two this call's adjoint arrives multiplied by: the
+        holder's (PropSEM's) times the call's own; None when neither scales."""
+        s = None if self.holder is None else self.holder.adjoint_scale()
+        own = None if self.box is None else self.box.scale
+        if own is None:
+            return s
+        return own if s is None else s * own.to(s)
 
 
 class Illumination:
@@ -176,10 +185,11 @@ class Illumination:
         self.sinks.append(s)
         return s
 
-    def add_nodes(self, src):
+    def add_nodes(self, src, scale=None):
         """A node accumulator filled elsewhere (a CUDA driver's forward);
-        returns the part whose ``rec`` its backward fills."""
-        part = _Part(src, holder=self)
+        returns the part whose ``rec`` its backward fills. ``scale``: the call's
+        own BackwardScale, when it has one."""
+        part = _Part(src, holder=self, box=scale)
         self.sinks.append(part)
         return part
 

@@ -1,4 +1,4 @@
-"""Run a PropSEM backward on a power-of-two multiple of the incoming gradient.
+"""Run an SEM backward on a power-of-two multiple of the incoming gradient.
 
 In SI units the gradients in the elastic moduli are tiny: with a unit Ricker,
 ``max |dL/dlambda|`` is 5.6e-34 for a 2-D Biot rock and 5.9e-32 for an explosive
@@ -31,6 +31,29 @@ cotangent it receives (against mpmath: 3.1e-15 at 1, 6.6e-10 at 2**20, 5.8e-4 at
 in m and b at 1e15 times the wavelet were off by 2.3e-2 and 3.4e-2, eager float32
 and impl='c' alike; after it by 2.7e-5 and 4.6e-5.
 
+Where the scale sits. ``PropSEM.forward`` puts one around its whole call, from
+the records back to its models: that also covers the eager path and the chain that
+builds the kernels' inputs (the drag's matrix_exp above). The callers that drive
+the kernels without it -- ``SEMCudaPropagator``, ``SEMGraphGradRunner``,
+``SEMModelParallel`` -- get one per driver call instead, from the Function's
+records back to its inputs, which is where the flush is (:func:`call_scale` and
+:func:`apply_scaled`, from ``cdrive.apply_recorded`` and ``SEMModelParallel.run``).
+Before they did, at a unit wavelet, a 2-D Biot rock on ``SEMCudaPropagator`` was
+off by 5.6e-3 / 1.0e-2 / 9.3e-3 / 4.7e-2 in H / mu / C / M, and the displacement
+form of the elastic solid under an explosion, on all three, by 0.92 / 0.88 / 0.96
+in vp / vs / rho -- its gradients were all but gone. Inside ``PropSEM.forward``
+(:func:`scaled_above`) a driver call is not scaled a second time.
+
+A domain decomposition runs one adjoint over its ranks, which meet in every halo
+sum and in the receiver rows a cut shares: they must run at one scale. Each rank's
+peak goes through an all-reduce (max) before the exponent is taken (``reduce`` in
+:func:`pow2_scale`), one float64 per backward.
+
+The scale is a 0-dim tensor on the gradients' device, picked by device operations
+without a host synchronisation, so ``SEMGraphGradRunner`` captures the choice into
+its backward graph with the rest: every replay picks it again from that replay's
+gradient.
+
 Only a first-order backward is scaled. A ``create_graph`` backward (a
 Hessian-vector product) also sends cotangents into the forward graph at its
 inner nodes, where the output's scale never reached them, so it runs unscaled,
@@ -38,24 +61,57 @@ and so does every backward of that call after it.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import math
+
 import torch
 
 from sweep._float64 import float64_device
 
-__all__ = ["BackwardScale", "pow2_scale"]
+__all__ = ["BackwardScale", "apply_scaled", "call_scale", "pow2_scale", "scaled_above"]
+
+# set while PropSEM.forward runs a call whose backward it scales itself
+_ABOVE = contextvars.ContextVar("sweep_sem_backward_scaled_above", default=False)
 
 
-def pow2_scale(grads):
+@contextlib.contextmanager
+def scaled_above():
+    """While open, :func:`call_scale` declines: the caller scales the whole call
+    itself (``PropSEM.forward``, from its records back to its models)."""
+    token = _ABOVE.set(True)
+    try:
+        yield
+    finally:
+        _ABOVE.reset(token)
+
+
+def pow2_scale(grads, reduce=None, device=None):
     """``2**-e`` with ``e`` the binary exponent of the largest ``|g|`` over ``grads``,
     so that the scaled maximum lies in [0.5, 1). A 0-dim float64 tensor on the
     gradients' device (on the CPU for MPS, which has no float64); 1 when they are all
     zero or not finite. ``e`` is clipped to [-126, 126], which keeps ``s`` a normal
-    float32."""
+    float32.
+
+    ``reduce`` makes the choice a common one: it takes the local peak (a 1-element
+    float64 tensor) and returns the peak over everyone who shares the adjoint -- the
+    ranks of a domain decomposition, by an all-reduce max -- so that each of them
+    picks the same ``s``. Every rank must join, so it is called also when ``grads``
+    hold no element: the peak is then 0, on ``device``. A non-finite peak goes in as
+    +inf, so that all of them fall back to 1 together."""
     peaks = [g.detach().abs().amax() for g in grads if g.numel()]
-    if not peaks:
+    if not peaks and reduce is None:
         return None
-    work = float64_device(peaks[0].device)          # the CPU on MPS: no float64 there
-    m = torch.stack([p.to(work).double() for p in peaks]).amax()
+    if peaks:
+        work = float64_device(peaks[0].device)      # the CPU on MPS: no float64 there
+        m = torch.stack([p.to(work).double() for p in peaks]).amax()
+    else:
+        work = float64_device(torch.device(device if device is not None
+                                           else grads[0].device))
+        m = torch.zeros((), dtype=torch.float64, device=work)
+    if reduce is not None:
+        m = torch.where(torch.isfinite(m), m, torch.full_like(m, math.inf))
+        m = reduce(m.reshape(1).clone()).reshape(())
     e = torch.frexp(m).exponent.clamp(-126, 126)
     one = torch.ones_like(m)
     return torch.where(torch.isfinite(m) & (m > 0), torch.ldexp(one, -e), one)
@@ -100,13 +156,18 @@ class BackwardScale:
     ``retain_grad`` on the returned tensor still see the unscaled gradient, the
     tensor is the propagator's own (in-place edits stay allowed), and an edit of
     it in place leaves that node on every path of the backward.
+
+    ``reduce``: the scale is chosen together with the other ranks of a domain
+    decomposition (see :func:`pow2_scale`); ``device`` is where this rank's peak
+    lives when no gradient reaches it.
     """
 
-    __slots__ = ("scale", "off")
+    __slots__ = ("scale", "off", "reduce", "device")
 
-    def __init__(self):
+    def __init__(self, reduce=None, device=None):
         self.scale = None
         self.off = False
+        self.reduce, self.device = reduce, device
 
     def input(self, x):
         """``x`` behind the unscaling identity, if it is a tensor that requires
@@ -119,11 +180,15 @@ class BackwardScale:
         return x
 
     def watch(self, out):
-        """Scale the gradient that reaches ``out``; returns ``out`` itself."""
-        if torch.is_tensor(out):
-            root = out if out._base is None else out._base
-            if root.grad_fn is not None:
-                root.grad_fn.register_prehook(self._prehook)
+        """Scale the gradient that reaches ``out``; returns ``out`` itself. A tuple or
+        list stands for the outputs of one Function, which share its node: the first
+        of them that has one is watched."""
+        for t in (out if isinstance(out, (list, tuple)) else (out,)):
+            if torch.is_tensor(t):
+                root = t if t._base is None else t._base
+                if root.grad_fn is not None:
+                    root.grad_fn.register_prehook(self._prehook)
+                    break
         return out
 
     def _prehook(self, grad_outputs):
@@ -132,9 +197,31 @@ class BackwardScale:
         if self.off:
             return None
         live = [g for g in grad_outputs if g is not None]
-        s = pow2_scale(live) if live else None
+        # with a reduce, every rank joins it -- also one that no gradient reached
+        s = (pow2_scale(live, self.reduce, self.device)
+             if live or self.reduce is not None else None)
         self.scale = s
         if s is None:
             return None
         return tuple(None if g is None else g * s.to(device=g.device, dtype=g.dtype)
                      for g in grad_outputs)
+
+
+def call_scale(need_bwd, reduce=None, device=None):
+    """The scale of one CUDA driver call: a :class:`BackwardScale` when a backward will
+    run through it (``need_bwd``); ``None`` when none will, or when the caller scales
+    the whole call itself (inside :func:`scaled_above`). ``reduce`` and ``device`` as
+    on :class:`BackwardScale`."""
+    if not need_bwd or _ABOVE.get():
+        return None
+    return BackwardScale(reduce, device)
+
+
+def apply_scaled(box, fn, args):
+    """``fn.apply(*args)`` with its backward run at ``box``'s power of two: every
+    tensor argument behind :meth:`BackwardScale.input`, the outputs watched. With
+    ``box=None`` it is applied as it is."""
+    if box is None:
+        return fn.apply(*args)
+    return box.watch(fn.apply(*(box.input(a) if torch.is_tensor(a) else a
+                                for a in args)))
