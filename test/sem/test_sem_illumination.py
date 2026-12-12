@@ -17,6 +17,8 @@ PropTorch's pair, and SPECFEM2D's first approximate Hessian for the source one.
 """
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pytest
 import torch
@@ -205,14 +207,21 @@ def test_c_matches_eager(kind, memory, shots):
         assert c is not None and tuple(c.shape) == _shape(kind, pc), name
         assert _rel(c, e) < 2e-4, (kind, name, _rel(c, e))
     # and on impl='c' the switch does not move the gradient beyond the run-to-run
-    # floor of its atomic assembly (two runs with it off)
+    # floor of its atomic assembly.  The floor is the largest difference among six
+    # runs with the switch off, and the run with it on is measured to the nearest of
+    # them.  With one run on against one off and the floor from a single pair, the
+    # ratio itself jittered (k = 4 failed about one full run of this test in 20 on an
+    # A100), and two off runs of the SH wavelet gradient can agree bit for bit (a
+    # floor of 0).  k = 12 is about three times the largest ratio the six-run form
+    # reached, 3.8, in 2e5 checks per case and card resampled from the 800-2350 runs
+    # of each case on an RTX 6000 Ada and an A100 (2026-12-12).
     off = [_run(kind, impl="c", dev="cuda", dtype=torch.float32, shots=shots, memory=mem,
-                illum=False) for _ in range(2)]
+                illum=False) for _ in range(6)]
     for j, on in enumerate([gw_c] + g_c):
-        a, b = (o[1] if j == 0 else o[2][j - 1] for o in off)
-        floor = float((a - b).abs().max())
-        moved = float((on - a).abs().max())
-        assert moved <= 4.0 * floor + 1e-7 * float(a.abs().max()), (j, moved, floor)
+        runs = [o[1] if j == 0 else o[2][j - 1] for o in off]
+        floor = max(float((a - b).abs().max()) for a, b in itertools.combinations(runs, 2))
+        moved = min(float((on - a).abs().max()) for a in runs)
+        assert moved <= 12.0 * floor + 1e-7 * float(runs[0].abs().max()), (j, moved, floor)
 
 
 @needs_c
