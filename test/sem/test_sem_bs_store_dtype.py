@@ -119,8 +119,10 @@ def _rel(a, b, crop=CROP):
 #              int8 scale 1% off to 2.4, bf16 truncated instead of rounded to 4.5,
 #              chi left out to >300, an ignored band_kind (an fp32 ring) to 0.98;
 #              but an int8 scale 0.1% off only to 1.2e-2 (c) and 1.6e-2 (eager), and
-#              the rings of the C-PML memory fields not at all: leaving any of them
-#              out changes it by 1e-11 at most in eager float64
+#              the rings of the C-PML memory fields not at all, because the crop
+#              hides them: psi_x and psi_z reach only the model's outermost line, and
+#              zeta_x and zeta_z not the gradient (left out, any of them changes the
+#              cropped error by 1e-11 at most in eager float64)
 RING_TOL = {"bf16": 3e-3, "int8": 2e-2}
 XIMPL_TOL = {"bf16": 3.5e-2, "int8": 2.5e-2}
 
