@@ -1557,22 +1557,3 @@ class SEMCudaPropagator(SEMPropagator):
             t(el._lam), t(el._mu), t(el._lam2mu), t(el._inv_M), t(el._w_rho_J),
             wav, c)
         return (seis_chi, seis_x, seis_z)
-
-
-def make_sem_propagator(eq, *, impl: str = "eager", **build_kwargs) -> SEMPropagator:
-    """Minimal ``impl`` switch. ``'eager'`` → :class:`SEMPropagator`; ``'c'`` →
-    :class:`SEMCudaPropagator` (compiled binding); ``'auto'`` → ``'c'`` when available
-    and the equation is supported (acoustic-potential, no CPML), else ``'eager'``.
-    Full :class:`PropSEM`-level wiring is a later step."""
-    cls = SEMPropagator
-    if impl == "c":
-        if not sem_c_available():
-            raise RuntimeError("impl='c' needs the compiled sweep._C SEM binding.")
-        cls = SEMCudaPropagator
-    elif impl == "auto":
-        supported = type(eq) in (AcousticPotentialSEM2D, ElasticSEM2DDeformed)
-        if sem_c_available() and supported:      # bare + CPML both implemented
-            cls = SEMCudaPropagator
-    elif impl != "eager":
-        raise ValueError(f"impl must be 'eager', 'c', or 'auto'; got {impl!r}")
-    return cls.build(eq, **build_kwargs)
