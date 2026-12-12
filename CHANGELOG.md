@@ -88,6 +88,15 @@ and this project adheres to
   fires once per process and is attributed to the calling line, whatever the
   depth of the call chain in between.
 
+### Removed
+- `sweep.sem.prop_c.make_sem_propagator`, the `impl` switch from before
+  `PropSEM` chose its own backend. Nothing in sweep called it, and its
+  `impl='auto'` chose from a two-class list of its own instead of the CUDA
+  dispatch table that `PropSEM` reads, so the two could pick different
+  backends for the same equation. Use `PropSEM(impl=...)`; a propagator for an
+  equation object is `sweep.sem.SEMPropagator.build(eq, ...)` (eager) or
+  `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
+
 ### Fixed
 - A source or receiver outside the model ran without a word, and what it gave
   depended on where it sat and on the impl. In the absorbing pad it was damped
@@ -109,9 +118,9 @@ and this project adheres to
   `ViscoElasticSEM2DDeformed` on `ElasticSEM2DDeformed`'s. The two lost their
   attenuation (on an A100, 0.30 and 0.55 relative L2 from eager at Q = 20;
   `ElasticSHSEM2DDeformed` now has a row of its own, see Added). The dispatch, the
-  shot-batch and CUDA-graph paths, `make_sem_propagator(impl='auto')` and the
-  boundary-saving and checkpoint predicates now match the exact class, and
-  those calls raise `NotImplementedError` (use `impl='eager'`).
+  shot-batch and CUDA-graph paths and the boundary-saving and checkpoint
+  predicates now match the exact class, and those calls raise
+  `NotImplementedError` (use `impl='eager'`).
   `SEMGraphGradRunner(...)(wavelet, eq=...)` refuses an equation of another
   class than the one it graphed. `PropSEM` already checked the exact class and
   is unchanged.

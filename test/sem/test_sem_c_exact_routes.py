@@ -7,7 +7,7 @@ ViscoAcousticPotentialSEM2D (row AcousticPotentialSEM2D), ViscoElasticSEM2DDefor
 directly, and the records came back without an error and without their attenuation,
 0.30 and 0.55 relative L2 from eager on an A100 (PropSEM gates on the exact class and
 never went there). The lookup is by the exact class now, in the dispatch and in the
-shot-batch, CUDA-graph, boundary-saving, checkpoint and ``impl='auto'`` predicates;
+shot-batch, CUDA-graph, boundary-saving and checkpoint predicates;
 the refusals come before anything runs, so they are checked here without a GPU. The
 classes with a row of their own (the 3-D VTI / TTI and visco-elastic ones among them)
 keep their kernels: their records against eager are in test_sem_tti3d.py,
@@ -25,17 +25,15 @@ import torch
 
 import sweep.sem as S
 import sweep.sem.equations as E
-from sweep.sem import prop_c
 from sweep.sem.cpml.acoustic import build_cpml
 from sweep.sem.cpml.elastic import build_elastic_cpml
 from sweep.sem.graph_runner import _graphable_call
 from sweep.sem.mesh.quad9 import build_axis_aligned_quad9
 from sweep.sem.prop_c import (C_SUPPORTED, SEMCudaPropagator, _C_ROUTES,
                               c_boundary_saving_supported, c_checkpoint_supported,
-                              c_route, make_sem_propagator, sem_c_available,
+                              c_route, sem_c_available,
                               sem_c_forward_shot_batch, sem_c_model_batchable,
                               sem_c_shot_batchable)
-from sweep.sem.propagator import SEMPropagator
 
 # the subclasses without a row, and the row isinstance took them to
 ORPHANS = {S.ViscoAcousticPotentialSEM2D: S.AcousticPotentialSEM2D,
@@ -151,16 +149,6 @@ def test_the_batched_and_graphed_paths_refuse_it(cls):
         _graphable_call(p)
     parent = ORPHANS[cls]
     assert sem_c_shot_batchable(_eq(parent))              # the parent's batch stays on
-
-
-@pytest.mark.parametrize("cls", list(ORPHANS), ids=[c.__name__ for c in ORPHANS])
-def test_auto_takes_eager_for_it(cls, monkeypatch):
-    """make_sem_propagator(impl='auto') on a box with the kernels: the parent takes
-    them, the subclass stays eager."""
-    monkeypatch.setattr(prop_c, "sem_c_available", lambda: True)
-    assert type(make_sem_propagator(_eq(cls), impl="auto", **_kw())) is SEMPropagator
-    parent = ORPHANS[cls]
-    assert type(make_sem_propagator(_eq(parent), impl="auto", **_kw())) is SEMCudaPropagator
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and sem_c_available()),
