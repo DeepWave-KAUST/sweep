@@ -126,12 +126,9 @@ is itself below FLT_MIN no float32 result can hold it, on either impl: the Biot 
 below 1e-2 times a unit wavelet, that large 3-D solid at 1e-4. A factor on the misfit
 stays in the gradients `PropSEM` returns (the scaling divides out only its own), so
 multiplying the misfit by a power of two (`2**40`, say) and dividing the gradients by it
-again brings them back into range -- on eager, and on `impl='c'` except in the 3-D
-displacement classes (`ElasticSEM3D`, `ElasticSEM3DDeformed`). Their imaging kernels
-apply the quadrature weight after the products of the two fields, so their partial sums
-are about 3000 times smaller than eager's and still underflow: in that large solid at
-1e-4 with the misfit times `2**40`, eager float32 is within 1.3e-6 of float64 and
-`impl='c'` within 3.1e-4 (vp).
+again brings them back into range, on both impls: in that large solid at 1e-4 with the
+misfit times `2**40`, `impl='c'` is within 1.6e-6 of float64 in vp and eager float32
+within 1.5e-6 (A100).
 
 The Biot drag operators are a float64 `torch.linalg.matrix_exp`, whose backward is the less
 accurate the larger the cotangent it receives (against mpmath: 3e-15 at 1, 6e-4 at

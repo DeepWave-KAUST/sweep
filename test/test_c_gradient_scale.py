@@ -46,19 +46,18 @@ WEAK = -30
 STRONG = (50, 44, 38, 32, 26, 20)
 # Cells where impl='c' is known to fail, "weak" or "strong" and the model; each must
 # still fail, so that its entry goes when it is fixed.
-# * AcousticVRZ/3D: the gradient kernels multiply by dt**2 last, so lam vp**2 z grad p is
-#   up to 1/dt**2 = 1e6 times the largest product in eager's backward, and the z
-#   gradient overflows from 2**40 in 2-D and 2**44 in 3-D, eager's from 2**48 in 2-D and
-#   not up to 2**50 in 3-D.
-# * AcousticTTI: --use_fast_math makes every division an approximate one (2 ulp), and
-#   the adjoint of S_n, ill-conditioned where grad p nearly vanishes, magnifies that
-#   rounding: at 2**26 epsilon, delta and theta move by 4.5e-4, 2.3e-3 and 2.1e-3
-#   against eager's 3.0e-5, 1.8e-4 and 1.6e-4, and by 2.8e-4 at most on a core built
-#   with --prec-div=true.
-KNOWN_C_ONLY = {"AcousticVRZ": {"strong/z"}, "AcousticVRZ3D": {"strong/z"},
-                "AcousticTTI": {"strong/epsilon", "strong/delta", "strong/theta"}}
-# The same rounding as AcousticTTI's puts AcousticVTI at 3.3 to 3.7 times eager's move at
-# 2**26 on an A100 (1.7 times on the --prec-div=true core): these cells may pass or fail.
+# * AcousticTTI strong/epsilon, delta and theta: at 2**26 they move by 4.5e-4, 2.3e-3 and
+#   2.1e-3, eager's by 3.0e-5, 1.8e-4 and 1.6e-4. One draw, not a fault found in
+#   impl='c': S_n and its derivatives follow the direction of grad p, which turns
+#   abruptly where grad p nearly vanishes, and these gradients move with the wavelet's
+#   scale in eager too. Over 15 source positions (A100) impl='c''s move is a median 1.0
+#   to 1.2 times eager's per model and from 0.04 to 15 times it, and eager's own move
+#   spans a factor of 100 to 160. Correctly rounded divisions in the qP kernels brought
+#   this position to 1.2 to 2.0 times eager's but made the move smaller at only 7 of the
+#   15 positions in vp, epsilon and delta (11 in theta), for 15% to 70% more step time.
+KNOWN_C_ONLY = {"AcousticTTI": {"strong/epsilon", "strong/delta", "strong/theta"}}
+# AcousticVTI's moves are draws of the same kind, 3.3 to 3.7 times eager's at 2**26 on
+# this setup: these cells may pass or fail.
 NEAR_BOUND = {"AcousticVTI": {"strong/vp", "strong/epsilon", "strong/delta"}}
 DH, DT, NT, F0, DELAY, ABCN = 10.0, 1e-3, 160, 15.0, 0.08, 10
 SHAPE2, SHAPE3 = (64, 72), (28, 26, 30)

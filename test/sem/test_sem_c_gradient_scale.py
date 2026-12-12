@@ -45,19 +45,20 @@ pytestmark = pytest.mark.skipif(
 # Ada (the test passes on an A100 too): at the unit wavelet at most 1.6e-5
 # (BiotVSSEM3DDeformed's rho; the assembly adds atomically, so c is not
 # bit-reproducible), at 2**50 at most 1.3e-5, in the large model at most eager float32's
-# own error except in the classes of C_ONLY_FAILS.
+# own error.
 TOL = 5e-5
 STRONG, WEAK, XBIG, MISFIT = 2.0 ** 50, 2.0 ** -14, 2.0 ** 7, 2.0 ** 40
 
-# The displacement imaging kernels of the 3-D elastic classes multiply the quadrature
-# weight in after the products of the two fields, so their partial sums sit about 3000
-# times below eager's. PropSEM normalises the incoming gradient to [0.5, 1), which puts
-# them under FLT_MIN in the large model: c is off by 2.5e-4 (vp) where eager float32 is
-# at 3.7e-7. Normalising to 2**20 instead brings c to 3.6e-7 but turns the Biot m
-# gradient of the large model into 2e3 times its size (both impls lose it now, 1.0), so
-# the fix is still open.
-C_ONLY_FAILS = {"ElasticSEM3D": "the displacement imaging kernels underflow (see above)",
-                "ElasticSEM3DDeformed": "the displacement imaging kernels underflow (see above)"}
+# Classes where impl='c' fails alone in the large model, by name, with the reason: the
+# test is marked xfail(strict=True) for them, so that an entry goes when it is fixed.
+# None now. The 3-D elastic classes were here while their displacement imaging kernels
+# multiplied the quadrature weight in after the products of the two fields: those partial
+# sums sat about 3000 times below eager's and, after PropSEM's normalisation to
+# [0.5, 1), under FLT_MIN in the large model. With the weight in first (eager's order),
+# c is off by 4.9e-7 (ElasticSEM3D, vp) and 3.4e-7 (ElasticSEM3DDeformed, vp) on an
+# A100, eager float32 by 3.6e-7 and 3.3e-7; with the weight last, c was off by 2.5e-4 and
+# 2.6e-4.
+C_ONLY_FAILS: dict[str, str] = {}
 
 _t = np.arange(P.NT) * P.DT
 _arg = (np.pi * P.F0 * (_t - 1.5 / P.F0)) ** 2

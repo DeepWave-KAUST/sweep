@@ -574,14 +574,14 @@ void build_vrz_grad_fields_cell(
     float dpdx = gradient<2, Order, X>(p_b, ix, 0, iz, grad_ctx);
     float dpdz = gradient<2, Order, Z>(p_b, ix, 0, iz, grad_ctx);
     float v = vp_b[idx];
-    float lam = lam_b[idx];
+    float lam = lam_b[idx] * (solver.dt * solver.dt);   // dt²·λ (calculate_grad_vrz2d_cell)
     float lam_v = lam * v;
     float lam_v2z = lam * v * v * z_b[idx];
 
-    c_x[gidx] = lam_v * dpdx;          // λ·vp·∂ₓp
-    c_z[gidx] = lam_v * dpdz;          // λ·vp·∂_z p
-    e_x[gidx] = lam_v2z * dpdx;        // λ·vp²·z·∂ₓp
-    e_z[gidx] = lam_v2z * dpdz;        // λ·vp²·z·∂_z p
+    c_x[gidx] = lam_v * dpdx;          // dt²·λ·vp·∂ₓp
+    c_z[gidx] = lam_v * dpdz;          // dt²·λ·vp·∂_z p
+    e_x[gidx] = lam_v2z * dpdx;        // dt²·λ·vp²·z·∂ₓp
+    e_z[gidx] = lam_v2z * dpdz;        // dt²·λ·vp²·z·∂_z p
 }
 
 template<int Order>
@@ -624,7 +624,10 @@ SWEEP_BY_ORDER_DECL(build_vrz_grad_fields_fn, build_vrz_grad_fields_by_order);
 //   grad_z  = λ·vp²·(∇(1/z)·∇p) + ∇·(λ·vp²·z·∇p)/z²
 // The ∇·(...) divergences read the pre-computed c_d / e_d buffers (so the FD
 // gradient stencil — which is the transpose of the forward gradient — can read
-// neighbours).  The (-dt²) weight matches the forward u_next += dt²·rhs.
+// neighbours).  The (-dt²) weight matches the forward u_next += dt²·rhs.  It
+// goes into λ first, in c_d / e_d too: λ·vp²·z·∇p, formed first, was up to
+// 1/dt² times the largest product of eager's backward, and overflowed float32
+// for records of 1e12 where eager's did not.
 //
 // One cell of calculate_grad_vrz2d: everything after the kernel's guards
 // (launch/cell_path.h).  Interior box: the guard's own halo box (kernels.cu
@@ -702,11 +705,12 @@ void calculate_grad_vrz2d_cell(
     float dp_dinvz = dpdx * z1x  + dpdz * z1z;      // ∇p·∇(1/z)
 
     float dt2 = solver.dt * solver.dt;
+    float lam_dt2 = lam * dt2;                      // c and e carry dt² already
     // grad_vp += −dt²·[2λ·p_tt/(dt²·v) − λ·∇p·∇vp − ∇·(λ·vp·∇p)]
-    grad_vp_b[idx] += -2.0f * lam * ptt / v + dt2 * (lam * dp_dvp + div_c);
-    float g_z  = lam * v * v * dp_dinvz
+    grad_vp_b[idx] += -2.0f * lam * ptt / v + (lam_dt2 * dp_dvp + div_c);
+    float g_z  = lam_dt2 * v * v * dp_dinvz
                + div_e * inv_z0 * inv_z0;           // ∇·(e)/z²
-    grad_z_b[idx]  += -dt2 * g_z;
+    grad_z_b[idx]  += -g_z;
 }
 
 template<int Order>
@@ -826,6 +830,7 @@ struct VrzGradAccessor2D {
     const float* __restrict__ z;
     int ix, iz, nx, nz, halo;
     GradParam grad_ctx;
+    float dt2;                  // λ is taken times dt² (calculate_grad_vrz2d_cell)
 
     __device__ __forceinline__ float operator()(int off) const
     {
@@ -838,13 +843,13 @@ struct VrzGradAccessor2D {
         }
         int j = jz * nx + jx;
         float dpd = gradient<2, Order, Dir>(p, jx, 0, jz, grad_ctx);
-        float lam_j = lam[j];
+        float lam_j = lam[j] * dt2;
         float v_j = vp[j];
         if constexpr (UseE) {
-            float lam_v2z = ((lam_j * v_j) * v_j) * z[j];   // λ·vp²·z
+            float lam_v2z = ((lam_j * v_j) * v_j) * z[j];   // dt²·λ·vp²·z
             return lam_v2z * dpd;
         } else {
-            float lam_v = lam_j * v_j;                       // λ·vp
+            float lam_v = lam_j * v_j;                       // dt²·λ·vp
             return lam_v * dpd;
         }
     }
@@ -913,10 +918,11 @@ void calculate_grad_vrz2d_fused_cell(
     float z1z = gradient<2, Order, Z>(inv_z_b, ix, 0, iz, grad_ctx);
 
     // ∇·(c) and ∇·(e) recomputed tap-by-tap (transpose of forward gradient).
-    VrzGradAccessor2D<Order, X, false, Path> cx{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx};
-    VrzGradAccessor2D<Order, Z, false, Path> cz{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx};
-    VrzGradAccessor2D<Order, X, true, Path>  ex{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx};
-    VrzGradAccessor2D<Order, Z, true, Path>  ez{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx};
+    float dt2 = solver.dt * solver.dt;
+    VrzGradAccessor2D<Order, X, false, Path> cx{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx, dt2};
+    VrzGradAccessor2D<Order, Z, false, Path> cz{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx, dt2};
+    VrzGradAccessor2D<Order, X, true, Path>  ex{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx, dt2};
+    VrzGradAccessor2D<Order, Z, true, Path>  ez{p_b, lambda_b, vp_b, z_b, ix, iz, solver.nx, solver.nz, halo, grad_ctx, dt2};
     float div_c = centered_gradient_stencil<Order>(cx, solver.M, grad_ctx.coeff, grad_ctx.dx)
                 + centered_gradient_stencil<Order>(cz, solver.M, grad_ctx.coeff, grad_ctx.dz);
     float div_e = centered_gradient_stencil<Order>(ex, solver.M, grad_ctx.coeff, grad_ctx.dx)
@@ -929,12 +935,12 @@ void calculate_grad_vrz2d_fused_cell(
     float dp_dvp   = dpdx * dvpdx + dpdz * dvpdz;
     float dp_dinvz = dpdx * z1x  + dpdz * z1z;
 
-    float dt2 = solver.dt * solver.dt;
+    float lam_dt2 = lam * dt2;                      // c and e carry dt² already
     // grad_vp += −dt²·[2λ·p_tt/(dt²·v) − λ·∇p·∇vp − ∇·(λ·vp·∇p)]
-    grad_vp_b[idx] += -2.0f * lam * ptt / v + dt2 * (lam * dp_dvp + div_c);
-    float g_z  = lam * v * v * dp_dinvz
+    grad_vp_b[idx] += -2.0f * lam * ptt / v + (lam_dt2 * dp_dvp + div_c);
+    float g_z  = lam_dt2 * v * v * dp_dinvz
                + div_e * inv_z0 * inv_z0;
-    grad_z_b[idx]  += -dt2 * g_z;
+    grad_z_b[idx]  += -g_z;
 }
 
 template<int Order>

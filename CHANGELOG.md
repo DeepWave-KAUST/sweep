@@ -182,6 +182,29 @@ and this project adheres to
   the host core does. A core cached by an earlier tree is rebuilt (the flags
   are part of its stamp). The host (CPU) core still flushes: x86 pays a
   microcode assist on every operation with a denormal (2.3-2.5x).
+- SEM, `impl='c'`: the 3-D displacement classes (`ElasticSEM3D`,
+  `ElasticSEM3DDeformed`) lost the weak part of their gradients in a large
+  model, with the misfit scaled up too. Their imaging kernels formed the
+  products of the forward and adjoint gradients first and multiplied the
+  quadrature weight in last, so their partial sums were the result divided
+  by the weight, which grows as h**3 with the element, and in large elements
+  they fell below FLT_MIN. The weight now goes into the adjoint's gradients
+  first, the order of eager's backward. In a model 2**7 times the test meshes
+  with the wavelet at 2**-14 and the misfit times 2**40, vp is within 4.9e-7
+  (`ElasticSEM3D`) and 3.4e-7 (`ElasticSEM3DDeformed`) of eager float64,
+  eager float32 within 3.6e-7 and 3.3e-7, where `impl='c'` was off by 2.5e-4
+  and 2.6e-4 (A100); in a solid 100 times the test meshes at 1e-4 times a
+  unit wavelet with the misfit times 2**40, within 1.6e-6 (eager float32
+  1.5e-6) where it was off by 3.1e-4. The step time is the same within 2%
+  (A100).
+- `AcousticVRZ`, `AcousticVRZ3D`, `impl='c'`: the z gradient overflowed where
+  eager's stayed finite. The gradient kernels formed lambda vp**2 z grad p
+  first and multiplied by dt**2 last, up to 1/dt**2 (1e6 at dt = 1e-3) times
+  the largest product of eager's backward; they now multiply dt**2 into
+  lambda first. On the model of `test/test_c_gradient_scale.py` the z
+  gradient stays finite up to 2**48 times a unit Ricker in 2-D and 2**52 in
+  3-D (eager up to 2**46 and 2**50), where it overflowed from 2**40 and 2**44.
+  The step time is the same within 1% (A100).
 - A source or receiver outside the model ran without a word, and what it gave
   depended on where it sat and on the impl. In the absorbing pad it was damped
   (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);

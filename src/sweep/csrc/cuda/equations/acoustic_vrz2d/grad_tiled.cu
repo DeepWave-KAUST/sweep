@@ -5,11 +5,11 @@
 // every divergence tap: O(M^2) loads, 96 registers) and the
 // build_vrz_grad_fields + calculate_grad_vrz2d pair (which round-trips four
 // scratch fields over the padded grid).  Same per-cell result, operand order
-// kept:
-//   c_d(j) = (lam*vp)(j) * D_d p(j),  e_d(j) = (((lam*vp)*vp)*z)(j) * D_d p(j),
+// kept, with l = lam * dt^2:
+//   c_d(j) = (l*vp)(j) * D_d p(j),  e_d(j) = (((l*vp)*vp)*z)(j) * D_d p(j),
 //   both 0 when tap j is outside [M, n-M)^2;
-//   grad_vp += -2 lam ptt / vp + dt^2 (lam (grad p . grad vp) + div c)
-//   grad_z  += -dt^2 (lam vp^2 (grad p . grad(1/z)) + div e / z^2)
+//   grad_vp += -2 lam ptt / vp + (l (grad p . grad vp) + div c)
+//   grad_z  += -(l vp^2 (grad p . grad(1/z)) + div e / z^2)
 // on the physical box only.  A block loads its 32 x 16 tile of p with a 2M halo
 // into shared memory once, forms c and e on the cross strips around the tile
 // there, and takes every derivative of p from shared memory, through the same
@@ -83,6 +83,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
     const float* __restrict__ zz = z_all + off;
     auto cl = [](int v, int n) { return v < 0 ? 0 : (v >= n ? n - 1 : v); };
     auto live = [&](int jx, int jz) { return jx >= M && jx < nx - M && jz >= M && jz < nz - M; };
+    const float dt2 = solver.dt * solver.dt;
 
     if constexpr (RECON) {
         if (tid == 0) sNs = 0;
@@ -113,7 +114,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
             const float d = GradientGPU<Order, 2, X>::eval(&sP[0][0], 1, 0, PW, c - M + R, 0, r + R,
                                                            grad_ctx.dx, grad_ctx.dy, grad_ctx.dz);
             const long j = (long)jz * nx + jx;
-            const float lam_j = lam[j], v_j = vp[j];
+            const float lam_j = lam[j] * dt2, v_j = vp[j];
             const float lam_v = lam_j * v_j;
             cx = lam_v * d;
             ex = ((lam_v * v_j) * zz[j]) * d;
@@ -128,7 +129,7 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
             const float d = GradientGPU<Order, 2, Z>::eval(&sP[0][0], 1, 0, PW, c + R, 0, r - M + R,
                                                            grad_ctx.dx, grad_ctx.dy, grad_ctx.dz);
             const long j = (long)jz * nx + jx;
-            const float lam_j = lam[j], v_j = vp[j];
+            const float lam_j = lam[j] * dt2, v_j = vp[j];
             const float lam_v = lam_j * v_j;
             cz = lam_v * d;
             ez = ((lam_v * v_j) * zz[j]) * d;
@@ -204,10 +205,10 @@ __global__ void __launch_bounds__(BX * BZ) vrz2d_grad_tiled(
     const float lk = lam[idx];
     const float dp_dvp   = dpdx * dvpdx + dpdz * dvpdz;
     const float dp_dinvz = dpdx * z1x  + dpdz * z1z;
-    const float dt2 = solver.dt * solver.dt;
-    gvp_all[off + idx] += -2.0f * lk * ptt / v + dt2 * (lk * dp_dvp + div_c);
-    const float g_z = lk * v * v * dp_dinvz + div_e * inv_z0 * inv_z0;
-    gz_all[off + idx] += -dt2 * g_z;
+    const float lk_dt2 = lk * dt2;
+    gvp_all[off + idx] += -2.0f * lk * ptt / v + (lk_dt2 * dp_dvp + div_c);
+    const float g_z = lk_dt2 * v * v * dp_dinvz + div_e * inv_z0 * inv_z0;
+    gz_all[off + idx] += -g_z;
 }
 
 template<int Order, bool RECON>
