@@ -234,13 +234,13 @@ needs_cuda = pytest.mark.skipif(not (torch.cuda.is_available() and sem_c_availab
                          ids=["acoustic_bs", "elastic_vs_ckpt", "water_over_rock"])
 def test_cuda_matches_eager_on_a_doubled_mesh(eq, memory):
     """impl='c' takes the bricks as any other elements: its records and gradient are
-    eager's, with the kernels' boundary saving and checkpointing, and with the sea floor
-    on the bricks' slanted sides."""
+    eager's in float64 to float32 rounding, with the kernels' boundary saving and
+    checkpointing, and with the sea floor on the bricks' slanted sides."""
     kw = {"receiver_type": ["p"]} if eq is AcousticElasticSEM2D else {}
     out = []
-    for impl, mem in (("c", memory), ("eager", None)):
+    for impl, mem, dtype in (("c", memory, torch.float32), ("eager", None, F64)):
         p = PropSEM(eq, shape=SHAPE, dh=DH, n_order=N, dt=DT, abcn=16, free_surface=True,
-                    f_dominant=8.0, dev="cuda", impl=impl, interfaces=IFACE,
+                    f_dominant=8.0, dev="cuda", impl=impl, interfaces=IFACE, dtype=dtype,
                     interface_elements=[4, 3], interface_coarsening=[1, 2],
                     **({} if mem is None else {"memory": mem}),
                     **({"eager_options": EagerOptions(use_compile=False)} if impl == "eager"
@@ -255,14 +255,17 @@ def test_cuda_matches_eager_on_a_doubled_mesh(eq, memory):
                   + 60.0 * torch.sin(torch.arange(SHAPE[1]) / 7.0)[None, :])
             base = [vp, vp / 1.8, 1000.0 + 0.3 * vp][:len(p.model_names)]
             src = (40.0, 4.0)
-        ms = [m.float().cuda().requires_grad_(True) for m in base]
+        ms = [m.to(device="cuda", dtype=dtype).requires_grad_(True) for m in base]
         d = _shot(p, ms, nt=700, src=src)
         d.square().sum().backward()
         out.append((d.detach(), [m.grad for m in ms]))
     (dc, gc), (de, ge) = out
-    rel = lambda a, b: float((a - b).norm() / b.norm())
-    assert rel(dc, de) < 1e-4                    # measured 4.5e-6, 2.7e-7, 5.0e-6
-    assert max(rel(a, b) for a, b in zip(gc, ge)) < 1e-4    # 4.4e-6, 1.9e-6, 7.4e-6
+    rel = lambda a, b: float((a.double() - b).norm() / b.norm())
+    # measured: records 2.8e-6, 1.1e-6, 3.5e-6; each gradient 1.8e-6 to 8.2e-6 (eager in
+    # float32 against float64: records 1.1e-6 to 3.7e-6, gradients up to 6.6e-6)
+    assert rel(dc, de) < 2e-5
+    for name, a, b in zip(p.model_names, gc, ge):
+        assert rel(a, b) < 5e-5, name
 
 
 @needs_cuda

@@ -151,19 +151,24 @@ def test_the_graded_gradient_matches_finite_differences():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA kernels")
 @pytest.mark.parametrize("eq", [AcousticPotentialSEM2D, ElasticSEM2DDeformed])
 def test_cuda_matches_eager_on_a_graded_mesh(eq):
-    vals = {"vp": VP.float(), "vs": (VP / 1.8).float(), "rho": torch.full(SHAPE, 2000.0)}
+    """impl='c' against eager in float64: float32 rounding."""
     common = dict(shape=SHAPE, dh=DH, n_order=N, dt=1e-3, abcn=16, free_surface=True,
                   f_dominant=8.0, dev="cuda", **GRADED)
     out = {}
-    for impl in ("c", "eager"):
-        p = PropSEM(eq, impl=impl, **common)
-        ms = [vals[n].cuda().clone().requires_grad_(True) for n in p.model_names]
+    for impl, dtype in (("c", torch.float32), ("eager", F64)):
+        vals = {"vp": VP, "vs": VP / 1.8, "rho": torch.full(SHAPE, 2000.0)}
+        p = PropSEM(eq, impl=impl, dtype=dtype, **common)
+        ms = [vals[n].to(device="cuda", dtype=dtype).requires_grad_(True)
+              for n in p.model_names]
         d = _shot(p, ms)
         (d ** 2).sum().backward()
-        out[impl] = (d.detach(), ms[0].grad)
-    rel = lambda a, b: float((a.double() - b.double()).norm() / b.double().norm())
-    assert rel(out["c"][0], out["eager"][0]) < 1e-4
-    assert rel(out["c"][1], out["eager"][1]) < 1e-3
+        out[impl] = (d.detach(), [m.grad for m in ms])
+    rel = lambda a, b: float((a.double() - b).norm() / b.norm())
+    # measured: records 2.2e-6 (acoustic), 3.5e-6 (elastic); gradients 5.4e-6, and 8.3e-6,
+    # 1.0e-5, 4.6e-6 (eager in float32 against float64: up to 3.4e-6 and 5.2e-6)
+    assert rel(out["c"][0], out["eager"][0]) < 2e-5
+    for name, a, b in zip(p.model_names, out["c"][1], out["eager"][1]):
+        assert rel(a, b) < 5e-5, name
 
 
 SHAPE3 = (41, 17, 17)                        # 10 element rows of 40 m in the model
@@ -188,7 +193,7 @@ def _shot3(eq, dev, impl, dtype, grad=True, nt=300, **kw):
     if not grad:
         return p, d.detach().cpu().double(), None
     (d ** 2).sum().backward()
-    return p, d.detach().cpu().double(), ms[0].grad.cpu().double()
+    return p, d.detach().cpu().double(), [m.grad.cpu().double() for m in ms]
 
 
 def test_a_graded_hex27_mesh():
@@ -206,11 +211,15 @@ def test_a_graded_hex27_mesh():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA kernels")
 @pytest.mark.parametrize("eq", [AcousticSEM3DDeformed, ElasticVSSEM3DDeformed])
 def test_cuda_matches_eager_on_a_graded_hex27_mesh(eq):
-    # the 3-D acoustic classes run impl='c' through one SEM DD strip
-    _, dc, gc = _shot3(eq, "cuda", "c", torch.float32, **GRADED3)
-    _, de, ge = _shot3(eq, "cuda", "eager", torch.float32, **GRADED3)
-    assert float((dc - de).norm() / de.norm()) < 1e-4
-    assert float((gc - ge).norm() / ge.norm()) < 1e-3
+    """impl='c' against eager in float64 (the 3-D acoustic classes run impl='c' through
+    one SEM DD strip)."""
+    p, dc, gc = _shot3(eq, "cuda", "c", torch.float32, **GRADED3)
+    _, de, ge = _shot3(eq, "cuda", "eager", F64, **GRADED3)
+    # measured: records 5.4e-7 (acoustic), 4.3e-7 (elastic); gradients 8.7e-7, and 1.2e-6,
+    # 3.8e-7, 3.4e-7 (eager in float32 against float64: up to 4.6e-7 and 1.3e-6)
+    assert float((dc - de).norm() / de.norm()) < 5e-6
+    for name, a, b in zip(p.model_names, gc, ge):
+        assert float((a - b).norm() / b.norm()) < 1e-5, name
 
 
 def test_suggest_grading():
