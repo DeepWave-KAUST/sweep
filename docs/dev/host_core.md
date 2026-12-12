@@ -635,7 +635,10 @@ workstation cap it at 8.
 
 * **Host vs CUDA: float32 ULP-level agreement, never bit-exact.**  The CUDA
   core is built `--use_fast_math` (FMA contraction, approximate division and
-  square root on the GPU); the host core is not.  Measured on all 19 host-core
+  square root on the GPU); the host core is not.  Since the CUDA core keeps
+  denormals (`--ftz=false`) the two also differ by what the host flushes
+  (next point); the numbers below were measured with a CUDA core that still
+  flushed.  Measured on all 19 host-core
   equations with the bitgate's configurations (the 17 of
   `solver_gradient_mode_suite` plus ElasticVRR and ViscoElastic; interior and
   free surface; full, boundary saving, chunked and recursive checkpointing):
@@ -665,21 +668,31 @@ workstation cap it at 8.
   bit-identical run to run and at 1, 3 and 8 threads.  The tests
   (`test/test_host_core.py`) pin 1e-5 on acoustic2d (1e-4 for the checkpoint
   modes, next points) and 1e-3 on elastic2d's lossy storage.
-* **Denormals are flushed to zero, as on the device.**  The CUDA core runs
-  with --use_fast_math, i.e. single-precision denormals (below 1.2e-38) read
-  and written as zero; the host core sets FTZ/DAZ (x86 MXCSR, AArch64
-  FPCR.FZ) in every thread of every parallel region it opens
-  (`sweep::host::DenormalsAsZero`, `host/launch.h`) and restores the previous
-  mode on exit, so the calling Python/torch thread is untouched.  Two reasons:
-  a decaying wavefield is full of denormals and x86 pays a microcode assist on
-  each operation with one (measured 2.3x on acoustic2d, 2.5x on elastic2d,
-  1500-step runs); and with IEEE denormals the host differed from the device
-  wherever code tests ``x > 0`` to guard ``1/x`` -- the int8 / fp16 boundary
-  quantisers did, and wrote NaN into elastic fp16 boundaries before
-  `host_block_reciprocal` (kept as the guard for an architecture without the
-  mode).  Every parallel loop of the host core goes through
-  `sweep::host::parallel_for` or `parallel_for_runs` (the row launcher's),
-  which apply the scope; a new host body must use one of them too.
+* **Denormals: flushed to zero on the host, kept on the device.**  The host
+  core sets FTZ/DAZ (x86 MXCSR, AArch64 FPCR.FZ) in every thread of every
+  parallel region it opens (`sweep::host::DenormalsAsZero`, `host/launch.h`)
+  and restores the previous mode on exit, so the calling Python/torch thread
+  is untouched: a decaying wavefield is full of denormals and x86 pays a
+  microcode assist on each operation with one (measured 2.3x on acoustic2d,
+  2.5x on elastic2d, 1500-step runs).  Every parallel loop of the host core
+  goes through `sweep::host::parallel_for` or `parallel_for_runs` (the row
+  launcher's), which apply the scope; a new host body must use one of them
+  too.  The CUDA core is built `--use_fast_math --ftz=false` and keeps
+  single-precision denormals (below 1.2e-38), as eager does: a GPU computes
+  on them at full speed, and the flush had taken the per-step increments of
+  the SEM moduli gradients with it (`sweep/sem/backward_scale.py`).  Its
+  float32 atomics (source injection, the SEM assembly) flush in hardware all
+  the same.  The two cores therefore differ where values are denormal: on the
+  bitgate's configurations, the part of a gradient that the underflow
+  changes (the run against one with the wavelet and the data times 2^20, the
+  gradient divided by 2^40) is 6e-7 to 1e-6 on elastic2d and up to 1.6e-5 on
+  elastic3d with int8 boundaries when flushed, 1e-13 and 4.7e-6 when kept;
+  nil on the acoustic equations either way.  Code that tests ``x > 0`` to
+  guard ``1/x`` must not lean on either mode: the int8 / fp16 boundary
+  quantisers wrote NaN into elastic fp16 boundaries, on the host before
+  `host_block_reciprocal` and on the device, once it kept denormals, before
+  `device_block_reciprocal` -- both now store a block whose reciprocal
+  overflows as zeros.
 * **Host run-to-run: bit-exact**, with one documented exception -- the DAS
   equations' scatter `atomicAdd` into the receiver trace, whose summation
   order depends on OpenMP scheduling (the same configurations the bitgate

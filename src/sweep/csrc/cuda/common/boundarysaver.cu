@@ -938,10 +938,28 @@ static inline int64_t quant_blocks_per_shot(int64_t cells_per_shot)
 // __syncthreads users in the tree.  The host core (SWEEP_HOST_CORE) has no
 // block-cooperative execution, so it gets the same two-pass algorithm as plain
 // loops (after the #else): max|val| per 256-cell block, then quantize.  Same
-// operands in the same order; the only host/device difference is the
-// division's rounding (--use_fast_math on the device), which is why int8 /
-// scaled-fp16 strips are compared with a tolerance, not bitwise.
+// operands in the same order; the host/device differences are the division's
+// rounding (--use_fast_math on the device) and the denormals (kept on the
+// device, built --ftz=false; flushed on the host, DenormalsAsZero), which is
+// why int8 / scaled-fp16 strips are compared with a tolerance, not bitwise.
 #if !defined(SWEEP_HOST_CORE)
+// num / max_abs for one block's quantization, or 0 -- with max_abs, the scale
+// the block stores, set to 0 -- when the block stores as all zeros: max_abs is
+// 0, or so small that the reciprocal overflows (below 2.9e-39 for fp16's 1,
+// 3.7e-37 for int8's 127), where val * inf (0 * inf = NaN) would land in the
+// payload.  A ``max_abs > 0`` guard alone let elastic fp16 boundary saving
+// come back NaN once the core kept denormals: the flush to zero had read a
+// denormal max as 0.  (int8's 127 / max_abs overflowed from 3.7e-37 down to
+// FLT_MIN even with the flush.)  The host's twin is host_block_reciprocal.
+__device__ __forceinline__ float device_block_reciprocal(float num, float& max_abs)
+{
+    const float inv = (max_abs > 0.0f) ? num / max_abs : 0.0f;
+    if (isfinite(inv))
+        return inv;
+    max_abs = 0.0f;
+    return 0.0f;
+}
+
 __global__ __launch_bounds__(BOUNDARY_INT8_BLOCK) void
 quantize_int8_kernel(const float* __restrict__ src,
                      uint8_t* __restrict__ dst,
@@ -971,11 +989,11 @@ quantize_int8_kernel(const float* __restrict__ src,
         __syncthreads();
     }
     float max_abs = s_max[0];
+    const float q_scale = device_block_reciprocal(127.0f, max_abs);
 
     if (tid == 0) scale[block_idx] = max_abs;
 
     if (in_shot) {
-        float q_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
         int q = __float2int_rn(val * q_scale) + 128;
         if (q < 0) q = 0;
         if (q > 255) q = 255;
@@ -1065,11 +1083,11 @@ quantize_fp16_kernel(const float* __restrict__ src,
         __syncthreads();
     }
     float max_abs = s_max[0];
+    const float inv = device_block_reciprocal(1.0f, max_abs);
 
     if (tid == 0) scale[block_idx] = max_abs;
 
     if (in_shot) {
-        float inv = (max_abs > 0.0f) ? (1.0f / max_abs) : 0.0f;
         dst[cell_idx] = __float2half(val * inv);
     }
 }
@@ -1137,17 +1155,17 @@ inline float host_block_max_abs(const float* src, int64_t base, int64_t end)
 }
 
 // ``num / max_abs`` for one block, or 0 when the block reads as all zeros.
-// The device kernels guard with ``max_abs > 0`` -- and run with
-// --use_fast_math, i.e. denormals flushed to zero, so a block whose largest
-// value is denormal compares equal to 0 there and stores zeros.  With IEEE
-// denormals the same guard lets a denormal max through, the reciprocal
-// overflows to inf, and val * inf (0 * inf = NaN) lands in the payload --
-// measured as NaN gradients from elastic fp16 boundary saving, whose velocity
-// faces hold values that small.  These bodies run inside parallel_for's
-// DenormalsAsZero scope, which already makes the comparison the device's;
-// the guard keeps it so on an architecture without that mode.  A non-finite
-// reciprocal is the all-zero block the device sees; its stored scale is 0
-// too, so the dequantized face is exactly 0 on both.
+// The twin of the device's device_block_reciprocal.  A ``max_abs > 0`` guard
+// alone lets a denormal max through, the reciprocal overflows to inf, and
+// val * inf (0 * inf = NaN) lands in the payload -- measured as NaN gradients
+// from elastic fp16 boundary saving, whose velocity faces hold values that
+// small (here first, and on the device once its core kept denormals).  These
+// bodies run inside parallel_for's DenormalsAsZero scope, which reads a
+// denormal max as 0 already; the finiteness check keeps the block's zeros on
+// an architecture without that mode.  A block whose reciprocal overflows
+// stores zeros with scale 0 on both cores, so its dequantized face is exactly
+// 0 on both; one whose max is denormal but whose reciprocal is finite (fp16:
+// 2.9e-39 to 1.2e-38) the device keeps and the host zeroes.
 inline float host_block_reciprocal(float num, float& max_abs)
 {
     const float inv = (max_abs > 0.0f) ? num / max_abs : 0.0f;

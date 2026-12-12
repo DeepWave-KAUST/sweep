@@ -103,15 +103,32 @@ is the faster choice there where its tape fits in memory.
 
 ### Gradient precision on `impl='c'`
 
-The CUDA core is built with `--use_fast_math`, which flushes float32 values below
-FLT_MIN = 1.18e-38 to zero. The gradients in the moduli are per pascal and small: under a
-unit Ricker and `sum(d**2)`, ~1e-33 for a 2-D Biot rock, and the per-step sums the adjoint
-adds up are smaller still. `PropSEM` therefore runs the backward on the incoming gradient
-times the power of two that brings its largest entry into [0.5, 1), and divides the
-gradients it returns by it. A power of two scales exactly, so nothing else changes, and
-`impl='c'` keeps eager float32's accuracy from 1e-2 to 1e15 times a unit wavelet; without
-the scaling the Biot moduli gradients were off by up to 0.75 at a unit wavelet. It costs
-0.6–1.0 ms per call. A `create_graph` backward runs unscaled.
+The gradients in the moduli are per pascal and small: under a unit Ricker and
+`sum(d**2)`, ~1e-33 for a 2-D Biot rock, and the per-step sums the adjoint adds up are
+smaller still, close to FLT_MIN = 1.18e-38, below which a float32 is denormal and keeps
+ever fewer bits. `PropSEM` therefore runs the backward on the incoming gradient times the
+power of two that brings its largest entry into [0.5, 1), and divides the gradients it
+returns by it. A power of two scales exactly, so nothing else changes, and `impl='c'` keeps
+eager float32's accuracy from 1e-2 to 1e15 times a unit wavelet; without the scaling the
+Biot moduli gradients were off by up to 0.75 at a unit wavelet. It costs 0.6–1.0 ms per
+call. A `create_graph` backward runs unscaled.
+
+The CUDA core keeps denormals, as eager does (it is built `--use_fast_math --ftz=false`):
+the gradient kernels multiply the scaled adjoint by the forward field, and on a large model
+those products are denormal. A 3-D elastic solid 100 times the size of the test meshes
+(dh 2 km, f0 0.08 Hz) is as close to eager float64 as eager float32 under a unit wavelet
+and at 1e-2 times it (2.4e-6 and 3.3e-6); a core that flushed them to zero was off by 0.15
+and 1.3. Its float32 atomics (source injection, the assembly) flush in hardware all the
+same, so a source term below FLT_MIN never enters the wavefield. Where the exact gradient
+is itself below FLT_MIN no float32 result can hold it, on either impl -- the Biot moduli
+below 1e-2 times a unit wavelet, that large 3-D solid at 1e-4: multiply the misfit by a
+power of two (`2**40`, say) and divide the gradients by it again.
+
+The Biot drag operators are a float64 `torch.linalg.matrix_exp`, whose backward is the less
+accurate the larger the cotangent it receives (against mpmath: 3e-15 at 1, 6e-4 at
+2**40); that cotangent carries the forward wavefield's size, which the records' scale does
+not take away, so the exponential runs its own backward at a power of two
+(`sweep.sem.backward_scale.matrix_exp`).
 
 The low-level `SEMCudaPropagator`, `SEMGraphGradRunner` and `SEMModelParallel` scale
 each CUDA call the same way, from its records back to the arrays the kernels read: the

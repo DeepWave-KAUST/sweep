@@ -147,6 +147,31 @@ and this project adheres to
   takes them to float32's error up to 1e12 times a unit wavelet, and to
   3e-5 to 5e-5 at 1e15, where the cotangent still carries the forward
   wavefield's size.
+- `impl='c'`: the CUDA core keeps float32 denormals. It is built
+  `--use_fast_math --ftz=false`, fast math without the flush to zero, which
+  read and wrote every value below FLT_MIN (1.18e-38) as 0. With the flush
+  the SEM gradients of a large model lost their weak parts even with the
+  scaled backward above: an `ElasticSEM3D` solid 100 times the size of the
+  test meshes (dh 2 km) was off by 0.15 in vp against eager float64 under a
+  unit wavelet and by 1.3 at 1e-2 times it, and one 10 times larger by 0.14
+  at 1e-4; now 2.4e-6, 3.3e-6 and 4.8e-6, as eager float32 (1.9e-6, 1.8e-6,
+  4.7e-6). On the FD equations the part of a gradient that underflow
+  changes (against the same run with the wavelet and the data times 2**20)
+  falls from 6e-7 to 1e-6 to below 1e-12 on elastic2d and from up to 1.6e-5
+  to 4.7e-6 on elastic3d with int8 boundaries; the acoustic equations had
+  none. A GPU computes on denormals at full speed: on an RTX 6000 Ada the
+  step time of 3-D SEM and FD runs moved by at most 0.4% (2% on a small,
+  launch-bound SEM run, from one slow round). Results move by up to 1e-6 in
+  the records and 1.8e-5 in the gradients (elastic3d, int8 boundaries), so
+  bitwise baselines recorded with an earlier core no longer match. Float32
+  atomics (source injection, the SEM assembly) flush in
+  hardware whatever the build. The device's int8 and fp16 boundary
+  quantizers guarded 1/max|block| with `max > 0` and leaned on the flush to
+  read a denormal maximum as 0: without it elastic fp16 boundary saving came
+  back NaN. They now store a block whose reciprocal overflows as zeros, as
+  the host core does. A core cached by an earlier tree is rebuilt (the flags
+  are part of its stamp). The host (CPU) core still flushes: x86 pays a
+  microcode assist on every operation with a denormal (2.3-2.5x).
 - A source or receiver outside the model ran without a word, and what it gave
   depended on where it sat and on the impl. In the absorbing pad it was damped
   (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);

@@ -327,12 +327,15 @@ def _tiny_forward(device, impl):
 
 
 class TestDenormals:
-    """The host core flushes denormals to zero, as the CUDA core does
-    (--use_fast_math), and leaves the caller's floating-point mode as it found
-    it.  Denormal operands cost x86 a microcode assist each; a decaying
-    wavefield is full of them (measured 2.3-2.5x on 1500-step runs)."""
+    """The host core flushes denormals to zero and leaves the caller's
+    floating-point mode as it found it.  Denormal operands cost x86 a
+    microcode assist each; a decaying wavefield is full of them (measured
+    2.3-2.5x on 1500-step runs).  The CUDA core keeps them in its arithmetic
+    (built --ftz=false; a GPU pays nothing for one), but injects sources with
+    float32 atomics, which flush in hardware: a wavefield that starts denormal
+    is zero on both cores."""
 
-    def test_the_host_core_flushes_like_the_device(self):
+    def test_the_host_core_flushes(self):
         host = _tiny_forward(CPU, "c")
         assert torch.count_nonzero(host) == 0, "a denormal wavefield survived the host core"
         eager = _tiny_forward(CPU, "eager")
@@ -353,12 +356,13 @@ class TestLossyBoundaryStorage:
     """Boundary saving with fp16 / bf16 / int8 storage on the host core.
 
     The int8 and fp16 payloads are normalised per block by the block's max|v|
-    (boundarysaver.cu).  The device kernels run flush-to-zero (--use_fast_math),
-    so a block whose max is denormal reads as an all-zero block; the host keeps
-    IEEE denormals, and its first port let such a max through the ``> 0`` guard,
-    overflowed 1/max to inf and wrote 0 * inf = NaN into the payload.  elastic2d
-    hits it (its velocity faces hold values that small): every gradient came
-    back NaN with fp16 storage.  Now the host reads that block as zeros too.
+    (boundarysaver.cu).  A denormal max passes a ``> 0`` guard, overflows 1/max
+    to inf and writes 0 * inf = NaN into the payload: the host's first port
+    did, and so did the CUDA core once it kept denormals (--ftz=false).
+    elastic2d hits it (its velocity faces hold values that small): every
+    gradient came back NaN with fp16 storage.  Both cores now store a block
+    whose reciprocal overflows as zeros (host_block_reciprocal,
+    device_block_reciprocal).
     """
 
     @pytest.mark.parametrize("mode", ["bs_gpu_fp16", "bs_gpu_bf16", "bs_gpu_int8"])

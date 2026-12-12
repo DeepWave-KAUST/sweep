@@ -69,7 +69,8 @@ import torch
 
 from sweep._float64 import float64_device
 
-__all__ = ["BackwardScale", "apply_scaled", "call_scale", "pow2_scale", "scaled_above"]
+__all__ = ["BackwardScale", "apply_scaled", "call_scale", "matrix_exp", "pow2_scale",
+           "scaled_above"]
 
 # set while PropSEM.forward runs a call whose backward it scales itself
 _ABOVE = contextvars.ContextVar("sweep_sem_backward_scaled_above", default=False)
@@ -225,3 +226,17 @@ def apply_scaled(box, fn, args):
         return fn.apply(*args)
     return box.watch(fn.apply(*(box.input(a) if torch.is_tensor(a) else a
                                 for a in args)))
+
+
+def matrix_exp(x):
+    """``torch.linalg.matrix_exp(x)`` whose backward runs on its cotangent times a
+    power of two (the largest magnitude into [0.5, 1)) and divides the gradient it
+    returns by it again, through a :class:`BackwardScale` of its own. That backward
+    exponentiates the block matrix [[x^T, g], [0, x^T]], so the size of the cotangent
+    ``g`` enters the scaling and squaring, and its error grows with |g| itself
+    (against mpmath: 3.1e-15 at 1, 6.6e-10 at 2**20, 5.8e-4 at 2**40). The Biot drag
+    operators go through it; the cotangent they receive carries the forward field's
+    size, which no scale of the records' takes away. A ``create_graph`` backward runs
+    unscaled."""
+    box = BackwardScale()
+    return box.watch(torch.linalg.matrix_exp(box.input(x)))

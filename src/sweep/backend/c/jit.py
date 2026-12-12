@@ -1114,7 +1114,16 @@ def _arch_ceiling_reason(cuda_home: str) -> str:
 # flags, so the core compiled here is the core the gate baselines were made with.
 _CORE_DEFINES = ["-D__CUDA_NO_HALF_OPERATORS__", "-D__CUDA_NO_HALF_CONVERSIONS__",
                  "-D__CUDA_NO_BFLOAT16_CONVERSIONS__", "-D__CUDA_NO_HALF2_OPERATORS__"]
+# --ftz=false takes back the one part of --use_fast_math that changes what a
+# float32 can hold (nvcc honours it on either side): with the flush, every value below
+# FLT_MIN = 1.18e-38 read and wrote as 0, and the SEM gradients lost the
+# per-step increments of a large model (a 3-D elastic model 100 times the size
+# of the tests', under a unit wavelet: vp off by 0.15 against eager float64;
+# 2.4e-6 without the flush, eager float32 1.9e-6).  A GPU computes on denormals
+# at full speed: no change in step time on an RTX 6000 Ada.  Float32 atomics
+# flush in hardware whatever the flag (``red.add.f32``).
 _CORE_FLAGS = ["--expt-relaxed-constexpr", "--compiler-options", "'-fPIC'", "-O3", "--use_fast_math",
+               "--ftz=false",
                "-Xcompiler=-Wno-deprecated-declarations", "-Xcompiler=-fvisibility=hidden", "-std=c++17"]
 
 

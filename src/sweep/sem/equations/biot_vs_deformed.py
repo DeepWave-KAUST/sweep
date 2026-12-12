@@ -116,6 +116,7 @@ from typing import ClassVar, Optional
 import torch
 
 from .._assembly import assemble, contract, first_copies, phys_grads
+from ..backward_scale import matrix_exp
 from ..coupling import FluidSolidInterface, assert_no_corner_pml_on_interface
 from ..cpml.band import active_elements
 from ..cpml.elastic_vs import (SimpleElasticCPMLProfile, build_simple_elastic_cpml,
@@ -488,7 +489,7 @@ class BiotVSSEM2DDeformed:
             k = A.shape[-1]
             A_inv = torch.linalg.inv(A)
             top = torch.cat([-A_inv @ WB, A_inv], 2)
-            X = torch.linalg.matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
+            X = matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
             Es.append(X[:, :k, :k].to(dtype).to(device))   # cast, then move: the backward moves, then casts
             Psis.append(X[:, :k, k:].to(dtype).to(device))   # cast, then move: the backward moves, then casts
         return torch.cat(Es), torch.cat(Psis)
