@@ -289,7 +289,9 @@ solver = PropSEM(ElasticSHSEM2DDeformed, shape=(nz, nx), dh=5.0, dt=5e-4, free_s
 seis = solver(wavelet, sources, receivers, models=[vs, rho])
 ```
 
-It runs on eager, flat or under a `topography`, and takes `interfaces`.
+It runs flat or under a `topography`, and takes `interfaces`. On `impl='c'` it runs on the
+potential form's CUDA kernels, with their [shot batching](sem-memory.md#shot-batching-on-implc),
+per-shot models and `BoundarySaving()`; `impl=None` takes them on a GPU.
 
 ## Visco-acoustic attenuation
 

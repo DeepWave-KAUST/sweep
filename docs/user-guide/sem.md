@@ -107,17 +107,18 @@ topography and interfaces; the other 3-D classes mesh flat Hex8 boxes. `VS` is
 the first-order velocity-stress form, `Potential` SPECFEM's potential form of the
 acoustic wave equation.
 
-Every class runs on `impl='eager'`. On `impl='c'` (the first three rows with a
+Every class runs on `impl='eager'`. On `impl='c'` (the first four rows with a
 C-PML):
 
 | On `impl='c'` | Classes |
 | --- | --- |
-| boundary saving, domain decomposition | `AcousticPotentialSEM2D`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed`, `AcousticSEM3D`, `AcousticSEM3DDeformed` |
-| shot batching, illumination | `AcousticPotentialSEM2D`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed` |
-| a different model for each shot of a batch | `AcousticPotentialSEM2D` |
+| boundary saving | `AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed`, `AcousticSEM3D`, `AcousticSEM3DDeformed` |
+| domain decomposition | `AcousticPotentialSEM2D`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed`, `AcousticSEM3D`, `AcousticSEM3DDeformed` |
+| shot batching, illumination | `AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed`, `AcousticElasticSEM2D`, `ElasticSEM2DDeformed` |
+| a different model for each shot of a batch | `AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed` |
 | forward and gradient, with checkpoints in place of boundary saving | the velocity-stress classes (elastic, VTI, TTI, visco-elastic; 2-D and 3-D) and the Biot classes |
 | forward and gradient, without a C-PML | `ElasticSEM3D`, `ElasticSEM3DDeformed` |
-| not available | `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ElasticSHSEM2DDeformed`, `ViscoElasticSEM2DDeformed`, `ViscoAcousticPotentialSEM2D` |
+| not available | `AcousticSEM2D`, `AcousticSEM2DDeformed`, `ElasticSEM2D`, `ViscoElasticSEM2DDeformed`, `ViscoAcousticPotentialSEM2D` |
 
 On `impl='eager'` boundary saving takes every class but the dissipative ones
 (visco-elastic, visco-acoustic, Biot), and illumination every class but Biot;
@@ -450,8 +451,9 @@ switch does not change the gradient.
 
 It runs on `impl='eager'` (on the full tape, shot by shot: an explicit
 `BoundarySaving()` or `Ckpt()` is refused, the default strategy gives way) and on
-`impl='c'` for the three 2-D C-PML paths: `AcousticPotentialSEM2D`,
-`ElasticSEM2DDeformed` and `AcousticElasticSEM2D`. On `impl='c'` it also covers the
+`impl='c'` for the 2-D C-PML paths: `AcousticPotentialSEM2D` (and
+`ElasticSHSEM2DDeformed` on its kernels), `ElasticSEM2DDeformed` and
+`AcousticElasticSEM2D`. On `impl='c'` it also covers the
 shot batch and boundary saving, and the eager and CUDA values agree to 1e-5. The sums are
 kept in fp64 and returned as fp64: the receiver term reaches 1e43 on notebook 48's model,
 out of fp32's range.

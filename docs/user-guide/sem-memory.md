@@ -88,7 +88,7 @@ faster backend: in the table the fastest eager configuration takes 1.4–2.9× a
 long per forward step, and 1.5–2.8× as long per forward + backward step as
 `impl='c'` with `BoundarySaving()` (1.8–5.5× against `Full()`). `impl='eager'`
 runs everything else: the equations without CUDA kernels
-(`AcousticSEM2DDeformed` and `ElasticSHSEM2DDeformed`), the CPU, fp64,
+(`AcousticSEM2DDeformed`, for one), the CPU, fp64,
 [wavefield snapshots](sem.md#wavefield-snapshots) and second derivatives
 (`create_graph=True` with `Full()`). On a GPU, its defaults — the compiled
 step and `Ckpt(chunks=8)` — are its fastest configuration for single shots, at
@@ -121,8 +121,9 @@ the SM occupancy.)
 The batch engages when all of these hold — otherwise the call falls back to
 the per-shot loop, which is equally correct, just unamortised:
 
-- the equation's CUDA path takes a shot batch: `AcousticPotentialSEM2D`,
-  `AcousticElasticSEM2D` and `ElasticSEM2DDeformed`, with their C-PML (see
+- the equation's CUDA path takes a shot batch: `AcousticPotentialSEM2D` (and
+  `ElasticSHSEM2DDeformed` on its kernels), `AcousticElasticSEM2D` and
+  `ElasticSEM2DDeformed`, with their C-PML (see
   [Choosing an equation](sem.md#choosing-an-equation));
 - every shot has the **same receiver rows** (a fixed spread, or a streamer in
   window-local coordinates);
@@ -138,7 +139,8 @@ The fluid-solid and elastic batches carry every receiver component (and the
 derived `p`/`vx`/`vz`) through one kernel sequence, and always share **one
 model** across the batch — their kernels have no per-shot-material axis, so a
 per-shot model stack declines the batch and runs the per-shot loop instead
-(only the acoustic-potential path takes per-shot materials, `Bm == B`). Measured
+(only the acoustic-potential kernels take per-shot materials, `Bm == B`, so
+`AcousticPotentialSEM2D` and `ElasticSHSEM2DDeformed`). Measured
 on an OBN-FWI-sized problem (2584 elements, order 4, nt=1800, B=8, boundary
 saving, RTX 6000 Ada), one forward+backward iteration:
 
@@ -181,9 +183,9 @@ carries the per-equation column:
 - **`impl='eager'`**: every equation but the dissipative ones (visco-elastic,
   visco-acoustic, Biot), which refuse it: stepping their attenuation or drag
   back amplifies the round-off.
-- **`impl='c'`**: the five C-PML paths, `AcousticPotentialSEM2D`,
-  `ElasticSEM2DDeformed`, `AcousticElasticSEM2D` (each requiring their C-PML),
-  `AcousticSEM3D` and `AcousticSEM3DDeformed`.
+- **`impl='c'`**: the six C-PML paths, `AcousticPotentialSEM2D`,
+  `ElasticSHSEM2DDeformed`, `ElasticSEM2DDeformed`, `AcousticElasticSEM2D` (each
+  requiring their C-PML), `AcousticSEM3D` and `AcousticSEM3DDeformed`.
 
 Elsewhere `impl=None` runs the equation on eager, and `impl='c'` raises
 `NotImplementedError` when the `PropSEM` is built.
