@@ -101,6 +101,29 @@ issuing kernels, the graphs save little, and the recomputation can make `Ckpt`
 slower than compiled `Full()` (1.35× for 3-D acoustic at 81³ on an H100), which
 is the faster choice there where its tape fits in memory.
 
+### Gradient precision on `impl='c'`
+
+The CUDA core is built with `--use_fast_math`, which flushes float32 values below
+FLT_MIN = 1.18e-38 to zero. The gradients in the moduli are per pascal and small: under a
+unit Ricker and `sum(d**2)`, ~1e-33 for a 2-D Biot rock, and the per-step sums the adjoint
+adds up are smaller still. `PropSEM` therefore runs the backward on the incoming gradient
+times the power of two that brings its largest entry into [0.5, 1), and divides the
+gradients it returns by it. A power of two scales exactly, so nothing else changes, and
+`impl='c'` keeps eager float32's accuracy from 1e-2 to 1e15 times a unit wavelet; without
+the scaling the Biot moduli gradients were off by up to 0.75 at a unit wavelet. It costs
+0.6–1.0 ms per call. A `create_graph` backward runs unscaled.
+
+The low-level `SEMCudaPropagator`, `SEMGraphGradRunner` and `SEMModelParallel` scale
+each CUDA call the same way, from its records back to the arrays the kernels read: the
+moduli and densities, not the models they are built from. With a unit wavelet their
+gradients match `PropSEM`'s; with models in velocities, at 1e-2 times it the gradients
+in the moduli are already denormal and vp, vs, rho of a displacement explosion are off
+by about 1e-4 (`PropSEM`, whose scale reaches the models, by 3e-6). A misfit multiplied
+by a power of two, and the gradients divided by it again, keeps them in range: with
+`2**40`, 3e-6 to 5e-6 down to 1e-4 times a unit wavelet. The
+ranks of a domain decomposition run at one scale, each rank's peak going through an
+all-reduce (max); `SEMGraphGradRunner` picks it again at every replay.
+
 ## Shot batching on `impl='c'`
 
 A multi-shot call — `sources` of shape `(nshots, ndim)` — executes as **one

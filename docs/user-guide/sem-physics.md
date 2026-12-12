@@ -452,11 +452,15 @@ turns a coefficient gradient into a family's kernels by the exact chain rule
 ### On CUDA
 
 `BiotVSSEM2DDeformed`, `BiotAnisoPermSEM2DDeformed`, `ViscoBiotVSSEM2DDeformed` and
-`BiotVSSEM3DDeformed` run on `impl='c'`. Records of all eight receiver fields and the
-gradients in every coefficient agree with eager to the two backends' run-to-run rounding,
-for every kind of source, with the C-PML or an open-pore surface, through water, porous and
-dry regions, with the viscous memory and with a drag tensor
-(`test/sem/test_sem_c_biot2d.py`, `test/sem/test_sem_c_biot3d.py`). The adjoint checkpoints
+`BiotVSSEM3DDeformed` run on `impl='c'`. In float32, the 2-D classes' records of all eight
+receiver fields and gradients in every coefficient are as close to eager float64 as eager
+float32 is (relative L2 1e-5; the gradient in M 4e-4, 1.4e-3 under a pore-pressure
+injection), for every kind of source, with the C-PML or an open-pore surface, through water,
+porous and dry regions, with the viscous memory, with a drag tensor and with a unit wavelet
+(`test/sem/test_sem_c_biot2d.py`; see
+[gradient precision](sem-memory.md#gradient-precision-on-implc)); the 3-D class's records
+and gradients agree with eager float32 to a cosine of 1 - 1e-4
+(`test/sem/test_sem_c_biot3d.py`). The adjoint checkpoints
 in chunks, PropSEM's default there, as for the velocity-stress classes. On an A100, a layered
 porous rock on 201 × 401 for 2000 steps (order 4, forward and backward) took 1.58 s and
 6.1 GB, against 7.00 s and 5.7 GB with eager's defaults; the 3-D class on 41³ for 600 steps

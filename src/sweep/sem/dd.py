@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 import torch
 from .drivers.acoustic3d import (_SEMAcoustic3DCpmlDDC, _AC3D_RINGS,  # noqa: F401
                                  _AC3D_TAPES)
+from .backward_scale import apply_scaled, call_scale
 from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run
 from .drivers.acoustic2d import _SEMAcousticCpmlDDC
 from .drivers.elastic2d import _SEMElasticCpmlDDC
@@ -153,6 +154,15 @@ def _sendrecv_sum(x, peer):
              dist.P2POp(dist.irecv, buf, peer)]):
         req.wait()
     return x + buf
+
+
+def _all_reduce_max(m):
+    """``m`` (a 1-element tensor) replaced by its largest value over the ranks:
+    the peak of the incoming gradient a backward's power-of-two scale is chosen
+    from (:mod:`sweep.sem.backward_scale`), the same on every rank."""
+    import torch.distributed as dist
+    dist.all_reduce(m, op=dist.ReduceOp.MAX)
+    return m
 
 
 @dataclass
@@ -1963,8 +1973,12 @@ class SEMModelParallel:
         for pp in parts:
             pp.c.update(bs=bs, bs_kind=kind, bs_kind_e=kind_e, need_bwd=need_bwd)
         self._assert_cuts_are_pml_free(eq_g, parts)
-        seis = self.fam.fn.apply(wav, parts, _DDExchange(parts, self._dist),
-                                 bs, *mats)
+        # the backward at a power of two, as on the single-GPU drivers
+        # (cdrive.apply_recorded); one for every rank, as their adjoints meet in
+        # the halo sums -- none inside PropSEM.forward, which scales its call
+        box = call_scale(need_bwd, _all_reduce_max if self._dist else None, dev)
+        seis = apply_scaled(box, self.fam.fn,
+                            (wav, parts, _DDExchange(parts, self._dist), bs, *mats))
         return self._strip_record(parts, seis, nrec, dev)
 
     __call__ = forward
