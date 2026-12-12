@@ -144,9 +144,12 @@ and this project adheres to
   at 2**40). With `sum(d**2)` and a wavelet of 1e15 they were off by 2e-2 to
   3e-2 on both impls, and eager float64 was off by up to 2.3e-4 in m under
   the misfits of `test/sem/test_sem_c_biot2d.py`. The scaled backward above
-  takes them to float32's error up to 1e12 times a unit wavelet, and to
-  3e-5 to 5e-5 at 1e15, where the cotangent still carries the forward
-  wavefield's size.
+  takes them to float32's error up to 1e12 times a unit wavelet. At 1e15 the
+  cotangent still carries the forward wavefield's size, so the exponential
+  runs its own backward at a power of two too
+  (`sweep.sem.backward_scale.matrix_exp`): m and b are within 3.7e-6 and
+  3.3e-6 of float64 there on `impl='c'` (eager float32 3.9e-6 and 3.1e-6),
+  where the records' scale alone left them at 3e-5 to 5e-5.
 - `impl='c'`: the CUDA core keeps float32 denormals. It is built
   `--use_fast_math --ftz=false`, fast math without the flush to zero, which
   read and wrote every value below FLT_MIN (1.18e-38) as 0. With the flush
@@ -158,10 +161,17 @@ and this project adheres to
   4.7e-6). On the FD equations the part of a gradient that underflow
   changes (against the same run with the wavelet and the data times 2**20)
   falls from 6e-7 to 1e-6 to below 1e-12 on elastic2d and from up to 1.6e-5
-  to 4.7e-6 on elastic3d with int8 boundaries; the acoustic equations had
-  none. A GPU computes on denormals at full speed: on an RTX 6000 Ada the
-  step time of 3-D SEM and FD runs moved by at most 0.4% (2% on a small,
-  launch-bound SEM run, from one slow round). Results move by up to 1e-6 in
+  to 4.7e-6 on elastic3d with int8 boundaries (none on acoustic2d and
+  acoustic3d). With the wavelet at 2**-30 times a unit one, nine FD equations
+  (elastic, DAS, staggered elastic TTI, elastic Born, visco-elastic and the
+  first-order VTI ones) returned zero for some or all of their gradients on
+  `impl='c'`, where eager float32 was off by 3.5e-5 to 0.59; now `impl='c'`
+  is off by at most 1.5 times eager's error (`DASZhao`, 0.47 against 0.31 in
+  vs) and mostly by less (`Elastic` 8.7e-4 against 5.3e-3, `Elastic3D`
+  2.1e-2 against 6.1e-2). A GPU computes on denormals at full speed: the
+  step time of 3-D SEM and FD runs moved by at most 0.4% on an RTX 6000 Ada
+  (2% on a small, launch-bound SEM run, from one slow round) and 0.9% on an
+  A100. Results move by up to 1e-6 in
   the records and 1.8e-5 in the gradients (elastic3d, int8 boundaries), so
   bitwise baselines recorded with an earlier core no longer match. Float32
   atomics (source injection, the SEM assembly) flush in

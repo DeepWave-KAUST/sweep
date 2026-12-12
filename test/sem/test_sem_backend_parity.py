@@ -15,12 +15,15 @@ Two things this pins that were broken:
 * ``_forward_c`` hard-coded a scalar source, which is why it could only serve
   acoustic equations. Both backends now derive (kind, payload) the same way.
 
-Harness note, learned the hard way: the source amplitude is a parameter of the
-TEST, not physics. With a unit source the elastic seismograms come out ~1e-13,
-so a squared-error loss is ~1e-26 and its gradient ~1e-27 -- fp32 round-off
-near underflow, where a first version of this comparison reported a 60%
-"gradient disagreement" that was entirely an artefact. Scale the source so the
-fields are O(1), and compute the metrics in float64.
+Harness note. With a unit source the elastic seismograms come out ~1e-13, a
+squared-error loss ~1e-26, and the moduli gradients sit near FLT_MIN. A first
+version of this comparison saw a 60% gradient disagreement there and put it down
+to round-off; it was the CUDA core flushing float32 below FLT_MIN to zero, which
+impl='c' did and eager did not (``sweep.sem.backward_scale``,
+``test_sem_c_denormals``). This file compares the two backends with each other at
+a source of 1e12 and a scale-free loss, so the floor it measures is their
+round-off; ``test_sem_c_gradient_scale`` holds impl='c' to eager float64 at the
+unit source and at the extreme scales.
 """
 from __future__ import annotations
 
