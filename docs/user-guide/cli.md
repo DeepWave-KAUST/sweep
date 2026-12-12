@@ -88,7 +88,7 @@ Spectral element (sweep.sem, run with PropSEM):
   ElasticSEM2DDeformed         quad9 2-D, topography  ['vp', 'vs', 'rho']                                                 yes            yes
   ElasticSEM3D                 hex8 3-D               ['vp', 'vs', 'rho']                                                 yes            yes
   ElasticSEM3DDeformed         hex27 3-D, topography  ['vp', 'vs', 'rho']                                                 yes            yes
-  ElasticSHSEM2DDeformed       quad9 2-D, topography  ['vs', 'rho']                                                       no             no
+  ElasticSHSEM2DDeformed       quad9 2-D, topography  ['vs', 'rho']                                                       yes            yes
   ElasticTTISEM2DDeformed      quad9 2-D, topography  ['vp', 'vs', 'rho', 'epsilon', 'delta', 'theta']                    yes            yes
   ElasticTTISEM3D              hex8 3-D               ['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']    yes            yes
   ElasticTTISEM3DDeformed      hex27 3-D, topography  ['vp', 'vs', 'rho', 'epsilon', 'delta', 'gamma', 'theta', 'phi']    yes            yes

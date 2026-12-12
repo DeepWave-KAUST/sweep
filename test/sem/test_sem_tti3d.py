@@ -189,8 +189,6 @@ def test_a_tilted_medium_decays_in_the_cpml():
                                       ElasticVTISEM3DDeformed, ElasticTTISEM3DDeformed])
 def test_on_the_cuda_dispatch(equation):
     """Each class has its own row (its stiffnesses, not the parent's Lame set):
-    an exact entry of C_SUPPORTED, and the row it takes is its own."""
-    from sweep.sem.prop_c import C_SUPPORTED, _C_ROUTES
+    an exact entry of C_SUPPORTED, which the dispatch looks up by the exact class."""
+    from sweep.sem.prop_c import C_SUPPORTED
     assert equation in C_SUPPORTED
-    first = next(kind for kind, _, _ in _C_ROUTES if issubclass(equation, kind))
-    assert first is equation

@@ -177,9 +177,8 @@ def test_gradients_are_the_derivative_of_the_records(which):
 def test_what_it_cannot_do_is_refused(equation):
     with pytest.raises(NotImplementedError, match="dissipative"):
         _prop(equation, memory=BoundarySaving())
-    from sweep.sem.prop_c import C_SUPPORTED, _C_ROUTES
+    from sweep.sem.prop_c import C_SUPPORTED
     assert equation in C_SUPPORTED          # its own row: the GSLS kernels, not the elastic ones
-    assert next(k for k, _, _ in _C_ROUTES if issubclass(equation, k)) is equation
     vp, vs, rho, qp, qs = _models()
     with pytest.raises(ValueError, match="Bound Q from below"):
         _call(_prop(equation), [vp, vs, rho, torch.full(SHAPE, 1.1, dtype=F64), qs])

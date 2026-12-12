@@ -72,9 +72,8 @@ def _wav():
     return torch.tensor(w.astype(np.float32), device="cuda")
 
 
-def _is_acoustic(cls):
-    n = cls.__name__
-    return "Acoustic" in n and "Elastic" not in n
+def _receiver_fields(cls):
+    return [s.name for s in cls.field_specs if s.supports_receiver]
 
 
 # one constant per model name: the elastic set, a moderate VTI / TTI medium and Q
@@ -196,8 +195,9 @@ def test_every_cuda_route_names_a_method_that_exists():
     """What a dispatch TABLE can get wrong that an isinstance chain could not:
     a method name that is a string, so a typo or a rename survives import and
     fails only when that one equation is run. Both entries of every row, and
-    the order (most derived first) that keeps a deformed equation off its flat
-    twin's row."""
+    one row per class: the rows are looked up by the exact class (the order
+    no longer matters; a subclass without a row is refused,
+    test_sem_c_exact_routes.py), so a second row would replace the first."""
     from sweep.sem.prop_c import SEMCudaPropagator, _C_ROUTES
     for kind, with_cpml, bare in _C_ROUTES:
         for name in (with_cpml, bare):
@@ -205,12 +205,8 @@ def test_every_cuda_route_names_a_method_that_exists():
                 assert callable(getattr(SEMCudaPropagator, name, None)), (
                     f"{kind.__name__} routes to {name!r}, which is not a "
                     "method of SEMCudaPropagator")
-    seen = []
-    for kind, _, _ in _C_ROUTES:
-        assert not any(issubclass(kind, e) for e in seen), (
-            f"{kind.__name__} is a subclass of an EARLIER row, so it can "
-            "never be reached; move it up")
-        seen.append(kind)
+    kinds = [kind for kind, _, _ in _C_ROUTES]
+    assert len(set(kinds)) == len(kinds), [k.__name__ for k in kinds]
 
 
 def test_more_than_the_three_acoustic_equations_are_routable():
@@ -265,7 +261,8 @@ def test_both_backends_produce_the_same_shape(cls):
     assert c.shape[-1] == ncomp
 
 
-_MULTI = [c for c in ROUTABLE if not _is_acoustic(c)]
+# an order to reverse takes two receiver fields: the acoustic forms and the SH form have one
+_MULTI = [c for c in ROUTABLE if len(_receiver_fields(c)) > 1]
 
 
 @pytest.mark.parametrize("cls", _MULTI, ids=[c.__name__ for c in _MULTI])
@@ -277,7 +274,7 @@ def test_receiver_type_selection_agrees_between_backends(cls):
     ndim = 3 if "3D" in cls.__name__ else 2
     shape = _grid(ndim)
     src, rec = _acq(ndim, shape)
-    names = [s.name for s in cls.field_specs if s.supports_receiver]
+    names = _receiver_fields(cls)
     reversed_names = list(reversed(names))
     assert reversed_names != names, cls.__name__
 
