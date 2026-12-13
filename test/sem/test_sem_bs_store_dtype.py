@@ -17,7 +17,8 @@ scale factor or an ignored ``band_kind`` changes that.
 Configuration is the discriminating one from test_sem_bs_rim (4-sided C-PML,
 off-centre source, 1500/4500 contrast); dt comes from the smallest GLL spacing.
 
-The gradients are compared by the relative L2 error against the save-all tape. Across
+The gradients are compared by the relative L2 error against the save-all tape, over
+the whole model. Across
 implementations it is the size of that error that is compared, impl='c' (float32)
 against eager in float64 storing its ring at the same precision, not the quantised
 gradients themselves (see ``test_cuda_agrees_with_eager_at_the_same_precision``; bounds
@@ -43,7 +44,6 @@ pytestmark = pytest.mark.skipif(
 NZ, NX, DH, F0, ABCN, N_ORDER = 49, 65, 20.0, 8.0, 6, 4
 NT, VP_LO, VP_HI, SRC_X_FRAC = 900, 1500.0, 4500.0, 0.15
 DT = 0.30 * (0.172 * N_ORDER * DH) / VP_HI
-CROP = 8
 STORES = {"bf16": torch.bfloat16, "int8": torch.int8}
 
 
@@ -99,32 +99,42 @@ def _run(impl, memory, mode, store, backward=True, dtype=torch.float32):
     return g
 
 
-def _rel(a, b, crop=CROP):
-    """Relative L2 error of ``a`` against the reference ``b`` inside the ``crop``."""
-    sl = (slice(crop, NZ - crop), slice(crop, NX - crop))
-    u, v = a[sl].reshape(-1), b[sl].reshape(-1)
-    return float(np.linalg.norm(u - v) / np.linalg.norm(v))
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b`` over the whole model.
+
+    Nothing is cropped: the source and the receivers are 4 rows below the top edge,
+    and the model's outermost line is where the C-PML band reaches the gradient (the
+    band's own nodes are cut out of it)."""
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
 
 
-# Bounds on the 2-D gradients:
+# Bounds on the 2-D gradients, over the whole model. The source and the receivers are
+# 4 rows below the top edge: that is where the gradient is (96% of its squared norm in
+# rows 1-7) and where a quantised ring moves it.
 #   RING_TOL   the relative L2 error of a quantised ring against the save-all tape
-#              (impl='c' both), about 3x the largest of five runs in either band mode
-#              on an RTX 6000 Ada and an A100: bf16 9.2e-4, int8 5.7e-3 (two save-all
-#              runs differ by 7.6e-6)
+#              (impl='c' both), per band mode, about 3x the largest of five runs on
+#              an RTX 6000 Ada and an A100: full bf16 3.6e-3, int8 1.1e-2 (on the
+#              rows down to the source and receivers); rim bf16 5.4e-4, int8 1.6e-3
+#              (mostly on the model's edge near the source). Two save-all runs
+#              differ by up to 5.9e-6, an fp32 ring by up to 6.3e-6.
 #   XIMPL_TOL  |e_c / e_eager - 1|, e = that error of a rim ring, impl='c' (float32)
-#              and eager float64 each against its own save-all tape (e_eager = 5.74e-4
-#              bf16, 3.44e-3 int8). About 3x the largest of five runs on each GPU and
-#              of runs at 2**-20 and 2**20 times the wavelet: bf16 1.2e-2, int8 8.7e-3
-#              (eager float32: 9.5e-3 and 4.9e-3). A ring bug moves it far more: an
-#              int8 scale 1% off to 2.4, bf16 truncated instead of rounded to 4.5,
-#              chi left out to >300, an ignored band_kind (an fp32 ring) to 0.98;
-#              but an int8 scale 0.1% off only to 1.2e-2 (c) and 1.6e-2 (eager), and
-#              the rings of the C-PML memory fields not at all, because the crop
-#              hides them: psi_x and psi_z reach only the model's outermost line, and
-#              zeta_x and zeta_z not the gradient (left out, any of them changes the
-#              cropped error by 1e-11 at most in eager float64)
-RING_TOL = {"bf16": 3e-3, "int8": 2e-2}
-XIMPL_TOL = {"bf16": 3.5e-2, "int8": 2.5e-2}
+#              and eager float64 each against its own save-all tape (e_eager = 5.44e-4
+#              bf16, 1.56e-3 int8). In float32, impl='c' and eager alike, e takes one
+#              of two values about 6% apart from run to run (bf16 5.44e-4 or 5.14e-4,
+#              int8 1.56e-3 or 1.48e-3): which way one chi value on the ring above the
+#              source rounds (bf16: 109.2497 or 109.2501, stored as 109.0 or 109.5;
+#              int8, at another step: -120 or -121) changes the move at the top-edge
+#              point above the source by about half. The largest of five runs on each
+#              GPU and of runs at 2**-20 and 2**20 times the wavelet is 5.5e-2 for both
+#              (eager float32: 5.7e-2 and 5.9e-3). A ring bug moves it far more: an
+#              int8 scale 0.1% off to 0.88 (1% off to 15), bf16 truncated instead of
+#              rounded to 12, chi left out to >1000, an ignored band_kind (an fp32
+#              ring) to 0.99. Leaving out the psi rings moves it by 4% at most (they
+#              reach the gradient only on the model's outermost line; zeta_x and
+#              zeta_z do not reach it): inside the bound, as is that rounding.
+RING_TOL = {"full": {"bf16": 1.1e-2, "int8": 3.3e-2},
+            "rim": {"bf16": 1.6e-3, "int8": 5e-3}}
+XIMPL_TOL = {"bf16": 0.16, "int8": 0.16}
 
 
 @pytest.mark.parametrize("name", list(STORES))
@@ -133,7 +143,7 @@ def test_quantised_ring_matches_full_tape(name, mode):
     ref = _run("c", None, "full", None)
     g = _run("c", "boundary", mode, STORES[name])
     r = _rel(g, ref)
-    assert r <= RING_TOL[name], f"{mode}/{name} rel {r:.2e}"
+    assert r <= RING_TOL[mode][name], f"{mode}/{name} rel {r:.2e}"
 
 
 def _ring_error(impl, name, dtype=torch.float32):
@@ -148,16 +158,17 @@ def test_cuda_agrees_with_eager_at_the_same_precision(name):
     """Two independent implementations of the same quantisation.
 
     A wrong scale factor on either side shows up here even though both would
-    still look plausible against the full tape on their own: an int8 scale 1% off
-    stays inside RING_TOL.
+    still look plausible against the full tape on their own: an int8 scale 0.1%
+    off stays inside RING_TOL.
 
     The quantised gradients are not compared with each other. Given the same
     quantised ring, the two backwards move the gradient equally far but not onto
-    the same grid points: 18-21% of c's move differs from eager float64's, a
-    grid-scale speckle over the illuminated region (eager float32's: 1-5%), which
-    puts c 1.2e-4 (bf16) and 6.5e-4 (int8) from eager float64, 1.8x and 6.5x eager
-    float32 (measured 2026-12-12, not traced to a step of the backward). How far
-    each moves is what this compares.
+    the same grid points: away from the model's edge, 18-21% of c's move differs
+    from eager float64's, a grid-scale speckle over the illuminated region (eager
+    float32's: 1-5%), which puts c 1.2e-4 (bf16) and 6.5e-4 (int8) from eager
+    float64 there, 1.8x and 6.5x eager float32 (measured 2026-12-12 with 8 cells
+    cropped, not traced to a step of the backward). How far each moves is what
+    this compares.
     """
     ee = _ring_error("eager", name, dtype=torch.float64)
     ec = _ring_error("c", name)
@@ -380,7 +391,7 @@ def _ring_error3(impl, name, dtype=torch.float32):
     """How far a ring stored as ``name`` moves ``impl``'s 3-D gradient from its own
     save-all tape (relative L2)."""
     full = _run3(impl, None, memory=None, dtype=dtype)
-    return _rel3(_run3(impl, STORES[name], dtype=dtype), full)
+    return _rel(_run3(impl, STORES[name], dtype=dtype), full)
 
 
 @pytest.mark.parametrize("name", list(STORES))
@@ -434,11 +445,6 @@ def test_3d_quantised_ring_actually_shrinks_the_allocation(name, itemsize):
         f"expected >= {least_mb:.0f} MB")
 
 
-def _rel3(a, b):
-    """Relative L2 error of ``a`` against the reference ``b``."""
-    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
-
-
 @pytest.mark.parametrize("impl", ["c", "eager"])
 def test_fp16_ring_is_refused(impl):
     # fp16 is a storage_dtype BoundarySaving takes on PropTorch; PropSEM refuses it
@@ -471,7 +477,7 @@ def test_3d_quantised_ring_matches_the_full_tape(name):
     store = {"fp32": None, "bf16": torch.bfloat16, "int8": torch.int8}[name]
     ref = _run3("c", None, memory=None)
     g = _run3("c", store)
-    r = _rel3(g, ref)
+    r = _rel(g, ref)
     bar = _FULL_TAPE_BAR[name]
     assert r <= bar, f"3-D {name} vs full tape: rel {r:.2e} > {bar:.0e}"
 
@@ -484,7 +490,7 @@ def test_3d_full_tape_reference_is_reproducible():
     """
     a = _run3("c", None, memory=None)
     b = _run3("c", None, memory=None)
-    assert _rel3(a, b) <= _FLOOR_BAR, f"floor rel {_rel3(a, b):.2e}"
+    assert _rel(a, b) <= _FLOOR_BAR, f"floor rel {_rel(a, b):.2e}"
 
 
 def test_every_FUSED_path_stamps_the_store_dtype_onto_its_consts():
