@@ -275,19 +275,13 @@ def _band_store(store):
     return k, _BAND_DTYPE[k]
 
 
-# Ring layout of the acoustic C-PML memory fields: True stores psi_d / zeta_d
-# on their own axis's support (band_idx_d), False on the union band the way
-# every driver did before. A module switch rather than a user knob: it exists
-# so a test can build both layouts in one process and compare the stored
-# bytes -- production has no reason to ask for the larger one.
-_BS_RING_SPLIT = True
-
 # Storage of the 3-D acoustic C-PML memory fields: True keeps psi_d / zeta_d /
-# a_d*psi_d (and the backward's restores) on their axis's index SLAB -- see
-# sweep/sem/slab.py -- False on every node, the way the drivers did before.
-# Same test-facing role as _BS_RING_SPLIT: both layouts in one process. The
-# drivers fall back to the full layout by themselves wherever a save-all tape
-# is taken (the tape copies full arrays) or the rings are not split.
+# a_d*psi_d (and the backward's zeroed reads) on their axis's index SLAB --
+# see sweep/sem/slab.py -- False on every node, the way the drivers did
+# before. A module switch rather than a user knob: it exists so a test can
+# build both layouts in one process. The drivers fall back to the full
+# layout by themselves wherever a save-all state tape is taken (the tape
+# copies full arrays).
 _PSI_SLAB = True
 
 # The 3-D save-all backward: True saves w_sum^n each forward step and reads
@@ -323,8 +317,7 @@ def _band_alloc(kind, n_fields, nt, nband, dev, B=1):
     quantisation step. ``B == 1`` keeps the historical shapes exactly.
     """
     dt = _BAND_DTYPE[kind]
-    # mk(nb) sizes ONE field's ring: with the per-field split, psi_d / zeta_d
-    # ring on their own axis's support and only u / chi on the union band
+    # mk(nb) sizes ONE field's ring (nb defaults to the band)
     def mk(nb=nband):
         shape = (nt, B, nb) if B > 1 else (nt, nb)
         return torch.zeros(*shape, dtype=dt, device=dev)
@@ -332,6 +325,41 @@ def _band_alloc(kind, n_fields, nt, nband, dev, B=1):
     sc = (torch.zeros(*scs, dtype=torch.float32, device=dev)
           if kind == 2 else torch.empty(0, dtype=torch.float32, device=dev))
     return mk, sc
+
+
+def _band_edge(c, kind, nt, dev, B=1):
+    """``(band_edge_idx, band_edge)`` for a node ring stored as ``kind``: the
+    order the ring is stored in when it keeps its nodes on the model exact,
+    ``c["band_edge_idx"]`` (:func:`_ring_model_first`), and their copy next
+    to a bf16 / int8 ring, ``band_edge`` ``(nt[, B], c["band_edge_n"])``
+    fp32 (see :func:`~sweep.sem.boundary_saving.ring_exact_positions`),
+    which the ring's kernels save and load with it. Two empty tensors for an
+    fp32 ring or a ring with no node on the model."""
+    from . import boundary_saving as bsm        # the module switch, read per call
+    idx, n = c.get("band_edge_idx"), int(c.get("band_edge_n", 0))
+    if kind == 0 or not bsm._EXACT_EDGE or idx is None or not n:
+        return (torch.empty(0, dtype=torch.int64, device=dev),
+                torch.empty(0, dtype=torch.float32, device=dev))
+    shape = (nt, B, n) if B > 1 else (nt, n)
+    return idx, torch.zeros(*shape, dtype=torch.float32, device=dev)
+
+
+def _ring_model_first(band_idx, model):
+    """``(band_edge_idx, n_edge)`` for the node ring ``band_idx`` and the
+    ``(n_global,)`` bool model mask ``model``: the order the ring is stored
+    in when it keeps the exact copy -- its ``n_edge`` entries on the model
+    first, then the rest, each part in band_idx's order -- and their count,
+    the nodes :func:`_band_edge` keeps exact. The ring's kernels tell the
+    copied entries apart by position; band_idx keeps its own order for every
+    other kernel. Empty for a ring with none. torch.nonzero is a host sync:
+    memoised consts only."""
+    on = model.to(band_idx.device)[band_idx]
+    first = torch.nonzero(on).reshape(-1)
+    n = int(first.numel())
+    if not n:
+        return torch.zeros(0, dtype=torch.int64, device=band_idx.device), 0
+    rest = torch.nonzero(~on).reshape(-1)
+    return band_idx[torch.cat((first, rest))].contiguous(), n
 
 
 _I32_MAX = 2 ** 31 - 1
@@ -947,20 +975,18 @@ class SEMCudaPropagator(SEMPropagator):
     @_memo_consts
     def _cpml_consts(self):
         """Acoustic-potential C-PML: the bare consts + the geometric inverse
-        mass, the node profile and the boundary-saving band indices."""
+        mass, the node profile and the boundary-saving band index (the chi
+        ring's: the C-PML memories are not ringed)."""
         b, eq = self._base(), self.eq
         cp = eq.cpml
-        from .boundary_saving import cpml_node_masks, band_support_idx
+        from .boundary_saving import cpml_node_masks, model_nodes
         # torch.nonzero -> host sync; memoised so a graph capture never sees it
         band_idx = _i64(cpml_node_masks(eq)[1])
+        band_edge_idx, band_edge_n = _ring_model_first(band_idx, model_nodes(eq))
         return {
             "band_idx": band_idx,
-            # each memory field's ring index: the band nodes where ITS
-            # coefficient is non-zero (it is exactly zero elsewhere). Filtered
-            # on the RAW profile, not the fp32 cast: test_sem_bs_ring_split's
-            # sorted-subset contract rests on that.
-            "band_idx_x": band_support_idx(band_idx, cp.b_x),
-            "band_idx_z": band_support_idx(band_idx, cp.b_z),
+            "band_edge_idx": band_edge_idx,
+            "band_edge_n": band_edge_n,
             "ibool": b.ibool, **b.geom2d(eq),
             "mask_e": _f32(eq._mask_e.reshape(-1)),
             "inv_Mg": _f32(eq._inv_M_geo),
@@ -1040,14 +1066,15 @@ class SEMCudaPropagator(SEMPropagator):
         pin = torch.ones(eq.mesh.n_global, dtype=torch.float32, device=dev)
         if outer_edge_idx.numel():
             pin[outer_edge_idx] = 0.0
-        from .boundary_saving import (cpml_band_element_mask, cpml_band_elements,
+        from .boundary_saving import (cpml_band_element_mask, cpml_ring_elements,
                                       cpml_node_masks)
         return {
             **self._elastic_consts(),
             **_elastic_profile(cp),
             "outer_edge_idx": outer_edge_idx, "pin_mask": pin,
             "band_node_idx": _i64(cpml_node_masks(eq)[1]),   # host sync: memoised
-            "band_elem_idx": _i64(cpml_band_elements(eq)),
+            # the element ring: the band, or under 'rim' its first layer
+            "band_elem_idx": _i64(cpml_ring_elements(eq)),
             # (E,) int32: does this element touch the C-PML band? The element
             # kernels launch one block per element, so an interior block can
             # take a fast path with no divergence at all -- outside the band
@@ -1494,11 +1521,13 @@ class SEMCudaPropagator(SEMPropagator):
         widened by its one-element rim -- or, under ``bs_band_mode='rim'``,
         each band's first element layer, for both domains' node rings.
 
-        The solid's ELEMENT ring is exempt from ``'rim'`` and always covers the
-        whole band: its six memory fields live only inside the C-PML, and
-        zeroing them corrupts the adjoint entering the INTERIOR once the band
-        is strongly excited -- not just the band gradient (see
-        ``SEMReconState``). So rim buys the node rings only.
+        The solid's ELEMENT ring follows the node ring: the whole band, or
+        under ``'rim'`` the band's first element layer, the elements all of
+        whose nodes the solid's node ring holds (``ring_held_elements``, as
+        ``cpml_ring_elements`` on the elastic path). The memories enter the
+        model gradient through the force on those elements' nodes, and the
+        adjoint never reads them; a deeper element holds no model node.
+        ``elem_band`` (the kernels' fast-path flag) stays the whole band.
         """
         eq, mesh = self.eq, self.eq.mesh
         mode = getattr(eq, "bs_band_mode", "full")
@@ -1514,17 +1543,26 @@ class SEMCudaPropagator(SEMPropagator):
                                           profile_node_mask)
             active = profile_node_mask(coefs, mesh.ibool, ngm)
             model = model_node_mask(strict_coefs, mesh.ibool, ngm)
-            # 'rim' thins the NODE ring only: the solid's ELEMENT ring
-            # stays full-band, for the reason the docstring gives
             b, has = band_from_active(active, elem_nodes, mode, model)
             return (torch.nonzero(b).reshape(-1),
-                    torch.nonzero(has).reshape(-1), has)
+                    torch.nonzero(has).reshape(-1), has, model)
 
-        ac_nodes, _, _ = band([cp_ac.b_x, cp_ac.b_z, cp_ac.dbx_dx, cp_ac.dbz_dz],
-                              [cp_ac.b_x, cp_ac.b_z])
-        el_nodes, el_elems, el_has = band([cp_el.node_in_pml], [cp_el.node_in_pml])
+        ac_nodes, _, _, ac_model = band(
+            [cp_ac.b_x, cp_ac.b_z, cp_ac.dbx_dx, cp_ac.dbz_dz],
+            [cp_ac.b_x, cp_ac.b_z])
+        el_nodes, el_elems, el_has, _ = band([cp_el.node_in_pml],
+                                             [cp_el.node_in_pml])
+        if mode == "rim":
+            from .boundary_saving import ring_held_elements
+            el_elems = ring_held_elements(el_elems, el_nodes, elem_nodes, ngm)
+        # the fluid ring's order with its nodes on the model first
+        # (prop_c._band_edge)
+        ac_ring = _i64(ac_nodes)
+        ac_order, ac_n = _ring_model_first(ac_ring, ac_model)
         return {
-            "band_idx": _i64(ac_nodes),
+            "band_idx": ac_ring,
+            "band_edge_idx": ac_order,
+            "band_edge_n": ac_n,
             "band_node_idx": _i64(el_nodes),
             "band_elem_idx": _i64(el_elems),
             # the shared elastic element kernels' interior fast-path flag: the

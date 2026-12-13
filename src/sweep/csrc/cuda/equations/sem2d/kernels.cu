@@ -732,41 +732,69 @@ __device__ __forceinline__ float sem_band_get(signed char v) {
     return static_cast<float>(v);
 }
 
+// The quantised ring and, for its first nedge entries, their exact copy
+// (SemBandEdge): ring is the order the ring is stored in (band_edge_idx with a
+// copy, band_idx without), edge the step's (B, nedge) fp32 row, column j for
+// ring entry j. One thread owns ring entry j in both directions, so the load
+// picks the copy over the stored value without a second launch, a column map
+// or a race between the two writes.
 template <typename T>
 __global__ void sem2d_band_gather_q(
-    const float* __restrict__ field, const long* __restrict__ band_idx,
-    T* __restrict__ out, const float* __restrict__ scale, int nband, int ng) {
+    const float* __restrict__ field, const long* __restrict__ ring,
+    T* __restrict__ out, const float* __restrict__ scale, int nband, int ng,
+    float* __restrict__ edge, int nedge) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     field += static_cast<size_t>(blockIdx.y) * ng;
     out += static_cast<size_t>(blockIdx.y) * nband;
     if (scale) scale += blockIdx.y;                 // per-shot int8 scale
     if (j >= nband) return;
-    const float v = field[band_idx[j]];
+    const float v = field[ring[j]];
     sem_band_put(out[j], scale ? v * (127.0f / (*scale + 1e-30f)) : v);
+    if (j < nedge) edge[static_cast<size_t>(blockIdx.y) * nedge + j] = v;
 }
 
 template <typename T>
 __global__ void sem2d_band_scatter_q(
-    const T* __restrict__ vals, const long* __restrict__ band_idx,
+    const T* __restrict__ vals, const long* __restrict__ ring,
     float* __restrict__ field, const float* __restrict__ scale, int nband,
-    int ng) {
+    int ng, const float* __restrict__ edge, int nedge) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     vals += static_cast<size_t>(blockIdx.y) * nband;
     field += static_cast<size_t>(blockIdx.y) * ng;
     if (scale) scale += blockIdx.y;                 // per-shot int8 scale
     if (j >= nband) return;
+    if (j < nedge) {                                // the exact copy
+        field[ring[j]] = edge[static_cast<size_t>(blockIdx.y) * nedge + j];
+        return;
+    }
     const float v = sem_band_get(vals[j]);
-    field[band_idx[j]] = scale ? v * ((*scale + 1e-30f) / 127.0f) : v;
+    field[ring[j]] = scale ? v * ((*scale + 1e-30f) / 127.0f) : v;
+}
+
+// The copy's step row (nullptr for none), after checking that it rides on a
+// quantised ring and that its order lists the ring's nband nodes.
+static float* sem2d_band_edge_row(const SemBandHist& h, const SemBandEdge& e,
+                                  long step, int nband, int B) {
+    if (e.n == 0) return nullptr;
+    SWEEP_CHECK(h.kind != SEM_BAND_F32,
+                "sem2d_band_save/load: an exact copy next to an fp32 ring");
+    SWEEP_CHECK(e.nring == nband, "sem2d_band_save/load: band_edge_idx orders ",
+                e.nring, " nodes, the ring has ", nband);
+    SWEEP_CHECK(e.n <= nband, "sem2d_band_save/load: band_edge holds ", e.n,
+                " ring entries, the ring has ", nband);
+    return e.data + static_cast<size_t>(step) * B * e.n;
 }
 
 void sem2d_band_save(const float* field, const long* band_idx,
                      SemBandHist h, long step, int nband,
                      int tpb, cudaStream_t stream,
-                     int B, int ng) {
+                     int B, int ng, SemBandEdge e) {
     if (!h.data || nband <= 0) return;
     const int nb = (nband + tpb - 1) / tpb;
     const dim3 g(nb, B);
     const size_t off = static_cast<size_t>(step) * nband * B;
+    float* erow = sem2d_band_edge_row(h, e, step, nband, B);
+    const long* ring = erow ? e.ring : band_idx;    // the ring's stored order
     float* sc = nullptr;
     if (h.kind == SEM_BAND_I8) {
         sc = h.scale + static_cast<size_t>(step) * B;
@@ -775,12 +803,13 @@ void sem2d_band_save(const float* field, const long* band_idx,
     switch (h.kind) {
     case SEM_BAND_BF16:
         SWEEP_LAUNCH_ON((sem2d_band_gather_q<__nv_bfloat16>), g, tpb, 0, stream,
-            field, band_idx, static_cast<__nv_bfloat16*>(h.data) + off,
-            nullptr, nband, ng);
+            field, ring, static_cast<__nv_bfloat16*>(h.data) + off,
+            nullptr, nband, ng, erow, erow ? e.n : 0);
         break;
     case SEM_BAND_I8:
         SWEEP_LAUNCH_ON((sem2d_band_gather_q<signed char>), g, tpb, 0, stream,
-            field, band_idx, static_cast<signed char*>(h.data) + off, sc, nband, ng);
+            field, ring, static_cast<signed char*>(h.data) + off, sc, nband, ng,
+            erow, erow ? e.n : 0);
         break;
     default:
         SWEEP_LAUNCH_ON(sem2d_band_gather, g, tpb, 0, stream,
@@ -790,21 +819,24 @@ void sem2d_band_save(const float* field, const long* band_idx,
 
 void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
                      float* field, int nband, int tpb,
-                     cudaStream_t stream, int B, int ng) {
+                     cudaStream_t stream, int B, int ng, SemBandEdge e) {
     if (!h.data || nband <= 0) return;
     const int nb = (nband + tpb - 1) / tpb;
     const dim3 g(nb, B);
     const size_t off = static_cast<size_t>(step) * nband * B;
+    const float* erow = sem2d_band_edge_row(h, e, step, nband, B);
+    const long* ring = erow ? e.ring : band_idx;    // the ring's stored order
     switch (h.kind) {
     case SEM_BAND_BF16:
         SWEEP_LAUNCH_ON((sem2d_band_scatter_q<__nv_bfloat16>), g, tpb, 0, stream,
-            static_cast<const __nv_bfloat16*>(h.data) + off, band_idx, field,
-            nullptr, nband, ng);
+            static_cast<const __nv_bfloat16*>(h.data) + off, ring, field,
+            nullptr, nband, ng, erow, erow ? e.n : 0);
         break;
     case SEM_BAND_I8:
         SWEEP_LAUNCH_ON((sem2d_band_scatter_q<signed char>), g, tpb, 0, stream,
-            static_cast<const signed char*>(h.data) + off, band_idx, field,
-            h.scale + static_cast<size_t>(step) * B, nband, ng);
+            static_cast<const signed char*>(h.data) + off, ring, field,
+            h.scale + static_cast<size_t>(step) * B, nband, ng,
+            erow, erow ? e.n : 0);
         break;
     default:
         SWEEP_LAUNCH_ON(sem2d_band_scatter, g, tpb, 0, stream,
@@ -1030,6 +1062,30 @@ __global__ void sem2d_acoustic_cpml_newmark(
     }
     chi_next[i] = 2.f*chi[i] - chi_prev[i]
                 + dt2 * (kappa_node[i]*w_sum[i] + inv_M[i]*pattern[i]*wavelet[n]);
+}
+
+__global__ void sem2d_acoustic_cpml_pin_wsum(
+    const float* __restrict__ chi_hi, const float* __restrict__ chi_lo,
+    const float* __restrict__ chi_km1, const float* __restrict__ kappa_node,
+    const float* __restrict__ inv_M, const float* __restrict__ pattern,
+    const float* __restrict__ wavelet, int k, const float* __restrict__ s_ac,
+    float dt2, const long* __restrict__ band_idx, int nband,
+    float* __restrict__ w_sum, int ng, int msn, int wst) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= nband) return;
+    const int bat = blockIdx.y;
+    const size_t fo = static_cast<size_t>(bat) * ng;
+    chi_hi += fo; chi_lo += fo; chi_km1 += fo; pattern += fo; w_sum += fo;
+    const size_t mo = static_cast<size_t>(bat) * msn;
+    kappa_node += mo; inv_M += mo;
+    wavelet += static_cast<size_t>(bat) * wst;
+    const long i = band_idx[j];
+    const float kap = kappa_node[i];
+    if (kap == 0.f) return;
+    const float acc = (chi_hi[i] - 2.f*chi_lo[i] + chi_km1[i]) / dt2;
+    float src = pattern[i]*wavelet[k];
+    if (s_ac != nullptr) src += s_ac[fo + i];
+    w_sum[i] = (acc - inv_M[i]*src) / kap;
 }
 
 template <bool WTAPE>

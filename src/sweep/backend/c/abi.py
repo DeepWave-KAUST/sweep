@@ -16,7 +16,7 @@ shim packs them into the ctypes structs per call.
 import ctypes
 from ctypes import POINTER, Structure, c_bool, c_char_p, c_double, c_float, c_int32, c_int64, c_uint32, c_void_p
 
-ABI_VERSION = 5   # SWEEP_CORE_ABI_VERSION, csrc/core/capi.h
+ABI_VERSION = 6   # SWEEP_CORE_ABI_VERSION, csrc/core/capi.h
 BUF_MAX_DIMS = 8         # core/buf.h
 SWEEP_MAX_GRADS = 32     # core/outputs.h
 # BoundaryDtype (core/dtype.h, parsed): the tag in Buf.dtype_
@@ -421,6 +421,8 @@ class SemAcousticCpmlForwardInputCore(Structure):
         ("B", c_int32),
         ("Bm", c_int32),
         ("illum", Buf),
+        ("band_edge_idx", Buf),
+        ("band_edge", Buf),
     ]
 
 
@@ -524,6 +526,8 @@ class SemAcousticCpmlBackwardInputCore(Structure):
         ("B", c_int32),
         ("Bm", c_int32),
         ("illum", Buf),
+        ("band_edge_idx", Buf),
+        ("band_edge", Buf),
     ]
 
 
@@ -815,6 +819,8 @@ class SemFluidSolidForwardInputCore(Structure):
         ("ifc_pml_mem", Buf),
         ("ifc_pml_tape", Buf),
         ("illum", Buf),
+        ("band_edge_idx", Buf),
+        ("band_edge", Buf),
     ]
 
 
@@ -1055,6 +1061,8 @@ class SemFluidSolidBackwardInputCore(Structure):
         ("ifc_pml_lmem", Buf),
         ("ifc_pml_scr", Buf),
         ("illum", Buf),
+        ("band_edge_idx", Buf),
+        ("band_edge", Buf),
     ]
 
 
@@ -1807,6 +1815,8 @@ class Sem3dCpmlForwardInputCore(Structure):
         ("n_rec", c_int32),
         ("ndim", c_int32),
         ("batch", c_int32),
+        ("band_edge_idx", Buf),
+        ("band_edge", Buf),
     ]
 
 
@@ -1962,6 +1972,8 @@ class Sem3dCpmlBackwardInputCore(Structure):
         ("ndim", c_int32),
         ("batch", c_int32),
         ("src_pattern_own", Buf),
+        ("band_edge_idx", Buf),
+        ("band_edge", Buf),
     ]
 
 
@@ -2804,6 +2816,8 @@ FIELDS = {
         ("B", "int", 1),
         ("Bm", "int", 1),
         ("illum", "Buf", None),
+        ("band_edge_idx", "Buf", None),
+        ("band_edge", "Buf", None),
     ],
     "SemAcousticCpmlBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -2904,6 +2918,8 @@ FIELDS = {
         ("B", "int", 1),
         ("Bm", "int", 1),
         ("illum", "Buf", None),
+        ("band_edge_idx", "Buf", None),
+        ("band_edge", "Buf", None),
     ],
     "SemElasticCpmlForwardInputCore": [
         ("ibool", "Buf", None),
@@ -3189,6 +3205,8 @@ FIELDS = {
         ("ifc_pml_mem", "Buf", None),
         ("ifc_pml_tape", "Buf", None),
         ("illum", "Buf", None),
+        ("band_edge_idx", "Buf", None),
+        ("band_edge", "Buf", None),
     ],
     "SemFluidSolidBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -3426,6 +3444,8 @@ FIELDS = {
         ("ifc_pml_lmem", "Buf", None),
         ("ifc_pml_scr", "Buf", None),
         ("illum", "Buf", None),
+        ("band_edge_idx", "Buf", None),
+        ("band_edge", "Buf", None),
     ],
     "SemElasticCpmlBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -4151,6 +4171,8 @@ FIELDS = {
         ("n_rec", "int", 0),
         ("ndim", "int", 3),
         ("batch", "int", 1),
+        ("band_edge_idx", "Buf", None),
+        ("band_edge", "Buf", None),
     ],
     "Sem3dCpmlBackwardInputCore": [
         ("ibool", "Buf", None),
@@ -4303,6 +4325,8 @@ FIELDS = {
         ("ndim", "int", 3),
         ("batch", "int", 1),
         ("src_pattern_own", "Buf", None),
+        ("band_edge_idx", "Buf", None),
+        ("band_edge", "Buf", None),
     ],
     "Sem3dElasticForwardInputCore": [
         ("ibool", "Buf", None),
@@ -5162,6 +5186,8 @@ LAYOUT_PROBE = [
     ("SemAcousticCpmlForwardInputCore", "B"),
     ("SemAcousticCpmlForwardInputCore", "Bm"),
     ("SemAcousticCpmlForwardInputCore", "illum"),
+    ("SemAcousticCpmlForwardInputCore", "band_edge_idx"),
+    ("SemAcousticCpmlForwardInputCore", "band_edge"),
     ("SemAcousticCpmlBackwardInputCore", None),
     ("SemAcousticCpmlBackwardInputCore", "ibool"),
     ("SemAcousticCpmlBackwardInputCore", "D"),
@@ -5261,6 +5287,8 @@ LAYOUT_PROBE = [
     ("SemAcousticCpmlBackwardInputCore", "B"),
     ("SemAcousticCpmlBackwardInputCore", "Bm"),
     ("SemAcousticCpmlBackwardInputCore", "illum"),
+    ("SemAcousticCpmlBackwardInputCore", "band_edge_idx"),
+    ("SemAcousticCpmlBackwardInputCore", "band_edge"),
     ("SemElasticCpmlForwardInputCore", None),
     ("SemElasticCpmlForwardInputCore", "ibool"),
     ("SemElasticCpmlForwardInputCore", "D"),
@@ -5544,6 +5572,8 @@ LAYOUT_PROBE = [
     ("SemFluidSolidForwardInputCore", "ifc_pml_mem"),
     ("SemFluidSolidForwardInputCore", "ifc_pml_tape"),
     ("SemFluidSolidForwardInputCore", "illum"),
+    ("SemFluidSolidForwardInputCore", "band_edge_idx"),
+    ("SemFluidSolidForwardInputCore", "band_edge"),
     ("SemFluidSolidBackwardInputCore", None),
     ("SemFluidSolidBackwardInputCore", "ibool"),
     ("SemFluidSolidBackwardInputCore", "D"),
@@ -5780,6 +5810,8 @@ LAYOUT_PROBE = [
     ("SemFluidSolidBackwardInputCore", "ifc_pml_lmem"),
     ("SemFluidSolidBackwardInputCore", "ifc_pml_scr"),
     ("SemFluidSolidBackwardInputCore", "illum"),
+    ("SemFluidSolidBackwardInputCore", "band_edge_idx"),
+    ("SemFluidSolidBackwardInputCore", "band_edge"),
     ("SemElasticCpmlBackwardInputCore", None),
     ("SemElasticCpmlBackwardInputCore", "ibool"),
     ("SemElasticCpmlBackwardInputCore", "D"),
@@ -6496,6 +6528,8 @@ LAYOUT_PROBE = [
     ("Sem3dCpmlForwardInputCore", "n_rec"),
     ("Sem3dCpmlForwardInputCore", "ndim"),
     ("Sem3dCpmlForwardInputCore", "batch"),
+    ("Sem3dCpmlForwardInputCore", "band_edge_idx"),
+    ("Sem3dCpmlForwardInputCore", "band_edge"),
     ("Sem3dCpmlBackwardInputCore", None),
     ("Sem3dCpmlBackwardInputCore", "ibool"),
     ("Sem3dCpmlBackwardInputCore", "D"),
@@ -6647,6 +6681,8 @@ LAYOUT_PROBE = [
     ("Sem3dCpmlBackwardInputCore", "ndim"),
     ("Sem3dCpmlBackwardInputCore", "batch"),
     ("Sem3dCpmlBackwardInputCore", "src_pattern_own"),
+    ("Sem3dCpmlBackwardInputCore", "band_edge_idx"),
+    ("Sem3dCpmlBackwardInputCore", "band_edge"),
     ("Sem3dElasticForwardInputCore", None),
     ("Sem3dElasticForwardInputCore", "ibool"),
     ("Sem3dElasticForwardInputCore", "D"),

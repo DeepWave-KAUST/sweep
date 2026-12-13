@@ -372,33 +372,98 @@ static inline SemBandHist sem_hist(const Buf& t, const Buf& sc,
     return h;
 }
 
+// The exact copy of a bf16 / int8 ring's nodes on the model (band_edge_idx /
+// band_edge, see SemAcousticCpmlForwardInput), saved and loaded by the same
+// kernels as the ring itself -- no launch of its own. With a copy the ring is
+// stored in the order of band_edge_idx, a permutation of band_idx that lists
+// the ring's n nodes on the model first, so ring entry j < n has column j in
+// the copy and the kernels need no map; band_idx keeps its own order for every
+// other kernel (the w_sum pin, the int8 amax). data is (nt, B, n) fp32. The
+// save writes both the stored value and, for j < n, the fp32 one; the load
+// writes the fp32 one for j < n and the stored one elsewhere. n == 0 is no
+// copy -- an fp32 ring, or a strip whose ring holds no model node.
+struct SemBandEdge {
+    float* data = nullptr;      // (nt, B, n) fp32
+    const long* ring = nullptr; // (nring,) int64, the ring's stored order
+    int64_t nring = 0;          // checked against nband
+    int n = 0;                  // the ring's leading entries the copy holds
+};
+
+// idx: the ring's stored order (its length checked against nband when the
+// ring is saved or loaded); copy: the copy, whose size gives n.
+static inline SemBandEdge sem_edge(bool bs, const Buf& idx, const Buf& copy,
+                                   int kind, long nt, int B, const char* who) {
+    SemBandEdge e;
+    if (idx.numel() == 0) {
+        SWEEP_CHECK(copy.numel() == 0, who, ": band_edge without band_edge_idx");
+        return e;
+    }
+    SWEEP_CHECK(bs, who, ": band_edge_idx without boundary saving");
+    SWEEP_CHECK(kind != SEM_BAND_F32, who,
+                ": band_edge next to an fp32 ring, which is exact already");
+    const int64_t per = static_cast<int64_t>(nt) * B;
+    SWEEP_CHECK(copy.numel() > 0 && copy.numel() % per == 0, who,
+                ": band_edge must be (nt, B, n_edge) with nt = ", nt, ", B = ", B,
+                ", got ", copy.numel(), " values");
+    e.data = const_cast<float*>(copy.data_ptr<float>());
+    e.ring = idx.data_ptr<int64_t>();
+    e.nring = idx.numel();
+    e.n = static_cast<int>(copy.numel() / per);
+    return e;
+}
+
+// ``e`` (default: none) is the exact copy of the ring's entries on the
+// model (SemBandEdge), written / read in the same launch.
 void sem2d_band_save(const float* field, const long* band_idx,
                      SemBandHist h, long step, int nband,
                      int tpb, cudaStream_t stream,
-                     int B = 1, int ng = 0);
+                     int B = 1, int ng = 0, SemBandEdge e = SemBandEdge());
 
 void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
                      float* field, int nband, int tpb,
-                     cudaStream_t stream, int B = 1, int ng = 0);
+                     cudaStream_t stream, int B = 1, int ng = 0,
+                     SemBandEdge e = SemBandEdge());
 
-// A field's ring index. With ``band_split`` the driver stores each C-PML
-// memory field on ITS OWN axis's support (psi_x / zeta_x where b_x != 0, ...)
-// instead of on the union band: the update is psi_d' = b_d * q + a_d * psi_d
-// from a zero start, so psi_d is exactly 0.0 wherever b_d == 0, for all time,
-// and storing those zeros bought nothing -- measured 2.2-2.5x of the ring at
-// production sizes (the union of three slabs is ~2.4x any one of them). An
-// EMPTY support is a legitimate answer: in rim mode the rim carries no b at
-// all, so six of the seven rings vanish. Without band_split every field keeps
-// the union index, which is what every driver did before.
-struct SemBandIdx { const long* idx = nullptr; int n = 0; };
-
-static inline SemBandIdx sem_band_idx(bool split, const Buf& own,
-                                      const long* union_idx, int union_n) {
-    SemBandIdx b;
-    if (!split) { b.idx = union_idx; b.n = union_n; return b; }
-    b.n = static_cast<int>(own.numel());
-    b.idx = b.n > 0 ? own.data_ptr<int64_t>() : nullptr;
-    return b;
+// The acoustic C-PML entries ring chi (u in 3-D) alone: the C-PML memory
+// rings are retired, and the reverse step pins w_sum to the ring instead
+// (sem2d_acoustic_cpml_pin_wsum). A caller that still hands one over -- or
+// the per-axis ring indices that used to address them -- was written for the
+// old contract, and would have its rings silently ignored: refuse it.
+template <class In>
+static inline void sem2d_check_no_memory_rings(const In& in, const char* who) {
+    SWEEP_CHECK(in.band_psi_x.numel() == 0 && in.band_psi_z.numel() == 0
+                && in.band_zeta_x.numel() == 0 && in.band_zeta_z.numel() == 0
+                && in.band_split == 0 && in.band_idx_x.numel() == 0
+                && in.band_idx_z.numel() == 0,
+                who, ": the C-PML memory rings are retired -- boundary saving rings "
+                "the field alone and the backward pins w_sum to it; band_psi_* / "
+                "band_zeta_* / band_idx_x / band_idx_z must be empty and band_split 0");
+}
+// ... and its 3-D twin (sem3d/sem3d_types.h), which also had the y axis and
+// the slab coordinates of the memory rings (ring_slot_d).
+template <class In>
+static inline void sem3d_check_no_memory_rings(const In& in, const char* who) {
+    SWEEP_CHECK(in.band_psi_x.numel() == 0 && in.band_psi_y.numel() == 0
+                && in.band_psi_z.numel() == 0 && in.band_zeta_x.numel() == 0
+                && in.band_zeta_y.numel() == 0 && in.band_zeta_z.numel() == 0
+                && in.band_split == 0 && in.band_idx_x.numel() == 0
+                && in.band_idx_y.numel() == 0 && in.band_idx_z.numel() == 0
+                && in.ring_slot_x.numel() == 0 && in.ring_slot_y.numel() == 0
+                && in.ring_slot_z.numel() == 0,
+                who, ": the C-PML memory rings are retired -- boundary saving rings "
+                "u alone and the backward pins w_sum to it; band_psi_* / band_zeta_* / "
+                "band_idx_{x,y,z} / ring_slot_{x,y,z} must be empty and band_split 0");
+}
+// ... and the coupled fluid-solid entries' fluid side (they never had the
+// per-axis indices): the fluid ring is chi alone. The solid's rings (u on
+// nodes, the six element histories) are unchanged.
+template <class In>
+static inline void sem2d_fs_check_no_memory_rings(const In& in, const char* who) {
+    SWEEP_CHECK(in.band_psi_x.numel() == 0 && in.band_psi_z.numel() == 0
+                && in.band_zeta_x.numel() == 0 && in.band_zeta_z.numel() == 0,
+                who, ": the fluid C-PML memory rings are retired -- boundary saving "
+                "rings chi alone on the fluid band and the backward pins w_sum to it; "
+                "band_psi_* / band_zeta_* must be empty");
 }
 
 // Adjoint carry + pin + accel scale, fused. The reverse loop used to spend six
@@ -446,6 +511,28 @@ __global__ void sem2d_acoustic_cpml_newmark(
     const float* __restrict__ inv_M, const float* __restrict__ pattern,
     const float* __restrict__ wavelet, int n, float dt2,
     float* __restrict__ chi_next, int ng, int msn, int wst);
+
+// Boundary saving: w_sum^k on the ring nodes from the three chi levels the
+// ring holds there (the Newmark update above, solved for w_sum):
+//   w_sum^k = ((chi^{k+1} - 2 chi^k + chi^{k-1}) / dt2 - inv_M (pat wav[k] + s_ac^k)) / kappa
+// s_ac: the coupled path's interface load ((B, ng), sem2d_fs_chidd's), or
+// nullptr where there is none (the standalone acoustic entries).
+// The reverse step reads the C-PML memories as zero (they are not ringed), so
+// the w_sum it rebuilds is wrong wherever an element with band memories
+// touches the node -- on the model's edge line, through the band element next
+// door. The adjoint never reads w_sum (the step is linear in the fields);
+// the kappa / vp^2 gradient does (combine: dt2 w_sum gA), and with this
+// overwrite it reads the increment the forward applied. A node with kappa == 0
+// has no such term and is left alone. grid (ceil(nband / TPB), B); the
+// offsets are those of the Newmark kernel. Call it after chi^{k-1} has been
+// restored from the ring and before combine; band_idx = the chi ring's index.
+__global__ void sem2d_acoustic_cpml_pin_wsum(
+    const float* __restrict__ chi_hi, const float* __restrict__ chi_lo,
+    const float* __restrict__ chi_km1, const float* __restrict__ kappa_node,
+    const float* __restrict__ inv_M, const float* __restrict__ pattern,
+    const float* __restrict__ wavelet, int k, const float* __restrict__ s_ac,
+    float dt2, const long* __restrict__ band_idx, int nband,
+    float* __restrict__ w_sum, int ng, int msn, int wst);
 
 // ================== acoustic CPML backward kernels ===========================
 

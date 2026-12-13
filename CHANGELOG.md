@@ -278,6 +278,54 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- SEM: `BoundarySaving()` on the acoustic paths (`AcousticPotentialSEM2D` and
+  `ElasticSHSEM2DDeformed` on its kernels, `AcousticSEM3D`,
+  `AcousticSEM3DDeformed`, the fluid of `AcousticElasticSEM2D`; single domain
+  and DD strips, `impl='c'` and `'eager'`) rings the wavefield alone (`chi`,
+  `u`) and none of the C-PML memory fields. On the ring the reverse march
+  takes the memories as zero and sets the stiffness force from the three field
+  levels the ring holds, `w_sum = ((chi^{k+1} - 2 chi^k + chi^{k-1}) / dt^2 -
+  M^{-1} f^k) / kappa`; off the ring nothing changes. A ring node holds one
+  field instead of five (2-D) or seven (3-D). With `bs_band_mode='rim'` the
+  element rings of `ElasticSEM2DDeformed` and of the coupled path's solid hold
+  the band's first element layer, as the node ring does, instead of the whole
+  band. Peak memory of one forward and backward, full band / rim (RTX 6000
+  Ada; 2-D 97 x 193, 1500 steps; 3-D 41 x 41 x 65, 500 steps): the potential
+  form 291 / 72 MB -> 119 / 44 MB, `AcousticSEM3D` 2180 / 552 MB -> 726 / 260
+  MB, the coupled path 1432 / 933 MB -> 1064 / 289 MB, `ElasticSEM2DDeformed`
+  rim 796 MB -> 220 MB; a 161^3 `AcousticSEM3D` DD rank over 1000 steps 6314 /
+  1453 -> 2331 / 682 bytes per node. One forward and backward on the 2-D and
+  3-D grids takes 0.39 to 1.0 times as long as before (A100 and RTX 6000 Ada;
+  fp32, bf16 and int8 rings; single domain and DD). With an fp32 ring the
+  gradients stay at the save-all tape's run-to-run floor.
+- SEM: a `'bf16'` or `'int8'` ring (`BoundarySaving(storage_dtype=...)`) on
+  those paths keeps its nodes on the model (the model's edge line with
+  `bs_band_mode='rim'`, its outermost element layer with `'full'`) in fp32
+  beside it, 4 bytes per node and step; the ring's own save and load kernels
+  write the copy and, in the reverse march, restore those nodes from it. A
+  forward and backward takes 0.995 to 1.003 times as long as without the copy
+  (RTX 6000 Ada and A100; potential, coupled and `AcousticSEM3D` rim rings,
+  bf16 and int8). The vp gradient against eager float64 on a 49 x 65 potential
+  grid (RTX 6000 Ada) goes from 5.1e-04 to 4.7e-06 with a rim bf16 ring, from
+  1.6e-03 to 4.0e-06 with rim int8 and from 1.1e-02 to 5.3e-06 with full int8,
+  the save-all tape being at 4.3e-06; with the source inside the C-PML (a DD
+  strip) rim int8 goes from 1.2e-02 to 4.4e-06 against the single-strip tape,
+  two such tapes differing by 4.4e-06. `AcousticSEM3D` with a rim int8 ring
+  goes from 3.4e-04 to 9.8e-07 (the tape 1.0e-06). The coupled path's solid
+  rings carry no copy: there rim int8 goes from 7.8e-05 / 1.1e-04 / 2.7e-04 (vp
+  / vs / rho) to 3.8e-05 / 1.1e-04 / 2.6e-04 and full int8 from 7.1e-04 /
+  8.9e-04 / 1.0e-03 to 3.4e-05 / 1.0e-04 / 2.6e-04. On eager,
+  `AcousticSEM3DDeformed` already ringed `u` alone, so there the copy adds
+  memory: an int8 ring takes 456 MB instead of 430 MB (rim) and 656 MB instead
+  of 549 MB (full) on the 41 x 41 x 65 grid, for a gradient against `Full()` of
+  1.6e-07 instead of 3.5e-05 and 1.8e-07 instead of 1.5e-04.
+- Core C ABI 5 -> 6: the forward and backward input structs of the SEM
+  acoustic, fluid-solid and 3-D C-PML entries end with `band_edge_idx` (the
+  order a bf16 / int8 node ring is stored in: `band_idx` with its `n` nodes
+  on the model first, whose copy the ring's kernels find by position;
+  `band_idx` keeps its own order) and `band_edge` (the copy, `(nt, B, n)`
+  fp32); their memory-ring fields stay and must be empty. A core built from
+  an older tree is refused.
 - SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
   now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
   is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second

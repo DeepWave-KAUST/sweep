@@ -120,8 +120,8 @@ static void sem3d_check_slab(const Sem3dCpmlForwardInputCore& in) {
     SWEEP_CHECK(in.tab_x.element_size() == 4 && in.planes_x.element_size() == 4
                 && in.tab_y.element_size() == 4 && in.tab_z.element_size() == 4,
                 "psi_slab: tables must be int32");
-    SWEEP_CHECK(in.ring_slot_x.element_size() == 8 && in.dir_slot_x.element_size() == 8
-                && in.ring_slot_y.element_size() == 8 && in.ring_slot_z.element_size() == 8,
+    SWEEP_CHECK(in.dir_slot_x.element_size() == 8 && in.dir_slot_y.element_size() == 8
+                && in.dir_slot_z.element_size() == 8,
                 "psi_slab: slot lists must be int64");
     const long n[3] = {sem3d_slab_len(0, in), sem3d_slab_len(1, in), sem3d_slab_len(2, in)};
     const Buf* f[21] = {&in.psi_x, &in.psi_y, &in.psi_z, &in.zeta_x, &in.zeta_y, &in.zeta_z,
@@ -228,6 +228,7 @@ void acoustic3d_cpml_dd_step(const Sem3dCpmlForwardInputCore& in, int64_t n) {
     SWEEP_CHECK(!(slab && in.save_u.numel() > 0), "psi_slab: the save-all tape "
                 "copies the full-length memory fields; use the full layout with tapes");
     sem3d_check_slab(in);
+    if (in.bs != 0) sem2d::sem3d_check_no_memory_rings(in, "acoustic3d_cpml_dd_step");
     const SemSlabs sl = sem3d_slabs(in);
     SEM3D_LAUNCH_SLAB(slab, sem3d_acoustic_cpml_step_newmark, nb, TPB, 0, stream,
         in.gx.data_ptr<float>(), in.gy.data_ptr<float>(), in.gz.data_ptr<float>(),
@@ -299,41 +300,22 @@ void acoustic3d_cpml_dd_step(const Sem3dCpmlForwardInputCore& in, int64_t n) {
                         in.w_sum.data_ptr<float>(), ngb,
                         cudaMemcpyDeviceToDevice, stream);
     if (in.bs != 0) {
-        // Boundary saving under DD: the ring is this STRIP's own C-PML band.
-        // The cut plane is often INSIDE that band (the y and bottom rims
-        // reach it), which is fine: the profile is a slice of one global
-        // build, so both strips give the plane the same membership and
-        // therefore reconstruct it the same way -- from the ring, or by the
-        // pointwise march whose inputs were already exchanged. Either way
-        // BS composes with the decomposition at zero extra exchange.
+        // Boundary saving under DD: the ring is this STRIP's own C-PML band,
+        // and it holds u alone (sem3d_check_no_memory_rings). The cut plane
+        // is often INSIDE that band (the y and bottom rims reach it), which
+        // is fine: the profile is a slice of one global build, so both strips
+        // give the plane the same membership and therefore reconstruct it the
+        // same way -- from the ring, or by the pointwise march whose inputs
+        // were already exchanged. Either way BS composes with the
+        // decomposition at zero extra exchange.
         const int nband = static_cast<int>(in.band_idx.numel());
-        if (nband > 0) {
-            const long* bg = in.band_idx.data_ptr<int64_t>();
-            const int bkind = in.band_kind;
-            float* f[7] = {in.u_next.data_ptr<float>(),
-                           in.psi_x_n.data_ptr<float>(),
-                           in.psi_y_n.data_ptr<float>(),
-                           in.psi_z_n.data_ptr<float>(),
-                           in.zeta_x_n.data_ptr<float>(),
-                           in.zeta_y_n.data_ptr<float>(),
-                           in.zeta_z_n.data_ptr<float>()};
-            const Buf* rg[7] = {&in.band_u, &in.band_psi_x,
-                                          &in.band_psi_y, &in.band_psi_z,
-                                          &in.band_zeta_x, &in.band_zeta_y,
-                                          &in.band_zeta_z};
-            const bool bsplit = in.band_split != 0;
-            SWEEP_CHECK(!(slab && !bsplit), "psi_slab needs band_split: the "
-                        "union ring index addresses nodes off the slab");
-            const sem2d::SemBandIdx bi_x = sem2d::sem_band_idx(bsplit, slab ? in.ring_slot_x : in.band_idx_x, bg, nband);
-            const sem2d::SemBandIdx bi_y = sem2d::sem_band_idx(bsplit, slab ? in.ring_slot_y : in.band_idx_y, bg, nband);
-            const sem2d::SemBandIdx bi_z = sem2d::sem_band_idx(bsplit, slab ? in.ring_slot_z : in.band_idx_z, bg, nband);
-            const sem2d::SemBandIdx bi[7] = {{bg, nband}, bi_x, bi_y, bi_z, bi_x, bi_y, bi_z};
-            for (int j = 0; j < 7; ++j)
-                sem2d::sem2d_band_save(
-                    f[j], bi[j].idx,
-                    sem2d::sem_hist(*rg[j], in.band_scale, bkind, j, nt),
-                    static_cast<int>(n), bi[j].n, TPB, stream);
-        }
+        if (nband > 0)
+            sem2d::sem2d_band_save(
+                in.u_next.data_ptr<float>(), in.band_idx.data_ptr<int64_t>(),
+                sem2d::sem_hist(in.band_u, in.band_scale, in.band_kind, 0, nt),
+                static_cast<int>(n), nband, TPB, stream, 1, 0,
+                sem2d::sem_edge(true, in.band_edge_idx, in.band_edge, in.band_kind, nt, 1,
+                                "acoustic3d_cpml_dd_step"));
         if (n == nt - 1) {   // seed the backward's reverse march
             cudaMemcpyAsync(in.fin_u.data_ptr<float>(),
                             in.u_next.data_ptr<float>(), ngb,
