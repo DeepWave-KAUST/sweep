@@ -34,7 +34,7 @@ reads the field (the strain, rotation and pressure receivers).
 
 The eager boundary-saved rollout; `PropSEM(memory=BoundarySaving())` is the
 usual way to ask for it. See
-[Boundary saving](../../user-guide/sem.md#boundary-saving).
+[Boundary saving](../../user-guide/sem-memory.md#boundary-saving).
 
 ::: sweep.sem.run_boundary_saved
 

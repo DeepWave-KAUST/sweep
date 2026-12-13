@@ -2771,7 +2771,7 @@ class PropSEM:
 
     def _c_batchable(self, eq, nsh, same_rec, wav_per_shot, memory, pershot_eqs):
         """Does this call take the shot batch? The five conditions of the
-        "Shot batching on impl='c'" section of docs/user-guide/sem.md, in one
+        "Shot batching on impl='c'" section of docs/user-guide/sem-memory.md, in one
         place. ``nsh`` and ``same_rec`` are derived from the stamp cache, so
         this runs AFTER it, never before.
 

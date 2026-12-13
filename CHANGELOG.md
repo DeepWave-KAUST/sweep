@@ -200,6 +200,21 @@ and this project adheres to
   now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
   is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second
   derivatives need `impl='eager'`, as on the other classes with CUDA kernels.
+- Docs: the SEM user guide is split into five pages. `user-guide/sem.md` keeps
+  the solver call, meshes, models, sources, receivers and snapshots;
+  `sem-memory.md` has eager speed, shot batching and boundary saving,
+  `sem-physics.md` the plane waves, anisotropy, attenuation, SH and Biot,
+  `sem-parallel.md` the domain decomposition, and `sem-validation.md` the
+  comparisons with SPECFEM2D and SPECFEM3D, the Biot checks, the
+  boundary-saving and multi-GPU measurements and backend parity. The
+  implementation notes (ring and tape layout, the CUDA driver modules, how the
+  domain decomposition matches the single-domain adjoint, the attenuation
+  memory updates and the nonlinear fit, the sea-floor coupling in the C-PML,
+  the plane-wave loads, the Biot discretisation and its CUDA kernels) move to
+  the new developer page `dev/sem_internals.md`. `sem.md` gains a "Choosing an
+  equation" section with a table of what each class runs on `impl='c'` (boundary
+  saving, shot batch, domain decomposition, illumination). Links into the old
+  page's sections point to their new pages.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class
