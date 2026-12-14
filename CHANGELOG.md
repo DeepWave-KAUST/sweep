@@ -227,6 +227,19 @@ and this project adheres to
   (order 4, 1000 steps, one shot) takes 0.079 s with the full tape (2.0 GB) and
   0.14 s with `BoundarySaving()` (1.0 GB), against 0.42 s on eager (compiled,
   its default checkpointing; 0.49 GB).
+- Eager backend: `register_gradient(...)` and `imaging()` run under
+  `memory=BoundarySaving()`. The boundary-saving backward calls `fn` at each
+  step with the rebuilt forward fields and the adjoint fields, and keeps no
+  full tape. For `ElasticBorn` on 420 x 720 cells with `fn` reading four
+  fields, 5000 steps take 1.8 GB on a V100 (1.8 GB for the plain gradient);
+  the full tape takes 16 GB at 400 steps. The registered gradients and the
+  images match `Full()` to fp32 rounding on every model cell, and `adjoint`
+  means the same in both. The forward fields that `fn` receives further into
+  the absorbing layer than the saved ring are not exact, so a `fn` that mixes
+  cells across the grid (a P/S split by FFT) should zero or crop them first;
+  the memory guide has the measurements. Gradient mode used to raise under
+  `BoundarySaving()`, and `imaging()` used to keep the full tape there.
+  `Ckpt()` still raises in gradient mode.
 
 ### Changed
 - **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from

@@ -1093,8 +1093,9 @@ class _PropTorchEager(
         # Custom-gradient routing: a call that records the gradient of a model
         # with a gradient-mode imaging condition takes the hooked path, whose
         # backward gives that model the registered gradient. It is plain
-        # forward modelling on the full tape only, and refuses the rest. A
-        # call that records no such gradient takes the standard path.
+        # forward modelling under memory=Full() or BoundarySaving() only, and
+        # refuses the rest. A call that records no such gradient takes the
+        # standard path.
         registered = self._registered_recording(models)
         # a dual tensor is refused whenever such a condition is registered,
         # whether or not this call records its gradient
@@ -1105,7 +1106,16 @@ class _PropTorchEager(
                 wavelet, sources, receivers, models, batch_size, source_encoding,
                 registered, **kwargs
             )
+        return self._forward_standard(wavelet, sources, receivers, models, adj, return_wavefield,
+                                      batch_size, source_encoding, snapshot_grid, **kwargs)
 
+    def _forward_standard(self, wavelet, sources, receivers, models, adj, return_wavefield,
+                          batch_size, source_encoding, snapshot_grid, bs_hooks=None, **kwargs):
+        """The rollout of :meth:`forward` once the custom-gradient routing is
+        done (``sources``/``receivers`` already placed on the grid).
+        ``bs_hooks`` (a ``_BSHooks``) evaluates registered imaging conditions
+        in the boundary-saving backward; it needs a rollout that autograd
+        records under ``memory=BoundarySaving()``."""
         snapshot_times = kwargs.pop("snapshot_times", None)
         snapshot_interval = kwargs.pop("snapshot_interval", None)
         kwargs.setdefault("fd_pad", self._runtime_fd_pad())
@@ -1184,6 +1194,11 @@ class _PropTorchEager(
         if self.use_ckpt and return_wavefield:
             raise ValueError("return_wavefield=True is not supported with chunk checkpointing in PropTorch yet.")
 
+        if bs_hooks is not None and (self.use_ckpt or not getattr(self, "_eager_bs", False)
+                                     or not self._records(runtime_models, wavelet_steps)):
+            raise RuntimeError(
+                "internal: registered imaging conditions reached a rollout that is not "
+                "boundary saving under autograd")
         # Every rollout builds its record fresh (stacked, never a workspace
         # buffer), so it is returned without a defensive copy.
         if self.use_ckpt and self._records(runtime_models, wavelet_steps):
@@ -1201,7 +1216,8 @@ class _PropTorchEager(
             if return_wavefield:
                 raise ValueError("return_wavefield is not supported with eager boundary saving.")
             wavefield, record = self._rollout_eager_bs(
-                wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj
+                wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj,
+                hooks=bs_hooks,
             )
         else:
             wavefield, record = self._rollout_full(

@@ -668,6 +668,72 @@ def _reconstruct_substep(frame, cfg, st, step, time_index, zero):
     return S_i
 
 
+class _BSHooks:
+    """Registered imaging conditions (``register_gradient``) evaluated in the
+    boundary-saving backward, one step at a time.
+
+    The backward of step ``i`` holds ``S_{i+1}`` -- the state after the step,
+    its source in: the last forward state, then each step's reconstructed
+    input -- and ``dL/dS_{i+1}``.  These are the forward and adjoint wavefields
+    that the full-tape hooks (``_run_with_hooks``) give the condition at that
+    step.  Each registration's ``fn(forward, adjoint, models, dt, h)`` is
+    called on them and summed into ``holder[key]`` (runtime grid).  Nothing
+    is kept from step to step, so the memory is that of the boundary-saving
+    gradient.
+
+    ``regs`` lists ``(key, fn, names)``; ``positions`` maps each name to its
+    index in the eager state; ``skip`` holds the runtime models whose gradient
+    goes to registered models only (gradient mode), which the backward then
+    does not compute.  ``bind`` sets the runtime models, ``dt`` and ``h`` at
+    the rollout."""
+
+    def __init__(self, regs, positions, holder, skip=frozenset()):
+        self.regs = regs
+        self.positions = positions
+        self.at = tuple(sorted(set(positions.values())))
+        self.holder = holder
+        self.skip = frozenset(skip)
+        self.models = self.dt = self.h = None
+
+    def bind(self, models, dt, h):
+        self.models = [m.detach() if torch.is_tensor(m) else m for m in models]
+        self.dt, self.h = dt, h
+
+    def __call__(self, fields, adjoints):
+        """Add each registration's term at one step: ``fields`` and
+        ``adjoints`` are indexed by eager-state position."""
+        with torch.no_grad():
+            for key, fn, names in self.regs:
+                forward = {n: fields[self.positions[n]] for n in names}
+                adjoint = {n: adjoints[self.positions[n]] for n in names}
+                self.holder[key] = self.holder[key] + fn(forward, adjoint, self.models, self.dt, self.h)
+
+
+def _hook_adjoints(hooks, out, inputs, grad_out):
+    """The positions ``hooks`` reads whose adjoint is the gradient of the
+    step's output tensor ``out[f]`` -- the seed ``grad_out[f]`` plus the step's
+    own later uses of a field it wrote (a staggered velocity read by the same
+    step's stress update), as the full-tape hooks get it -- and, for the
+    others, their adjoint now.  An output that is one of the step's
+    ``inputs`` passed through (a second-order scheme's previous level), or
+    that requires no grad, takes the seed: the gradient of its state slot."""
+    ins = {id(t) for t in inputs}
+    total, seed = [], {}
+    for f in hooks.at:
+        if out[f].requires_grad and id(out[f]) not in ins:
+            total.append(f)
+        else:
+            seed[f] = grad_out[f]
+    return total, seed
+
+
+def _model_flags(cfg, models):
+    """Which runtime models the backward differentiates: those that require
+    grad, less those whose gradient goes to registered models only."""
+    skip = cfg.get("skip_model_grad", ())
+    return [bool(m.requires_grad) and j not in skip for j, m in enumerate(models)]
+
+
 class _BoundarySaveStep(torch.autograd.Function):
     """One time step ``S_out = equation.func(S_in, models)``, plus the source
     ``sample`` added to the source fields.
@@ -728,6 +794,7 @@ class _BoundarySaveStep(torch.autograd.Function):
         i, time_index = ctx.step, ctx.time_index
         models = cfg["models"]
         frame = st.frame
+        hooks = cfg.get("hooks")
 
         # Reverse-reconstruct S_i (the step input) from frame (= S_{i+1}) via the
         # registered driver — forward physics only; the gradient is autograd below.
@@ -737,13 +804,18 @@ class _BoundarySaveStep(torch.autograd.Function):
 
         # Re-run the (forward, +dt) step under autograd for input/model grads.
         # Only tensors that require grad may be passed to autograd.grad; models
-        # that are held fixed (e.g. rho in an acoustic1st vp-only inversion) are
-        # excluded and returned as None.
+        # that are held fixed (e.g. rho in an acoustic1st vp-only inversion),
+        # or whose gradient a registered condition replaces, are excluded and
+        # returned as None.
         S_i_rg = [t.detach().requires_grad_(True) for t in S_i]
-        model_flags = [bool(m.requires_grad) for m in models]
+        model_flags = _model_flags(cfg, models)
         models_rg = [m.detach().requires_grad_(f) for m, f in zip(models, model_flags)]
+        # Registered imaging conditions read the adjoint of the step's output
+        # tensors (_hook_adjoints): uncompiled, as a compiled step is one node
+        # whose inner uses of its outputs autograd does not see.
+        rerun = cfg["func_plain"] if hooks is not None else func
         with torch.enable_grad():
-            out_rg = func(S_i_rg, models_rg, dt, h, None)
+            out_rg = rerun(S_i_rg, models_rg, dt, h, None)
 
         # One-time self-check (first backward step only): does the reverse driver
         # actually invert the step?  `out_rg` = func(reconstructed S_i) must
@@ -765,10 +837,18 @@ class _BoundarySaveStep(torch.autograd.Function):
             _check_reconstruction(cfg, check, frame)
 
         diff_inputs = list(S_i_rg) + [m for m, f in zip(models_rg, model_flags) if f]
+        n_diff = len(diff_inputs)
+        if hooks is not None:
+            total, adjoint = _hook_adjoints(hooks, out_rg, S_i_rg, grad_out)
+            diff_inputs += [out_rg[f] for f in total]
         grads = torch.autograd.grad(
             out_rg, diff_inputs, grad_outputs=grad_out,
             allow_unused=True, retain_graph=False,
         )
+        if hooks is not None:
+            # frame (= S_{i+1}) and its adjoint: the step's state, source in
+            adjoint.update(zip(total, grads[n_diff:]))
+            hooks(frame, adjoint)
         grad_S = list(grads[:nwf])
         grad_M_iter = iter(grads[nwf:])
         grad_M = [next(grad_M_iter) if f else None for f in model_flags]
@@ -830,6 +910,56 @@ def _at_state(z, s):
     return s.detach() + (z - z.detach())
 
 
+def _hooked_steps_backward(cfg, frame, rows, models_rg, model_flags, samples, sample_flags, grad_out):
+    """``_BoundarySaveSteps.backward`` with registered imaging conditions
+    (``cfg['hooks']``): the inputs of the call's k steps are reconstructed by
+    ``steps_rev`` (compiled), then each step is re-run alone, uncompiled, last
+    first, so that its output tensors and their adjoints are at hand
+    (``_hook_adjoints``), as in ``_BoundarySaveStep.backward``.  The gradient
+    passes from step to step as k one-step calls pass it."""
+    st, hooks, nwf = cfg["state"], cfg["hooks"], cfg["nwf"]
+    k = len(samples)
+    with torch.no_grad():
+        recon = cfg["steps_rev"](tuple(frame), tuple(cfg["models"]), cfg["dt"], cfg["h"],
+                                 tuple(s.detach() for s in samples), cfg["source_args"],
+                                 rows, tuple(st.zero))
+    st.frame = list(recon[0])
+    grad_next = [g if g is not None else torch.zeros_like(f) for g, f in zip(grad_out[:nwf], frame)]
+    block = grad_out[nwf]
+    grad_M = [None] * len(model_flags)
+    grad_W = [None] * k
+    differentiated = [m for m, f in zip(models_rg, model_flags) if f]
+    for j in reversed(range(k)):
+        z = [t.detach().requires_grad_(True) for t in recon[j]]
+        sample = samples[j].detach().requires_grad_(sample_flags[j])
+        with torch.enable_grad():
+            out, column = cfg["step_one"](tuple(z), tuple(models_rg), cfg["dt"], cfg["h"], sample,
+                                          cfg["source_args"], cfg["receiver_args"])
+        if j == k - 1 and cfg.get("self_check") and not st.checked:
+            st.checked = True
+            # the last step re-run from its reconstructed input, its source in
+            _check_reconstruction(cfg, [o.detach() for o in out], frame)
+        total, adjoint = _hook_adjoints(hooks, out, z, grad_next)
+        inputs = z + differentiated + ([sample] if sample_flags[j] else [])
+        n_diff = len(inputs)
+        grads = torch.autograd.grad((*out, column), inputs + [out[f] for f in total],
+                                    grad_outputs=(*grad_next, block[:, j]),
+                                    allow_unused=True, retain_graph=False)
+        adjoint.update(zip(total, grads[n_diff:]))
+        # step j's state: the input of step j + 1, the last one's the frame
+        hooks(recon[j + 1] if j + 1 < k else frame, adjoint)
+        grad_next = [g if g is not None else torch.zeros_like(t) for g, t in zip(grads[:nwf], z)]
+        rest = iter(grads[nwf:n_diff])
+        for m, f in enumerate(model_flags):
+            if f:
+                g = next(rest)
+                if g is not None:
+                    grad_M[m] = g if grad_M[m] is None else grad_M[m] + g
+        if sample_flags[j]:
+            grad_W[j] = next(rest)
+    return (None, None, None, *grad_W, *grad_next, *grad_M)
+
+
 class _BoundarySaveSteps(torch.autograd.Function):
     """``len(times)`` consecutive steps of the boundary-saving rollout.
 
@@ -886,10 +1016,13 @@ class _BoundarySaveSteps(torch.autograd.Function):
         # The saved rings of the steps' inputs, row j + 1 for step + j's field
         # and row j for the level before it (a second-order pair's other half).
         rows = load_steps(st, [max(step + j - 1, 0) for j in range(k + 1)])
-        model_flags = [bool(m.requires_grad) for m in models]
+        model_flags = _model_flags(cfg, models)
         models_rg = [m.detach().requires_grad_(f) for m, f in zip(models, model_flags)]
         sample_flags = [bool(f) for f in ctx.needs_input_grad[3:3 + k]]
         samples_rg = [s.detach().requires_grad_(f) for s, f in zip(samples, sample_flags)]
+        if cfg.get("hooks") is not None:
+            return _hooked_steps_backward(cfg, frame, rows, models_rg, model_flags,
+                                          samples, sample_flags, grad_out)
         if _fused_backward(cfg["ndim"]):
             # z carries the gradient of the call's input; its values are the
             # frame, which the call reconstructs from (see steps_back).
@@ -1148,6 +1281,13 @@ class _EagerBoundarySavingMixin:
                 columns.append(_record_column(z, at, *receivers))
             return z, torch.stack(columns, dim=1)
 
+        def step_one(z, models, dt, h, sample, source, receivers):
+            """One step for autograd, its source in, and its record column:
+            run uncompiled by the k-step backward with registered imaging
+            conditions (``_hooked_steps_backward``)."""
+            out = tuple(step(*z, *models, dt, h, None, source=(sample, *source)))
+            return out, _record_column(out, at, *receivers)
+
         if cfg["reverse"] == "swap2nd":
             func = self._walled(self._grouped(self.equation.func))
             pairs = tuple(tuple(p) for p in cfg["pairs"])
@@ -1235,6 +1375,7 @@ class _EagerBoundarySavingMixin:
             "steps_rev": self._maybe_compile(steps_rev, what=f"the {name} boundary-saving reconstruction"),
             "steps_bwd": self._maybe_compile(steps_bwd, what=f"the {name} boundary-saving gradient"),
             "steps_back": self._maybe_compile(steps_back, what=f"the {name} boundary-saving backward"),
+            "step_one": step_one,
         }
         return calls
 
@@ -1264,7 +1405,7 @@ class _EagerBoundarySavingMixin:
         return lambda wavefields, *args: strips.flatten(call(obj, strips.group(wavefields), *args))
 
     def _rollout_eager_bs(self, wavefield, runtime_models, wavelet_steps, src, rec,
-                          receivers, nt, adj):
+                          receivers, nt, adj, hooks=None):
         """Time loop under eager (pure-PyTorch) boundary saving: each physics step
         is wrapped in a ``_BoundarySaveStep`` autograd.Function that stores only
         the boundary ring and adds the source; receiver sampling stays a normal
@@ -1272,11 +1413,16 @@ class _EagerBoundarySavingMixin:
         retained).  Per-rollout setup lives in ``_init_eager_bs``; the loop passes
         the varying step/time straight to ``_BoundarySaveStep.apply``.  Seeds the
         reconstruction with the final frame and returns ``(wavefield, record)``,
-        the record stacked (see ``_rollout_full``).
+        the record stacked (see ``_rollout_full``).  ``hooks`` (a ``_BSHooks``)
+        evaluates registered imaging conditions in the backward, step by step.
         """
         state, base_cfg = self._init_eager_bs(
             wavefield, runtime_models, wavelet_steps, src, nt
         )
+        if hooks is not None:
+            hooks.bind(runtime_models, self.dt, self._equation_spacing)
+            base_cfg["hooks"] = hooks
+            base_cfg["skip_model_grad"] = hooks.skip
         k = self._resolved_steps_per_call(self._records(runtime_models, wavelet_steps))
         if k > 1:
             return self._rollout_eager_bs_steps(state, base_cfg, k, wavefield, runtime_models,
