@@ -927,17 +927,23 @@ __global__ void sem3d_elastic_imaging(
     // aliases: u-grads g_{p,a} = d[p*3+a], y-grads h_{p,a} = d[9+p*3+a]
     #define GU(p,a) d[(p)*3+(a)]
     #define GY(p,a) d[9+(p)*3+(a)]
+    // The weight goes into the adjoint's gradients first, then the forward
+    // gradient, then the metric, the order of eager's backward of the
+    // stiffness.  Formed first, G*GU*GY was the result divided by w, which
+    // grows as h**3 with the element: in large elements it fell among the
+    // float32 denormals.
     const float w = w3[off] * jac[off];
-    gL2m[off] += w * (Gxx*GU(0,0)*GY(0,0) + Gyy*GU(1,1)*GY(1,1) + Gzz*GU(2,2)*GY(2,2));
-    gLam[off] += w * (Gxy*(GU(1,1)*GY(0,0) + GU(0,0)*GY(1,1))
-                    + Gxz*(GU(2,2)*GY(0,0) + GU(0,0)*GY(2,2))
-                    + Gyz*(GU(2,2)*GY(1,1) + GU(1,1)*GY(2,2)));
-    gMu[off]  += w * (Gyy*GU(0,1)*GY(0,1) + Gxy*(GU(1,0)*GY(0,1) + GU(0,1)*GY(1,0))
-                    + Gxx*GU(1,0)*GY(1,0)
-                    + Gzz*GU(0,2)*GY(0,2) + Gxz*(GU(2,0)*GY(0,2) + GU(0,2)*GY(2,0))
-                    + Gxx*GU(2,0)*GY(2,0)
-                    + Gzz*GU(1,2)*GY(1,2) + Gyz*(GU(2,1)*GY(1,2) + GU(1,2)*GY(2,1))
-                    + Gyy*GU(2,1)*GY(2,1));
+    for (int j = 9; j < 18; ++j) d[j] *= w;
+    gL2m[off] += GY(0,0)*GU(0,0)*Gxx + GY(1,1)*GU(1,1)*Gyy + GY(2,2)*GU(2,2)*Gzz;
+    gLam[off] += (GY(0,0)*GU(1,1) + GY(1,1)*GU(0,0))*Gxy
+               + (GY(0,0)*GU(2,2) + GY(2,2)*GU(0,0))*Gxz
+               + (GY(1,1)*GU(2,2) + GY(2,2)*GU(1,1))*Gyz;
+    gMu[off]  += GY(0,1)*GU(0,1)*Gyy + (GY(0,1)*GU(1,0) + GY(1,0)*GU(0,1))*Gxy
+               + GY(1,0)*GU(1,0)*Gxx
+               + GY(0,2)*GU(0,2)*Gzz + (GY(0,2)*GU(2,0) + GY(2,0)*GU(0,2))*Gxz
+               + GY(2,0)*GU(2,0)*Gxx
+               + GY(1,2)*GU(1,2)*Gzz + (GY(1,2)*GU(2,1) + GY(2,1)*GU(1,2))*Gyz
+               + GY(2,1)*GU(2,1)*Gyy;
     #undef GU
     #undef GY
 }
@@ -1083,13 +1089,15 @@ __global__ void sem3d_elastic_imaging_deformed(
     // GU(p,a) = gd[p][a] (u = component p in 0..2); GY(p,a) = gd[3+p][a]
     #define GU(p,a) gd[(p)][(a)]
     #define GY(p,a) gd[3+(p)][(a)]
+    // The weight goes into the adjoint's gradients first (sem3d_elastic_imaging).
     const float w = wJ[off];
-    gL2m[off] += w * (GU(0,0)*GY(0,0) + GU(1,1)*GY(1,1) + GU(2,2)*GY(2,2));
-    gLam[off] += w * ((GU(1,1)+GU(2,2))*GY(0,0) + (GU(0,0)+GU(2,2))*GY(1,1)
-                    + (GU(0,0)+GU(1,1))*GY(2,2));
-    gMu[off]  += w * ((GU(0,1)+GU(1,0))*(GY(0,1)+GY(1,0))
-                    + (GU(0,2)+GU(2,0))*(GY(0,2)+GY(2,0))
-                    + (GU(1,2)+GU(2,1))*(GY(1,2)+GY(2,1)));
+    for (int j = 3; j < 6; ++j) { gd[j][0] *= w; gd[j][1] *= w; gd[j][2] *= w; }
+    gL2m[off] += GY(0,0)*GU(0,0) + GY(1,1)*GU(1,1) + GY(2,2)*GU(2,2);
+    gLam[off] += GY(0,0)*(GU(1,1)+GU(2,2)) + GY(1,1)*(GU(0,0)+GU(2,2))
+               + GY(2,2)*(GU(0,0)+GU(1,1));
+    gMu[off]  += (GY(0,1)+GY(1,0))*(GU(0,1)+GU(1,0))
+               + (GY(0,2)+GY(2,0))*(GU(0,2)+GU(2,0))
+               + (GY(1,2)+GY(2,1))*(GU(1,2)+GU(2,1));
     #undef GU
     #undef GY
 }

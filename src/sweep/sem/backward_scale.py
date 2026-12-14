@@ -3,14 +3,22 @@
 In SI units the gradients in the elastic moduli are tiny: with a unit Ricker,
 ``max |dL/dlambda|`` is 5.6e-34 for a 2-D Biot rock and 5.9e-32 for an explosive
 (sxx + szz) source in an elastic solid, and the per-step increments the adjoint
-adds up are smaller still. The CUDA core is built with ``--use_fast_math``, which
-flushes every float32 below FLT_MIN = 1.18e-38 to zero, so those increments
+adds up are smaller still. The CUDA core was built with ``--use_fast_math`` alone,
+which flushes every float32 below FLT_MIN = 1.18e-38 to zero, so those increments
 vanished: against eager float64 the impl='c' gradients of H, mu, C, M were off by
 5.6e-3, 1.0e-2, 9.3e-3 and 4.7e-2, those of vp, vs, rho under the explosion by
 3.5e-4 to 6.0e-4. Eager float32 keeps the denormals and fails about two decades of
 amplitude later -- but it fails too: ViscoBiot's C gradient was off by 1.2e-2 at
 unit amplitude in eager float32, in the chain rule from the kernel coefficients to
 the models.
+
+The core keeps denormals now (``--ftz=false``), and that does not make the scale
+below redundant: a denormal holds the fewer bits the smaller it is, the float32
+atomics flush in hardware all the same, and a larger model lowers the gradients
+further. On the 3-D elastic solid of ``test_sem_c_denormals`` (100 times the test
+meshes, a unit wavelet), with the scale switched off impl='c' is off by 1.0 / 1.0 /
+0.62 in vp / vs / rho and eager float32 by 0.68 / 0.13 / 0.11; with it, both by
+1.3e-6 to 2.1e-6.
 
 The gradient is linear in the cotangent the backward starts from, and scaling a
 float by a power of two is exact. So the cotangent that enters the propagator is
@@ -29,7 +37,11 @@ The Biot classes gain in a second place. Their drag operators are a float64
 cotangent it receives (against mpmath: 3.1e-15 at 1, 6.6e-10 at 2**20, 5.8e-4 at
 2**40), and that cotangent carries the output's. Before the change the gradients
 in m and b at 1e15 times the wavelet were off by 2.3e-2 and 3.4e-2, eager float32
-and impl='c' alike; after it by 2.7e-5 and 4.6e-5.
+and impl='c' alike; after it by 2.7e-5 and 4.6e-5. That cotangent also carries the
+forward field's size, which the records' scale does not take away, so the
+exponential runs its own backward at a power of two (:func:`matrix_exp`): m and b at
+1e15 times the wavelet are now within 3.7e-6 and 3.3e-6 on impl='c' (eager float32
+3.9e-6 and 3.1e-6).
 
 Where the scale sits. ``PropSEM.forward`` puts one around its whole call, from
 the records back to its models: that also covers the eager path and the chain that
@@ -69,7 +81,8 @@ import torch
 
 from sweep._float64 import float64_device
 
-__all__ = ["BackwardScale", "apply_scaled", "call_scale", "pow2_scale", "scaled_above"]
+__all__ = ["BackwardScale", "apply_scaled", "call_scale", "matrix_exp", "pow2_scale",
+           "scaled_above"]
 
 # set while PropSEM.forward runs a call whose backward it scales itself
 _ABOVE = contextvars.ContextVar("sweep_sem_backward_scaled_above", default=False)
@@ -225,3 +238,17 @@ def apply_scaled(box, fn, args):
         return fn.apply(*args)
     return box.watch(fn.apply(*(box.input(a) if torch.is_tensor(a) else a
                                 for a in args)))
+
+
+def matrix_exp(x):
+    """``torch.linalg.matrix_exp(x)`` whose backward runs on its cotangent times a
+    power of two (the largest magnitude into [0.5, 1)) and divides the gradient it
+    returns by it again, through a :class:`BackwardScale` of its own. That backward
+    exponentiates the block matrix [[x^T, g], [0, x^T]], so the size of the cotangent
+    ``g`` enters the scaling and squaring, and its error grows with |g| itself
+    (against mpmath: 3.1e-15 at 1, 6.6e-10 at 2**20, 5.8e-4 at 2**40). The Biot drag
+    operators go through it; the cotangent they receive carries the forward field's
+    size, which no scale of the records' takes away. A ``create_graph`` backward runs
+    unscaled."""
+    box = BackwardScale()
+    return box.watch(torch.linalg.matrix_exp(box.input(x)))

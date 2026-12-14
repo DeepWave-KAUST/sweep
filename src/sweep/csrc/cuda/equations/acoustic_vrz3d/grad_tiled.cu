@@ -5,11 +5,12 @@
 // scratch fields and z-taps nine stencilled arrays through L2).  Those still
 // run for runtime orders and for a DD cut tile without the deep strips.
 //
-// Same per-cell result as calculate_grad_vrz3d_fused (operand order kept):
-//   c_d(j) = (lam*vp)(j) * D_d p(j),  e_d(j) = (((lam*vp)*vp)*z)(j) * D_d p(j),
+// Same per-cell result as calculate_grad_vrz3d_fused (operand order kept),
+// with l = lam * dt^2:
+//   c_d(j) = (l*vp)(j) * D_d p(j),  e_d(j) = (((l*vp)*vp)*z)(j) * D_d p(j),
 //   both 0 when tap j is outside [M, n-M)^3;
-//   grad_vp += -2 lam ptt / vp + dt^2 (lam (grad p . grad vp) + div c)
-//   grad_z  += -dt^2 (lam vp^2 (grad p . grad(1/z)) + div e / z^2)
+//   grad_vp += -2 lam ptt / vp + (l (grad p . grad vp) + div c)
+//   grad_z  += -(l vp^2 (grad p . grad(1/z)) + div e / z^2)
 // on the physical box only.
 //
 // Schedule.  A block owns a 32 x TY column tile of the physical box and walks a
@@ -173,7 +174,7 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
         } else {
             pcen = __ldg(p + col + zo);
         }
-        const float aL = lamL * vL;
+        const float aL = (lamL * dt2) * vL;
         const float bL = (aL * vL) * zL;
 
         // ---- z work at L: D_z p(L), c_z/e_z(L) -----------------------------
@@ -225,7 +226,7 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
                 if (i < 2 * M * TY) { int r = i / (2 * M), c = i % (2 * M); yo = r; xo = c < M ? c - M : BX + (c - M); }
                 else { int j = i - 2 * M * TY; int r = j / BX, c = j % BX; yo = r < M ? r - M : TY + (r - M); xo = c; }
                 long g = (long)cl(Y0 + yo, ny) * sy + cl(X0 + xo, nx) + zo;
-                float l_ = lam[g], v_ = vp[g], z_ = zz[g];
+                float l_ = lam[g] * dt2, v_ = vp[g], z_ = zz[g];
                 float a_ = l_ * v_;
                 sA[yo + M][xo + M] = a_; sB[yo + M][xo + M] = (a_ * v_) * z_;
                 sV[yo + M][xo + M] = v_; sI[yo + M][xo + M] = iz_[g];
@@ -301,9 +302,10 @@ __global__ void __launch_bounds__(32 * TY, MINB) vrz3d_grad_tiled(
             const float div_e = Xe + centered_gradient_stencil<Order>(RegQ<2 * M + 1>{qe, M}, M, gc, hz);
             const float dp_dvp = Pv + dpdz * dvz;
             const float dp_dinvz = Pi + dpdz * diz;
-            gvp_all[gk] += -2.0f * lk * ptt / v + dt2 * (lk * dp_dvp + div_c);
-            const float g_z = lk * v * v * dp_dinvz + div_e * inv_z0 * inv_z0;
-            gz_all[gk] += -dt2 * g_z;
+            const float lk_dt2 = lk * dt2;
+            gvp_all[gk] += -2.0f * lk * ptt / v + (lk_dt2 * dp_dvp + div_c);
+            const float g_z = lk_dt2 * v * v * dp_dinvz + div_e * inv_z0 * inv_z0;
+            gz_all[gk] += -g_z;
         }
         // delay line: drop plane k, append plane L (pop above happened first)
         if constexpr (RING) {

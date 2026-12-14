@@ -46,6 +46,7 @@ import torch
 
 from .._assembly import (assemble, assemble_each, divergence_parts3, first_copies, phys_grads3,
                          stress_divergence3, vector_divergence3)
+from ..backward_scale import matrix_exp
 from ..cpml.elastic_vs import pin_outer_edge
 from ..cpml.elastic_vs3d import SimpleElasticCPML3DProfile, build_simple_elastic_cpml_3d
 from ..coupling import FluidSolidInterface3D, assert_no_normal_pml_corner_on_interface
@@ -293,7 +294,7 @@ class BiotVSSEM3DDeformed:
                 A = torch.diag_embed(wm[n]) - wr[n, :, None] * wr[n, None, :] * ir[n, None, None]
                 A_inv = torch.linalg.inv(A)
                 top = torch.cat([-A_inv @ torch.diag_embed(wb[n]), A_inv], 2)
-                X = torch.linalg.matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
+                X = matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
                 e_parts.append(X[:, :blk.k, :blk.k].to(dtype).to(device))   # cast, then move: the backward moves, then casts
                 p_parts.append(X[:, :blk.k, blk.k:].to(dtype).to(device))   # cast, then move: the backward moves, then casts
             Es.append(torch.cat(e_parts))

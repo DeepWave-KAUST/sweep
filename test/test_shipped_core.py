@@ -807,6 +807,24 @@ class TestGencodeFlags:
         assert jit._gencode_flags() == ["-gencode=arch=compute_70,code=sm_70"]
 
 
+class TestCoreKeepsDenormals:
+    """Fast math without the flush to zero, which took the SEM gradients of large
+    models with it (jit._CORE_FLAGS).  The CUDA side -- impl='c' as close to eager
+    float64 as eager float32 on such a model -- is test/sem/test_sem_c_denormals.py."""
+
+    def test_the_core_flags_turn_the_flush_off(self):
+        assert "--use_fast_math" in jit._CORE_FLAGS
+        assert "--ftz=false" in jit._CORE_FLAGS
+        assert "--ftz=true" not in jit._CORE_FLAGS
+
+    def test_the_flag_enters_the_source_stamp(self, monkeypatch):
+        """A core cached from a tree that still flushed is stale: it is rebuilt."""
+        monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "8.9")
+        before = jit._source_stamp()
+        monkeypatch.setattr(jit, "_CORE_FLAGS", [f for f in jit._CORE_FLAGS if f != "--ftz=false"])
+        assert jit._source_stamp() != before
+
+
 class TestCoreSidecar:
     ARCHS = ["70", "75", "80", "86", "89", "90"]
     FLAGS = ["-O3", "--use_fast_math", "-gencode=arch=compute_90,code=sm_90"]

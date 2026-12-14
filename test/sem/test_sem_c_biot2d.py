@@ -46,17 +46,23 @@ NO = 4
 SHAPE, DH, DT, NT, F0 = (33, 41), 10.0, 5e-4, 360, 12.0
 RECV = ["vx", "vz", "p", "qx", "qz", "sxx", "szz", "sxz"]
 
-# Bounds on the relative L2 error of impl='c' (float32) against eager float64, about 3x
-# the largest of five c runs (they are not bit-reproducible: the assembly adds atomically),
-# measured on an RTX 6000 Ada; eager float32 against float64 -- the float32 floor -- in
-# brackets:
+# Bounds on the relative L2 error of impl='c' (float32) against eager float64, 2 to 4
+# times the largest of five c runs (they are not bit-reproducible: the assembly adds
+# atomically), measured on an RTX 6000 Ada with the core that keeps denormals; eager
+# float32 against float64 -- the float32 floor -- in brackets:
 #
-#   records                                  1.0e-5  (1.0e-5)
-#   records, pore-pressure injection         5.1e-4  (5.1e-4), all eight fields
-#   gradient in M                            4.0e-4  (2.6e-4)
-#   gradient in M, pore-pressure injection   1.4e-3  (7.3e-4)
-#   gradient in m                            1.9e-5  (1.9e-5)
-#   every other gradient                     1.0e-5  (1.0e-5)
+#   records                                  9.7e-6  (9.0e-6)
+#   records, pore-pressure injection         5.0e-4  (4.3e-4), all eight fields
+#   gradient in M                            3.8e-4  (2.9e-4)
+#   gradient in M, pore-pressure injection   2.4e-3  (2.1e-3)
+#   gradient in m                            1.9e-5  (2.1e-5)
+#   every other gradient                     1.2e-5  (8.3e-6)
+#
+# M under the pore-pressure injection is the bound at 2x: over 25 runs of each case c
+# spread from 2.3e-4 to 2.4e-3, and eager float32 from 2.8e-4 to 2.1e-3 over three (its
+# index_add_ is atomic too). The core that flushed to zero spread the same, 2.4e-4 to
+# 1.9e-3 over 25; the other numbers above moved by less than 1e-5 relative between the
+# two cores.
 #
 # Before PropSEM scaled its backward by a power of two, c was off at a unit wavelet
 # (test_unit_wavelet_matches_float64) by 4.0e-3 / 5.4e-3 / 3.1e-2 / 0.62 in H / mu / C / M

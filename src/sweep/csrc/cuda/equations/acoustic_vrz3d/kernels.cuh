@@ -353,7 +353,7 @@ void build_vrz_grad_fields_3d_cell(
     float dpdy = gradient<3, Order, Y>(p_b, ix, iy, iz, grad_ctx);
     float dpdz = gradient<3, Order, Z>(p_b, ix, iy, iz, grad_ctx);
     float v = vp_b[idx];
-    float lam = lam_b[idx];
+    float lam = lam_b[idx] * (solver.dt * solver.dt);   // dt²·λ (calculate_grad_vrz3d_cell)
     float lam_v = lam * v;
     float lam_v2z = lam * v * v * z_b[idx];
 
@@ -648,11 +648,12 @@ void calculate_grad_vrz3d_cell(
     float dp_dinvz = dpdx * z1x  + dpdy * z1y  + dpdz * z1z;
 
     float dt2 = solver.dt * solver.dt;
+    float lam_dt2 = lam * dt2;                      // c and e carry dt² already
     // grad_vp += −dt²·[2λ·p_tt/(dt²·v) − λ·∇p·∇vp − ∇·(λ·vp·∇p)]
-    grad_vp_b[idx] += -2.0f * lam * ptt / v + dt2 * (lam * dp_dvp + div_c);
-    float g_z  = lam * v * v * dp_dinvz
+    grad_vp_b[idx] += -2.0f * lam * ptt / v + (lam_dt2 * dp_dvp + div_c);
+    float g_z  = lam_dt2 * v * v * dp_dinvz
                + div_e * inv_z0 * inv_z0;
-    grad_z_b[idx]  += -dt2 * g_z;
+    grad_z_b[idx]  += -g_z;
 }
 
 template<int Order>
@@ -767,6 +768,7 @@ struct VrzGradAccessor3D {
     int ix, iy, iz, b;
     GridBounds solver;          // not SolverContext: this is inlined per tap
     GradParam grad_ctx;
+    float dt2;                  // λ is taken times dt² (calculate_grad_vrz3d_cell)
 
     __device__ __forceinline__ float operator()(int off) const
     {
@@ -780,7 +782,7 @@ struct VrzGradAccessor3D {
         }
         int j = jz * solver.nx * solver.ny + jy * solver.nx + jx;
         float dpd = gradient<3, Order, Dir>(p, jx, jy, jz, grad_ctx);
-        float lam_j = lam[j];
+        float lam_j = lam[j] * dt2;
         float v_j = vp[j];
         if constexpr (UseE) {
             float lam_v2z = ((lam_j * v_j) * v_j) * z[j];
@@ -849,15 +851,16 @@ void calculate_grad_vrz3d_fused_cell(
     float z1y = gradient<3, Order, Y>(inv_z_b, ix, iy, iz, grad_ctx);
     float z1z = gradient<3, Order, Z>(inv_z_b, ix, iy, iz, grad_ctx);
 
-    VrzGradAccessor3D<Order, X, false, Path> cx{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx};
-    VrzGradAccessor3D<Order, Y, false, Path> cy{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx};
-    VrzGradAccessor3D<Order, Z, false, Path> cz{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx};
+    float dt2 = solver.dt * solver.dt;
+    VrzGradAccessor3D<Order, X, false, Path> cx{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx, dt2};
+    VrzGradAccessor3D<Order, Y, false, Path> cy{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx, dt2};
+    VrzGradAccessor3D<Order, Z, false, Path> cz{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx, dt2};
     float div_c = centered_gradient_stencil<Order>(cx, solver.M, grad_ctx.coeff, grad_ctx.dx)
                 + centered_gradient_stencil<Order>(cy, solver.M, grad_ctx.coeff, grad_ctx.dy)
                 + centered_gradient_stencil<Order>(cz, solver.M, grad_ctx.coeff, grad_ctx.dz);
-    VrzGradAccessor3D<Order, X, true, Path> ex{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx};
-    VrzGradAccessor3D<Order, Y, true, Path> ey{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx};
-    VrzGradAccessor3D<Order, Z, true, Path> ez{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx};
+    VrzGradAccessor3D<Order, X, true, Path> ex{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx, dt2};
+    VrzGradAccessor3D<Order, Y, true, Path> ey{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx, dt2};
+    VrzGradAccessor3D<Order, Z, true, Path> ez{p_b, lambda_b, vp_b, z_b, ix, iy, iz, b, solver.bounds(), grad_ctx, dt2};
     float div_e = centered_gradient_stencil<Order>(ex, solver.M, grad_ctx.coeff, grad_ctx.dx)
                 + centered_gradient_stencil<Order>(ey, solver.M, grad_ctx.coeff, grad_ctx.dy)
                 + centered_gradient_stencil<Order>(ez, solver.M, grad_ctx.coeff, grad_ctx.dz);
@@ -869,12 +872,12 @@ void calculate_grad_vrz3d_fused_cell(
     float dp_dvp   = dpdx * dvpdx + dpdy * dvpdy + dpdz * dvpdz;
     float dp_dinvz = dpdx * z1x  + dpdy * z1y  + dpdz * z1z;
 
-    float dt2 = solver.dt * solver.dt;
+    float lam_dt2 = lam * dt2;                      // c and e carry dt² already
     // grad_vp += −dt²·[2λ·p_tt/(dt²·v) − λ·∇p·∇vp − ∇·(λ·vp·∇p)]
-    grad_vp_b[idx] += -2.0f * lam * ptt / v + dt2 * (lam * dp_dvp + div_c);
-    float g_z  = lam * v * v * dp_dinvz
+    grad_vp_b[idx] += -2.0f * lam * ptt / v + (lam_dt2 * dp_dvp + div_c);
+    float g_z  = lam_dt2 * v * v * dp_dinvz
                + div_e * inv_z0 * inv_z0;
-    grad_z_b[idx]  += -dt2 * g_z;
+    grad_z_b[idx]  += -g_z;
 }
 
 template<int Order>

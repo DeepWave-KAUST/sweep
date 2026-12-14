@@ -144,9 +144,67 @@ and this project adheres to
   at 2**40). With `sum(d**2)` and a wavelet of 1e15 they were off by 2e-2 to
   3e-2 on both impls, and eager float64 was off by up to 2.3e-4 in m under
   the misfits of `test/sem/test_sem_c_biot2d.py`. The scaled backward above
-  takes them to float32's error up to 1e12 times a unit wavelet, and to
-  3e-5 to 5e-5 at 1e15, where the cotangent still carries the forward
-  wavefield's size.
+  takes them to float32's error up to 1e12 times a unit wavelet. At 1e15 the
+  cotangent still carries the forward wavefield's size, so the exponential
+  runs its own backward at a power of two too
+  (`sweep.sem.backward_scale.matrix_exp`): m and b are within 3.7e-6 and
+  3.3e-6 of float64 there on `impl='c'` (eager float32 3.9e-6 and 3.1e-6),
+  where the records' scale alone left them at 3e-5 to 5e-5.
+- `impl='c'`: the CUDA core keeps float32 denormals. It is built
+  `--use_fast_math --ftz=false`, fast math without the flush to zero, which
+  read and wrote every value below FLT_MIN (1.18e-38) as 0. With the flush
+  the SEM gradients of a large model lost their weak parts even with the
+  scaled backward above: an `ElasticSEM3D` solid 100 times the size of the
+  test meshes (dh 2 km) was off by 0.15 in vp against eager float64 under a
+  unit wavelet and by 1.3 at 1e-2 times it, and one 10 times larger by 0.14
+  at 1e-4; now 2.4e-6, 3.3e-6 and 4.8e-6, as eager float32 (1.9e-6, 1.8e-6,
+  4.7e-6). On the FD equations the part of a gradient that underflow
+  changes (against the same run with the wavelet and the data times 2**20)
+  falls from 6e-7 to 1e-6 to below 1e-12 on elastic2d and from up to 1.6e-5
+  to 4.7e-6 on elastic3d with int8 boundaries (none on acoustic2d and
+  acoustic3d). With the wavelet at 2**-30 times a unit one, nine FD equations
+  (elastic, DAS, staggered elastic TTI, elastic Born, visco-elastic and the
+  first-order VTI ones) returned zero for some or all of their gradients on
+  `impl='c'`, where eager float32 was off by 3.5e-5 to 0.59; now `impl='c'`
+  is off by at most 1.5 times eager's error (`DASZhao`, 0.47 against 0.31 in
+  vs) and mostly by less (`Elastic` 8.7e-4 against 5.3e-3, `Elastic3D`
+  2.1e-2 against 6.1e-2). A GPU computes on denormals at full speed: the
+  step time of 3-D SEM and FD runs moved by at most 0.4% on an RTX 6000 Ada
+  (2% on a small, launch-bound SEM run, from one slow round) and 0.9% on an
+  A100. Results move by up to 1e-6 in
+  the records and 1.8e-5 in the gradients (elastic3d, int8 boundaries), so
+  bitwise baselines recorded with an earlier core no longer match. Float32
+  atomics (source injection, the SEM assembly) flush in
+  hardware whatever the build. The device's int8 and fp16 boundary
+  quantizers guarded 1/max|block| with `max > 0` and leaned on the flush to
+  read a denormal maximum as 0: without it elastic fp16 boundary saving came
+  back NaN. They now store a block whose reciprocal overflows as zeros, as
+  the host core does. A core cached by an earlier tree is rebuilt (the flags
+  are part of its stamp). The host (CPU) core still flushes: x86 pays a
+  microcode assist on every operation with a denormal (2.3-2.5x).
+- SEM, `impl='c'`: the 3-D displacement classes (`ElasticSEM3D`,
+  `ElasticSEM3DDeformed`) lost the weak part of their gradients in a large
+  model, with the misfit scaled up too. Their imaging kernels formed the
+  products of the forward and adjoint gradients first and multiplied the
+  quadrature weight in last, so their partial sums were the result divided
+  by the weight, which grows as h**3 with the element, and in large elements
+  they fell below FLT_MIN. The weight now goes into the adjoint's gradients
+  first, the order of eager's backward. In a model 2**7 times the test meshes
+  with the wavelet at 2**-14 and the misfit times 2**40, vp is within 4.9e-7
+  (`ElasticSEM3D`) and 3.4e-7 (`ElasticSEM3DDeformed`) of eager float64,
+  eager float32 within 3.6e-7 and 3.3e-7, where `impl='c'` was off by 2.5e-4
+  and 2.6e-4 (A100); in a solid 100 times the test meshes at 1e-4 times a
+  unit wavelet with the misfit times 2**40, within 1.6e-6 (eager float32
+  1.5e-6) where it was off by 3.1e-4. The step time is the same within 2%
+  (A100).
+- `AcousticVRZ`, `AcousticVRZ3D`, `impl='c'`: the z gradient overflowed where
+  eager's stayed finite. The gradient kernels formed lambda vp**2 z grad p
+  first and multiplied by dt**2 last, up to 1/dt**2 (1e6 at dt = 1e-3) times
+  the largest product of eager's backward; they now multiply dt**2 into
+  lambda first. On the model of `test/test_c_gradient_scale.py` the z
+  gradient stays finite up to 2**48 times a unit Ricker in 2-D and 2**52 in
+  3-D (eager up to 2**46 and 2**50), where it overflowed from 2**40 and 2**44.
+  The step time is the same within 1% (A100).
 - A source or receiver outside the model ran without a word, and what it gave
   depended on where it sat and on the impl. In the absorbing pad it was damped
   (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);

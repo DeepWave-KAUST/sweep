@@ -17,7 +17,7 @@ import torch
 
 from sweep.propagator import EagerOptions, Full
 from sweep.sem import ElasticVSSEM2DDeformed, PropSEM, prop_base
-from sweep.sem.backward_scale import BackwardScale, pow2_scale
+from sweep.sem.backward_scale import BackwardScale, matrix_exp, pow2_scale
 
 SHAPE, NT, DT = (21, 33), 120, 5e-4
 
@@ -147,3 +147,49 @@ def test_pow2_scale(peak, expect):
         assert 0.5 <= peak * s < 1.0 and math.log2(s).is_integer()
     else:
         assert s == expect
+
+
+def _drag_like(k=3, n=64):
+    """[[-A, I], [0, 0]] * dt, the shape the Biot drag operators exponentiate, and a
+    cotangent of peak 0.75 (where torch's backward of matrix_exp is accurate)."""
+    g = torch.Generator().manual_seed(0)
+    A = torch.randn(n, k, k, dtype=torch.float64, generator=g) * 1e3
+    eye = torch.eye(k, dtype=torch.float64).expand(n, k, k)
+    top = torch.cat([-A, eye], 2)
+    cot = torch.randn(n, 2 * k, 2 * k, dtype=torch.float64, generator=g)
+    return torch.cat([top, torch.zeros_like(top)], 1) * 5e-4, cot / cot.abs().max() * 0.75
+
+
+def _matexp_grad(fn, M, cot, c):
+    x = M.clone().requires_grad_(True)
+    gx, = torch.autograd.grad(fn(x), x, cot * c)
+    return gx / c
+
+
+def test_matrix_exp_backward_does_not_depend_on_the_cotangents_size():
+    """torch's backward of matrix_exp exponentiates [[x^T, g], [0, x^T]]: its error
+    grows with |g| (here, against c times the backward at a cotangent of peak 0.75:
+    1.8e-10, 1.4e-4 and 0.28 at c = 1e6, 1e12, 1e15). The wrapper the Biot drag
+    operators use runs it at a power of two: 2.6e-16 at all three."""
+    M, cot = _drag_like()
+    ref = _matexp_grad(torch.linalg.matrix_exp, M, cot, 1.0)
+    rel = lambda a: float((a - ref).norm() / ref.norm())  # noqa: E731
+    for c in (1e6, 1e12, 1e15):
+        assert rel(_matexp_grad(matrix_exp, M, cot, c)) < 1e-14, c
+    # What the wrapper is for. If this fails, torch's backward no longer depends on
+    # the cotangent's size and the wrapper may go.
+    assert rel(_matexp_grad(torch.linalg.matrix_exp, M, cot, 1e12)) > 1e-6
+
+
+def test_matrix_exp_create_graph_runs_unscaled():
+    """A create_graph backward (a Hessian-vector product) is torch's own, bit for bit,
+    and differentiable."""
+    M, cot = _drag_like()
+    out = []
+    for fn in (matrix_exp, torch.linalg.matrix_exp):
+        x = M.clone().requires_grad_(True)
+        gx, = torch.autograd.grad(fn(x), x, cot, create_graph=True)
+        hv, = torch.autograd.grad(gx.sum(), x)
+        out.append((gx, hv))
+    assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
+

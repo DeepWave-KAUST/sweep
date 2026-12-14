@@ -53,19 +53,20 @@ SIDES = ("left", "right", "bottom")
 
 # Bounds on the relative L2 error of impl='c' (float32) against eager float64, about 3x
 # the largest of five c runs (they are not bit-reproducible: the assembly adds
-# atomically), measured on an RTX 6000 Ada; eager float32 against float64 -- the float32
-# floor -- in brackets:
+# atomically), measured on an RTX 6000 Ada with the core that keeps denormals; eager
+# float32 against float64 -- the float32 floor -- in brackets:
 #
 #   records                       2.1e-6 (2.1e-6); 3.9e-6 (3.8e-6) over the 900 steps
 #                                 through the C-PML
-#   gradients, SEMCudaPropagator  4.3e-6 (4.7e-6)
-#   gradients, PropSEM            5.9e-6 (5.7e-6)
-#   gradients, small wavelets     3.2e-6 (3.3e-6)
+#   gradients, SEMCudaPropagator  4.2e-6 (4.7e-6)
+#   gradients, PropSEM            6.0e-6 (5.8e-6)
+#   gradients, small wavelets     3.3e-6 (3.2e-6)
 #
-# Before PropSEM scaled its backward by a power of two the kernels' flush to zero put the
-# small wavelets' gradients at 5.4e-5 / 1.3e-4 / 7.3e-5 (vp / vs / rho, the unit
-# explosion) and 1.4e-2 / 5.8e-3 / 3.4e-3 (the force at 1e-4); eager float32 was at its
-# floor in both.
+# The core that flushed float32 below FLT_MIN to zero gave the same to within 1e-7.
+# Before PropSEM scaled its backward by a power of two, that flush put the small
+# wavelets' gradients at 5.4e-5 / 1.3e-4 / 7.3e-5 (vp / vs / rho, the unit explosion)
+# and 1.4e-2 / 5.8e-3 / 3.4e-3 (the force at 1e-4); eager float32 was at its floor in
+# both.
 REC_TOL = 1e-5
 GRAD_TOL = 2e-5
 
