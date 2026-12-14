@@ -382,6 +382,16 @@ and this project adheres to
   2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
   CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
   a 3-D one about 1%.
+- Eager `register_gradient(...)` and `imaging()` with more than one shot in a
+  call raised a `RuntimeError` in the backward (the per-shot images did not
+  reshape to the model). A model the shots share now gets the sum over the
+  shots, the same as one shot per call with the gradient accumulating; a
+  per-shot model `(shots, nz, nx)` gets each shot's own. Under `memory=Full()`
+  a per-shot model also failed in the forward, run without the per-shot
+  layout. With several shots `fn` must return one term per shot, in the
+  fields' shape `(shots, 1, *grid)`; a term without the shot axis would be
+  added once per shot and raises a `ValueError` instead. One shot per call is
+  unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients

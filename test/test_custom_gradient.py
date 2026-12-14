@@ -5,6 +5,8 @@
   3. imaging mode → prop.imaging() returns an image, param.grad untouched
   4. memory=BoundarySaving() → the conditions run in the boundary-saving
      backward and give what the full tape gives inside the model
+  5. several shots in one call → summed over the shots (shared model) or kept
+     per shot (per-shot model)
 """
 import os
 import subprocess
@@ -474,6 +476,90 @@ def test_boundary_saving_hooks_refuse_a_cpml_memory_field():
     with pytest.raises(ValueError, match="CPML memory"):
         prop.imaging(wavelet, sources, receivers, models=[vp])
 
+
+# --------------------------------------------------------------------------- #
+# Several shots in one call.
+# --------------------------------------------------------------------------- #
+MS_SHOTS, MS_NT = 2, 80
+MEMORIES = {"full": Full, "boundary_saving": BoundarySaving}
+
+
+def _ms_acquisition():
+    """Shots along the top, the same receivers, a random adjoint source each."""
+    nz, nx = BS_SHAPE
+    src = np.array([[(i + 1) * nx // (MS_SHOTS + 1), nz // 4] for i in range(MS_SHOTS)], np.int32)
+    rx = np.arange(2, nx - 2, 3, dtype=np.int32)
+    rec = np.repeat(np.stack([rx, np.full(rx.size, 2, np.int32)], -1)[None], MS_SHOTS, 0)
+    weights = torch.randn((MS_SHOTS, MS_NT, rx.size, 1), generator=torch.Generator().manual_seed(1))
+    return src, rec, weights
+
+
+def _ms_run(memory, mode, shots, per_shot=False, fn=None):
+    """The registered vp gradient (or image) of ``shots`` (a slice) in one call."""
+    eq = Acoustic(spatial_order=4, device="cpu", backend="torch")
+    prop = PropTorch(eq, impl="eager", eager_options=EagerOptions(use_compile=False),
+                     memory=MEMORIES[memory](), shape=BS_SHAPE, dev="cpu", dh=10.0, dt=BS_DT,
+                     abcn=BS_ABCN, nt=MS_NT)
+    prop.register_gradient("vp", fn or standard_imaging(eq), mode=mode)
+    src, rec, weights = _ms_acquisition()
+    vp = torch.tensor(_bs_models(Acoustic)[0])
+    if per_shot:
+        vp = vp.expand(shots.stop - shots.start, *BS_SHAPE).clone()
+    w = torch.tensor(ricker(MS_NT, BS_DT))
+    if mode == "imaging":
+        return prop.imaging(w, src[shots], rec[shots], models=[vp], adjoint_source=weights[shots])["vp"]
+    vp.requires_grad_(True)
+    (prop(w, src[shots], rec[shots], models=[vp]) * weights[shots]).sum().backward()
+    return vp.grad
+
+
+@functools.lru_cache(maxsize=None)
+def _ms_single(memory, mode, i):
+    return _ms_run(memory, mode, slice(i, i + 1))
+
+
+@pytest.mark.parametrize("mode", ["gradient", "imaging"])
+@pytest.mark.parametrize("memory", list(MEMORIES))
+def test_several_shots_in_one_call_sum_over_the_shots(memory, mode):
+    """A model the shots share gets the sum of their terms, as one shot per
+    call does with the gradient accumulating; the per-shot terms used to fail
+    to reshape to the model."""
+    got = _ms_run(memory, mode, slice(0, MS_SHOTS))
+    ref = sum(_ms_single(memory, mode, i) for i in range(MS_SHOTS))
+    assert got.shape == BS_SHAPE
+    assert _rel(got, ref) < 1e-5
+
+
+@pytest.mark.parametrize("mode", ["gradient", "imaging"])
+@pytest.mark.parametrize("memory", list(MEMORIES))
+def test_a_per_shot_model_gets_each_shots_term(memory, mode):
+    """A per-shot model (shots, nz, nx) gets each shot's own term; the
+    full-tape hooks used to run it without the per-shot layout and fail."""
+    got = _ms_run(memory, mode, slice(0, MS_SHOTS), per_shot=True)
+    assert got.shape == (MS_SHOTS,) + BS_SHAPE
+    for i in range(MS_SHOTS):
+        assert _rel(got[i], _ms_single(memory, mode, i)) < 1e-5, i
+
+
+def test_a_term_summed_over_the_shots_raises():
+    """With several shots a term without the shot axis would be added once
+    per shot, so it raises; with one shot any term that broadcasts to the
+    field is taken, as before.  (Checked on the accumulator itself: an
+    exception raised inside a backward leaves the interpreter to crash at
+    exit, also on origin/dev, which would fail the run after the tests.)"""
+    from sweep.propagator._eager_boundary_saving import _add_image_term
+    many = {0: torch.zeros(3, 1, 6, 7)}
+    _add_image_term(many, 0, torch.ones(3, 1, 6, 7))
+    assert float(many[0].sum()) == 3 * 6 * 7
+    for bad in (torch.ones(1, 1, 6, 7), torch.ones(6, 7), torch.ones(3, 1, 6, 8)):
+        with pytest.raises(ValueError, match="keeping the shot axis|broadcast"):
+            _add_image_term(many, 0, bad)
+    one = {0: torch.zeros(1, 1, 6, 7)}
+    _add_image_term(one, 0, torch.ones(6, 7))
+    _add_image_term(one, 0, 2.0)
+    assert one[0].shape == (1, 1, 6, 7) and float(one[0].max()) == 3.0
+    with pytest.raises(ValueError, match="broadcast"):
+        _add_image_term(one, 0, torch.ones(2, 1, 6, 7))
 
 if __name__ == "__main__":
     main()

@@ -10,7 +10,7 @@ from sweep.sources.torch import SourceTorch
 from sweep.receivers.torch import ReceiverTorch
 from sweep.propagator._second_order import refuse_create_graph, refuse_forward_ad
 from sweep.propagator._backward_errors import release_queued_backward_at_exit
-from sweep.propagator._eager_boundary_saving import _BSHooks
+from sweep.propagator._eager_boundary_saving import _BSHooks, _add_image_term
 from sweep.utils.torch import EdgePadding
 
 
@@ -71,7 +71,11 @@ class _CustomGradientMixin:
             param_name: model name (e.g. ``"vp"``); must be in ``self.model_names``.
             imaging_fn: callable ``fn(forward, adjoint, models, dt, dh) -> tensor``
                 returning the per-timestep contribution on the runtime-padded
-                grid.
+                grid, in the fields' shape ``(shots, 1, *grid)``: one term per
+                shot of the call.  The result is summed over the steps and,
+                for a model shared by the shots, over the shots; a per-shot
+                model ``(shots, nz, nx)`` gets each shot's own.  With several
+                shots in one call a term without the shot axis raises.
 
                 **``forward`` and ``adjoint`` are always dicts** keyed by
                 wavefield name:
@@ -363,8 +367,8 @@ class _CustomGradientMixin:
                                    for n in needed if n in ub_by_name}
                         if len(adjoint) < len(needed):
                             continue
-                        contrib = fn(forward, adjoint, runtime_models, dt, h)
-                        holder[idx] = holder[idx] + contrib
+                        _add_image_term(holder, idx,
+                                        fn(forward, adjoint, runtime_models, dt, h))
                 except BaseException:
                     # The backward stops here with other steps still queued.
                     release_queued_backward_at_exit()
@@ -472,7 +476,7 @@ class _CustomGradientMixin:
         holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
                   for i in keys}
         self._bridge(holder, keys, models_dev)
-        _, runtime_models = self._pad_models(models_dev)
+        _, runtime_models = self._pad_models(models_dev, batch_size)
 
         return self._run_with_hooks(
             wavelet_t, src_loc, rec_loc, source_encoding, shape_wf,
@@ -560,7 +564,7 @@ class _CustomGradientMixin:
                 wavelet, sources, receivers, B
             )
             nrec = rec_loc.shape[1]
-            _, runtime_models = self._pad_models(models_dev)
+            _, runtime_models = self._pad_models(models_dev, B)
             holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
                       for i in registered}
             wavelet_leaf = wavelet_t.detach().clone().requires_grad_(True)

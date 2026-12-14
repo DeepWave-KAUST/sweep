@@ -201,6 +201,9 @@ is read with `solver.imaging(wavelet, sources, receivers, models=..., observed=o
   the same gradient to fp32 rounding. The forward fields `fn` receives deeper in the absorbing
   layer than the saved ring are not exact: zero or crop them before an FFT or another
   operation that mixes cells across the grid (user guide, memory page, `#bs-custom-gradient`).
+- `fn` returns one term per shot, in the fields' shape `(shots, 1, *grid)`. With several shots
+  in one call a shared model gets the sum over the shots, a per-shot model `(shots, nz, nx)`
+  each shot's own; a term without the shot axis raises `ValueError`.
 - It applies to a call that records the registered model's gradient (grad mode on, the model
   requires grad); the other models and the wavelet keep their autograd gradients. A call that
   records nothing (`torch.no_grad()`, or no registered model requiring grad) runs the standard

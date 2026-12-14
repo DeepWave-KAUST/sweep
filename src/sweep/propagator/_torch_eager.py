@@ -942,24 +942,30 @@ class _PropTorchEager(
     # Custom gradient / imaging-condition registration
     # ------------------------------------------------------------------
 
-    def _pad_models(self, models):
-        """EdgePad physical models to runtime grid + apply equation prep."""
+    def _pad_models(self, models, batch_size):
+        """EdgePad physical models to runtime grid, lay a per-shot model out
+        as ``(B, 1, *grid)`` as :meth:`forward` does, apply equation prep."""
         models_p = self._curvilinear_models(
             [self._as_device_tensor(m, dtype=torch.float32) for m in models])
         models_p = [EdgePadding.apply(m, self._runtime_padding()) for m in models_p]
-        return models_p, self._prepare_runtime_models(models_p)
+        return models_p, self._prepare_runtime_models(self._runtime_batch_layout(models_p, batch_size))
 
     def _crop_to_model(self, runtime_grid, model_shape):
-        """A runtime-grid (…, nz_rt, nx_rt) image as the gradient of the
-        model: cropped as EdgePadding.backward crops (the pads are per face,
-        so not centred: a free surface has none on top), then reshaped to the
-        model and, on a boundary-fitted grid, taken back to the model grid."""
+        """A runtime-grid ``(B, 1, *grid)`` image, one per shot, as the
+        gradient of the model: cropped as EdgePadding.backward crops (the pads
+        are per face, so not centred: a free surface has none on top), summed
+        over the shots for a model they share (``ndim`` dimensions) or kept per
+        shot for a per-shot model, reshaped to the model and, on a
+        boundary-fitted grid, taken back to the model grid."""
         crop = [slice(None)] * runtime_grid.dim()
         pad = self._runtime_padding()
         for i in range(len(pad) // 2):
             lo, hi = pad[2 * i], pad[2 * i + 1]
             crop[-(i + 1)] = slice(lo, -hi if hi > 0 else None)
-        g = runtime_grid[tuple(crop)].reshape(model_shape)
+        g = runtime_grid[tuple(crop)]
+        if len(model_shape) == self.ndim:
+            g = g.reshape((-1,) + tuple(g.shape[-self.ndim:])).sum(0)
+        g = g.reshape(model_shape)
         return self._curvilinear_model_grad(g)
 
     def _rollout_ckpt(self, wavefield, runtime_models, wavelet_steps, src, rec,

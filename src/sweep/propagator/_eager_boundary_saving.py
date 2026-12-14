@@ -668,6 +668,32 @@ def _reconstruct_substep(frame, cfg, st, step, time_index, zero):
     return S_i
 
 
+def _add_image_term(holder, key, term):
+    """Add one step's term of a registered imaging condition to ``holder[key]``.
+
+    ``holder[key]`` has the wavefield's shape ``(B, 1, *runtime grid)``: one
+    image per shot, summed over the shots when the model is shared.  The term
+    must broadcast to that shape, and with ``B > 1`` keep the shot axis: a term
+    without it (summed over the shots, or model-shaped) would be added once per
+    shot, ``B`` times over."""
+    acc = holder[key]
+    shape = tuple(term.shape) if torch.is_tensor(term) else ()
+    try:
+        ok = tuple(torch.broadcast_shapes(shape, acc.shape)) == tuple(acc.shape)
+    except RuntimeError:
+        ok = False
+    many = acc.shape[0] > 1
+    if ok and many:
+        ok = len(shape) == acc.dim() and shape[0] == acc.shape[0]
+    if not ok:
+        raise ValueError(
+            f"a registered imaging condition returned a tensor of shape {shape}; it must "
+            f"broadcast to the wavefield shape {tuple(acc.shape)} (shots, 1, runtime grid)"
+            + (", keeping the shot axis: with several shots in one call, return one term per "
+               "shot (sweep sums them over the shots for a shared model)" if many else ""))
+    holder[key] = acc + term
+
+
 class _BSHooks:
     """Registered imaging conditions (``register_gradient``) evaluated in the
     boundary-saving backward, one step at a time.
@@ -706,7 +732,7 @@ class _BSHooks:
             for key, fn, names in self.regs:
                 forward = {n: fields[self.positions[n]] for n in names}
                 adjoint = {n: adjoints[self.positions[n]] for n in names}
-                self.holder[key] = self.holder[key] + fn(forward, adjoint, self.models, self.dt, self.h)
+                _add_image_term(self.holder, key, fn(forward, adjoint, self.models, self.dt, self.h))
 
 
 def _hook_adjoints(hooks, out, inputs, grad_out):
