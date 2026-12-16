@@ -285,6 +285,19 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- **`Acoustic` (2-D) on `impl='c'`: one launch a step for the sources and
+  receivers.**  The forward's source injection and receiver sampling, and the
+  backward's adjoint-source injection and source-wavelet sampling, each ran as
+  two tiny launches a step; they are now one (a block per shot adds the
+  sources, then reads the receivers).  Records and gradients are bit-identical
+  (Full, boundary saving and checkpointing, orders 4-16, CPML 20 and 50 cells,
+  free surface on and off, a receiver on each source cell).  Launches per step
+  4 -> 3 forward, 8 -> 6 with the backward.  On small grids, where each step is
+  ~10 us and the launches are most of it, a call runs 3-17% faster (forward)
+  and 0-29% (gradient) at 128^2-512^2 with a 50-cell CPML, most at one shot on
+  the smallest grids (RTX 6000 Ada, 1 and 4 shots); 1024^2 and up are
+  unchanged.  Other equations keep the two launches: the
+  generic driver takes the one-launch hooks only where an equation has them.
 - SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
   now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
   is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second

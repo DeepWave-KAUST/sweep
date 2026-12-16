@@ -192,6 +192,44 @@ inline int bs_tangent_pad(const P& p)
         return Eq::TANGENT_PAD * p.M;
 }
 
+// One-launch twins of two hook pairs, used when the equation has them:
+//   inject_source_and_record(state, ctx, view, record, p, it, nsrc, nrec)
+//     for inject_source_fwd then record;
+//   inject_adjoint_and_source_grad(state, ctx, adj_view, p, grads, it, nadj, nsrc, ws)
+//     for inject_adjoint_source then (after rotate_adjoint_buffers)
+//     accumulate_source_grad, which reads the field the injection wrote.
+// Each step's source / receiver work is two tiny launches otherwise, which on a
+// small grid cost about what the stencil does.
+template <class Eq, class = void>
+struct has_inject_source_and_record : std::false_type {};
+template <class Eq>
+struct has_inject_source_and_record<Eq, std::void_t<decltype(&Eq::inject_source_and_record)>>
+    : std::true_type {};
+template <class Eq, class = void>
+struct has_inject_adjoint_and_source_grad : std::false_type {};
+template <class Eq>
+struct has_inject_adjoint_and_source_grad<Eq,
+    std::void_t<decltype(&Eq::inject_adjoint_and_source_grad)>> : std::true_type {};
+
+// inject_adjoint_source -> rotate_adjoint_buffers -> accumulate_source_grad at
+// one time index (every reverse loop), or the one-launch twin then the rotation.
+template <class Eq, class State, class Wf, class View, class P, class Ws>
+inline void adjoint_inject_rotate_source_grad(State& state, const SolverContext& ctx,
+                                              Wf& adjoint, const View& adj_view, const P& p,
+                                              std::vector<Buf>& grads, int it,
+                                              int adjoint_nsrc, int forward_nsrc, Ws& ws)
+{
+    if constexpr (has_inject_adjoint_and_source_grad<Eq>::value) {
+        Eq::inject_adjoint_and_source_grad(state, ctx, adj_view, p, grads, it,
+                                           adjoint_nsrc, forward_nsrc, ws);
+        Eq::rotate_adjoint_buffers(adjoint);
+    } else {
+        Eq::inject_adjoint_source(state, ctx, adj_view, p, it, adjoint_nsrc, ws);
+        Eq::rotate_adjoint_buffers(adjoint);
+        Eq::accumulate_source_grad(state, ctx, adjoint, p, grads, it, forward_nsrc);
+    }
+}
+
 // ------------------------------------------------------------------------- //
 // generic_forward
 // ------------------------------------------------------------------------- //
@@ -415,9 +453,12 @@ public:
                                       bs, save_width);
             }
 
-            Eq::inject_source_fwd(*state, ctx, view, p, it, nsrc);
-
-            Eq::record(*state, ctx, view, record, p, it, nrec);
+            if constexpr (has_inject_source_and_record<Eq>::value) {
+                Eq::inject_source_and_record(*state, ctx, view, record, p, it, nsrc, nrec);
+            } else {
+                Eq::inject_source_fwd(*state, ctx, view, p, it, nsrc);
+                Eq::record(*state, ctx, view, record, p, it, nrec);
+            }
 
             // u_allt[it] must hold the wavefield AT index it.  The in-kernel
             // capture path (acoustic2d/3d write through u_thist) already does;
@@ -692,10 +733,8 @@ BackwardOutputCore generic_backward_core(const BackwardInputCore& in)
                              ? Eq::u_forward_ptr(p, it + 1) : nullptr;
         Eq::adjoint_step(state, ctx, adj_view, cpml, ws,
                          img_fwd, img_fwd ? fuse_grad : nullptr);
-        Eq::inject_adjoint_source(state, ctx, adj_view, p, it, adjoint_nsrc, ws);
-        Eq::rotate_adjoint_buffers(adjoint);
-        Eq::accumulate_source_grad(state, ctx, adjoint, p, grads,
-                                   it, forward_nsrc);
+        adjoint_inject_rotate_source_grad<Eq>(state, ctx, adjoint, adj_view, p, grads,
+                                              it, adjoint_nsrc, forward_nsrc, ws);
         if (!fused_img || rtm_out != nullptr) {
             Eq::image_step(state, ctx, Eq::u_forward_ptr(p, it), it, adjoint,
                            fused_img ? nullptr : &grads, rtm_out, ws);
@@ -843,10 +882,8 @@ public:
             auto adj_view = adjoint.view();
 
             Eq::adjoint_step(*state, ctx, adj_view, cpml, *ws, nullptr, nullptr);
-            Eq::inject_adjoint_source(*state, ctx, adj_view, p, it, adjoint_nsrc, *ws);
-            Eq::rotate_adjoint_buffers(adjoint);
-            Eq::accumulate_source_grad(*state, ctx, adjoint, p, grads,
-                                       it, forward_nsrc);
+            adjoint_inject_rotate_source_grad<Eq>(*state, ctx, adjoint, adj_view, p, grads,
+                                                  it, adjoint_nsrc, forward_nsrc, *ws);
 
             // Reconstruction + gradient imaging, in this equation's exact order.
             Eq::bs_recon_step(*state, ctx, forward, adjoint, *boundary_runtime,
@@ -863,10 +900,8 @@ public:
         if (Eq::BS_HAS_IT0_ADJOINT_TAIL && it_lo == 0 && p.nt > 0 && bs_it0 == 0) {
             auto adj_view = adjoint.view();
             Eq::adjoint_step(*state, ctx, adj_view, cpml, *ws, nullptr, nullptr);
-            Eq::inject_adjoint_source(*state, ctx, adj_view, p, 0, adjoint_nsrc, *ws);
-            Eq::rotate_adjoint_buffers(adjoint);
-            Eq::accumulate_source_grad(*state, ctx, adjoint, p, grads,
-                                       0, forward_nsrc);
+            adjoint_inject_rotate_source_grad<Eq>(*state, ctx, adjoint, adj_view, p, grads,
+                                                  0, adjoint_nsrc, forward_nsrc, *ws);
             // The store-based loop accumulates illumination for it = nt-1 .. 0,
             // right here in its own iteration order; this loop floors at it == 1,
             // so it was one lambda(0)^2 short -- and lambda is largest at it == 0,
@@ -1038,10 +1073,8 @@ BackwardOutputCore generic_backward_ckpt_core(const BackwardInputCore& in)
         for (int it = end - 1; it >= start; --it) {
             auto adj_view = adjoint.view();
             Eq::adjoint_step(state, ctx, adj_view, cpml, ws, nullptr, nullptr);
-            Eq::inject_adjoint_source(state, ctx, adj_view, p, it, adjoint_nsrc, ws);
-            Eq::rotate_adjoint_buffers(adjoint);
-            Eq::accumulate_source_grad(state, ctx, adjoint, p, grads,
-                                       it, forward_nsrc);
+            adjoint_inject_rotate_source_grad<Eq>(state, ctx, adjoint, adj_view, p, grads,
+                                                  it, adjoint_nsrc, forward_nsrc, ws);
             Eq::image_step(state, ctx,
                            chunk_forward.select(0, it - start).template data_ptr<float>(),
                            it, adjoint, &grads, rtm_out, ws);
@@ -1107,10 +1140,8 @@ void process_recursive_interval(int start, int end,
 
         auto adj_view = adjoint.view();
         Eq::adjoint_step(state, ctx, adj_view, cpml, ws, nullptr, nullptr);
-        Eq::inject_adjoint_source(state, ctx, adj_view, p, start, adjoint_nsrc, ws);
-        Eq::rotate_adjoint_buffers(adjoint);
-        Eq::accumulate_source_grad(state, ctx, adjoint, p, grads,
-                                   start, forward_nsrc);
+        adjoint_inject_rotate_source_grad<Eq>(state, ctx, adjoint, adj_view, p, grads,
+                                              start, adjoint_nsrc, forward_nsrc, ws);
         Eq::image_step(state, ctx, u_this, start, adjoint, &grads, rtm_out, ws);
         return;
     }
