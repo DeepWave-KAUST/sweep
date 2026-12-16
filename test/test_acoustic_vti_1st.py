@@ -641,12 +641,11 @@ def test_cuda_backward_ckpt_matches_full():
     """CUDA backward_ckpt (chunked checkpoint replay) vs CUDA full mode.
 
     Same canonical setup; uses MemoryOptions(strategy="ckpt", chunks=20)
-    so the 120-step run is broken into ~6 chunks.  The chunked variant
-    introduces a small bias on the inv_rho gradient at chunk boundaries
-    (sH_prev unavailable across the boundary — see TODO inside
-    backward_ckpt); we therefore use the looser ``solver_gradient_mode_suite``
-    thresholds (rel_l2 < 1.5, cos > 0.8) rather than the tight 1e-5 used
-    for bs.
+    so the 120-step run is broken into ~6 chunks.  At each chunk boundary
+    the previous stress state is read from the checkpoint the chunk was
+    replayed from, so the replay reproduces full mode: rel L2 is 0 in 2-D
+    on an RTX 6000 Ada.  The bound below leaves room for reduction order on
+    other GPUs.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available.")
@@ -744,11 +743,8 @@ def test_cuda_backward_ckpt_matches_full():
         diff_l2 = float(torch.linalg.vector_norm(ref - cand))
         rel_l2 = diff_l2 / max(ref_l2, 1e-30)
         cos_sim = float(torch.dot(ref, cand) / max(ref_l2 * cand_l2, 1e-30))
-        # The chunked replay introduces an O(chunk_size) bias on grad_rho
-        # near chunk boundaries (zero fsH_prev fallback).  Same loose
-        # thresholds as solver_gradient_mode_suite.
-        assert rel_l2 < 1.5, f"{name}: rel L2 {rel_l2:.3e} >= 1.5"
-        assert cos_sim > 0.8, f"{name}: cosine {cos_sim:.4f} <= 0.8"
+        assert rel_l2 < 1e-4, f"{name}: rel L2 {rel_l2:.3e} >= 1e-4"
+        assert cos_sim > 1 - 1e-6, f"{name}: cosine {cos_sim:.8f}"
 
 
 def test_jax_backend_parity():
@@ -1052,9 +1048,9 @@ def test_cuda_backward_3d_bs_matches_full():
 
 
 def test_cuda_backward_3d_ckpt_matches_full():
-    """3-D CUDA backward_ckpt vs full mode, loose ``solver_gradient_mode_suite``
-    thresholds (rel_l2 < 1.5, cos sim > 0.8) because chunk boundaries introduce
-    a small inv_rho bias.
+    """3-D CUDA backward_ckpt vs full mode.  Chunk boundaries take the
+    previous stress state from the checkpoint, as in 2-D; rel L2 is about
+    2e-6 on an RTX 6000 Ada.
     """
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available.")
@@ -1111,5 +1107,5 @@ def test_cuda_backward_3d_ckpt_matches_full():
         diff_l2 = float(torch.linalg.vector_norm(ref - cand))
         rel_l2 = diff_l2 / max(ref_l2, 1e-30)
         cos_sim = float(torch.dot(ref, cand) / (max(ref_l2 * cand_l2, 1e-30)))
-        assert rel_l2 < 1.5, f"{name}: rel L2 {rel_l2:.3e} >= 1.5"
-        assert cos_sim > 0.8, f"{name}: cos sim {cos_sim:.4f} <= 0.8"
+        assert rel_l2 < 1e-4, f"{name}: rel L2 {rel_l2:.3e} >= 1e-4"
+        assert cos_sim > 1 - 1e-6, f"{name}: cos sim {cos_sim:.8f}"
