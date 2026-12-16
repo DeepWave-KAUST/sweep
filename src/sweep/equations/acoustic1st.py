@@ -219,8 +219,9 @@ class Acoustic1st(FirstOrderEquation):
         hold the 3 physical fields; the backward workspace is two
         pre-multiply scratch grids, a read-only zero "previous state" and
         the checkpoint mode's chunk-boundary pressure seed, plus in that mode
-        the velocity seeds (WorkspaceSlot in backward.cu); derived models
-        dt/rho and vp^2*rho*dt.
+        the velocity seeds and in the boundary-saving mode the two gradient
+        accumulators and the velocity pre-multiply grids (WorkspaceSlot in
+        backward.cu); derived models dt/rho and vp^2*rho*dt.
         """
         return CUDALayoutSpec(
             record_shape=record_multi(),
@@ -231,7 +232,7 @@ class Acoustic1st(FirstOrderEquation):
             pml_nvar=4,
             last_two_nvar=1,
             last_two_storage_nvar=3,
-            backward_workspace_shapes=lambda B, nt, grid, mode: (6 if mode == "ckpt" else 4) * [[B, 1, *grid]],
+            backward_workspace_shapes=lambda B, nt, grid, mode: {"ckpt": 6, "bs": 8}.get(mode, 4) * [[B, 1, *grid]],
             bs_reconstruction_nvar=3,   # p, vx, vz (no CPML memory in the reconstruction)
             derived_model_nvar=2,       # dt/rho, vp^2*rho*dt (acoustic1st2d/models.h)
         )

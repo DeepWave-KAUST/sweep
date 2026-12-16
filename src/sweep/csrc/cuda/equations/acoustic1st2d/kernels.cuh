@@ -320,6 +320,17 @@ SWEEP_BY_ORDER_DECL(pressure_kernel_fn, pressure_kernel_by_order);
 //   the interior (the band is restored from the boundary saver after each
 //   half-step), so the CPML memory is never read and each update is undone:
 //     v^{n-1} = v^n + D * Db(p^{n-1}),   p^{n-1} = p~^n + K * Df(v^n)
+// Each also images the step on its cells, with the stencil it has just taken
+// (the gradient formulas are under ADJOINT below):
+//     pressure:  acc_k -= lp * Df(v^n)            (= dL/dK / dt summed)
+//     velocity:  acc_d -= lv . Db(p^{n-1})        (= dL/dD / dt summed)
+// and the pressure one writes kernel A's pre-multiply P = K * lp on its cells
+// (px = pz there: they lie off the band), which
+// adjoint_premultiply_pressure_frame_kernel does for the rest of the grid.
+// lp and lv being the adjoint fields this step images with -- unchanged
+// between the two kernels' places in backward_bs (A writes lv before the
+// velocity one; B writes lp after the pressure one).  The rest of the
+// physical box (the rim the band restore owns) is a1_grad_rim_kernel's.
 // ===========================================================================
 template<int Order, CellPath Path = CellPath::Any>
 __device__ __forceinline__
@@ -327,6 +338,8 @@ void velocity_kernel_nopml_cell(
     int ix, int iz, int b,
     const A1WavefieldPointer& wf,
     const float* __restrict__ dtr,
+    const A1WavefieldPointer& adj,
+    float* __restrict__ acc_d,
     const SGradParam& grad_ctx,
     const SolverContext& solver
 )
@@ -334,6 +347,7 @@ void velocity_kernel_nopml_cell(
     long long spatial_size = (long long)solver.nx * solver.nz;
     int idx = iz * solver.nx + ix;
     auto f = wf.offset(b, spatial_size);
+    auto a = adj.offset(b, spatial_size);
     const float D = dtr[b * spatial_size + idx];
 
     float dp_dx = sgradient<2, Order, X, DIFF_BACKWARD>(f.p, ix, 0, iz, grad_ctx);
@@ -341,12 +355,15 @@ void velocity_kernel_nopml_cell(
 
     f.vz[idx] += D * dp_dz;
     f.vx[idx] += D * dp_dx;
+    acc_d[b * spatial_size + idx] -= a.vx[idx] * dp_dx + a.vz[idx] * dp_dz;
 }
 
 template<int Order>
 __global__ void velocity_kernel_nopml(
     A1WavefieldPointer wf,
     const float* __restrict__ dtr,
+    A1WavefieldPointer adj,
+    float* __restrict__ acc_d,
     SGradParam grad_ctx,
     SolverContext solver
 )
@@ -362,11 +379,11 @@ __global__ void velocity_kernel_nopml(
     if (ix < halo || ix >= solver.nx - halo || iz < halo || iz >= solver.nz - halo)
         return;
 
-    velocity_kernel_nopml_cell<Order>(ix, iz, b, wf, dtr, grad_ctx, solver);
+    velocity_kernel_nopml_cell<Order>(ix, iz, b, wf, dtr, adj, acc_d, grad_ctx, solver);
 }
 
-using velocity_kernel_nopml_fn = void (*)(A1WavefieldPointer, const float*, SGradParam,
-    SolverContext);
+using velocity_kernel_nopml_fn = void (*)(A1WavefieldPointer, const float*,
+    A1WavefieldPointer, float*, SGradParam, SolverContext);
 SWEEP_BY_ORDER_DECL(velocity_kernel_nopml_fn, velocity_kernel_nopml_by_order);
 
 template<int Order, CellPath Path = CellPath::Any>
@@ -375,6 +392,10 @@ void pressure_kernel_nopml_cell(
     int ix, int iz, int b,
     const A1WavefieldPointer& wf,
     const float* __restrict__ k,
+    const A1WavefieldPointer& adj,
+    float* __restrict__ acc_k,
+    float* __restrict__ px,
+    float* __restrict__ pz,
     const SGradParam& grad_ctx,
     const SolverContext& solver
 )
@@ -382,18 +403,29 @@ void pressure_kernel_nopml_cell(
     long long spatial_size = (long long)solver.nx * solver.nz;
     int idx = iz * solver.nx + ix;
     auto f = wf.offset(b, spatial_size);
+    auto a = adj.offset(b, spatial_size);
     const float K = k[b * spatial_size + idx];
+    const float lp = a.p[idx];
+    const float P = K * lp;          // adjoint_premultiply_pressure_cell off the band
+    px[b * spatial_size + idx] = P;
+    pz[b * spatial_size + idx] = P;
 
     float dvx_dx = sgradient<2, Order, X, DIFF_FORWARD>(f.vx, ix, 0, iz, grad_ctx);
     float dvz_dz = sgradient<2, Order, Z, DIFF_FORWARD>(f.vz, ix, 0, iz, grad_ctx);
+    const float div = dvz_dz + dvx_dx;
 
-    f.p[idx] += K * (dvz_dz + dvx_dx);
+    f.p[idx] += K * div;
+    acc_k[b * spatial_size + idx] -= lp * div;
 }
 
 template<int Order>
 __global__ void pressure_kernel_nopml(
     A1WavefieldPointer wf,
     const float* __restrict__ k,
+    A1WavefieldPointer adj,
+    float* __restrict__ acc_k,
+    float* __restrict__ px,
+    float* __restrict__ pz,
     SGradParam grad_ctx,
     SolverContext solver
 )
@@ -409,11 +441,11 @@ __global__ void pressure_kernel_nopml(
     if (ix < halo || ix >= solver.nx - halo || iz < halo || iz >= solver.nz - halo)
         return;
 
-    pressure_kernel_nopml_cell<Order>(ix, iz, b, wf, k, grad_ctx, solver);
+    pressure_kernel_nopml_cell<Order>(ix, iz, b, wf, k, adj, acc_k, px, pz, grad_ctx, solver);
 }
 
-using pressure_kernel_nopml_fn = void (*)(A1WavefieldPointer, const float*, SGradParam,
-    SolverContext);
+using pressure_kernel_nopml_fn = void (*)(A1WavefieldPointer, const float*,
+    A1WavefieldPointer, float*, float*, float*, SGradParam, SolverContext);
 SWEEP_BY_ORDER_DECL(pressure_kernel_nopml_fn, pressure_kernel_nopml_by_order);
 
 #define LAUNCH_A1_VELOCITY_NOPML(order, grid, block, ...) \
@@ -620,6 +652,91 @@ using adjoint_pressure_to_vel_kernel_fn = void (*)(A1WavefieldPointer, const flo
     const float*, SGradParam, SolverContext);
 SWEEP_BY_ORDER_DECL(adjoint_pressure_to_vel_kernel_fn, adjoint_pressure_to_vel_kernel_by_order);
 
+// Kernel A with kernel B's pre-multiply folded in (backward_bs): on every
+// cell, lv += Db(P) past the halo guard as adjoint_pressure_to_vel_cell, then
+// Q = D * lv through the psi transpose as adjoint_premultiply_vel_cell, into
+// qx / qz (not the P scratch this kernel reads).  The same operations in the
+// same order as the two kernels, so the same bits.
+template<int Order, CellPath Path = CellPath::Any>
+__device__ __forceinline__
+void adjoint_pressure_to_vel_q_cell(
+    int ix, int iz, int b,
+    const A1WavefieldPointer& adj,
+    const float* __restrict__ px,
+    const float* __restrict__ pz,
+    const float* __restrict__ dtr,
+    float* __restrict__ qx,
+    float* __restrict__ qz,
+    const float* __restrict__ cpml_axh,
+    const float* __restrict__ cpml_bxh,
+    const float* __restrict__ cpml_azh,
+    const float* __restrict__ cpml_bzh,
+    const SGradParam& grad_ctx,
+    const SolverContext& solver
+)
+{
+    long long spatial_size = (long long)solver.nx * solver.nz;
+    int idx = iz * solver.nx + ix;
+    long long u_idx = (long long)b * spatial_size + idx;
+    auto a = adj.offset(b, spatial_size);
+
+    constexpr bool is_runtime = (Order == -1);
+    constexpr int  M_static   = is_runtime ? 0 : (Order / 2);
+    const int halo = is_runtime ? solver.M : M_static;
+    bool inside = true;
+    if constexpr (!interior_path<Path>)
+        inside = !(ix < halo || ix >= solver.nx - halo || iz < halo || iz >= solver.nz - halo);
+    if (inside) {
+        const float* px_b = px + b * spatial_size;
+        const float* pz_b = pz + b * spatial_size;
+        float dpx_dx = sgradient<2, Order, X, DIFF_BACKWARD>(px_b, ix, 0, iz, grad_ctx);
+        float dpz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(pz_b, ix, 0, iz, grad_ctx);
+        a.vx[idx] += dpx_dx;
+        a.vz[idx] += dpz_dz;
+    }
+
+    const float D = dtr[u_idx];
+    float q_x = D * a.vx[idx];
+    float q_z = D * a.vz[idx];
+    if constexpr (!interior_path<Path>) {
+        if (inside && solver.in_cpml_2d(ix, iz, solver.M)) {
+            const float tx = a.psix[idx] + q_x;
+            const float tz = a.psiz[idx] + q_z;
+            q_x += cpml_bxh[ix] * tx;
+            q_z += cpml_bzh[iz] * tz;
+            a.psix[idx] = cpml_axh[ix] * tx;
+            a.psiz[idx] = cpml_azh[iz] * tz;
+        }
+    }
+    qx[u_idx] = q_x;
+    qz[u_idx] = q_z;
+}
+
+template<int Order>
+__global__ void adjoint_pressure_to_vel_q_kernel(
+    A1WavefieldPointer adj,
+    const float* __restrict__ px,
+    const float* __restrict__ pz,
+    const float* __restrict__ dtr,
+    float* __restrict__ qx,
+    float* __restrict__ qz,
+    ElasticCPMLPointer cpml,
+    SGradParam grad_ctx,
+    SolverContext solver
+)
+{
+    int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    int iz = blockIdx.y * blockDim.y + threadIdx.y;
+    int b  = blockIdx.z;
+    if (ix >= solver.nx || iz >= solver.nz) return;
+    adjoint_pressure_to_vel_q_cell<Order>(ix, iz, b, adj, px, pz, dtr, qx, qz, cpml.axh, cpml.bxh,
+                                          cpml.azh, cpml.bzh, grad_ctx, solver);
+}
+
+using adjoint_pressure_to_vel_q_kernel_fn = void (*)(A1WavefieldPointer, const float*,
+    const float*, const float*, float*, float*, ElasticCPMLPointer, SGradParam, SolverContext);
+SWEEP_BY_ORDER_DECL(adjoint_pressure_to_vel_q_kernel_fn, adjoint_pressure_to_vel_q_kernel_by_order);
+
 // Kernel B: lp += Df_x(qx) + Df_z(qz).
 template<int Order, CellPath Path = CellPath::Any>
 __device__ __forceinline__
@@ -682,7 +799,93 @@ SWEEP_BY_ORDER_DECL(adjoint_vel_to_pressure_kernel_fn, adjoint_vel_to_pressure_k
 // per component, x on in_cpml_x cells and z on in_cpml_z cells, which
 // calculate_grad_cell leaves out.  Every other cell returns at once.
 // ---------------------------------------------------------------------------
+// The cells of ``outer`` outside ``inner`` (a box within it, possibly
+// empty), numbered row by row: the rows above inner, then per inner row its
+// left and right parts, then the rows below.  The ring and rim kernels run on
+// such a frame, one thread per cell (a1_frame_launch), instead of a thread
+// per grid cell that mostly returns at once.
+struct A1Frame {
+    CellBox outer, inner;
+
+    __host__ __device__ inline long long count() const
+    {
+        const long long w = outer.x1 - outer.x0, h = outer.z1 - outer.z0;
+        return w * h - (long long)(inner.x1 - inner.x0) * (inner.z1 - inner.z0);
+    }
+
+    __host__ __device__ inline void cell(long long t, int& ix, int& iz) const
+    {
+        const long long w = outer.x1 - outer.x0;
+        const long long top = (long long)(inner.z0 - outer.z0) * w;
+        if (t < top) { iz = outer.z0 + (int)(t / w); ix = outer.x0 + (int)(t % w); return; }
+        t -= top;
+        const int left = inner.x0 - outer.x0;
+        const long long side = left + (outer.x1 - inner.x1);
+        const long long mid = (long long)(inner.z1 - inner.z0) * side;
+        if (t < mid) {
+            iz = inner.z0 + (int)(t / side);
+            const int c = (int)(t % side);
+            ix = c < left ? outer.x0 + c : inner.x1 + (c - left);
+            return;
+        }
+        t -= mid;
+        iz = inner.z1 + (int)(t / w);
+        ix = outer.x0 + (int)(t % w);
+    }
+};
+
+// ``inner`` clipped to ``outer``; an empty one becomes an empty box at the
+// corner so the frame is all of ``outer``.
+inline A1Frame a1_make_frame(CellBox outer, CellBox inner)
+{
+    if (outer.x1 < outer.x0) outer.x1 = outer.x0;
+    if (outer.z1 < outer.z0) outer.z1 = outer.z0;
+    inner = inner.intersect(outer);
+    if (inner.x1 <= inner.x0 || inner.z1 <= inner.z0)
+        inner = CellBox{outer.x0, outer.x0, outer.z0, outer.z0};
+    return A1Frame{outer, inner};
+}
+
+// The physical box inside the halo guard (a1_grad_box, on the host).
+inline CellBox a1_grad_box_host(const SolverContext& s)
+{
+    return CellBox{s.phys_x0(), s.phys_x1(), s.phys_z0(), s.phys_z1()}
+        .intersect({s.M, s.nx - s.M, s.M, s.nz - s.M});
+}
+
+// a1_nopml_box on the host.
+inline CellBox a1_nopml_box_host(const SolverContext& s)
+{
+    const int h = s.abcn + s.M + 1;
+    return CellBox{h, s.nx - h, h, s.nz - h};
+}
+
+// The decode of a frame kernel: thread -> (ix, iz) on the frame, b from y.
+#define A1_FRAME_CELL(frame, ix, iz, b)                                            \
+    const long long a1_t_ = blockIdx.x * (long long)blockDim.x + threadIdx.x;      \
+    const int b = blockIdx.y;                                                      \
+    if (a1_t_ >= (frame).count()) return;                                          \
+    int ix, iz;                                                                    \
+    (frame).cell(a1_t_, ix, iz)
+
+// Kernel A's pre-multiply on the cells the pressure NOPML kernel leaves (the
+// grid outside a1_nopml_box: the band, the rim and the edge).
+static __global__ void adjoint_premultiply_pressure_frame_kernel(
+    A1Frame frame,
+    A1WavefieldPointer adj,
+    const float* __restrict__ k,
+    float* __restrict__ px,
+    float* __restrict__ pz,
+    ElasticCPMLPointer cpml,
+    SolverContext solver
+)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    adjoint_premultiply_pressure_cell<0>(ix, iz, b, adj, k, px, pz, cpml, solver);
+}
+
 static __global__ void calculate_grad_ring_kernel(
+    A1Frame frame,
     const float* __restrict__ fvx_now,
     const float* __restrict__ fvz_now,
     const float* __restrict__ fvx_prev,
@@ -693,10 +896,7 @@ static __global__ void calculate_grad_ring_kernel(
     SolverContext solver
 )
 {
-    int ix = blockIdx.x * blockDim.x + threadIdx.x;
-    int iz = blockIdx.y * blockDim.y + threadIdx.y;
-    int b  = blockIdx.z;
-    if (ix >= solver.nx || iz >= solver.nz) return;
+    A1_FRAME_CELL(frame, ix, iz, b);
     if (ix < solver.phys_x0() || ix >= solver.phys_x1() ||
         iz < solver.phys_z0() || iz >= solver.phys_z1()) return;
     const int halo = solver.M;
@@ -718,13 +918,11 @@ static __global__ void calculate_grad_ring_kernel(
 // Copies vx, vz on the cells calculate_grad_ring_kernel reads (boundary
 // saving keeps v(it) there for it once the reverse step has made v(it-1)).
 static __global__ void ring_copy_kernel(
+    A1Frame frame,
     const float* __restrict__ vx, const float* __restrict__ vz,
     float* __restrict__ out_x, float* __restrict__ out_z, SolverContext solver)
 {
-    int ix = blockIdx.x * blockDim.x + threadIdx.x;
-    int iz = blockIdx.y * blockDim.y + threadIdx.y;
-    int b  = blockIdx.z;
-    if (ix >= solver.nx || iz >= solver.nz) return;
+    A1_FRAME_CELL(frame, ix, iz, b);
     if (ix < solver.phys_x0() || ix >= solver.phys_x1() ||
         iz < solver.phys_z0() || iz >= solver.phys_z1()) return;
     const int halo = solver.M;
@@ -827,6 +1025,83 @@ using calculate_grad_kernel_fn = void (*)(const float*, const float*, const floa
     A1WavefieldPointer, const float*, const float*, float*, float*, SGradParam, SolverContext);
 SWEEP_BY_ORDER_DECL(calculate_grad_kernel_fn, calculate_grad_kernel_by_order);
 
+// ---------------------------------------------------------------------------
+// backward_bs images in K / D accumulators (one grid each, summed over the
+// steps without the dt factor) and turns them into the model gradients once:
+//   gk = dt acc_k = dL/d(vp^2 rho),   gi = dt acc_d = dL/d(1/rho),
+//   grad_vp += 2 vp rho gk,   grad_rho += vp^2 gk - gi / rho^2.
+// The NOPML kernels fill the interior (a1_nopml_box); a1_grad_rim_kernel the
+// frame of the physical box around it, with calculate_grad_cell's stencils
+// and its in_cpml rule (the ring term stays calculate_grad_ring_kernel's).
+// ---------------------------------------------------------------------------
+template<int Order>
+__global__ void a1_grad_rim_kernel(
+    A1Frame frame,
+    const float* __restrict__ fvx_now,
+    const float* __restrict__ fvz_now,
+    const float* __restrict__ fp_prev,
+    A1WavefieldPointer adj,
+    float* __restrict__ acc_k,
+    float* __restrict__ acc_d,
+    SGradParam grad_ctx,
+    SolverContext solver
+)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    constexpr bool is_runtime = (Order == -1);
+    constexpr int  M_static   = is_runtime ? 0 : (Order / 2);
+    const int halo = is_runtime ? solver.M : M_static;
+    if (ix < halo || ix >= solver.nx - halo || iz < halo || iz >= solver.nz - halo) return;
+
+    long long spatial_size = (long long)solver.nx * solver.nz;
+    int idx = iz * solver.nx + ix;
+    const long long off = (long long)b * spatial_size;
+    auto a = adj.offset(b, spatial_size);
+
+    float dvx_dx = sgradient<2, Order, X, DIFF_FORWARD> (fvx_now + off, ix, 0, iz, grad_ctx);
+    float dvz_dz = sgradient<2, Order, Z, DIFF_FORWARD> (fvz_now + off, ix, 0, iz, grad_ctx);
+    float dp_dx  = sgradient<2, Order, X, DIFF_BACKWARD>(fp_prev + off, ix, 0, iz, grad_ctx);
+    float dp_dz  = sgradient<2, Order, Z, DIFF_BACKWARD>(fp_prev + off, ix, 0, iz, grad_ctx);
+
+    float gix = a.vx[idx] * dp_dx;
+    float giz = a.vz[idx] * dp_dz;
+    if (solver.in_cpml_x(ix, halo)) gix = 0.f;
+    if (solver.in_cpml_z(iz, halo)) giz = 0.f;
+
+    acc_k[off + idx] -= a.p[idx] * (dvz_dz + dvx_dx);
+    acc_d[off + idx] -= gix + giz;
+}
+
+using a1_grad_rim_kernel_fn = void (*)(A1Frame, const float*, const float*, const float*,
+    A1WavefieldPointer, float*, float*, SGradParam, SolverContext);
+SWEEP_BY_ORDER_DECL(a1_grad_rim_kernel_fn, a1_grad_rim_kernel_by_order);
+
+// acc_k / acc_d -> grad_vp / grad_rho on the physical box (the frame of the
+// whole box with an empty inner part).
+static __global__ void a1_grad_from_acc_kernel(
+    A1Frame frame,
+    const float* __restrict__ acc_k,
+    const float* __restrict__ acc_d,
+    const float* __restrict__ vp,
+    const float* __restrict__ rho,
+    float* __restrict__ grad_vp,
+    float* __restrict__ grad_rho,
+    SolverContext solver
+)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    const long long u = (long long)b * solver.nx * solver.nz + (long long)iz * solver.nx + ix;
+    const float gk = solver.dt * acc_k[u];
+    const float gi = solver.dt * acc_d[u];
+    const float vp_v = vp[u], rho_v = rho[u];
+    grad_vp[u]  += 2.f * rho_v * vp_v * gk;
+    grad_rho[u] += vp_v * vp_v * gk - gi / (rho_v * rho_v);
+}
+
+#define LAUNCH_A1_ADJOINT_P_TO_V_Q(order, grid, block, ...) \
+    SWEEP_LAUNCH_BY_ORDER(acoustic1st2d::adjoint_pressure_to_vel_q_kernel_by_order, order, grid, block, __VA_ARGS__)
+#define LAUNCH_A1_GRAD_RIM(order, grid, block, ...) \
+    SWEEP_LAUNCH_BY_ORDER(acoustic1st2d::a1_grad_rim_kernel_by_order, order, grid, block, __VA_ARGS__)
 #define LAUNCH_A1_ADJOINT_P_TO_V(order, grid, block, ...) \
     SWEEP_LAUNCH_BY_ORDER(acoustic1st2d::adjoint_pressure_to_vel_kernel_by_order, order, grid, block, __VA_ARGS__)
 #define LAUNCH_A1_ADJOINT_V_TO_P(order, grid, block, ...) \

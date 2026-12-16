@@ -57,10 +57,16 @@ BufList grad_slots(const BackwardInputCore& p)
 // SEED_VX / SEED_VZ exist in the checkpoint mode only (cuda_layout
 // backward_workspace_shapes): v(start-1) for calculate_grad_ring at a chunk's
 // first reverse step.
+// The boundary-saving mode takes slots 4 and 5 as its K / D image
+// accumulators (ACC_K, ACC_D; a1_grad_from_acc_kernel) and two more for the
+// velocity pre-multiply Q, which its fused kernel A writes while it reads P
+// from SCRATCH_X / SCRATCH_Z (Q_X, Q_Z).
 enum WorkspaceSlot : int { SCRATCH_X = 0, SCRATCH_Z, ZERO_PREV, SEED_P, SEED_VX, SEED_VZ, N_SLOTS };
+constexpr int ACC_K = SEED_VX, ACC_D = SEED_VZ, Q_X = N_SLOTS, Q_Z = N_SLOTS + 1;
+constexpr int N_SLOTS_BS = N_SLOTS + 2;
 
-// ``n``: SEED_P + 1 in the full and boundary-saving modes, N_SLOTS in the
-// checkpoint mode (cuda_layout.backward_workspace_shapes).
+// ``n``: SEED_P + 1 in the full mode, N_SLOTS in the checkpoint mode,
+// N_SLOTS_BS in the boundary-saving mode (cuda_layout.backward_workspace_shapes).
 BufList workspace_slots(const BackwardInputCore& p, int n)
 {
     SWEEP_CHECK(static_cast<int>(p.adjoint_workspace.size()) == n,
@@ -199,13 +205,32 @@ void a1_adjoint_B(int order, const fdtd::LaunchConfig& lc, A1WavefieldPointer ad
         adj_view, sx.data_ptr<float>(), sz.data_ptr<float>(), grad_ctx, solver);
 }
 
-// The rho term on the in_cpml cells (calculate_grad_ring_kernel).
-void a1_grad_ring(const fdtd::LaunchConfig& lc, const float* vx_now, const float* vz_now,
-                  const float* vx_prev, const float* vz_prev, A1WavefieldPointer adj_view,
-                  const Buf& rho, Buf& grad_rho, const SolverContext& solver)
+// One thread per frame cell and shot (A1Frame).
+fdtd::LaunchConfig a1_frame_launch(const A1Frame& frame, int B)
 {
+    const long long n = frame.count();
+    dim3 block(256);
+    dim3 grid(static_cast<unsigned>(n > 0 ? (n + 255) / 256 : 1), B);
+    return {block, grid};
+}
+
+// The ring: the outermost row / column of the physical box, where the
+// in_cpml cells calculate_grad_ring_kernel and ring_copy_kernel serve lie.
+A1Frame a1_ring_frame(const SolverContext& s)
+{
+    const CellBox box = a1_grad_box_host(s);
+    return a1_make_frame(box, CellBox{box.x0 + 1, box.x1 - 1, box.z0 + 1, box.z1 - 1});
+}
+
+// The rho term on the in_cpml cells (calculate_grad_ring_kernel).
+void a1_grad_ring(const SolverContext& solver, const float* vx_now, const float* vz_now,
+                  const float* vx_prev, const float* vz_prev, A1WavefieldPointer adj_view,
+                  const Buf& rho, Buf& grad_rho)
+{
+    const A1Frame ring = a1_ring_frame(solver);
+    const auto lc = a1_frame_launch(ring, solver.B);
     SWEEP_LAUNCH(calculate_grad_ring_kernel, lc.grid, lc.block,
-        vx_now, vz_now, vx_prev, vz_prev, adj_view, rho.data_ptr<float>(),
+        ring, vx_now, vz_now, vx_prev, vz_prev, adj_view, rho.data_ptr<float>(),
         grad_rho.data_ptr<float>(), solver);
 }
 
@@ -330,8 +355,8 @@ BackwardOutputCore backward_core(const BackwardInputCore& in)
             fvx_now, fvz_now, fp_prev, adj_view,
             su.vp_t.data_ptr<float>(), su.rho_t.data_ptr<float>(),
             grad_vp.data_ptr<float>(), grad_rho.data_ptr<float>(), grad_ctx, solver);
-        a1_grad_ring(launch_config, fvx_now, fvz_now, fvx_prev, fvz_prev, adj_view,
-                     su.rho_t, grad_rho, solver);
+        a1_grad_ring(solver, fvx_now, fvz_now, fvx_prev, fvz_prev, adj_view,
+                     su.rho_t, grad_rho);
 
         if (it > 0)
             a1_adjoint_B(order, launch_config, adj_view, dm.dtr, scratch_x, scratch_z, cpml_view,
@@ -351,6 +376,11 @@ BackwardOutputCore backward_core(const BackwardInputCore& in)
 //   velocity update (v(it-1) from p(it-1)) -> restore vx, vz's band.
 // Step 0 images nothing: v(0) and p(-1) are zero (the source enters after the
 // step), so both gradient terms vanish there.
+// The imaging is folded into the two reverse updates, which take the stencils
+// it needs (Df(v(it)), Db(p(it-1))) anyway: they add the interior's share to
+// the K / D accumulators, a1_grad_rim_kernel the physical box's rim (the cells
+// the band restore owns), and a1_grad_from_acc_kernel turns the sums into
+// grad_vp / grad_rho after the loop.
 // ---------------------------------------------------------------------------
 BackwardOutputCore backward_bs_core(const BackwardInputCore& in)
 {
@@ -416,9 +446,24 @@ BackwardOutputCore backward_bs_core(const BackwardInputCore& in)
 
     auto launch_config = fdtd::Wave2D::make(su.nx, su.nz, su.B);
 
-    const auto& ws = workspace_slots(p, SEED_P + 1);
+    const auto& ws = workspace_slots(p, N_SLOTS_BS);
     auto scratch_x = pool_required(ws, SCRATCH_X, su.vp_t, "adjoint_workspace");
     auto scratch_z = pool_required(ws, SCRATCH_Z, su.vp_t, "adjoint_workspace");
+    auto acc_k     = pool_required(ws, ACC_K, su.vp_t, "adjoint_workspace");
+    auto acc_d     = pool_required(ws, ACC_D, su.vp_t, "adjoint_workspace");
+    auto q_x       = pool_required(ws, Q_X, su.vp_t, "adjoint_workspace");
+    auto q_z       = pool_required(ws, Q_Z, su.vp_t, "adjoint_workspace");
+    // Kernel A's pre-multiply off the pressure NOPML kernel's cells.
+    const A1Frame outside_nopml = a1_make_frame(CellBox{0, su.nx, 0, su.nz},
+                                                a1_nopml_box_host(solver));
+    const auto outside_nopml_lc = a1_frame_launch(outside_nopml, su.B);
+    zero_tensor_device_async(acc_k);
+    zero_tensor_device_async(acc_d);
+    const A1Frame grad_box = a1_make_frame(a1_grad_box_host(solver), CellBox{0, 0, 0, 0});
+    const A1Frame rim = a1_make_frame(a1_grad_box_host(solver), a1_nopml_box_host(solver));
+    const A1Frame ring = a1_ring_frame(solver);
+    const auto rim_lc  = a1_frame_launch(rim, su.B);
+    const auto ring_lc = a1_frame_launch(ring, su.B);
 
     int adjoint_nsrc = p.adjoint_sources_loc.defined() ? p.adjoint_sources_loc.size(1) : 0;
     int forward_nsrc = p.forward_sources_loc.defined() ? p.forward_sources_loc.size(1) : 0;
@@ -451,30 +496,41 @@ BackwardOutputCore backward_bs_core(const BackwardInputCore& in)
         }
 
         // p(it-1) = p~(it) + K Df(v(it)) in the interior, band restored.
+        // ... and acc_k -= lp Df(v(it)) there (lp is this step's: A leaves it),
+        // and kernel A's P = K lp on the same cells.
         LAUNCH_A1_PRESSURE_NOPML(order, launch_config.grid, launch_config.block,
-            for_view, dm.k.data_ptr<float>(), grad_ctx, solver);
+            for_view, dm.k.data_ptr<float>(), adj_view, acc_k.data_ptr<float>(),
+            scratch_x.data_ptr<float>(), scratch_z.data_ptr<float>(), grad_ctx, solver);
         boundary_runtime.restore_backward_2d_field(
             it, for_view.p, launch_config.grid, launch_config.block,
             bs, save_width, -p.M, solver, /*field_idx=*/0, /*is_first=*/true, /*is_last=*/false);
 
         // for_view now holds v(it) and p(it-1): what this step images.
-        a1_adjoint_A(order, launch_config, adj_view, dm.k, scratch_x, scratch_z, cpml_view,
-                     grad_ctx, solver);
-        LAUNCH_A1_CALC_GRAD(order, launch_config.grid, launch_config.block,
-            for_view.vx, for_view.vz, for_view.p, adj_view,
-            su.vp_t.data_ptr<float>(), su.rho_t.data_ptr<float>(),
-            grad_vp.data_ptr<float>(), grad_rho.data_ptr<float>(), grad_ctx, solver);
-        a1_adjoint_B(order, launch_config, adj_view, dm.dtr, scratch_x, scratch_z, cpml_view,
-                     grad_ctx, solver);
+        // A: P on the rest of the grid, then lv += Db(P) with B's Q = D lv.
+        SWEEP_LAUNCH(adjoint_premultiply_pressure_frame_kernel, outside_nopml_lc.grid,
+            outside_nopml_lc.block, outside_nopml, adj_view, dm.k.data_ptr<float>(),
+            scratch_x.data_ptr<float>(), scratch_z.data_ptr<float>(), cpml_view, solver);
+        LAUNCH_A1_ADJOINT_P_TO_V_Q(order, launch_config.grid, launch_config.block,
+            adj_view, scratch_x.data_ptr<float>(), scratch_z.data_ptr<float>(),
+            dm.dtr.data_ptr<float>(), q_x.data_ptr<float>(), q_z.data_ptr<float>(), cpml_view,
+            grad_ctx, solver);
+        LAUNCH_A1_GRAD_RIM(order, rim_lc.grid, rim_lc.block,
+            rim, for_view.vx, for_view.vz, for_view.p, adj_view,
+            acc_k.data_ptr<float>(), acc_d.data_ptr<float>(), grad_ctx, solver);
+        // B: lp += Df(Q) (Q from the fused A).
+        LAUNCH_A1_ADJOINT_V_TO_P(order, launch_config.grid, launch_config.block,
+            adj_view, q_x.data_ptr<float>(), q_z.data_ptr<float>(), grad_ctx, solver);
         // v(it) on the in_cpml cells, for the ring term once v(it-1) is back
         // (the scratch is free until the next step's A; B leaves lv alone).
-        SWEEP_LAUNCH(ring_copy_kernel, launch_config.grid, launch_config.block,
-            for_view.vx, for_view.vz, scratch_x.data_ptr<float>(), scratch_z.data_ptr<float>(),
-            solver);
+        SWEEP_LAUNCH(ring_copy_kernel, ring_lc.grid, ring_lc.block,
+            ring, for_view.vx, for_view.vz, scratch_x.data_ptr<float>(),
+            scratch_z.data_ptr<float>(), solver);
 
-        // v(it-1) = v(it) + D Db(p(it-1)) in the interior, band restored.
+        // v(it-1) = v(it) + D Db(p(it-1)) in the interior, band restored, and
+        // acc_d -= lv . Db(p(it-1)) there (lv after A: B leaves it).
         LAUNCH_A1_VELOCITY_NOPML(order, launch_config.grid, launch_config.block,
-            for_view, dm.dtr.data_ptr<float>(), grad_ctx, solver);
+            for_view, dm.dtr.data_ptr<float>(), adj_view, acc_d.data_ptr<float>(), grad_ctx,
+            solver);
         float* vel_fields[2] = { for_view.vx, for_view.vz };
         for (int f = 0; f < 2; ++f) {
             boundary_runtime.restore_backward_2d_field(
@@ -482,10 +538,18 @@ BackwardOutputCore backward_bs_core(const BackwardInputCore& in)
                 bs, save_width, -p.M, solver, /*field_idx=*/1 + f,
                 /*is_first=*/false, /*is_last=*/(f == 1));
         }
-        a1_grad_ring(launch_config, scratch_x.data_ptr<float>(), scratch_z.data_ptr<float>(),
-                     for_view.vx, for_view.vz, adj_view, su.rho_t, grad_rho, solver);
+        a1_grad_ring(solver, scratch_x.data_ptr<float>(), scratch_z.data_ptr<float>(),
+                     for_view.vx, for_view.vz, adj_view, su.rho_t, grad_rho);
 
         boundary_runtime.prefetch_next_backward_chunk_if_needed(it, p.nt);
+    }
+
+    {
+        const auto lc = a1_frame_launch(grad_box, su.B);
+        SWEEP_LAUNCH(a1_grad_from_acc_kernel, lc.grid, lc.block,
+            grad_box, acc_k.data_ptr<float>(), acc_d.data_ptr<float>(),
+            su.vp_t.data_ptr<float>(), su.rho_t.data_ptr<float>(),
+            grad_vp.data_ptr<float>(), grad_rho.data_ptr<float>(), solver);
     }
 
     boundary_runtime.synchronize();
@@ -641,8 +705,8 @@ BackwardOutputCore backward_ckpt_core(const BackwardInputCore& in)
                 fvx_now, fvz_now, fp_prev, adj_view,
                 su.vp_t.data_ptr<float>(), su.rho_t.data_ptr<float>(),
                 grad_vp.data_ptr<float>(), grad_rho.data_ptr<float>(), grad_ctx, solver);
-            a1_grad_ring(launch_config, fvx_now, fvz_now, fvx_prev, fvz_prev, adj_view,
-                         su.rho_t, grad_rho, solver);
+            a1_grad_ring(solver, fvx_now, fvz_now, fvx_prev, fvz_prev, adj_view,
+                         su.rho_t, grad_rho);
             if (it > 0)
                 a1_adjoint_B(order, launch_config, adj_view, dm.dtr, scratch_x, scratch_z,
                              cpml_view, grad_ctx, solver);

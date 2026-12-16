@@ -80,34 +80,37 @@ struct PressureRows {
 template<int Order>
 struct VelocityNopmlRows {
     static void run(dim3 grid, dim3 block, A1WavefieldPointer wf, const float* dtr,
-                    SGradParam grad_ctx, SolverContext solver)
+                    A1WavefieldPointer adj, float* acc_d, SGradParam grad_ctx,
+                    SolverContext solver)
     {
         auto call = [&](auto&&... a) { velocity_kernel_nopml<Order>(a...); };
         sweep::host::launch_rows(
             grid, block, stencil_rows(a1_nopml_box<Order>(solver), grad_ctx),
             [=](int ix, int iz, int b) {
-                velocity_kernel_nopml_cell<Order, CellPath::Interior>(ix, iz, b, wf, dtr,
+                velocity_kernel_nopml_cell<Order, CellPath::Interior>(ix, iz, b, wf, dtr, adj, acc_d,
                                                                       unit_sx(grad_ctx), solver);
             },
             call,
-            wf, dtr, grad_ctx, solver);
+            wf, dtr, adj, acc_d, grad_ctx, solver);
     }
 };
 
 template<int Order>
 struct PressureNopmlRows {
     static void run(dim3 grid, dim3 block, A1WavefieldPointer wf, const float* k,
+                    A1WavefieldPointer adj, float* acc_k, float* px, float* pz,
                     SGradParam grad_ctx, SolverContext solver)
     {
         auto call = [&](auto&&... a) { pressure_kernel_nopml<Order>(a...); };
         sweep::host::launch_rows(
             grid, block, stencil_rows(a1_nopml_box<Order>(solver), grad_ctx),
             [=](int ix, int iz, int b) {
-                pressure_kernel_nopml_cell<Order, CellPath::Interior>(ix, iz, b, wf, k,
-                                                                      unit_sx(grad_ctx), solver);
+                pressure_kernel_nopml_cell<Order, CellPath::Interior>(ix, iz, b, wf, k, adj, acc_k,
+                                                                      px, pz, unit_sx(grad_ctx),
+                                                                      solver);
             },
             call,
-            wf, k, grad_ctx, solver);
+            wf, k, adj, acc_k, px, pz, grad_ctx, solver);
     }
 };
 
@@ -125,6 +128,25 @@ struct AdjointPToVRows {
             },
             call,
             adj, px, pz, grad_ctx, solver);
+    }
+};
+
+template<int Order>
+struct AdjointPToVQRows {
+    static void run(dim3 grid, dim3 block, A1WavefieldPointer adj, const float* px,
+                    const float* pz, const float* dtr, float* qx, float* qz,
+                    ElasticCPMLPointer cpml, SGradParam grad_ctx, SolverContext solver)
+    {
+        auto call = [&](auto&&... a) { adjoint_pressure_to_vel_q_kernel<Order>(a...); };
+        sweep::host::launch_rows(
+            grid, block, stencil_rows(a1_cpml_interior_box<Order>(solver), grad_ctx),
+            [=](int ix, int iz, int b) {
+                adjoint_pressure_to_vel_q_cell<Order, CellPath::Interior>(
+                    ix, iz, b, adj, px, pz, dtr, qx, qz, cpml.axh, cpml.bxh, cpml.azh, cpml.bzh,
+                    unit_sx(grad_ctx), solver);
+            },
+            call,
+            adj, px, pz, dtr, qx, qz, cpml, grad_ctx, solver);
     }
 };
 
@@ -175,5 +197,7 @@ SWEEP_BY_ORDER_TABLE_ROWS(pressure_kernel_nopml_fn, pressure_kernel_nopml_by_ord
 SWEEP_BY_ORDER_TABLE_ROWS(adjoint_pressure_to_vel_kernel_fn, adjoint_pressure_to_vel_kernel_by_order, adjoint_pressure_to_vel_kernel, AdjointPToVRows);
 SWEEP_BY_ORDER_TABLE_ROWS(adjoint_vel_to_pressure_kernel_fn, adjoint_vel_to_pressure_kernel_by_order, adjoint_vel_to_pressure_kernel, AdjointVToPRows);
 SWEEP_BY_ORDER_TABLE_ROWS(calculate_grad_kernel_fn, calculate_grad_kernel_by_order, calculate_grad_kernel, CalculateGradRows);
+SWEEP_BY_ORDER_TABLE(a1_grad_rim_kernel_fn, a1_grad_rim_kernel_by_order, a1_grad_rim_kernel);
+SWEEP_BY_ORDER_TABLE_ROWS(adjoint_pressure_to_vel_q_kernel_fn, adjoint_pressure_to_vel_q_kernel_by_order, adjoint_pressure_to_vel_q_kernel, AdjointPToVQRows);
 
 }  // namespace acoustic1st2d
