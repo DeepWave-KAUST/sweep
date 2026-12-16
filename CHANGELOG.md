@@ -98,6 +98,13 @@ and this project adheres to
   `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
+- SEM: `create_graph=True` (a Hessian-vector product by double backward)
+  through `impl='c'` or `memory=BoundarySaving()` came back without an error
+  and wrong: their backward is off the autograd tape, so the second derivative
+  saw only the chain from vp to the moduli (2-D acoustic, 41 x 81, 700 steps:
+  1/27 of the difference of two gradients, cosine -0.37). Both now raise,
+  pointing to eager `Full()` with `use_compile=False` or a difference of
+  gradients. First derivatives are unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients

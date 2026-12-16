@@ -12,7 +12,8 @@ import torch
 
 from ..cdrive import (METRIC_NAMES, Alloc, check_filled, dims, fill, give,
                       grads_or_none,
-                      memory_mode, need_backward, put, take)
+                      memory_mode, need_backward, put, refuse_c_create_graph,
+                      take)
 from .vs_chunks import backward_chunks, chunk_of, forward_chunks
 
 
@@ -49,6 +50,7 @@ class _SEMAcousticC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         inv_M, inv_rho, wavelet = ctx.saved_tensors
         c = ctx.c
@@ -97,6 +99,7 @@ class _SEMElasticC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_sx, grad_sz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         c = ctx.c
@@ -196,6 +199,7 @@ class _SEMAcoustic3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         c2_node, inv_M, wavelet = ctx.saved_tensors
         b = _ac3d_bare_backward_input(ctx.c, c2_node, inv_M, wavelet, ctx.carry,
@@ -251,6 +255,7 @@ class _SEMElastic3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         c = ctx.c
@@ -410,6 +415,7 @@ class _SEMElasticVS3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         *mats, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
@@ -442,6 +448,7 @@ class _SEMElasticVS3DAnisoC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         cij, inv_M, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
@@ -478,6 +485,7 @@ class _SEMViscoElasticVS3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         lam, mu, lam2mu, ptau, mtau, inv_M, wavelet = ctx.saved_tensors
         c = ctx.c
         E, m = c["n_elements"], c["ngll"] ** 3

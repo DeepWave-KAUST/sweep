@@ -20,7 +20,8 @@ import torch
 from ..cdrive import (AC_CPML_FIELDS, EL_CPML_FLAT, Alloc, check_filled,
                       dd_grads, dims, fill, give, grads_or_none, illum_alloc,
                       illum_receiver, illum_source, memory_mode,
-                      need_backward, put, roll, swap, take)
+                      need_backward, put, refuse_c_create_graph, roll, swap,
+                      take)
 
 _FS_CONSTS = ("ibool", "D", "wJ", "w1d", "ixx", "ixz", "iex", "iez",
               "ac_mask_e", "el_mask_e", "dirichlet_idx",
@@ -265,6 +266,7 @@ class _SEMFluidSolidC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g_chi, g_sx, g_sz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         B, ng = ctx.B, ctx.c["n_global"]
@@ -334,6 +336,7 @@ class _SEMFluidSolidDDC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         from ..dd import _patch_dup_grad_syn
         wavelet, *mats = ctx.saved_tensors

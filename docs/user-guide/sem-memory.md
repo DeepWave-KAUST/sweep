@@ -90,7 +90,9 @@ long per forward step, and 1.5–2.8× as long per forward + backward step as
 runs everything else: the equations without CUDA kernels
 (`AcousticSEM2DDeformed`, for one), the CPU, fp64,
 [wavefield snapshots](sem.md#wavefield-snapshots) and second derivatives
-(`create_graph=True` with `Full()`). On a GPU, its defaults — the compiled
+(`create_graph=True` with `Full()` and `use_compile=False`). `impl='c'` and
+`BoundarySaving()` give first derivatives only: `create_graph=True` raises on
+them. On a GPU, its defaults — the compiled
 step and `Ckpt(chunks=8)` — are its fastest configuration for single shots, at
 about the memory of `impl='c'` with `BoundarySaving()`. Longer chunks cost more
 there: the CUDA graphs are rebuilt per call, at a cost that grows with the

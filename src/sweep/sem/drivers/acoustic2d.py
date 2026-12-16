@@ -13,7 +13,8 @@ import torch
 
 from ..cdrive import (Alloc, check_filled, dd_grads, dims, fill, give,
                       grads_or_none, illum_alloc, illum_receiver, illum_source,
-                      memory_mode, need_backward, put, roll, swap, take)
+                      memory_mode, need_backward, put, refuse_c_create_graph,
+                      roll, swap, take)
 
 _AC2D_CONSTS = ("ibool", "D", "wJ", "w1d", "ixx", "ixz", "iex", "iez", "mask_e",
                 "inv_Mg", "a_x", "b_x", "dbx_dx", "a_z", "b_z", "dbz_dz",
@@ -175,6 +176,7 @@ class _SEMAcousticCpmlC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         inv_rho, inv_M, kappa, wavelet = ctx.saved_tensors
         B, Bm = ctx.B, ctx.Bm
@@ -226,6 +228,7 @@ class _SEMAcousticCpmlDDC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         from ..dd import _patch_dup_grad_syn
         wavelet, *mats = ctx.saved_tensors

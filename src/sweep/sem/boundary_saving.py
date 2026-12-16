@@ -53,6 +53,35 @@ from ._assembly import scatter_point_sources
 from .fields import BAND_LAYOUTS
 
 
+def _guard_create_graph(tensors):
+    """``tensors`` (the model leaves, the wavelet) with those that require grad
+    routed through a ``CreateGraphGuard`` that refuses ``create_graph=True``.
+
+    Each step's backward re-runs the step on detached copies and returns its
+    gradients off the tape, so a second derivative came back wrong without an
+    error. The refusal sits on the input side, which a backward reaches last:
+    raising in one of the per-step nodes instead leaves the rest of the
+    engine's work queued (see ``sweep.propagator._second_order``)."""
+    if not torch.is_grad_enabled():
+        return list(tensors)
+    idx = [i for i, t in enumerate(tensors) if t.requires_grad]
+    if not idx:
+        return list(tensors)
+    from sweep.propagator._second_order import (SEM_HESSIAN_ALTERNATIVES, CreateGraphGuard,
+                                                refuse_create_graph)
+
+    def check(ctx):
+        refuse_create_graph(
+            "PropSEM impl='eager' with memory=BoundarySaving()",
+            "its backward reconstructs each step's input from the saved boundary and "
+            "re-runs the step on detached copies", instead=SEM_HESSIAN_ALTERNATIVES)
+
+    out = list(tensors)
+    for i, t in zip(idx, CreateGraphGuard.apply(check, *[tensors[i] for i in idx])):
+        out[i] = t
+    return out
+
+
 # Per-step source assembly shared by the BS forward / reverse / VJP. ``wav`` is
 # the differentiable per-step source arg(s): a list of ``n_src`` field scalars in
 # the shared-wavelet mode (one summed ``(n_global,)`` pattern per source field),
@@ -726,6 +755,7 @@ def run_boundary_saved(eq, source_spec, wavelet, rec_G, rec_W, dt, nt,
     model_tensors = eq.bs_model_tensors()
     model_names = list(model_tensors.keys())
     need_wav = bool(wavelet.requires_grad)
+    *model_args, wavelet = _guard_create_graph([*model_tensors.values(), wavelet])
     # Source assembly: shared one summed pattern per field × scalar/step; per-source
     # keeps the P sources separate and scatters Σ_k stamp_k·s_k(t) each step.
     per_source = wavelet.dim() == 2
@@ -749,7 +779,7 @@ def run_boundary_saved(eq, source_spec, wavelet, rec_G, rec_W, dt, nt,
         step_cfg = {**cfg, "step": i}
         wav_i = [wavelet[:, i]] if per_source else [wavelet[i]] * n_src
         fields = list(_SEMBoundarySaveStep.apply(
-            step_cfg, *model_tensors.values(), *wav_i, *fields))
+            step_cfg, *model_args, *wav_i, *fields))
         # full-state checkpoint at level i+1 (the input of backward step i+1)
         if frame_every and (i + 1) % frame_every == 0:
             recon.frames[i + 1] = tuple(f.detach().clone() for f in fields)
@@ -870,6 +900,7 @@ def run_boundary_saved_batched(eq, src_patterns, wavelet, rec_G, rec_W, dt, nt,
     model_tensors = eq.bs_model_tensors()
     model_names = list(model_tensors.keys())
     need_wav = bool(wavelet.requires_grad)
+    *model_args, wavelet = _guard_create_graph([*model_tensors.values(), wavelet])
     ar = torch.arange(B, device=device)[:, None, None]
     cfg = {
         "eq": eq, "dt": dt, "recon": recon, "src_patterns": src_patterns,
@@ -882,7 +913,7 @@ def run_boundary_saved_batched(eq, src_patterns, wavelet, rec_G, rec_W, dt, nt,
         step_cfg = {**cfg, "step": i}
         wav_i = [wavelet[:, i]] * n_src                    # each (B,)
         fields = list(_SEMBoundarySaveStepBatched.apply(
-            step_cfg, *model_tensors.values(), *wav_i, *fields))
+            step_cfg, *model_args, *wav_i, *fields))
         for j in recv_idx:
             seis[j].append((fields[j][ar, rec_G] * rec_W).sum(-1))   # (B, nrec)
     recon.frame = tuple(f.detach() for f in fields)
