@@ -700,19 +700,26 @@ __device__ __forceinline__ float sem2d_block_max(float v) {
     return v;   // meaningful on threadIdx.x == 0
 }
 
-// One block (per shot: gridDim.y = B), strided over the band: max |field| at
-// the band nodes -> scale[shot]. The int8 scale is PER SHOT -- one shot's
-// amplitude must not set another's quantisation step.
+// max |field| at the band nodes -> scale[shot] (gridDim.y = B). The int8 scale
+// is PER SHOT -- one shot's amplitude must not set another's quantisation
+// step. Each block takes a grid-strided slice of the band and folds its
+// maximum into scale[shot] with an integer atomicMax: a non-negative float
+// orders as its bit pattern does, so scale[shot] ends as the largest |field|
+// bit for bit, in whatever order the blocks land. scale must hold 0 when the
+// step's save starts: every int8 scale table is allocated zeroed for its
+// forward call (prop_c._band_alloc and the drivers) and each (field, step,
+// shot) entry is saved once.
 __global__ void sem2d_band_amax(
     const float* __restrict__ field, const long* __restrict__ band_idx,
     float* __restrict__ scale, int nband, int ng) {
     field += static_cast<size_t>(blockIdx.y) * ng;
-    scale += blockIdx.y;
     float v = 0.0f;
-    for (int j = threadIdx.x; j < nband; j += blockDim.x)
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nband;
+         j += gridDim.x * blockDim.x)
         v = fmaxf(v, fabsf(field[band_idx[j]]));
     const float m = sem2d_block_max(v);
-    if (threadIdx.x == 0) *scale = m;
+    if (threadIdx.x == 0)
+        atomicMax(reinterpret_cast<int*>(scale + blockIdx.y), __float_as_int(m));
 }
 
 // bf16 has no implicit conversions in device code; keep the casts in one place.
@@ -798,7 +805,10 @@ void sem2d_band_save(const float* field, const long* band_idx,
     float* sc = nullptr;
     if (h.kind == SEM_BAND_I8) {
         sc = h.scale + static_cast<size_t>(step) * B;
-        SWEEP_LAUNCH_ON(sem2d_band_amax, dim3(1, B), 256, 0, stream, field, band_idx, sc, nband, ng);
+        // a block per 2048 ring nodes (8 per thread), at most 1024 per shot
+        const int per = (nband + 2047) / 2048;
+        const int na = per < 1024 ? per : 1024;
+        SWEEP_LAUNCH_ON(sem2d_band_amax, dim3(na, B), 256, 0, stream, field, band_idx, sc, nband, ng);
     }
     switch (h.kind) {
     case SEM_BAND_BF16:

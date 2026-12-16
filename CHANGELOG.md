@@ -319,6 +319,23 @@ and this project adheres to
   memory: an int8 ring takes 456 MB instead of 430 MB (rim) and 656 MB instead
   of 549 MB (full) on the 41 x 41 x 65 grid, for a gradient against `Full()` of
   1.6e-07 instead of 3.5e-05 and 1.8e-07 instead of 1.5e-04.
+  `AcousticSEM2D` and `AcousticSEM2DDeformed` (eager only) keep the copy too:
+  an int8 ring moves their vp gradient against `Full()` (float64, 49 x 65) by
+  1e-15 instead of 1.1e-04 (rim) and 2.2e-04 (full). Their ring holds `u`
+  alone, so the copy adds memory: a forward and backward of `AcousticSEM2D` on
+  the 97 x 193 grid over 1500 steps peaks at 22.1 MB instead of 18.8 MB (rim
+  int8) and 54.4 MB instead of 37.5 MB (full int8), float32, on an A100 and an
+  RTX 6000 Ada alike (`AcousticSEM2DDeformed` 0.6 MB above both), in 0.94 to
+  1.05 times the time on the A100 and 0.99 to 1.04 on the Ada.
+- SEM: the per-step scale of an int8 node ring (its largest |field|, per shot)
+  is reduced by one block per 2048 ring nodes, at most 1024 per shot, instead
+  of one block per shot; the scales are bitwise those of before. With an int8
+  ring a forward and backward took 1.10 to 3.77 times as long as with an fp32
+  ring on an A100 and 0.95 to 2.23 times on an RTX 6000 Ada, and now takes
+  0.96 to 1.11 and 0.96 to 1.07 times (the grids above; the potential form,
+  the coupled path and `AcousticSEM3D`, single domain and an `AcousticSEM3D`
+  DD pair, full band and rim). `AcousticSEM3D` with a full band on the A100:
+  0.61 s -> 0.17 s, its scale kernel 458 ms -> 5.5 ms of GPU time.
 - Core C ABI 5 -> 6: the forward and backward input structs of the SEM
   acoustic, fluid-solid and 3-D C-PML entries end with `band_edge_idx` (the
   order a bf16 / int8 node ring is stored in: `band_idx` with its `n` nodes

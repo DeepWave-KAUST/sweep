@@ -385,10 +385,14 @@ def ring_exact_positions(eq, save_idx, store_dtype, dtype):
     ring's other nodes do not reach the vp gradient: restored as zero they
     give the same 8.7e-15.
 
-    Only for an equation that sets ``bs_exact_edge`` (the acoustic forms
-    impl='c' also runs, so the two stay comparable; ElasticSHSEM2DDeformed
-    inherits it with the potential form's kernels), and only when the
-    store is narrower than the march (bf16, int8; fp32 under float64)."""
+    Only for an equation that sets ``bs_exact_edge``: the acoustic forms
+    (ElasticSHSEM2DDeformed inherits it with the potential form's kernels,
+    where it cuts the error of the element-wise vs and rho gradients without
+    reaching the floor). The velocity-stress forms pin too but do not set
+    it: there the copy took an int8 ring's vp, vs and rho error to 1/3 to
+    1/12 of itself (eager float64), what was left lying in the model's
+    outermost element layer. And only when the store is narrower than the
+    march (bf16, int8; fp32 under float64)."""
     sd = _store_dtype(store_dtype)
     if (not _EXACT_EDGE or not getattr(eq, "bs_exact_edge", False)
             or sd is None or sd == dtype or not save_idx.numel()):

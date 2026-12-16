@@ -303,10 +303,24 @@ grid: `vs` 6.1e-04 → 2.6e-05, `rho` 9.9e-04 → 2.0e-05, the tape 3.1e-06 and
 5.1e-06). On the coupled path the copy covers the fluid's ring; the solid's
 rings are not pinned and carry no copy (see [Ring precision](#ring-precision)).
 
+`AcousticSEM2D` and `AcousticSEM2DDeformed`, which run on eager only, pin and
+keep the copy as well: in float64 on a 49×65 grid an int8 ring moves their vp
+gradient against the full tape by 1e-15, against 1.1e-04 (rim) and 2.2e-04
+(full) without it. Their ring holds `u` alone, so the copy adds to it: on a
+97×193 grid over 1500 steps 3.3 MB beside a 4.2 MB int8 rim ring and 16.0 MB
+beside a 22.9 MB full one, the peak of a forward and backward of
+`AcousticSEM2D` going from 18.8 to 22.1 MB and from 37.5 to 54.4 MB (float32,
+on an A100 and an RTX 6000 Ada alike; the deformed class 0.6 MB above both),
+for 0.94 to 1.05 times the time on the A100 and 0.99 to 1.04 on the Ada. The
+velocity-stress classes pin on eager too but keep no copy: with one, an int8
+ring's vp, vs and rho error fell only to 1/3 to 1/12 of itself, what was left
+lying in the model's outermost element layer.
+
 ### Ring precision
 
-- **Acoustic rings** (the 2-D potential and the 3-D acoustic classes, their
-  decomposed strips, and the fluid of the coupled path) keep their nodes on the
+- **Acoustic rings** (the 2-D potential, `AcousticSEM2D` and
+  `AcousticSEM2DDeformed`, the 3-D acoustic classes, their decomposed strips,
+  and the fluid of the coupled path) keep their nodes on the
   model in fp32 beside a `bf16` or `int8` ring and give the fp32 ring's vp
   gradient wherever the source is (see [The ring holds the field
   alone](#the-ring-holds-the-field-alone)); the SH form keeps the copy too but
