@@ -5,8 +5,10 @@ boundary saving re-runs each step on detached copies. Under ``create_graph=True`
 both used to hand back a gradient whose only graph was the chain from vp to the
 moduli, so a Hessian-vector product ran without an error and came back wrong (2-D
 acoustic, 41 x 81, 700 steps: 1/27 the length of the difference of two gradients,
-at 112 degrees to it). Both now raise, naming what works. Eager with the full tape stays
-twice-differentiable (test_sem_backward_scale.py).
+at 112 degrees to it). Both now raise, naming what works. The compiled eager step and the
+checkpointed rollout raised already, but without naming the uncompiled step; they now
+do. Eager with the full tape, uncompiled, stays twice-differentiable
+(test_sem_backward_scale.py).
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import pytest
 import torch
 
 import sweep.sem.drivers
-from sweep.propagator import BoundarySaving, EagerOptions, Full
+from sweep.propagator import BoundarySaving, Ckpt, EagerOptions, Full
 from sweep.sem import (AcousticPotentialSEM2D, AcousticSEM3D, ElasticSEM2DDeformed,
                        ElasticVSSEM2DDeformed, PropSEM)
 from sweep.sem import boundary_saving
@@ -30,6 +32,8 @@ from sweep.sem.prop_c import sem_c_available
 
 C_REFUSAL = r"PropSEM impl='c' gives first derivatives only.*use_compile=False"
 BS_REFUSAL = r"memory=BoundarySaving\(\) gives first derivatives only.*use_compile=False"
+COMPILE_REFUSAL = r"impl='eager' with torch\.compile gives first derivatives only.*use_compile=False"
+CKPT_REFUSAL = r"memory=Ckpt\(\) gives first derivatives only.*use_compile=False"
 NT, DT, F0, DH = 120, 1e-3, 10.0, 10.0
 NT_EAGER, F0_EAGER = 80, 20.0           # the CPU runs: shorter, at a higher frequency
 VALUES = {"vp": 2400.0, "vs": 1300.0, "rho": 2000.0}
@@ -115,11 +119,10 @@ def test_impl_c_refuses_create_graph(case):
     assert grads[0].abs().max() > 0
 
 
-def _eager_prop(memory):
+def _eager_prop(memory, options=EagerOptions(use_compile=False)):
     return PropSEM(AcousticPotentialSEM2D, shape=(21, 33), dh=DH, dt=DT, nt=NT_EAGER,
                    n_order=4, free_surface=False, abcn=8, f_dominant=F0_EAGER, dev="cpu",
-                   dtype=torch.float64, impl="eager", memory=memory,
-                   eager_options=EagerOptions(use_compile=False))
+                   dtype=torch.float64, impl="eager", memory=memory, eager_options=options)
 
 
 @pytest.mark.parametrize("nshots", [1, 2], ids=["single", "batched"])
@@ -156,16 +159,88 @@ def test_eager_boundary_saving_first_derivative_unchanged(nshots, monkeypatch):
         assert a.abs().max() > 0 and torch.equal(a, b)
 
 
+# 'aot_eager' goes through the same AOTAutograd as the default Inductor, without
+# generating code: what is refused is AOTAutograd's backward
+AOT = EagerOptions(compile_backend="aot_eager")
+
+
+@pytest.mark.parametrize("nshots", [1, 2], ids=["single", "batched"])
+def test_compiled_eager_refuses_create_graph(nshots):
+    """The compiled step's backward has no double backward. The first backward used to
+    run and the second to fail in torch's words ("does not currently support double
+    backward"), which do not say that use_compile=False is twice-differentiable; the
+    first backward now refuses, saying so."""
+    p = _eager_prop(Full(), AOT)
+    src, rec = _acquisition((21, 33), nshots)
+    wav = _ricker("cpu", torch.float64, NT_EAGER, F0_EAGER)
+    vp = torch.full((21, 33), 2400.0, dtype=torch.float64).requires_grad_(True)
+    with pytest.raises(RuntimeError, match=COMPILE_REFUSAL):
+        torch.autograd.grad(_loss(p, wav, src, rec, [vp]), vp, create_graph=True)
+    w = wav.clone().requires_grad_(True)
+    with pytest.raises(RuntimeError, match=COMPILE_REFUSAL):
+        torch.autograd.grad(p(w, src, rec, models=[vp.detach()]).square().sum(), w,
+                            create_graph=True)
+
+
+def test_compiled_eager_first_derivative_unchanged(monkeypatch):
+    """The compile guard is an identity on the first-order backward."""
+    src, rec = _acquisition((21, 33), 1)
+    vp = torch.full((21, 33), 2400.0, dtype=torch.float64)
+    vp[10:] = 2700.0
+    out = []
+    for guarded in (True, False):
+        if not guarded:
+            monkeypatch.setattr(PropSEM, "_guard_compiled_create_graph", lambda self, t: None)
+        v = vp.clone().requires_grad_(True)
+        w = _ricker("cpu", torch.float64, NT_EAGER, F0_EAGER).requires_grad_(True)
+        out.append(torch.autograd.grad(_loss(_eager_prop(Full(), AOT), w, src, rec, [v]),
+                                       (v, w)))
+    for a, b in zip(*out):
+        assert a.abs().max() > 0 and torch.equal(a, b)
+
+
+def test_compile_backend_eager_keeps_the_second_derivative():
+    """Backend 'eager' runs the traced step without AOTAutograd: not refused, and its
+    Hessian-vector product is the uncompiled one."""
+    src, rec = _acquisition((21, 33), 1)
+    h = torch.linspace(0.5, 1.5, 21 * 33, dtype=torch.float64).reshape(21, 33)
+    out = []
+    for options in (EagerOptions(use_compile=False), EagerOptions(compile_backend="eager")):
+        vp = torch.full((21, 33), 2400.0, dtype=torch.float64).requires_grad_(True)
+        g, = torch.autograd.grad(
+            _loss(_eager_prop(Full(), options),
+                  _ricker("cpu", torch.float64, NT_EAGER, F0_EAGER), src, rec, [vp]),
+            vp, create_graph=True)
+        out.append(torch.autograd.grad((g * h).sum(), vp)[0])
+    assert out[0].abs().max() > 0 and torch.equal(*out)
+
+
+def test_ckpt_refusal_names_the_uncompiled_full_tape():
+    """The checkpointed rollout's refusal used to say memory=Full() alone, which with
+    the default compiled step meets the refusal above."""
+    p = _eager_prop(Ckpt(chunks=20))
+    src, rec = _acquisition((21, 33), 1)
+    vp = torch.full((21, 33), 2400.0, dtype=torch.float64).requires_grad_(True)
+    with pytest.raises(RuntimeError, match=CKPT_REFUSAL):
+        torch.autograd.grad(_loss(p, _ricker("cpu", torch.float64, NT_EAGER, F0_EAGER),
+                                  src, rec, [vp]), vp, create_graph=True)
+
+
 _EXIT_SCRIPT = """
 import sys, warnings
 sys.path.insert(0, {src!r})
 warnings.simplefilter("ignore")
 import numpy as np, torch
-from sweep.propagator import BoundarySaving, EagerOptions
+from sweep.propagator import BoundarySaving, Ckpt, EagerOptions, Full
 from sweep.sem import AcousticPotentialSEM2D, PropSEM
-dev = {dev!r}
-kw = dict(impl="c") if dev == "cuda" else dict(
-    impl="eager", memory=BoundarySaving(), eager_options=EagerOptions(use_compile=False))
+kind = {kind!r}
+dev = "cuda" if kind == "c" else "cpu"
+plain = EagerOptions(use_compile=False)
+kw = {{"c": dict(impl="c"),
+      "bs": dict(impl="eager", memory=BoundarySaving(), eager_options=plain),
+      "ckpt": dict(impl="eager", memory=Ckpt(chunks=20), eager_options=plain),
+      "compiled": dict(impl="eager", memory=Full(),
+                       eager_options=EagerOptions(compile_backend="aot_eager"))}}[kind]
 p = PropSEM(AcousticPotentialSEM2D, shape=(21, 33), dh=10.0, dt=1e-3, nt=80, n_order=4,
             free_surface=False, abcn=8, f_dominant=10.0, dev=dev,
             dtype=torch.float32 if dev == "cuda" else torch.float64, **kw)
@@ -184,16 +259,16 @@ except RuntimeError:
 """
 
 
-@pytest.mark.parametrize("dev", [
-    "cpu", pytest.param("cuda", marks=needs_c)])
-def test_refusal_leaves_the_interpreter_exiting_normally(dev):
+@pytest.mark.parametrize("kind", [
+    "bs", "ckpt", "compiled", pytest.param("c", marks=needs_c)])
+def test_refusal_leaves_the_interpreter_exiting_normally(kind):
     """A refusal raised in a backward node with work still queued behind it made
     the interpreter abort at exit (SIGABRT) even when the script caught the
     error. One process per case: a later backward in the same process would
-    clear what the first one left. The model leaf stays on the host in both, so
+    clear what the first one left. The model leaf stays on the host in every case, so
     the backward ends in a CPU node."""
     src = str(pathlib.Path(sweep.__file__).resolve().parents[1])
-    out = subprocess.run([sys.executable, "-c", _EXIT_SCRIPT.format(src=src, dev=dev)],
+    out = subprocess.run([sys.executable, "-c", _EXIT_SCRIPT.format(src=src, kind=kind)],
                          capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.split() == ["refused"]

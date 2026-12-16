@@ -1182,6 +1182,44 @@ class PropSEM:
             return None
         return self.eager_options
 
+    def _guard_compiled_create_graph(self, tensors):
+        """Route those of ``tensors`` (the call's wavelet, source vector and
+        models) that require grad through a ``CreateGraphGuard`` when the eager
+        step is compiled through AOTAutograd, whose backward has no double
+        backward. Returns the list with them replaced, or ``None`` when there is
+        nothing to guard.
+
+        Under ``create_graph=True`` the first backward then refuses, naming the
+        uncompiled step, as the FD eager step does. Without it the first backward
+        ran and the second raised torch's own "torch.compile with aot_autograd
+        does not currently support double backward", which does not say that
+        ``use_compile=False`` is twice-differentiable. The guard is on the input
+        side, so a backward reaches it last (see ``sweep.propagator._second_order``).
+        Every named backend but 'eager' goes through AOTAutograd; a backend
+        callable is left to torch's own error."""
+        options = self._compile_options()
+        if options is None or not torch.is_grad_enabled():
+            return None
+        backend = options.compile_backend
+        if not (backend is None or (isinstance(backend, str) and backend != "eager")):
+            return None
+        idx = [i for i, t in enumerate(tensors) if torch.is_tensor(t) and t.requires_grad]
+        if not idx:
+            return None
+        from sweep.propagator._second_order import (SEM_HESSIAN_ALTERNATIVES, CreateGraphGuard,
+                                                    refuse_create_graph)
+
+        def check(ctx):
+            refuse_create_graph(
+                "PropSEM impl='eager' with torch.compile",
+                "AOTAutograd builds the compiled step's backward without a double backward",
+                instead=SEM_HESSIAN_ALTERNATIVES)
+
+        out = list(tensors)
+        for i, t in zip(idx, CreateGraphGuard.apply(check, *[tensors[i] for i in idx])):
+            out[i] = t
+        return out
+
     def _select_backend(self, equation, impl, dev, density, memory=None):
         """impl=None / 'auto' / 'eager' / 'c', as on PropTorch: the CUDA
         backend serves exactly the equations its dispatch implements, read
@@ -2038,6 +2076,11 @@ class PropSEM:
                 instead="Take J h from the finite-difference PropTorch(impl='eager') with "
                         "memory=Full() and EagerOptions(use_compile=False), or as a central "
                         "difference of two forwards.")
+        # create_graph=True through the compiled step: refused in the first
+        # backward, naming use_compile=False (_guard_compiled_create_graph)
+        guarded = self._guard_compiled_create_graph([wavelet, source_vector, *models])
+        if guarded is not None:
+            wavelet, source_vector, *models = guarded
         self._set_nt(wavelet)
         snap_steps = _resolve_snapshot_steps(self.nt, return_wavefield,
                                              snapshot_times, snapshot_interval)

@@ -104,7 +104,11 @@ and this project adheres to
   saw only the chain from vp to the moduli (2-D acoustic, 41 x 81, 700 steps:
   1/27 of the difference of two gradients, cosine -0.37). Both now raise,
   pointing to eager `Full()` with `use_compile=False` or a difference of
-  gradients. First derivatives are unchanged.
+  gradients. The compiled eager step now refuses in the first backward with
+  the same pointer; it used to fail in the second, in torch's words
+  ("aot_autograd does not currently support double backward"). `Ckpt()`'s
+  refusal, which named `Full()` alone, names `use_compile=False` too. First
+  derivatives are unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients
