@@ -298,7 +298,11 @@ Per-step GPU time, FD8, 1 shot, 50-cell CPML, `fused` / `split`:
 | GPU | 128² | 256² | 512² | 1024² | 2048² |
 | --- | --- | --- | --- | --- | --- |
 | V100 forward | 0.75 | 0.89 | 1.08 | 1.16 | 1.25 |
-| V100 gradient | 0.76 | 0.83 | 0.99 | 1.12 | 1.22 |
+| V100 gradient | 0.76 | 0.83 | 0.99 | 1.11 | 1.22 |
+| A100 PCIe forward | 0.81 | 0.85 | 0.95 | 1.08 | 1.16 |
+| A100 PCIe gradient | 0.76 | 0.83 | 0.94 | 1.10 | 1.21 |
+| RTX 6000 Ada forward | 0.76 | 0.80 | 0.93 | 1.11 | 1.19 |
+| RTX 6000 Ada gradient | 0.73 | 0.82 | 0.88 | 0.99 | 0.96 |
 
 Below 1 means `"fused"` is faster. More shots per call act like a larger grid.
 Domain decomposition (`DDPropagator`) always runs `"split"`.

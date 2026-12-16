@@ -17,8 +17,9 @@ and this project adheres to
   agree to float32 rounding at 16. `"fused"` is one launch fewer per step (two
   per gradient step) and is the faster one on small grids: per-step GPU time
   with one shot and a 50-cell CPML, fused/split, is 0.75 (128^2) to 1.25
-  (2048^2) forward and 0.76 to 1.22 gradient on a V100, 0.76 to 1.19 forward
-  and 0.73 to 0.96 gradient on an RTX 6000 Ada. Other equations refuse
+  (2048^2) forward and 0.76 to 1.22 gradient on a V100, 0.81 to 1.16 forward
+  and 0.76 to 1.21 gradient on an A100 PCIe, 0.76 to 1.19 forward and 0.73 to
+  0.96 gradient on an RTX 6000 Ada. Other equations refuse
   `"fused"`; `DDPropagator` runs `"split"`. The core ABI goes from 5 to 6 (one
   new input field), so a core built from an older tree is refused.
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
