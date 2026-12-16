@@ -523,6 +523,11 @@ and this project adheres to
   `band_idx` keeps its own order) and `band_edge` (the copy, `(nt, B, n)`
   fp32); their memory-ring fields stay and must be empty. A core built from
   an older tree is refused.
+- `location_interp`: the grid points and weights of off-grid sources and
+  receivers are computed on whole arrays instead of point by point, with the
+  same points in the same order and the same weights to the bit. Building
+  them for 32 shots x 320 receivers with `'hicks'` took 2.3 s of host time on
+  every call; it now takes 0.02 s.
 - SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
   now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
   is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second
