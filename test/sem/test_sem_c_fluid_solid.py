@@ -1,9 +1,12 @@
-"""P4 parity: CUDA (impl='c') coupled fluid-solid forward vs eager
+"""P4 parity: CUDA (impl='c') coupled fluid-solid forward + adjoint vs eager
 (AcousticElasticSEM2D), bare + dual-CPML, marine geometry (water over solid,
 free surface top, near-interface pressure source, receivers in both domains).
 
-seis_chi / seis_x / seis_z: cos >= 1-1e-4 vs eager (same eq object through
-SEMPropagator vs SEMCudaPropagator).
+seis_chi / seis_x / seis_z and dL/d{vp, vs, rho}, impl='c' in float32 against eager
+in float64 (the same equation through SEMPropagator and SEMCudaPropagator), by the
+relative L2 error of every component and every model's gradient (bounds and measured
+values at ``REC_TOL`` / ``GRAD_TOL``). The float64 reference runs the float32 models,
+cast, on a float64 mesh.
 """
 from __future__ import annotations
 
@@ -31,15 +34,36 @@ REC = ([(float(x), 200.0) for x in np.linspace(300.0, XMAX - 300.0, 6)]     # fl
 SIDES = ("left", "right", "bottom")
 NPML = 4
 
+# Bounds on the relative L2 error of impl='c' (float32) against eager float64, about 3x
+# the largest of five c runs (not bit-reproducible: the assembly adds atomically), bare
+# and with C-PML, on an RTX 6000 Ada and an A100; eager float32 against float64 -- the
+# float32 floor -- in brackets:
+#
+#                                  RTX 6000 Ada        A100
+#   records, forward alone         3.6e-6 (1.8e-6)     4.1e-6 (1.8e-6)
+#   records, with the gradient     3.2e-6 (3.2e-6)     2.7e-6 (3.2e-6)
+#   dL/dvp, dL/dvs, dL/drho        3.6e-6 (3.7e-6)     3.5e-6 (3.7e-6)
+#
+# The forward-alone chi record is where c sits furthest above eager float32: 0.9e-6 to
+# 3.7e-6 over five runs each at the wavelet scaled by 2**-20, 1, 1e6 and 2**20 (A100),
+# against eager float32's 0.8e-6 to 1.6e-6 (its rounding changes with the scale: 1e6 is
+# not a power of two); u_x and u_z sit level with it (eager float32 up to 3.2e-6). None
+# of it moves with the scale, and with the gradient (payload 1e6) c's chi is at the
+# floor. Scaling the wavelet moves neither c's gradients nor eager float32's.
+REC_TOL = 1.5e-5
+GRAD_TOL = 1.2e-5
 
-def _eq(cpml, grad=False):
+
+def _eq(cpml, grad=False, dtype=torch.float32):
+    """The equation on a mesh in ``dtype``; the models are piecewise constant, the same
+    in either dtype."""
     m = build_axis_aligned_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_max=ZMAX,
-                                 n_order=4, dtype=torch.float32)
+                                 n_order=4, dtype=dtype)
     shp = (m.n_elements, m.ngll, m.ngll)
     fl = (m.z_e.flatten(1).mean(1) < Z_IF).reshape(-1, 1, 1).expand(shp)
-    vp = torch.where(fl, 1500.0, 3000.0).float().contiguous()
-    vs = torch.where(fl, 0.0, 1732.0).float().contiguous()
-    rho = torch.where(fl, 1000.0, 2200.0).float().contiguous()
+    vp = torch.where(fl, 1500.0, 3000.0).to(dtype).contiguous()
+    vs = torch.where(fl, 0.0, 1732.0).to(dtype).contiguous()
+    rho = torch.where(fl, 1000.0, 2200.0).to(dtype).contiguous()
     if grad:
         vp = vp.requires_grad_(True)
         vs = vs.requires_grad_(True)
@@ -56,54 +80,60 @@ def _eq(cpml, grad=False):
     return (eq, (vp, vs, rho)) if grad else eq
 
 
-def _wav():
+def _wav(dtype=torch.float32):
     t = np.arange(NT) * DT
     a = (np.pi * F0 * (t - TSH)) ** 2
-    return torch.tensor((1 - 2 * a) * np.exp(-a), dtype=torch.float32)
+    return torch.tensor((1 - 2 * a) * np.exp(-a), dtype=torch.float32).to(dtype)
 
 
-def _cos(a, b):
-    a = np.asarray(a, dtype=np.float64).reshape(-1)
-    b = np.asarray(b, dtype=np.float64).reshape(-1)
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
 
 
-def _run(cpml, use_cuda):
-    eq = _eq(cpml)
+def _run(cpml, use_cuda, dtype=torch.float32):
+    eq = _eq(cpml, dtype=dtype)
     prop = (SEMCudaPropagator if use_cuda else SEMPropagator).build(
         eq, dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC,
         source_kinds=["scalar"], source_payloads=[(1.0,)],
         pml_guard="off")
-    return prop.forward(_wav())
+    return prop.forward(_wav(dtype)).cpu()
 
 
 @pytest.mark.parametrize("cpml", [False, True], ids=["bare", "cpml"])
 def test_fluid_solid_forward_matches_eager(cpml):
-    oe = _run(cpml, False)
+    oe = _run(cpml, False, torch.float64)
     oc = _run(cpml, True)
     for j, nm in enumerate(("chi", "u_x", "u_z")):   # component order
-        c = _cos(oc[..., j].T.cpu(), oe[..., j].T.cpu())
-        assert c >= 1 - 1e-4, f"{nm} cos={c:.6f}"
+        assert _rel(oc[..., j], oe[..., j]) <= REC_TOL, \
+            f"{nm} rel {_rel(oc[..., j], oe[..., j]):.2e}"
+
+
+def _grads(cpml, use_cuda, dtype=torch.float32):
+    eq, (vp, vs, rho) = _eq(cpml, grad=True, dtype=dtype)
+    prop = (SEMCudaPropagator if use_cuda else SEMPropagator).build(
+        eq, dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC,
+        source_kinds=["scalar"], source_payloads=[(1e6,)],
+        pml_guard="off")
+    o = prop.forward(_wav(dtype))
+    loss = 0.0
+    for j in range(o.shape[-1]):                  # chi, u_x, u_z
+        s = o[..., j].T
+        W = torch.linspace(0.4 + 0.1 * j, 1.6 - 0.1 * j, s.numel(), dtype=dtype,
+                           device=s.device).reshape(s.shape)
+        loss = loss + (W * s).sum()
+    loss.backward()
+    return o.detach().cpu(), (vp.grad.cpu(), vs.grad.cpu(), rho.grad.cpu())
 
 
 @pytest.mark.parametrize("cpml", [False, True], ids=["bare", "cpml"])
 def test_fluid_solid_grads_match_eager(cpml):
-    def run(use_cuda):
-        eq, (vp, vs, rho) = _eq(cpml, grad=True)
-        prop = (SEMCudaPropagator if use_cuda else SEMPropagator).build(
-            eq, dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC,
-            source_kinds=["scalar"], source_payloads=[(1e6,)],
-            pml_guard="off")
-        o = prop.forward(_wav())
-        loss = 0.0
-        for j in range(o.shape[-1]):                  # chi, u_x, u_z
-            s = o[..., j].T
-            W = torch.linspace(0.4 + 0.1 * j, 1.6 - 0.1 * j, s.numel(),
-                               device=s.device).reshape(s.shape)
-            loss = loss + (W * s).sum()
-        loss.backward()
-        return vp.grad.cpu(), vs.grad.cpu(), rho.grad.cpu()
-    ge = run(False)
-    gc = run(True)
-    for name, e, c in zip(("vp", "vs", "rho"), ge, gc):
-        assert _cos(c, e) >= 1 - 1e-4, f"grad {name} cos={_cos(c, e):.6f}"
+    oe, ge = _grads(cpml, False, torch.float64)
+    oc, gc = _grads(cpml, True)
+    for j, nm in enumerate(("chi", "u_x", "u_z")):
+        assert _rel(oc[..., j], oe[..., j]) <= REC_TOL, \
+            f"record {nm} rel {_rel(oc[..., j], oe[..., j]):.2e}"
+    for name, c, e in zip(("vp", "vs", "rho"), gc, ge):
+        assert _rel(c, e) <= GRAD_TOL, f"grad {name} rel {_rel(c, e):.2e}"

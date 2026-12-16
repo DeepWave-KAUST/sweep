@@ -7,9 +7,11 @@ zero for months (test/sem/test_sem_c_gradient_scale.py tells the story). A test 
 that runs impl='c' and differentiates is to compare its gradients by a relative error --
 against eager float64 where it can, at a unit source in SI units -- and may add a cosine.
 
-COSINE_ONLY lists the files that did not when this check was written. It fails on a
-file that joins them and on one that has left (take it off the list). The check reads
-the source (regular expressions, like a linter), so it runs anywhere, without a GPU.
+COSINE_ONLY lists the files let off that rule. It is empty: the 22 that bounded their
+gradients by a cosine alone when this check was written now compare by a relative
+error. The check fails on a file that does so and is not listed, and on a listed one
+that no longer does (take it off the list). It reads the source (regular expressions,
+like a linter), so it runs anywhere, without a GPU.
 """
 from __future__ import annotations
 
@@ -25,30 +27,7 @@ COSINE = re.compile(r"cos(ine)?(_sim(ilarity)?)?\s*\(|\bcos\s*[<>=]|cosine|_cos\
 RELATIVE = re.compile(r"_rel\s*\(|rel_l2|relative|\.norm\(\)\s*/|np\.linalg\.norm\([^)]*\)\s*/"
                       r"|norm\(a - b\)|allclose|assert_close|isclose|max\(\)\s*/")
 
-COSINE_ONLY = {
-    "sem/test_propsem_c.py",
-    "sem/test_propsem_c_3d.py",
-    "sem/test_propsem_c_3d_topography.py",
-    "sem/test_sem_bs_elastic.py",
-    "sem/test_sem_bs_potential.py",
-    "sem/test_sem_bs_store_dtype.py",
-    "sem/test_sem_c_acoustic3d.py",
-    "sem/test_sem_c_acoustic3d_deformed.py",
-    "sem/test_sem_c_acoustic_backward.py",
-    "sem/test_sem_c_acoustic_cpml.py",
-    "sem/test_sem_c_biot3d.py",
-    "sem/test_sem_c_elastic.py",
-    "sem/test_sem_c_elastic3d.py",
-    "sem/test_sem_c_elastic_cpml.py",
-    "sem/test_sem_c_fluid_solid.py",
-    "sem/test_sem_dd_rim.py",
-    "sem/test_sem_free_surface_sides.py",
-    "sem/test_sem_ibool_i32.py",
-    "test_boundary_disk_write_failure.py",
-    "test_boundary_dtype_env_leak.py",
-    "test_boundary_tail_truncation.py",
-    "test_dd_tail_two_tile.py",
-}
+COSINE_ONLY: set[str] = set()
 
 
 def _cosine_only():

@@ -8,13 +8,21 @@ eager implementation in ``sweep.sem.boundary_saving``.
 
 Note which assertion does the work. The ACCURACY tests do not discriminate on
 their own: if ``band_kind`` were dropped somewhere in the plumbing the ring would
-silently stay fp32 and every cosine would get BETTER. What pins the feature is
+silently stay fp32 and every error would get SMALLER. What pins the feature is
 ``test_quantised_ring_actually_shrinks_the_allocation`` -- ignoring the request
-cannot make the memory go down -- plus the cross-impl test, which a wrong scale
-factor would break.
+cannot make the memory go down -- plus the cross-impl tests, which hold how far the
+quantisation moves the gradient of impl='c' to how far it moves eager's: a wrong
+scale factor or an ignored ``band_kind`` changes that.
 
 Configuration is the discriminating one from test_sem_bs_rim (4-sided C-PML,
 off-centre source, 1500/4500 contrast); dt comes from the smallest GLL spacing.
+
+The gradients are compared by the relative L2 error against the save-all tape, over
+the whole model. Across
+implementations it is the size of that error that is compared, impl='c' (float32)
+against eager in float64 storing its ring at the same precision, not the quantised
+gradients themselves (see ``test_cuda_agrees_with_eager_at_the_same_precision``; bounds
+and measured values at the ``*_TOL`` below).
 """
 from __future__ import annotations
 
@@ -24,7 +32,7 @@ import numpy as np
 import pytest
 import torch
 
-from sweep.propagator import BoundarySaving
+from sweep.propagator import BoundarySaving, EagerOptions
 from sweep.sem import PropSEM
 from sweep.sem.equations.acoustic_potential2d import AcousticPotentialSEM2D
 from sweep.sem.prop_c import sem_c_available
@@ -36,7 +44,6 @@ pytestmark = pytest.mark.skipif(
 NZ, NX, DH, F0, ABCN, N_ORDER = 49, 65, 20.0, 8.0, 6, 4
 NT, VP_LO, VP_HI, SRC_X_FRAC = 900, 1500.0, 4500.0, 0.15
 DT = 0.30 * (0.172 * N_ORDER * DH) / VP_HI
-CROP = 8
 STORES = {"bf16": torch.bfloat16, "int8": torch.int8}
 
 
@@ -59,21 +66,27 @@ def _wav():
                         device="cuda")
 
 
-def _run(impl, memory, mode, store, backward=True):
+def _eager_kw(impl, dtype):
+    """The float64 reference runs eager uncompiled."""
+    return ({"eager_options": EagerOptions(use_compile=False)}
+            if impl == "eager" and dtype == torch.float64 else {})
+
+
+def _run(impl, memory, mode, store, backward=True, dtype=torch.float32):
     # receiver_type=["p"]: the pressure, the FWI record. Under PropSEM's
     # pressure-source convention chi is the pressure's double time integral,
     # a near-DC tail whose gradient is not what these gates measure.
     p = PropSEM(AcousticPotentialSEM2D, shape=(NZ, NX), dh=DH, dt=DT, nt=NT,
                 n_order=N_ORDER, free_surface=False,
                 abcn=ABCN * N_ORDER, f_dominant=F0, dev="cuda",
-                dtype=torch.float32, impl=impl,
+                dtype=dtype, impl=impl,
                 memory=None if memory is None else _bs(store),
-                bs_band_mode=mode, receiver_type=["p"])
+                bs_band_mode=mode, receiver_type=["p"], **_eager_kw(impl, dtype))
     src = np.array([[int(SRC_X_FRAC * NX), 4]], dtype=np.int64)
     rix = np.arange(3, NX - 3, 2)
     rec = np.stack([rix, np.full_like(rix, 4)], -1)[None]
-    vp = torch.tensor(_vp(), device="cuda", requires_grad=True)
-    s = p(_wav(), src, rec, models=[vp])
+    vp = torch.tensor(_vp(), device="cuda").to(dtype).requires_grad_(True)
+    s = p(_wav().to(dtype), src, rec, models=[vp])
     assert torch.isfinite(s).all(), "forward diverged (check the GLL CFL)"
     if not backward:
         del p, s
@@ -86,10 +99,42 @@ def _run(impl, memory, mode, store, backward=True):
     return g
 
 
-def _cos(a, b, crop=CROP):
-    sl = (slice(crop, NZ - crop), slice(crop, NX - crop))
-    u, v = a[sl].reshape(-1), b[sl].reshape(-1)
-    return float(u @ v) / (float(np.linalg.norm(u)) * float(np.linalg.norm(v)))
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b`` over the whole model.
+
+    Nothing is cropped: the source and the receivers are 4 rows below the top edge,
+    and the model's outermost line is where the C-PML band reaches the gradient (the
+    band's own nodes are cut out of it)."""
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+# Bounds on the 2-D gradients, over the whole model. The source and the receivers are
+# 4 rows below the top edge: that is where the gradient is (96% of its squared norm in
+# rows 1-7) and where a quantised ring moves it.
+#   RING_TOL   the relative L2 error of a quantised ring against the save-all tape
+#              (impl='c' both), per band mode, about 3x the largest of five runs on
+#              an RTX 6000 Ada and an A100: full bf16 3.6e-3, int8 1.1e-2 (on the
+#              rows down to the source and receivers); rim bf16 5.4e-4, int8 1.6e-3
+#              (mostly on the model's edge near the source). Two save-all runs
+#              differ by up to 5.9e-6, an fp32 ring by up to 6.3e-6.
+#   XIMPL_TOL  |e_c / e_eager - 1|, e = that error of a rim ring, impl='c' (float32)
+#              and eager float64 each against its own save-all tape (e_eager = 5.44e-4
+#              bf16, 1.56e-3 int8). In float32, impl='c' and eager alike, e takes one
+#              of two values about 6% apart from run to run (bf16 5.44e-4 or 5.14e-4,
+#              int8 1.56e-3 or 1.48e-3): which way one chi value on the ring above the
+#              source rounds (bf16: 109.2497 or 109.2501, stored as 109.0 or 109.5;
+#              int8, at another step: -120 or -121) changes the move at the top-edge
+#              point above the source by about half. The largest of five runs on each
+#              GPU and of runs at 2**-20 and 2**20 times the wavelet is 5.5e-2 for both
+#              (eager float32: 5.7e-2 and 5.9e-3). A ring bug moves it far more: an
+#              int8 scale 0.1% off to 0.88 (1% off to 15), bf16 truncated instead of
+#              rounded to 12, chi left out to >1000, an ignored band_kind (an fp32
+#              ring) to 0.99. Leaving out the psi rings moves it by 4% at most (they
+#              reach the gradient only on the model's outermost line; zeta_x and
+#              zeta_z do not reach it): inside the bound, as is that rounding.
+RING_TOL = {"full": {"bf16": 1.1e-2, "int8": 3.3e-2},
+            "rim": {"bf16": 1.6e-3, "int8": 5e-3}}
+XIMPL_TOL = {"bf16": 0.16, "int8": 0.16}
 
 
 @pytest.mark.parametrize("name", list(STORES))
@@ -97,7 +142,15 @@ def _cos(a, b, crop=CROP):
 def test_quantised_ring_matches_full_tape(name, mode):
     ref = _run("c", None, "full", None)
     g = _run("c", "boundary", mode, STORES[name])
-    assert _cos(g, ref) >= 1 - 1e-4, f"{mode}/{name} cos={_cos(g, ref):.8f}"
+    r = _rel(g, ref)
+    assert r <= RING_TOL[mode][name], f"{mode}/{name} rel {r:.2e}"
+
+
+def _ring_error(impl, name, dtype=torch.float32):
+    """How far a rim ring stored as ``name`` moves ``impl``'s gradient from its own
+    save-all tape (relative L2)."""
+    full = _run(impl, None, "full", None, dtype=dtype)
+    return _rel(_run(impl, "boundary", "rim", STORES[name], dtype=dtype), full)
 
 
 @pytest.mark.parametrize("name", list(STORES))
@@ -105,11 +158,24 @@ def test_cuda_agrees_with_eager_at_the_same_precision(name):
     """Two independent implementations of the same quantisation.
 
     A wrong scale factor on either side shows up here even though both would
-    still look plausible against the full tape on their own.
+    still look plausible against the full tape on their own: an int8 scale 0.1%
+    off stays inside RING_TOL.
+
+    The quantised gradients are not compared with each other. Given the same
+    quantised ring, the two backwards move the gradient equally far but not onto
+    the same grid points: away from the model's edge, 18-21% of c's move differs
+    from eager float64's, a grid-scale speckle over the illuminated region (eager
+    float32's: 1-5%), which puts c 1.2e-4 (bf16) and 6.5e-4 (int8) from eager
+    float64 there, 1.8x and 6.5x eager float32 (measured 2026-12-12 with 8 cells
+    cropped, not traced to a step of the backward). How far each moves is what
+    this compares.
     """
-    ge = _run("eager", "boundary", "rim", STORES[name])
-    gc_ = _run("c", "boundary", "rim", STORES[name])
-    assert _cos(gc_, ge) >= 1 - 1e-5, f"{name} c-vs-eager cos={_cos(gc_, ge):.8f}"
+    ee = _ring_error("eager", name, dtype=torch.float64)
+    ec = _ring_error("c", name)
+    dev = abs(ec / ee - 1)
+    assert dev <= XIMPL_TOL[name], (
+        f"{name}: the ring moves c's gradient by {ec:.3e}, eager float64's by "
+        f"{ee:.3e} ({dev:.2%} apart)")
 
 
 @pytest.mark.parametrize("name,itemsize", [("bf16", 2), ("int8", 1)])
@@ -282,22 +348,23 @@ def _vp3():
 DT3 = 0.30 * (0.172 * 4 * DH3) / float(_vp3().max())
 
 
-def _run3(impl, store, backward=True, memory="boundary"):
+def _run3(impl, store, backward=True, memory="boundary", dtype=torch.float32):
     from sweep.sem.equations.acoustic3d import AcousticSEM3D
     p = PropSEM(AcousticSEM3D, shape=(N3, N3, N3), dh=DH3, dt=DT3, nt=NT3,
                 n_order=4, free_surface=True,
                 abcn=ABCN3 * 4, f_dominant=F0_3, dev="cuda",
-                dtype=torch.float32, impl=impl,
-                memory=None if memory is None else _bs(store))
+                dtype=dtype, impl=impl,
+                memory=None if memory is None else _bs(store), **_eager_kw(impl, dtype))
     vp = _vp3()
     t = np.arange(NT3) * DT3
     a = (np.pi * F0_3 * (t - 1.5 / F0_3)) ** 2
-    wav = torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32), device="cuda")
+    wav = torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32),
+                       device="cuda").to(dtype)
     src = np.array([[int(0.2 * N3), int(0.3 * N3), 3]], dtype=np.int64)
     rix = np.arange(4, N3 - 4, 3)
     rec = np.stack([rix, np.full_like(rix, N3 // 2),
                     np.full_like(rix, 3)], -1)[None]
-    m = torch.tensor(vp, device="cuda", requires_grad=True)
+    m = torch.tensor(vp, device="cuda").to(dtype).requires_grad_(True)
     s = p(wav, src, rec, models=[m])
     assert torch.isfinite(s).all()
     if not backward:
@@ -311,11 +378,34 @@ def _run3(impl, store, backward=True, memory="boundary"):
     return out
 
 
+# Bound on |e_c / e_eager - 1| in 3-D, as XIMPL_TOL on the whole gradient (e_eager =
+# 1.47e-4 bf16, 6.92e-4 int8): 2.9x and 2.7x the largest of 55 runs, bf16 2.1e-3,
+# int8 2.9e-3 (eager float32, 7 runs: up to 1.5e-3 and 2.7e-3). The runs fall in
+# clusters, as a few ring values land on either side of a rounding midpoint, and the
+# rare large ones take many runs to show: five runs on each of an RTX 6000 Ada and an
+# A100 80GB PCIe reached 1.4e-3 and 2.8e-3, 45 more on a second A100 80GB PCIe 2.1e-3
+# and 2.9e-3 (five int8 runs on the Ada reached only 1.1e-4). 2.9e-3 is 2.0e-6 of the
+# gradient, 2.6x what two save-all runs of impl='c' differ by (up to 7.8e-7). 4-8% of
+# c's move goes elsewhere than eager float64's here (eager float32's: 0.3-7%).
+XIMPL3_TOL = {"bf16": 6e-3, "int8": 8e-3}
+
+
+def _ring_error3(impl, name, dtype=torch.float32):
+    """How far a ring stored as ``name`` moves ``impl``'s 3-D gradient from its own
+    save-all tape (relative L2)."""
+    full = _run3(impl, None, memory=None, dtype=dtype)
+    return _rel(_run3(impl, STORES[name], dtype=dtype), full)
+
+
 @pytest.mark.parametrize("name", list(STORES))
 def test_3d_quantised_ring_matches_eager(name):
-    ge = _run3("eager", STORES[name])
-    gc_ = _run3("c", STORES[name])
-    assert _cos3(gc_, ge) >= 1 - 1e-6, f"3-D {name} cos={_cos3(gc_, ge):.10f}"
+    """The 3-D form of ``test_cuda_agrees_with_eager_at_the_same_precision``."""
+    ee = _ring_error3("eager", name, dtype=torch.float64)
+    ec = _ring_error3("c", name)
+    dev = abs(ec / ee - 1)
+    assert dev <= XIMPL3_TOL[name], (
+        f"3-D {name}: the ring moves c's gradient by {ec:.3e}, eager float64's by "
+        f"{ee:.3e} ({dev:.2%} apart)")
 
 
 @pytest.mark.parametrize("name,itemsize", [("bf16", 2), ("int8", 1)])
@@ -358,11 +448,6 @@ def test_3d_quantised_ring_actually_shrinks_the_allocation(name, itemsize):
         f"expected >= {least_mb:.0f} MB")
 
 
-def _cos3(a, b):
-    a, b = a.reshape(-1), b.reshape(-1)
-    return float(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
-
-
 @pytest.mark.parametrize("impl", ["c", "eager"])
 def test_fp16_ring_is_refused(impl):
     # fp16 is a storage_dtype BoundarySaving takes on PropTorch; PropSEM refuses it
@@ -372,18 +457,16 @@ def test_fp16_ring_is_refused(impl):
         _run(impl, "boundary", "full", "fp16")
 
 
-# Per-precision bars, each about 10x above what is measured on this
-# configuration (49^3, nt = 300, 5-sided band, off-centre source, vp 2500-4125):
-#
-#   fp32  1 - cos = 1.7e-13   at the run-to-run atomicAdd floor (1.3e-13)
-#   bf16  1 - cos = 6.0e-08
-#   int8  1 - cos = 9.6e-07
-#
+# Per-precision bounds on the relative L2 error against the save-all tape, on this
+# configuration (49^3, nt = 300, 5-sided band, off-centre source, vp 2500-4125).
 # A single bar for all three would be arbitrary: int8 IS less accurate, and
 # pinning it at the fp32 bar only produces a flaky test. How much less depends
-# on how much energy reaches the absorbing band -- a milder contrast measured
-# 7.4e-08 for int8 on the same code, an order of magnitude better.
-_FULL_TAPE_BAR = {"fp32": 1e-9, "bf16": 1e-6, "int8": 1e-5}
+# on how much energy reaches the absorbing band. About 3x the largest of five runs on
+# an RTX 6000 Ada and an A100: fp32 6.8e-7, bf16 1.5e-4, int8 6.9e-4.
+_FULL_TAPE_BAR = {"fp32": 2.5e-6, "bf16": 5e-4, "int8": 2.5e-3}
+# The run-to-run floor of the save-all tape (the assembly adds atomically): about 3x
+# the 7.1e-7 measured the same way.
+_FLOOR_BAR = 2.5e-6
 
 
 @pytest.mark.parametrize("name", ["fp32", "bf16", "int8"])
@@ -397,20 +480,20 @@ def test_3d_quantised_ring_matches_the_full_tape(name):
     store = {"fp32": None, "bf16": torch.bfloat16, "int8": torch.int8}[name]
     ref = _run3("c", None, memory=None)
     g = _run3("c", store)
-    c = _cos3(g, ref)
+    r = _rel(g, ref)
     bar = _FULL_TAPE_BAR[name]
-    assert c >= 1 - bar, f"3-D {name} vs full tape: 1-cos={1-c:.2e} > {bar:.0e}"
+    assert r <= bar, f"3-D {name} vs full tape: rel {r:.2e} > {bar:.0e}"
 
 
 def test_3d_full_tape_reference_is_reproducible():
     """Pins the floor the test above is judged against.
 
     The assembly uses atomicAdd, so two identical runs already differ; without
-    this, a cosine of 1 - 7e-8 for int8 could not be called small.
+    this, the int8 error above could not be called small.
     """
     a = _run3("c", None, memory=None)
     b = _run3("c", None, memory=None)
-    assert _cos3(a, b) >= 1 - 1e-9, f"floor cos={_cos3(a, b):.12f}"
+    assert _rel(a, b) <= _FLOOR_BAR, f"floor rel {_rel(a, b):.2e}"
 
 
 def test_every_FUSED_path_stamps_the_store_dtype_onto_its_consts():

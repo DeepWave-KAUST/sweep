@@ -23,7 +23,7 @@ import pytest
 import torch
 
 import sweep.sem.prop_c as PC
-from sweep.propagator import BoundarySaving
+from sweep.propagator import BoundarySaving, EagerOptions
 from sweep.sem import PropSEM
 from sweep.sem.equations.acoustic_potential2d import AcousticPotentialSEM2D
 from sweep.sem.prop_c import sem_c_available
@@ -34,12 +34,31 @@ pytestmark = pytest.mark.skipif(
 
 NZ, NX, DH, DT, NT, F0, ABCN = 33, 49, 20.0, 2e-3, 200, 8.0, 5
 
+# Bounds on the relative L2 error of the records (REC) and of dL/dvp (GRAD): impl='c'
+# (float32) against eager float64 (C_*), and boundary saving against the save-all
+# tape of impl='c' (BS_GRAD_TOL). About 3x the largest of five c runs (they are not
+# bit-reproducible: the assembly adds atomically) on an RTX 6000 Ada and an A100;
+# eager float32 against float64 -- the float32 floor -- in brackets:
+#
+#                     RTX 6000 Ada        A100
+#   records           1.1e-6 (9.6e-7)     1.1e-6 (9.5e-7)
+#   gradient          5.3e-6 (4.3e-6)     2.3e-6 (1.1e-6)
+#   BS against save-all, gradient
+#                     2.1e-6              1.7e-6
+#
+# The wavelet scaled by 2**-20 and 2**20 moves neither c nor eager float32.
+C_REC_TOL = 4e-6
+C_GRAD_TOL = 2e-5
+BS_GRAD_TOL = 8e-6
 
-def _prop(impl="c", memory=None):
+
+def _prop(impl="c", memory=None, dtype=torch.float32):
+    kw = ({"eager_options": EagerOptions(use_compile=False)}
+          if impl == "eager" and dtype == torch.float64 else {})
     return PropSEM(AcousticPotentialSEM2D, shape=(NZ, NX), dh=DH, dt=DT, nt=NT,
                    n_order=4, free_surface=True, abcn=ABCN * 4,
                    memory=memory, f_dominant=F0, dev="cuda",
-                   dtype=torch.float32, impl=impl)
+                   dtype=dtype, impl=impl, **kw)
 
 
 def _vp():
@@ -53,20 +72,21 @@ def _wav():
     return torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32), device="cuda")
 
 
-def _run(impl, memory=None):
-    p = _prop(impl, memory)
+def _run(impl, memory=None, dtype=torch.float32):
+    p = _prop(impl, memory, dtype)
     src = np.array([[NX // 2, 2]], dtype=np.int64)
     rix = np.arange(3, NX - 3, 2)
     rec = np.stack([rix, np.full_like(rix, 2)], -1)[None]
-    vp = torch.tensor(_vp(), device="cuda", requires_grad=True)
-    s = p(_wav(), src, rec, models=[vp])
+    vp = torch.tensor(_vp(), device="cuda").to(dtype).requires_grad_(True)
+    s = p(_wav().to(dtype), src, rec, models=[vp])
     (s ** 2).sum().backward()
     return s.detach().cpu().numpy(), vp.grad.cpu().numpy()
 
 
-def _cos(a, b):
-    a, b = np.asarray(a, np.float64).reshape(-1), np.asarray(b, np.float64).reshape(-1)
-    return float(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
 
 
 def test_connectivity_reaches_the_kernels_as_int32():
@@ -79,16 +99,16 @@ def test_connectivity_reaches_the_kernels_as_int32():
 
 def test_gradient_unchanged_vs_eager():
     """int32 indexing must not perturb the answer at all."""
-    se, ge = _run("eager")
+    se, ge = _run("eager", dtype=torch.float64)
     sc, gc = _run("c")
-    assert _cos(sc, se) >= 1 - 1e-6, f"fwd cos={_cos(sc, se):.8f}"
-    assert _cos(gc, ge) >= 1 - 1e-6, f"grad cos={_cos(gc, ge):.8f}"
+    assert _rel(sc, se) <= C_REC_TOL, f"fwd rel {_rel(sc, se):.2e}"
+    assert _rel(gc, ge) <= C_GRAD_TOL, f"grad rel {_rel(gc, ge):.2e}"
 
 
 def test_gradient_unchanged_with_boundary_saving():
     _, gf = _run("c", None)
     _, gb = _run("c", BoundarySaving())
-    assert _cos(gb, gf) >= 1 - 1e-6, f"grad cos={_cos(gb, gf):.8f}"
+    assert _rel(gb, gf) <= BS_GRAD_TOL, f"grad rel {_rel(gb, gf):.2e}"
 
 
 def test_guard_rejects_a_mesh_that_would_overflow(monkeypatch):

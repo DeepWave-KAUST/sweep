@@ -1,7 +1,11 @@
-"""P3a: acoustic-potential C-PML forward parity — CUDA (impl='c') vs eager.
+"""P3a: acoustic-potential C-PML parity -- CUDA (impl='c') vs eager.
 
-The Komatitsch-Martin double-convolution (psi/zeta memory) forward must match the
-eager AcousticPotentialSEM2D CPML step to cos >= 1-1e-6, on flat + topography.
+The Komatitsch-Martin double-convolution (psi/zeta memory) forward and its adjoint
+must match the eager AcousticPotentialSEM2D CPML step, on flat + topography.
+
+impl='c' in float32 against eager in float64, by the relative L2 error of the records
+and of every model's gradient (bounds and measured values at ``REC_TOL`` /
+``GRAD_TOL``). The float64 reference runs the float32 models, cast, on a float64 mesh.
 """
 from __future__ import annotations
 
@@ -25,33 +29,52 @@ VP, RHO = 2200.0, 1000.0
 SRC = (XMAX * 0.5, 200.0)
 REC = [(float(x), 60.0) for x in np.linspace(200.0, XMAX - 200.0, 24)]
 
+# Bounds on the relative L2 error of impl='c' (float32) against eager float64, about 3x
+# the largest of five c runs (not bit-reproducible: the assembly adds atomically) on the
+# flat and the topography mesh, on an RTX 6000 Ada and an A100; eager float32 against
+# float64 -- the float32 floor -- in brackets:
+#
+#                                  RTX 6000 Ada        A100
+#   records (forward alone too)    1.6e-6 (1.5e-6)     1.6e-6 (1.5e-6)
+#   dL/dvp, dL/drho                2.5e-5 (2.2e-5)     2.1e-5 (1.8e-5)
+#
+# The wavelet scaled by 2**-20 and 2**20 moves neither c nor eager float32.
+REC_TOL = 5e-6
+GRAD_TOL = 8e-5
+
 
 def _hill(x):
     return 40.0 * (1.0 - torch.exp(-((x - XMAX / 2) ** 2) / (2 * 180.0 ** 2)))
 
 
-def _mesh(kind):
+def _mesh(kind, dtype=torch.float32):
     if kind == "flat":
-        return build_axis_aligned_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_max=ZMAX, n_order=4, dtype=torch.float32)
-    return build_topography_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_bottom=ZMAX, z_top_fn=_hill, n_order=4, dtype=torch.float32)
+        return build_axis_aligned_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_max=ZMAX, n_order=4, dtype=dtype)
+    return build_topography_quad9(nex=NEX, nez=NEZ, x_max=XMAX, z_bottom=ZMAX, z_top_fn=_hill, n_order=4, dtype=dtype)
 
 
-def _wav():
+def _wav(dtype=torch.float32):
     t = np.arange(NT) * DT
     a = (np.pi * F0 * (t - TSH)) ** 2
-    return torch.tensor((1 - 2 * a) * np.exp(-a), dtype=torch.float32)
+    return torch.tensor((1 - 2 * a) * np.exp(-a), dtype=torch.float32).to(dtype)
 
 
-def _cos(a, b):
-    a = np.asarray(a, np.float64).reshape(-1); b = np.asarray(b, np.float64).reshape(-1)
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
 
 
-def _build(mesh, grad):
+def _build(kind, grad, dtype=torch.float32):
+    """The equation on a mesh in ``dtype``, with the float32 mesh's models (cast), so
+    that a float64 reference runs the same model."""
+    m32 = _mesh(kind)
+    mesh = m32 if dtype == torch.float32 else _mesh(kind, dtype)
     shp = (mesh.n_elements, mesh.ngll, mesh.ngll)
-    vp = torch.full(shp, VP, dtype=torch.float32)
-    rho = (RHO * (1.0 + 0.3 * (mesh.z_e / ZMAX))).to(torch.float32) if grad \
-        else torch.full(shp, RHO, dtype=torch.float32)
+    vp = torch.full(shp, VP, dtype=dtype)
+    rho = ((RHO * (1.0 + 0.3 * (m32.z_e / ZMAX))).to(torch.float32).to(dtype) if grad
+           else torch.full(shp, RHO, dtype=dtype))
     if grad:
         vp, rho = vp.requires_grad_(True), rho.requires_grad_(True)
     cp = build_cpml(mesh, dt=DT, sides=("left", "right", "bottom"),
@@ -62,24 +85,28 @@ def _build(mesh, grad):
 
 @pytest.mark.parametrize("kind", ["flat", "topo"])
 def test_acoustic_cpml_forward_matches_eager(kind):
-    eq, _, _ = _build(_mesh(kind), grad=False)
     kw = dict(dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC)
-    e = SEMPropagator.build(eq, **kw).forward(_wav())[..., 0].T.cpu()
-    c = SEMCudaPropagator.build(eq, **kw).forward(_wav())[..., 0].T.cpu()
-    assert _cos(c, e) >= 1 - 1e-6, f"cos={_cos(c, e):.8f}"
+    e = SEMPropagator.build(_build(kind, False, torch.float64)[0], **kw).forward(
+        _wav(torch.float64))[..., 0].cpu()
+    c = SEMCudaPropagator.build(_build(kind, False)[0], **kw).forward(_wav())[..., 0].cpu()
+    assert _rel(c, e) <= REC_TOL, f"rel {_rel(c, e):.2e}"
+
+
+def _run(kind, use_cuda, dtype=torch.float32):
+    eq, vp, rho = _build(kind, True, dtype)
+    prop = (SEMCudaPropagator if use_cuda else SEMPropagator).build(
+        eq, dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC)
+    seis = prop.forward(_wav(dtype))[..., 0].T
+    W = torch.linspace(0.3, 1.7, seis.numel(), dtype=dtype,
+                       device=seis.device).reshape(seis.shape)
+    (W * seis).sum().backward()
+    return seis.detach().cpu(), (vp.grad.cpu(), rho.grad.cpu())
 
 
 @pytest.mark.parametrize("kind", ["flat", "topo"])
 def test_acoustic_cpml_grads_match_eager(kind):
-    def run(uc):
-        eq, vp, rho = _build(_mesh(kind), grad=True)
-        prop = (SEMCudaPropagator if uc else SEMPropagator).build(
-            eq, dt=DT, nt=NT, source_xz=[SRC], receiver_xz=REC)
-        seis = prop.forward(_wav())[..., 0].T
-        W = torch.linspace(0.3, 1.7, seis.numel(), device=seis.device).reshape(seis.shape)
-        (W * seis).sum().backward()
-        return vp.grad.cpu(), rho.grad.cpu()
-    ve, re = run(False)
-    vc, rc = run(True)
-    assert _cos(vc, ve) >= 1 - 1e-4, f"grad vp cos={_cos(vc, ve):.6f}"
-    assert _cos(rc, re) >= 1 - 1e-4, f"grad rho cos={_cos(rc, re):.6f}"
+    se, ge = _run(kind, False, torch.float64)
+    sc, gc = _run(kind, True)
+    assert _rel(sc, se) <= REC_TOL, f"record rel {_rel(sc, se):.2e}"
+    for name, c, e in zip(("vp", "rho"), gc, ge):
+        assert _rel(c, e) <= GRAD_TOL, f"grad {name} rel {_rel(c, e):.2e}"
