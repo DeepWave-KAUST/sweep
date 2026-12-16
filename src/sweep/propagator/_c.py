@@ -584,6 +584,7 @@ def _bind_backward_inputs(params, ctx, cp, adjoint_source, adjoint_sources_loc,
     params.free_surface = cp.free_surface
     params.fs_faces = fs_faces
     params.cut_face_mask = cut_face_mask   # see the forward path
+    params.single_step_launch = cp.single_step_launch
     # Topography plumbing (image method) — mirrors forward path.
     # ``ctx`` carries the runtime row tensor saved at forward time;
     # ``self`` doesn't exist here (Wrapper.backward is a staticmethod).
@@ -868,6 +869,7 @@ class Wrapper(torch.autograd.Function):
         # writing there. Setting one without the other writes through a null
         # data_ptr. Both sides read the same ``PropBase._dd_cut_mask``.
         params.cut_face_mask = cp.cut_face_mask
+        params.single_step_launch = cp.single_step_launch
         # Topography plumbing (image method) — empty tensor + has_topo=False
         # for flat. topo_rows_param is passed in via the autograd Function
         # call site (see Wrapper.apply below).
@@ -1041,6 +1043,30 @@ _LEGACY_CALL_BOUNDARY_KEYS = {
 }
 
 
+_STEP_LAUNCH_EQUATIONS = ("acoustic2d",)
+
+
+def _resolve_step_launch(step_launch, equation):
+    """CUDAOptions(step_launch=...): how the Acoustic 2-D step is launched.
+
+    ``'split'`` (the default): the interior box and the CPML ring as two
+    launches, so the interior kernel stays lean.  ``'fused'``: one launch over
+    the tile, the kernel visco_acoustic2d uses -- one launch fewer per step
+    (two in the gradient), but every thread carries the CPML path's registers.
+    Which is faster depends on the GPU and the grid; the results agree to
+    float32 rounding (bit for bit at spatial_order <= 8).  Only the compiled
+    Acoustic 2-D step has the two; anything else refuses 'fused'."""
+    if step_launch is None:
+        return "split"
+    if step_launch not in ("split", "fused"):
+        raise ValueError(f"step_launch must be 'split' or 'fused', got {step_launch!r}")
+    if step_launch == "fused" and getattr(type(equation), "C_NAME", None) not in _STEP_LAUNCH_EQUATIONS:
+        raise NotImplementedError(
+            f"step_launch='fused' is implemented for Acoustic (2-D) on impl='c' only, "
+            f"not {type(equation).__name__}; leave step_launch unset (or 'split').")
+    return step_launch
+
+
 class _CompiledPropagator(PropBase, torch.nn.Module):
 
     _IMAGE_TOPO_FLAG = "supports_image_topography_c"
@@ -1051,7 +1077,9 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
         # (e.g. the topography guard below) doesn't trip a second exception.
         self._boundary_disk_root = None
         self._boundary_disk_files = ()
+        step_launch = kwargs.pop("step_launch", None)
         super().__init__(*args, **kwargs)
+        self.step_launch = _resolve_step_launch(step_launch, self.equation)
 
         # impl='c' does not support per-edge PML *thickness* (a non-scalar abcn):
         # the C side derives every non-free-surface face's pad from the single
@@ -2868,6 +2896,7 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
                 self.equation, "air_cells_are_vacuum", False)),
             fs_faces=self._fs_faces_c,
             cut_face_mask=getattr(self, "_dd_cut_mask", 0),
+            single_step_launch=self.step_launch == "fused",
             eq_aux=tuple(self._c_eq_aux()),
         )
 

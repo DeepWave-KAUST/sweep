@@ -154,17 +154,21 @@ template <class Eq, class P>
 inline SolverContext make_ctx(const P& p, const Dims& d)
 {
     if constexpr (Eq::NDIM == 2) {
-        return SolverContext{2, d.nx, 0, d.nz, d.B, p.dt, p.nt, p.M, p.abcn,
-                             p.free_surface,
-                             p.lap_coes.template data_ptr<float>(),
-                             p.grad_coes.template data_ptr<float>(),
-                             p.spacing[0], 0.f, p.spacing[1]};
+        SolverContext c{2, d.nx, 0, d.nz, d.B, p.dt, p.nt, p.M, p.abcn,
+                        p.free_surface,
+                        p.lap_coes.template data_ptr<float>(),
+                        p.grad_coes.template data_ptr<float>(),
+                        p.spacing[0], 0.f, p.spacing[1]};
+        c.single_launch = p.single_step_launch;
+        return c;
     } else {
-        return SolverContext{3, d.nx, d.ny, d.nz, d.B, p.dt, p.nt, p.M, p.abcn,
-                             p.free_surface,
-                             p.lap_coes.template data_ptr<float>(),
-                             p.grad_coes.template data_ptr<float>(),
-                             p.spacing[0], p.spacing[1], p.spacing[2]};
+        SolverContext c{3, d.nx, d.ny, d.nz, d.B, p.dt, p.nt, p.M, p.abcn,
+                        p.free_surface,
+                        p.lap_coes.template data_ptr<float>(),
+                        p.grad_coes.template data_ptr<float>(),
+                        p.spacing[0], p.spacing[1], p.spacing[2]};
+        c.single_launch = p.single_step_launch;
+        return c;
     }
 }
 

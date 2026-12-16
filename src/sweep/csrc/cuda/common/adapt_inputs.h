@@ -135,6 +135,7 @@ inline ForwardInputCore adapt_input(const ForwardInput& in, InputArena& ar)
     c.has_topo = in.has_topo;
     c.topo_category = buf_of(in.topo_category);
     c.use_apm = in.use_apm;
+    c.single_step_launch = in.single_step_launch;
     c.nt = in.nt;
     c.dt = in.dt;
     c.spacing = ar.floats_of(in.spacing);
@@ -195,6 +196,7 @@ inline BackwardInputCore adapt_input(const BackwardInput& in, InputArena& ar)
     c.has_topo = in.has_topo;
     c.topo_category = buf_of(in.topo_category);
     c.use_apm = in.use_apm;
+    c.single_step_launch = in.single_step_launch;
     c.checkpoint_on_cpu = in.checkpoint_on_cpu;
     c.boundary_on_cpu = in.boundary_on_cpu;
     c.boundary_on_disk = in.boundary_on_disk;

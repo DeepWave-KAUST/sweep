@@ -188,6 +188,12 @@ struct SolverContext {
     int x_base = 0;
     int x_limit = -1;
 
+    // Acoustic 2-D: one launch over the tile per step instead of the interior
+    // box plus the CPML ring (ForwardInput / BackwardInput single_step_launch,
+    // CUDAOptions(step_launch='fused')).  Read by launch_acoustic2d_forward /
+    // launch_acoustic2d_adjoint only.
+    bool single_launch = false;
+
     __host__ __device__ inline int x_end() const {
         return x_limit < 0 ? nx : x_limit;
     }

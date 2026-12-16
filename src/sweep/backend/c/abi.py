@@ -16,7 +16,7 @@ shim packs them into the ctypes structs per call.
 import ctypes
 from ctypes import POINTER, Structure, c_bool, c_char_p, c_double, c_float, c_int32, c_int64, c_uint32, c_void_p
 
-ABI_VERSION = 5   # SWEEP_CORE_ABI_VERSION, csrc/core/capi.h
+ABI_VERSION = 6   # SWEEP_CORE_ABI_VERSION, csrc/core/capi.h
 BUF_MAX_DIMS = 8         # core/buf.h
 SWEEP_MAX_GRADS = 32     # core/outputs.h
 # BoundaryDtype (core/dtype.h, parsed): the tag in Buf.dtype_
@@ -147,6 +147,7 @@ class ForwardInputCore(Structure):
         ("has_topo", c_bool),
         ("topo_category", Buf),
         ("use_apm", c_bool),
+        ("single_step_launch", c_bool),
         ("nt", c_uint32),
         ("dt", c_float),
         ("spacing", FloatSpan),
@@ -206,6 +207,7 @@ class BackwardInputCore(Structure):
         ("has_topo", c_bool),
         ("topo_category", Buf),
         ("use_apm", c_bool),
+        ("single_step_launch", c_bool),
         ("checkpoint_on_cpu", c_bool),
         ("boundary_on_cpu", c_bool),
         ("boundary_on_disk", c_bool),
@@ -2545,6 +2547,7 @@ FIELDS = {
         ("has_topo", "bool", False),
         ("topo_category", "Buf", None),
         ("use_apm", "bool", False),
+        ("single_step_launch", "bool", False),
         ("nt", "unsigned int", 0),
         ("dt", "float", 0.0),
         ("spacing", "FloatSpan", []),
@@ -2601,6 +2604,7 @@ FIELDS = {
         ("has_topo", "bool", False),
         ("topo_category", "Buf", None),
         ("use_apm", "bool", False),
+        ("single_step_launch", "bool", False),
         ("checkpoint_on_cpu", "bool", False),
         ("boundary_on_cpu", "bool", False),
         ("boundary_on_disk", "bool", False),
@@ -4908,6 +4912,7 @@ LAYOUT_PROBE = [
     ("ForwardInputCore", "has_topo"),
     ("ForwardInputCore", "topo_category"),
     ("ForwardInputCore", "use_apm"),
+    ("ForwardInputCore", "single_step_launch"),
     ("ForwardInputCore", "nt"),
     ("ForwardInputCore", "dt"),
     ("ForwardInputCore", "spacing"),
@@ -4963,6 +4968,7 @@ LAYOUT_PROBE = [
     ("BackwardInputCore", "has_topo"),
     ("BackwardInputCore", "topo_category"),
     ("BackwardInputCore", "use_apm"),
+    ("BackwardInputCore", "single_step_launch"),
     ("BackwardInputCore", "checkpoint_on_cpu"),
     ("BackwardInputCore", "boundary_on_cpu"),
     ("BackwardInputCore", "boundary_on_disk"),

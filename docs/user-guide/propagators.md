@@ -266,7 +266,7 @@ quick reference:
 | Option block | Used with | Configures |
 | --- | --- | --- |
 | `EagerOptions` | `impl="eager"` | `torch.compile` flags, [time steps per compiled call](eager-tuning.md#steps-per-call), the [CPML strip layout](eager-tuning.md#cpml-strips) (`cpml_strips`, on by default in 3-D), [Inductor options](eager-tuning.md#inductor-options), debug knobs |
-| `CUDAOptions` | `impl="c"` | Container for `impl="c"`-only options; its `memory=` is equivalent to `PropTorch(memory=...)` |
+| `CUDAOptions` | `impl="c"` | Container for `impl="c"`-only options; its `memory=` is equivalent to `PropTorch(memory=...)`; `step_launch=` picks the [Acoustic 2-D step launch](#step-launch) |
 | `Full` | as `memory=` | Keep the whole forward wavefield. No parameters |
 | `BoundarySaving` | as `memory=` | Boundary saving with GPU / CPU / disk storage |
 | `Ckpt` | as `memory=` | Chunk- or recursive-mode checkpointing |
@@ -276,6 +276,32 @@ quick reference:
     the same three things and is deprecated; `BoundarySaving` and `Ckpt` subclass
     the `BoundaryOptions` / `CkptOptions` it wrapped, so every field, default and
     validation rule is the one you already knew.
+
+
+### Step launch
+
+On `impl="c"`, `Acoustic` (2-D) can advance a time step in two ways, with the
+same results (bit for bit up to `spatial_order=8`, to float32 rounding at 16):
+
+```python
+PropTorch(..., cuda_options=CUDAOptions(step_launch="fused"))
+```
+
+- `"split"` (default): the interior and the CPML ring are two kernels. The
+  interior kernel is lean, which pays off once the grid is large.
+- `"fused"`: one kernel over the whole grid. One launch fewer per step (two
+  fewer per gradient step), which pays off on small grids, where the launches
+  rather than the arithmetic set the time.
+
+Per-step GPU time, FD8, 1 shot, 50-cell CPML, `fused` / `split`:
+
+| GPU | 128² | 256² | 512² | 1024² | 2048² |
+| --- | --- | --- | --- | --- | --- |
+| V100 forward | 0.75 | 0.89 | 1.08 | 1.16 | 1.25 |
+| V100 gradient | 0.76 | 0.83 | 0.99 | 1.12 | 1.22 |
+
+Below 1 means `"fused"` is faster. More shots per call act like a larger grid.
+Domain decomposition (`DDPropagator`) always runs `"split"`.
 
 ## A full Option composition example
 

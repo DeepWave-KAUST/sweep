@@ -537,6 +537,17 @@ def _warn_tf32_once(dev) -> None:
         "impl='c' is always FP32.", stacklevel=3)
 
 
+def _cuda_options_without_memory(cuda_options):
+    """The fields of ``cuda_options`` (a CUDAOptions or a dict) other than
+    ``memory``, as a dict: what survives when the memory request is rebuilt
+    from memory= (e.g. step_launch).  Unset (None) fields are left out."""
+    if cuda_options is None:
+        return {}
+    d = options_to_dict(cuda_options) if not isinstance(cuda_options, CUDAOptions) else {
+        f.name: getattr(cuda_options, f.name) for f in dataclasses.fields(CUDAOptions)}
+    return {k: v for k, v in d.items() if k != "memory" and v is not None}
+
+
 def _resolve_backend_init_kwargs(*, impl, kwargs, backend_options, eager_options, cuda_options, equation=None):
     if eager_options is not None and impl != "eager":
         raise ValueError("eager_options can only be used with impl='eager'.")
@@ -650,10 +661,10 @@ class PropTorch(torch.nn.Module):
             # ClassVar that options_to_dict() drops, so handing them down as-is
             # left the layers below with no strategy: Ckpt()/Full() clashed
             # with the 'boundary' default, and BoundarySaving(storage='cpu')
-            # quietly became the default gpu ring. CUDAOptions carries nothing
-            # else, so it is rebuilt from the normalised request below.
+            # quietly became the default gpu ring. It is rebuilt from the
+            # normalised request below, keeping its other fields.
             memory = as_memory_strategy(cuda_options.memory)
-            cuda_options = None
+            cuda_options = _cuda_options_without_memory(cuda_options)
         _caller_request = memory
         if memory is not None and impl == "c":
             if cuda_options is not None and getattr(cuda_options, "memory", None) is not None:
@@ -663,7 +674,8 @@ class PropTorch(torch.nn.Module):
                 )
             # The layers below read the tagged wire format; convert once here
             # rather than teaching each of them the new types.
-            cuda_options = CUDAOptions(memory=to_legacy_memory_options(memory))
+            cuda_options = CUDAOptions(memory=to_legacy_memory_options(memory),
+                                       **_cuda_options_without_memory(cuda_options))
             memory = None
 
         if impl == "eager" and (cuda_options is not None or CUDA_OPTION_KEYS & set(kwargs)):
