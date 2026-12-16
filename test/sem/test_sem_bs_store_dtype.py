@@ -379,12 +379,15 @@ def _run3(impl, store, backward=True, memory="boundary", dtype=torch.float32):
 
 
 # Bound on |e_c / e_eager - 1| in 3-D, as XIMPL_TOL on the whole gradient (e_eager =
-# 1.47e-4 bf16, 6.92e-4 int8): about 3x the largest of five runs on each GPU, bf16
-# 1.4e-3, int8 2.8e-3 (eager float32: 1.5e-3 and 3.0e-4). The int8 runs vary with
-# the GPU, 1.1e-4 at most on the Ada, 1.1e-4 to 2.8e-3 on the A100: 1.9e-6 of the
-# gradient, about 3x what two save-all runs of impl='c' differ by. 4-6% of c's move
-# goes elsewhere than eager float64's here (eager float32's: 0.3-4%).
-XIMPL3_TOL = {"bf16": 4e-3, "int8": 8e-3}
+# 1.47e-4 bf16, 6.92e-4 int8): 2.9x and 2.7x the largest of 55 runs, bf16 2.1e-3,
+# int8 2.9e-3 (eager float32, 7 runs: up to 1.5e-3 and 2.7e-3). The runs fall in
+# clusters, as a few ring values land on either side of a rounding midpoint, and the
+# rare large ones take many runs to show: five runs on each of an RTX 6000 Ada and an
+# A100 80GB PCIe reached 1.4e-3 and 2.8e-3, 45 more on a second A100 80GB PCIe 2.1e-3
+# and 2.9e-3 (five int8 runs on the Ada reached only 1.1e-4). 2.9e-3 is 2.0e-6 of the
+# gradient, 2.6x what two save-all runs of impl='c' differ by (up to 7.8e-7). 4-8% of
+# c's move goes elsewhere than eager float64's here (eager float32's: 0.3-7%).
+XIMPL3_TOL = {"bf16": 6e-3, "int8": 8e-3}
 
 
 def _ring_error3(impl, name, dtype=torch.float32):
