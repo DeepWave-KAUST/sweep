@@ -102,7 +102,7 @@ as follows (relative L2 over all traces, each component scaled by its peak):
 | `ElasticVTISEM3D`, `ElasticVTISEM3DDeformed` (flat)<br>the rock transversely isotropic (`epsilon = 0.25`, `delta = 0.1`, `gamma = 0.15`), a vertical axis | 5e-14 |
 | `ElasticTTISEM3D`, `ElasticTTISEM3DDeformed` (flat)<br>the same medium, its axis tilted by 30° toward the azimuth 40° | 5e-14 |
 | `ElasticVSSEM3DDeformed`, with `interfaces`<br>the rock over a stiffer one (vp 3000, vs 1700 m/s) across an interface 160 m deep with 20 m of relief | 3e-14 on SPECFEM3D's straight-sided elements; 9e-3 on ours, whose faces follow the interface |
-| `BiotVSSEM3DDeformed`, fluid and dry elastic regions<br>80 m of water over the rock, the force in the rock: the pressure and the fluid velocity in the water, the velocity in the rock | 2e-12; 2e-3 to 5e-3 for the fluid velocity across the element faces a station sits on |
+| `BiotVSSEM3DDeformed`, fluid and dry elastic regions<br>80 m of water over the rock, the force in the rock: the pressure and the fluid velocity in the water, the velocity in the rock | 2e-12; 1.7e-3 for the fluid velocity across a face where SPECFEM3D took the other element |
 
 On SPECFEM3D's mechanisms our class takes its relaxation times, its strengths (its simplex
 fit of the strain relaxation times, read from its `attenuation.bin`) and its unrelaxed moduli.
@@ -133,10 +133,12 @@ pressure on the nodes and the fluid velocity per element. Eliminating the veloci
 pressure with the potential's stiffness, and SPECFEM3D's `-chi''` obeys the same leapfrog,
 coupled through the same solid velocity at the half step and the same pressure at the step,
 so the two are one scheme. The pressure, the velocity in the rock and the fluid velocity at
-stations inside elements agree to round-off. A station on an element face is the exception:
-the fluid velocity, a gradient of the pressure or potential, jumps across the face.
-SPECFEM3D takes it from the element it located the station in, and ours averages the
-elements, so the component normal to that face differs by 2e-3 to 5e-3.
+stations inside elements agree to round-off. On an element face the fluid velocity, a
+gradient of the pressure or potential, jumps, and each code records it in the element it
+located the station in: ours in the one at larger x, y and depth, SPECFEM3D in the one its
+`output_solver.txt` names. At the station on an x face and a z face that is the same element,
+and the records agree to round-off; at the station on a corner SPECFEM3D's element lies at
+smaller x and y, and the x and y components differ by 1.7e-3.
 
 SPECFEM3D takes an anisotropic medium from its `model_aniso.f90`, a routine its users edit,
 by the anisotropy flag of the material. The case generator writes the 21 stiffnesses of each

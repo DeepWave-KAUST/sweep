@@ -339,7 +339,10 @@ zero in the water. The anisotropic classes have no `p`.
 The field's gradient jumps across element edges, and receivers on a regular
 line sit on them every few channels: a receiver on an edge takes every element
 that meets there by its share, as a moment source is spread over them
-(`EdgeStamp`), in its own medium on a fluid-solid form.
+(`EdgeStamp`), in its own medium on a fluid-solid form. Its own element, whose
+medium and material it takes, is the one to the right of the edge or below it
+(and at larger y in 3-D), in float32 as in float64: a receiver exactly on a
+sea floor is in the rock, so a hydrophone goes just above the floor.
 
 Against SPECFEM2D, which records the same quantities, on the water over the
 rock (`test/sem/specfem_compare/run_compare_box.py`): inside an element the

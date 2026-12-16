@@ -15,6 +15,8 @@ error (bounds and measured values at ``REC_TOL`` / ``GRAD_TOL``):
   ``sum(d**2)``, where the moduli gradients are 1e-40 to 4e-38 per pascal: a core that
   flushed float32 subnormals to zero put them off by 100% (H, mu) to 1.2e4% (M) before
   PropSEM scaled its backward by a power of two (``sweep.sem.backward_scale``);
+* receivers on element faces, edges and a corner, where the flux and the stresses of
+  the elements jump;
 * the checkpointed adjoint against the save-all.
 
 A cosine bound cannot stand in for these: cos >= 1 - 1e-4 admits a 1.4% error
@@ -43,10 +45,8 @@ SHAPE, DH, DT, NT, F0 = (17, 17, 21), 10.0, 5e-4, 200, 20.0
 RECV = ["vx", "vy", "vz", "p", "qx", "qy", "qz", "sxx", "syy", "szz", "sxy", "sxz", "syz"]
 # Every point inside an element (elements are 4 cells; model indices (x, y, z), the pads
 # are whole elements), off the source's symmetry planes so that no component is a
-# structural zero. On a face -- as at the z = 8 and 12, x = 12 this file had -- a receiver
-# records the stress and flux copies of whichever element the locator ties to, which
-# follows the rounding of the element centres in the mesh's dtype: a float64 reference
-# can record the other element's copies (it did in 2-D).
+# structural zero. A receiver on a face records the stress and flux copies of one element,
+# the one at larger x, y and z in either dtype: EDGE_REC below.
 SRC = (9, 7, 7)
 REC = np.stack([np.arange(3, 18, 3) + 0.5, np.full(5, 11.0), np.full(5, 11.5)], 1)
 
@@ -58,7 +58,9 @@ REC = np.stack([np.arange(3, 18, 3) + 0.5, np.full(5, 11.0), np.full(5, 11.5)], 
 #   records                                  7.8e-6 (7.0e-6)
 #     with the pore-pressure injection       7.6e-5 (7.3e-5), on an RTX 6000 Ada 1.1e-4
 #                                            (1.1e-4)
+#     on element faces (EDGE_REC)            1.8e-5 (1.7e-5), q_y
 #   gradients but M                          8.4e-6 (7.6e-6)
+#     on element faces, M included           1.2e-5 (9.1e-6), m
 #   gradient in M                            5.3e-5 (5.1e-5)
 #   unit wavelet: records                    3.6e-6 (3.3e-6)
 #     gradients in H, mu, rho, rho_f, m, b   7.4e-6 (6.5e-6)
@@ -74,7 +76,7 @@ REC = np.stack([np.arange(3, 18, 3) + 0.5, np.full(5, 11.0), np.full(5, 11.5)], 
 # (M) and 0.29 (rho_f), eager float32 by 3.1e-3 at most. The other cases were within
 # these bounds, but for m and b (up to 2.9e-4 and 1.0e-4): the drag's matrix exponential
 # lost accuracy in its backward as the cotangent grew, in float64 as well.
-REC_TOL, REC_TOL_INJECTION = 2.5e-5, 3.5e-4
+REC_TOL, REC_TOL_INJECTION, REC_TOL_EDGE = 2.5e-5, 3.5e-4, 4e-5
 GRAD_TOL = 3e-5
 GRAD_TOL_PER_MODEL = {"M": 1.5e-4}
 GRAD_TOL_PER_MODEL_UNIT = {"C": 5e-5, "M": 5e-4}
@@ -200,6 +202,25 @@ def test_water_over_porous_rock_matches_eager():
     water = biot_fluid(2.25e9, 1000.0)
     models = _layered(mesh, [0.0, 80.0], [water, poro])
     _check(models, src_type=["p"], src=(9, 7, 5), free_surface=True, memory=Full())
+
+
+#: receivers (x, y, z) on an element face across z, y and x, on the edges where two of them
+#: meet, at a corner -- off the source's symmetry planes x = 9, y = 7
+EDGE_REC = np.array([[5, 10, 12], [14, 6, 12], [5, 8, 10], [14, 12, 6], [12, 10, 10],
+                     [4, 6, 14], [12, 8, 10], [12, 10, 12], [5, 8, 12], [12, 8, 12]],
+                    dtype=float)
+
+
+def test_receivers_on_element_faces_match_eager_float64():
+    """A receiver on an element face, edge or corner records the flux and the stresses of
+    the element it is located in, and these jump across the face. The locator chose that
+    element by the mesh dtype's round-off -- the float32 and the float64 mesh took
+    opposite sides of every y face -- so c (float32) and eager float32 read other
+    elements than eager float64: q_y 0.77 off, s_yz 0.13, s_xy 5.8e-2, the gradients 0.28
+    to 1.3 (A100, before the fix). Both take the element at larger x, y and z now
+    (test_sem_point_locator_batch). GRAD_TOL bounds every gradient here, M's too."""
+    _check(_rock(), src_type=["sxx", "syy", "szz"], memory=Full(), rec=EDGE_REC,
+           rec_tol=REC_TOL_EDGE, grad_tol={})
 
 
 def test_viscous_memory_matches_eager():
