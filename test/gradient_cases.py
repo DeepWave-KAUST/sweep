@@ -35,6 +35,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from sweep.equations import (  # noqa: E402
     Acoustic,
+    Acoustic1st,
     AcousticVTI1st,
     AcousticVTI1st3D,
     ElasticTTI2nd,
@@ -158,6 +159,9 @@ CASES = (
     # the smallest gradient at the fp32 cancellation floor.
     Case("acoustic_vti_1st_2d", AcousticVTI1st, (14, 16), "cpmls", ["sH", "sV"], ["sV"]),
     Case("acoustic_vti_1st_3d", AcousticVTI1st3D, (8, 8, 8), "cpmls", ["sH", "sV"], ["sV"]),
+    # Variable-density first-order acoustic (p, vx, vz).  Like the VTI pair,
+    # run with --scale cuda-suite: the rho gradient needs a resolved wavefield.
+    Case("acoustic1st2d", Acoustic1st, (14, 16), "cpmls"),
     # ---- source / receiver loading axes -------------------------------------
     # Every case above rides on the equation defaults, which for Elastic means
     # an explosive stress source recorded on velocities.  These add the corners
@@ -215,6 +219,7 @@ KNOWN_REFUSED_GRADIENTS = {
     # The MODEL gradients (vp, epsilon, delta, rho) do match eager -- it is only
     # the source-wavelet slot that the compiled backward never fills.
     ("acoustic_vti_1st", "wavelet"): "impl='c' VTI-1st refuses the source-wavelet gradient",
+    ("acoustic1st", "wavelet"): "impl='c' Acoustic1st refuses the source-wavelet gradient",
     ("acoustic_vrz", "wavelet"): "impl='c' VRZ refuses the source-wavelet gradient",
     ("acoustic_born", "wavelet"): "impl='c' LSRTM refuses the source-wavelet gradient",
     # the RWI tomographic vp gradient (terms II+III+IV, Wu & Alkhalifah 2015)

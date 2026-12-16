@@ -25,6 +25,7 @@
 #include "../equations/acoustic_vrz3d/acoustic_vrz3d.h"
 #include "../equations/acoustic_vti_1st_2d/acoustic_vti_1st_2d.h"
 #include "../equations/acoustic_vti_1st_3d/acoustic_vti_1st_3d.h"
+#include "../equations/acoustic1st2d/acoustic1st2d.h"
 #include "../equations/das2d/das2d.h"
 #include "../equations/das3d/das3d.h"
 #include "../equations/das_mu2d/das_mu2d.h"
@@ -223,9 +224,14 @@ const char* const ENTRY_NAMES[SWEEP_ENTRY_COUNT] = {
     "sem2d_biot_forward",
     "sem2d_biot_backward",
     "sem3d_biot_forward",
-    "sem3d_biot_backward"
+    "sem3d_biot_backward",
+    "acoustic1st2d_forward",
+    "acoustic1st2d_backward",
+    "acoustic1st2d_backward_bs",
+    "acoustic1st2d_backward_ckpt",
+    "acoustic1st2d_backward_recursive_ckpt"
 };
-const int ENTRY_KINDS[SWEEP_ENTRY_COUNT] = { 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3 };
+const int ENTRY_KINDS[SWEEP_ENTRY_COUNT] = { 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1 };
 
 void fill_err(char* err, int cap, const char* what)
 {
@@ -504,6 +510,11 @@ void dispatch(int entry, const void* in, void* out)
         case 160: *static_cast<BackwardOutputCore*>(out) = elastic_born2d::backward_bs_core(*static_cast<const BackwardInputCore*>(in)); return;
         case 161: *static_cast<BackwardOutputCore*>(out) = elastic_born2d::backward_ckpt_core(*static_cast<const BackwardInputCore*>(in)); return;
         case 162: *static_cast<BackwardOutputCore*>(out) = elastic_born2d::backward_recursive_ckpt_core(*static_cast<const BackwardInputCore*>(in)); return;
+        case 169: *static_cast<ForwardOutputCore*>(out) = acoustic1st2d::forward_core(*static_cast<const ForwardInputCore*>(in)); return;
+        case 170: *static_cast<BackwardOutputCore*>(out) = acoustic1st2d::backward_core(*static_cast<const BackwardInputCore*>(in)); return;
+        case 171: *static_cast<BackwardOutputCore*>(out) = acoustic1st2d::backward_bs_core(*static_cast<const BackwardInputCore*>(in)); return;
+        case 172: *static_cast<BackwardOutputCore*>(out) = acoustic1st2d::backward_ckpt_core(*static_cast<const BackwardInputCore*>(in)); return;
+        case 173: *static_cast<BackwardOutputCore*>(out) = acoustic1st2d::backward_recursive_ckpt_core(*static_cast<const BackwardInputCore*>(in)); return;
         default: SWEEP_CHECK(false, "sweep_call: no entry ", entry);
     }
 }

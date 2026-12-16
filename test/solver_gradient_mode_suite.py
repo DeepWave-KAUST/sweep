@@ -47,6 +47,7 @@ if SOURCE_IMPORT and str(SRC_DIR) not in sys.path:
 
 from sweep.equations import (  # noqa: E402
     Acoustic,
+    Acoustic1st,
     Acoustic3D,
     AcousticBorn,
     AcousticBorn3D,
@@ -186,6 +187,14 @@ SOLVERS = {
     # Elastic TTI (tilted transverse isotropy) — staggered-grid 2-D.
     # 8 model parameters: ``vp0, vs0, rho, epsilon, delta, gamma, theta, phi``.
     # ``make_models`` below recognises this tuple shape.
+    # Acoustic1st (variable-density 1st-order acoustic, p in / p out).  No
+    # recursive checkpointing, no boundary compression, no free surface.
+    "acoustic1st2d": SolverSpec(
+        "acoustic1st2d", Acoustic1st, 2, ("vp", "rho"), ("p",), ("p",), "cpmls",
+        supported_modes=("full", "bs_gpu", "bs_cpu", "bs_cpu_pinned", "bs_disk",
+                         "bs_disk_async", "ckpt_chunk", "ckpt_chunk_cpu"),
+        supported_scenarios=("interior", "fd_edge"),
+    ),
     # AcousticVTI1st (1st-order VTI, sH/sV → vz)
     "acoustic_vti_1st_2d": SolverSpec(
         "acoustic_vti_1st_2d", AcousticVTI1st, 2,
@@ -391,6 +400,7 @@ def require_cuda_bindings(solver_keys: list[str]):
         "elastic_tti_2nd2d": "elastic_tti_2nd2d",
         "acoustic_vti_1st_2d": "acoustic_vti_1st_2d",
         "acoustic_vti_1st_3d": "acoustic_vti_1st_3d",
+        "acoustic1st2d": "acoustic1st2d",
     }
     for key in solver_keys:
         prefix = prefixes[key]
@@ -516,6 +526,12 @@ def make_models(spec: SolverSpec, shape: tuple[int, ...]):
         init_list = [vp_init, vs_init, rho_init, eps_init, eta_init, the_init]
         grad_flags = [True, True, True, False, False, False]
         return true_list, init_list, grad_flags
+
+    # Acoustic1st: vp + rho, both with a box anomaly.
+    if spec.model_names == ("vp", "rho"):
+        rho_init = depth_ramp(shape, 1000.0, 1200.0)
+        rho_true = add_box(rho_init, 60.0)
+        return [vp_true, rho_true], [vp_init, rho_init], [True, True]
 
     # AcousticVTI1st (1st-order VTI): vp + epsilon + delta + rho
     if spec.model_names == ("vp", "epsilon", "delta", "rho"):

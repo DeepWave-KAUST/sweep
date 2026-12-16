@@ -1,4 +1,5 @@
 from .base import FirstOrderEquation
+from .cuda_layout import CUDALayoutSpec, history_fields, record_multi
 from .fields import FieldSpec, ModelSpec, ensure_field_specs
 from ._registry import register_equation
 from ._cpml import cpml_update
@@ -94,6 +95,12 @@ class Acoustic1st(FirstOrderEquation):
         - ``source_type``: ``['p']``
         - ``receiver_type``: ``['p']``
         - ``pml_type``: ``'cpmls'``
+
+    ``impl='c'`` (CUDA and the host core) covers the default ``'cpmls'``
+    boundary: forward, full / boundary-saving / chunked-checkpoint
+    gradients of ``vp`` and ``rho``. ``'spml'`` runs on ``impl='eager'``
+    only, and so do recursive checkpointing and the source-wavelet
+    gradient.
     """
 
     # what picks this class: see sweep.equations.find; a subclass states only
@@ -107,6 +114,17 @@ class Acoustic1st(FirstOrderEquation):
 
     default_pml_type = "cpmls"  # acoustic1st does not support 'cpmlr'; supported: ['cpmls', 'spml'].
     takes_invariants = True
+
+    # Compiled kernels: csrc/cuda/equations/acoustic1st2d (cpmls only; the
+    # driver refuses the two 'spml' profiles).
+    C_NAME = "acoustic1st2d"
+
+    # backward_recursive_ckpt is bound but refuses: refuse
+    # Ckpt(mode='recursive') at construction instead of at the first backward.
+    C_HAS_RECURSIVE_CKPT = False
+    # The compiled kernels implement the CPML form only; 'spml' resolves to
+    # eager (see propagator.torch._c_serves_pml).
+    C_PML_TYPES = ("cpmls",)
 
     # The step has no free-surface code: with free_surface=True the top would
     # silently stay the edge of the padded array (a misplaced reflector that
@@ -126,10 +144,10 @@ class Acoustic1st(FirstOrderEquation):
                 ``M = spatial_order // 2`` (used for loop bounds and PML padding). Must
                 be an even integer (``2, 4, 6, 8, 10, …``). Higher orders
                 reduce grid dispersion at the cost of more compute per
-                step and a wider PML halo. This equation has **no compiled
-                `impl='c'` path; use `impl='eager'`** (the default). The
-                PyTorch / JAX eager path accepts any even order. Defaults
-                to 4.
+                step and a wider PML halo. The compiled ``impl='c'``
+                kernels are specialised for ``spatial_order`` 2, 4, 6 and 8
+                (higher orders take a slower generic path); the PyTorch /
+                JAX eager path accepts any even order. Defaults to 4.
             device: Device for the operator's static gradient kernels.
                 Use ``'cuda'`` / a ``torch.device`` for GPU runs.
                 Defaults to ``'cpu'``.
@@ -191,6 +209,32 @@ class Acoustic1st(FirstOrderEquation):
     @property
     def supported_pml(self):
         return ['cpmls', 'spml']
+
+    @property
+    def cuda_layout(self):
+        """CUDA buffer layout (csrc/cuda/equations/acoustic1st2d).
+
+        base_nvar = 3 (p, vx, vz); pml_nvar = 4 (phix, phiz, psix, psiz);
+        the boundary-saving reconstruction, the last state and the history
+        hold the 3 physical fields; the backward workspace is two
+        pre-multiply scratch grids, a read-only zero "previous state" and
+        the checkpoint mode's chunk-boundary pressure seed, plus in that mode
+        the velocity seeds (WorkspaceSlot in backward.cu); derived models
+        dt/rho and vp^2*rho*dt.
+        """
+        return CUDALayoutSpec(
+            record_shape=record_multi(),
+            # u_chunk: the replayed chunk's p, vx, vz (acoustic1st2d/backward.cu)
+            checkpoint_replay_shapes=lambda B, nt, grid, seg, mode: [(seg, 3, B, *grid)],
+            save_all_shape=history_fields(3),   # p, vx, vz
+            base_nvar=3,
+            pml_nvar=4,
+            last_two_nvar=1,
+            last_two_storage_nvar=3,
+            backward_workspace_shapes=lambda B, nt, grid, mode: (6 if mode == "ckpt" else 4) * [[B, 1, *grid]],
+            bs_reconstruction_nvar=3,   # p, vx, vz (no CPML memory in the reconstruction)
+            derived_model_nvar=2,       # dt/rho, vp^2*rho*dt (acoustic1st2d/models.h)
+        )
 
     def func(self, wavefields, models, dt, h, b, **kwargs):
         return self.step(*wavefields, *models, dt, h, b, pd=self.pd, pml=self.b, **kwargs)

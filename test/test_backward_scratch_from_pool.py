@@ -79,6 +79,9 @@ CASES = {
     "das_mu3d": (lambda mode: {"full": 19, "bs_gpu": 18, "ckpt_chunk": 24}[mode],
                  lambda mode: 18 if mode == "full" else None, ALL),
     "acoustic_vti_1st_2d": (lambda mode: 5, 2, ALL),
+    # scratch x/z, the read-only zero state, the chunk seed p (+ seed vx, vz
+    # in ckpt mode, for the rho term on the in_cpml ring)
+    "acoustic1st2d": (lambda mode: 6 if mode == "ckpt_chunk" else 4, 2, ALL),
     "acoustic_vti_1st_3d": (lambda mode: 6, 3, ALL),
     "das2d": (lambda mode: 15 if mode == "bs_gpu" else 9, 0, ALL),
     "das3d": (lambda mode: 19, 0, ("full", "ckpt_chunk")),

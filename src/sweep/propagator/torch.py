@@ -58,6 +58,15 @@ def _equation_supports_c(equation):
     return callable(getattr(equation, "_C", None)) and bool(getattr(equation, "C_NAME", None))
 
 
+def _c_serves_pml(equation, pml_type):
+    """False when the equation's compiled kernels do not implement this
+    ``pml_type``: ``C_PML_TYPES`` names the ones they do (``Acoustic1st``
+    compiles ``'cpmls'`` but not ``'spml'``, which stays eager).  Unset, or no
+    ``pml_type`` given (the equation's default), serves."""
+    allowed = getattr(equation, "C_PML_TYPES", None)
+    return allowed is None or pml_type is None or pml_type in allowed
+
+
 _HOST_BUILD_REMEDY = ("Use impl='eager' on the CPU, or get a host core (`python -m sweep.build --cpu` "
                       "with g++) for the compiled path.")
 _HOST_OTHER_DEVICE_REMEDY = ("Use impl='eager' on the CPU, or run this equation on a CUDA device "
@@ -200,7 +209,8 @@ def _device_type(device):
         return str(device).split(":", 1)[0].lower()
 
 
-def _resolve_impl_with_fallback(impl, *, explicit, equation=None, device=None, eager_only=False):
+def _resolve_impl_with_fallback(impl, *, explicit, equation=None, device=None, eager_only=False,
+                                pml_type=None):
     """Resolve 'auto' / 'c' to a concrete impl, falling back to 'eager' when
     the compiled binding is unavailable, the equation has no ``_C`` hook, or
     the propagator's device has no core.
@@ -221,7 +231,8 @@ def _resolve_impl_with_fallback(impl, *, explicit, equation=None, device=None, e
     a UserWarning so the slowdown is visible.
     """
     binding_ok = _compiled_binding_available()
-    equation_ok = _equation_supports_c(equation)
+    pml_ok = _c_serves_pml(equation, pml_type)
+    equation_ok = _equation_supports_c(equation) and pml_ok
     dtype = _device_type(device)
     device_ok = dtype is None or dtype == "cuda"
 
@@ -253,7 +264,11 @@ def _resolve_impl_with_fallback(impl, *, explicit, equation=None, device=None, e
             eq_name = type(equation).__name__ if equation is not None else "<unknown>"
             # Most specific cause first: an equation with no compiled kernels is
             # eager on every device, so neither the device nor a core is why.
-            if not equation_ok:
+            if not pml_ok:
+                reason = (f"the compiled kernels of '{eq_name}' implement pml_type in "
+                          f"{list(equation.C_PML_TYPES)} only, not {pml_type!r}")
+                remedy = f"Use impl='eager' (or omit impl) for pml_type={pml_type!r}."
+            elif not equation_ok:
                 reason = f"equation '{eq_name}' does not expose a compiled kernel"
                 remedy = "Use impl='eager' (or omit impl) for this equation."
             elif dtype == "cpu":
@@ -278,7 +293,8 @@ def _resolve_impl_with_fallback(impl, *, explicit, equation=None, device=None, e
     return impl
 
 
-def _normalize_backend_impl(backend, impl, *, equation=None, device=None, eager_only=False):
+def _normalize_backend_impl(backend, impl, *, equation=None, device=None, eager_only=False,
+                            pml_type=None):
     backend = str(backend).lower()
     if backend == "pytorch":
         backend = "torch"
@@ -291,7 +307,8 @@ def _normalize_backend_impl(backend, impl, *, equation=None, device=None, eager_
             raise ValueError(
                 f"Legacy PropTorch backend='{backend}' implies impl='{legacy_impl}', got impl='{impl}'."
             )
-        return "torch", _resolve_impl_with_fallback(legacy_impl, explicit=explicit_impl, equation=equation, device=device)
+        return "torch", _resolve_impl_with_fallback(legacy_impl, explicit=explicit_impl, equation=equation, device=device,
+                                                    pml_type=pml_type)
 
     if backend not in SUPPORTED_BACKENDS:
         raise ValueError(
@@ -301,7 +318,7 @@ def _normalize_backend_impl(backend, impl, *, equation=None, device=None, eager_
 
     normalized = _normalize_impl("auto" if impl is None else impl)
     return backend, _resolve_impl_with_fallback(normalized, explicit=explicit_impl, equation=equation, device=device,
-                                                eager_only=eager_only)
+                                                eager_only=eager_only, pml_type=pml_type)
 
 
 def _merge_option_dict(base, extra, *, label):
@@ -627,7 +644,7 @@ class PropTorch(torch.nn.Module):
         eager_only = _device_type(_device) == "cpu" and _cpu_request_needs_eager(
             kwargs, backend_options, eager_options, memory, cuda_options)
         backend, impl = _normalize_backend_impl(backend, impl, equation=equation, device=_device,
-                                                eager_only=eager_only)
+                                                eager_only=eager_only, pml_type=kwargs.get("pml_type"))
 
         # ``memory=`` is the impl-agnostic, dataclass-style memory-strategy API
         # (dict-style config still goes through boundary_saving_config=/use_ckpt=).

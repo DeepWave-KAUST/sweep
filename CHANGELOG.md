@@ -55,6 +55,14 @@ and this project adheres to
   gives a value that follows the PML width, for use with `max_vel` = the
   model's maximum velocity; on Acoustic and Elastic from 20 cells on it
   reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- `Acoustic1st` runs on `impl='c'` (CUDA core and host core): forward, the
+  `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint memory,
+  `pml_type='cpmls'`. Records and gradients match a float64 restatement of the
+  eager step to <= 5e-7 (rel L2) at orders 4 and 8, sources and receivers at
+  the edges of the model included. `pml_type='spml'` stays on eager
+  (`impl='auto'` picks eager for it; an explicit `impl='c'` falls back with a
+  warning), as do recursive checkpointing (refused at construction) and the
+  source-wavelet gradient (refused).
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,
   `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or

@@ -51,6 +51,12 @@ def _vti(models, dt, stage):
             rho_vp2, 1.0 / rho]
 
 
+def _acoustic1st(models, dt, stage):
+    # dt/rho and vp^2 rho dt, in the driver's float32 operation order
+    vp, rho = models[0], models[1]
+    return [(1.0 / rho) * dt, vp * vp * rho * dt]
+
+
 def _vrz(models, dt, stage):
     return [torch.reciprocal(models[1])]
 
@@ -78,6 +84,7 @@ CASES = {
     "das_mu3d": (2, 2, _lame, "das_mu3d"),
     "acoustic_vti_1st_2d": (4, 4, _vti, "acoustic_vti_1st_2d"),
     "acoustic_vti_1st_3d": (4, 4, _vti, "acoustic_vti_1st_3d"),
+    "acoustic1st2d": (2, 2, _acoustic1st, "acoustic1st2d"),
     "vrz2d": (1, 1, _vrz, "acoustic_vrz2d"),
     "vrz3d": (1, 1, _vrz, "acoustic_vrz3d"),
     "visco2d": (3, 3, _visco, "visco_acoustic2d"),
