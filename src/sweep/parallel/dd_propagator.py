@@ -1021,6 +1021,10 @@ class ModelParallel:
         the single-domain ``PropTorch`` (``ddp(...)`` == ``ddp.forward(...)``).
         ModelParallel is a composition wrapper, not an ``nn.Module``, so it does
         not get ``__call__`` for free."""
+        from sweep.initial_state import refuse_state_keys
+        refuse_state_keys(kwargs, "ModelParallel (domain decomposition)",
+                          "the state would have to be split over the tiles",
+                          instead="Run on one domain with PropTorch(..., impl='eager').")
         return self.forward(*args, **kwargs)
 
     # ------------------------------------------------------------- geometry

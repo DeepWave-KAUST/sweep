@@ -606,6 +606,8 @@ class PropJax(PropBase):
         aux_args=tuple(),
         **kwargs,
     ):
+        from sweep.initial_state import refuse_state_keys
+        refuse_state_keys(kwargs, "PropJax")
         models = models if models is not None else self.parameters()
         models = self._curvilinear_models_jax(models)
         models = [self.pad_model(para, self._runtime_padding()) for para in models]

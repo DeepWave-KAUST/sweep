@@ -1,0 +1,453 @@
+"""A forward started from a given wavefield state (``initial_state=``,
+``return_final_state=``, ``sweep.initial_state.at_rest``) on impl='eager'.
+
+The finite-difference eager backend runs in float32 (no float64 option yet).
+The element-wise gradient check maps it to float64 for the test, as
+test_eager_dd.py does (``eager_fp64``): the state -> record map is linear, so
+the gradient at a cell is <J e_i, r>, a forward from a unit state, with no
+truncation error.  The other gradient checks run in float32 as the backend
+does: dot-product tests <J v, r> = <v, J^T r> accumulated in float64, and the
+memory strategies against each other.
+"""
+import numpy as np
+import pytest
+import torch
+
+from sweep.equations import Acoustic, Acoustic3D, AcousticCurvilinear, Elastic
+from sweep.initial_state import at_rest
+from sweep.propagator import BoundarySaving, Ckpt, EagerOptions, Full, PropTorch
+
+from conftest import ricker
+
+# canonical gradient-test model (2-D 48 x 56, 3-D 24 x 20 x 24)
+DT, DH, SO = 0.0015, 10.0, 4
+SHAPE2, NT2, ABCN2 = (48, 56), 120, 30
+SHAPE3, NT3, ABCN3 = (24, 20, 24), 60, 10
+SRC2 = np.array([[SHAPE2[1] // 2, SHAPE2[0] // 4]])
+_RX = np.arange(0, SHAPE2[1], 6)
+REC2 = np.stack([_RX, np.full(_RX.size, 2)], -1)[None]
+_r3x = np.arange(2, SHAPE3[2] - 2, 6)
+_gy, _gx = np.meshgrid(np.arange(2, SHAPE3[1] - 2, 6), _r3x, indexing="ij")
+SRC3 = np.array([[SHAPE3[2] // 2, SHAPE3[1] // 2, SHAPE3[0] // 4]])
+REC3 = np.stack([_gx.ravel(), _gy.ravel(), np.full(_gx.size, 2)], -1)[None]
+
+MEMORIES = {"full": Full, "ckpt": lambda: Ckpt(chunks=7), "boundary": BoundarySaving}
+# Comparing strategies: eager boundary saving leaves a float32-level error on
+# the outermost M..M+1 model cells next to an absorbing face (with or without
+# a state; docs/user-guide/memory.md), which a buffer of M + 1 cells moves
+# onto cropped cells -- on every strategy, so all of them solve one grid.
+RIM = SO // 2 + 1
+
+
+def _wavelet(nt):
+    return torch.as_tensor(ricker(nt, DT, 10.0, 0.06), dtype=torch.float32)
+
+
+def _vp(shape=SHAPE2):
+    ramp = torch.linspace(1800.0, 2400.0, shape[0]).reshape((-1,) + (1,) * (len(shape) - 1))
+    vp = ramp.expand(shape).clone()
+    box = tuple(slice(s // 3, 2 * s // 3) for s in shape)
+    vp[box] += 180.0
+    return vp
+
+
+def _prop(memory="full", eq=None, shape=SHAPE2, abcn=ABCN2, **kw):
+    eq = eq if eq is not None else Acoustic(spatial_order=SO)
+    mem = MEMORIES[memory]() if isinstance(memory, str) else memory
+    return PropTorch(eq, impl="eager", shape=shape, dev="cpu", dh=DH, dt=DT, abcn=abcn, memory=mem,
+                     eager_options=EagerOptions(use_compile=False), **kw)
+
+
+def _bump(shape=SHAPE2, seed=0):
+    """A smooth random field, zero on the model's outer cells."""
+    g = torch.Generator().manual_seed(seed)
+    f = torch.randn((1, 1) + shape, generator=g)
+    f = torch.nn.functional.avg_pool2d(f, 5, 1, 2) if len(shape) == 2 else f
+    f = f[0, 0]
+    edge = tuple(slice(3, s - 3) for s in shape)
+    out = torch.zeros(shape)
+    out[edge] = f[edge]
+    return out
+
+
+def _dot(a, b):
+    return float((a.double() * b.double()).sum())
+
+
+def _rel(a, b):
+    return float((a.double() - b.double()).norm() / b.double().norm())
+
+
+# ---------------------------------------------------------------------------
+# 1. a zero state is no state
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("memory", list(MEMORIES))
+def test_zero_state_is_bit_identical_to_no_state(memory):
+    prop = _prop(memory)
+    out = []
+    for state in (None, {"p": torch.zeros(SHAPE2), "pressure_prev": torch.zeros(SHAPE2)}):
+        vp = _vp().requires_grad_()
+        kw = {} if state is None else {"initial_state": state}
+        rec = prop(_wavelet(NT2), SRC2, REC2, models=[vp], **kw)
+        rec.square().sum().backward()
+        out.append((rec.detach(), vp.grad))
+    assert torch.equal(out[0][0], out[1][0])
+    assert torch.equal(out[0][1], out[1][1])
+
+
+# ---------------------------------------------------------------------------
+# 2. one rollout = two rollouts, the second from the first's final state
+# ---------------------------------------------------------------------------
+
+def _resume(prop, wavelet, src, rec, vp, k):
+    full, final = prop(wavelet, src, rec, models=[vp], return_final_state=True)
+    r1, f1 = prop(wavelet[:k], src, rec, models=[vp], return_final_state=True)
+    r2, f2 = prop(wavelet[k:], src, rec, models=[vp], initial_state=f1, return_final_state=True)
+    return full, final, torch.cat([r1, r2], dim=1), f2
+
+
+def test_resume_is_bit_exact_2d():
+    prop = _prop("full")
+    full, final, joined, f2 = _resume(prop, _wavelet(NT2), SRC2, REC2, _vp(), 47)
+    assert set(final) == set(prop.wavefield_names)
+    assert all(tuple(t.shape) == (1,) + tuple(prop._runtime_shape()) for t in final.values())
+    assert torch.equal(joined, full)
+    assert all(torch.equal(f2[n], final[n]) for n in final)
+
+
+def test_resume_is_bit_exact_3d_on_cpml_strips():
+    prop = _prop("full", eq=Acoustic3D(spatial_order=SO), shape=SHAPE3, abcn=ABCN3)
+    full, final, joined, f2 = _resume(prop, _wavelet(NT3), SRC3, REC3, _vp(SHAPE3), 23)
+    assert prop._backend_impl._strips is not None       # the 3-D default
+    assert torch.equal(joined, full)
+    assert all(torch.equal(f2[n], final[n]) for n in final)
+
+
+def test_final_state_with_snapshots_and_snapshot_grid():
+    """``(record, snapshots, final_state)``; the last snapshot is the final
+    state with its halo cropped, and a snapshot-grid state is accepted."""
+    prop = _prop("full")
+    vp = _vp()
+    rec, snaps, final = prop(_wavelet(40), SRC2, REC2, models=[vp], return_wavefield=True,
+                             return_final_state=True)
+    last = snaps[-1, 0, :, 0]
+    assert torch.equal(last, prop._crop_runtime_halo(final["h1"]).detach())
+    # snapshot 19 is the state after step 19: steps 20.. continue from it
+    r2 = prop(_wavelet(40)[20:], SRC2, REC2, models=[vp],
+              initial_state={n: snaps[19, i, :, 0] for i, n in enumerate(prop.wavefield_names)})
+    # the cropped halo holds the stencil's spill, deep in the PML: not bit-exact
+    assert _rel(r2, rec[:, 20:]) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 3. against the analytic solution: a Gaussian at rest in a homogeneous medium
+# ---------------------------------------------------------------------------
+
+C, SIGMA, T_END, HALF, RADIUS = 2000.0, 40.0, 0.04, 280.0, 200.0
+
+
+def _hankel_solution(r, t):
+    """p(r, t) = int_0^inf k A(k) cos(c k t) J0(k r) dk, A(k) = sigma^2
+    exp(-sigma^2 k^2 / 2) the Hankel transform of exp(-r^2 / 2 sigma^2)."""
+    from scipy.special import j0
+    k = np.linspace(0.0, 12.0 / SIGMA, 6001)
+    f = k * SIGMA**2 * np.exp(-0.5 * (SIGMA * k) ** 2) * np.cos(C * k * t)
+    vals = f[None] * j0(k[None] * r[:, None])
+    return ((vals[:, 1:] + vals[:, :-1]) * 0.5 * np.diff(k)[None]).sum(1)
+
+
+def _gaussian_error(h, start):
+    n = int(round(2 * HALF / h)) + 1
+    nt = int(round(T_END / (0.25 * h / C)))
+    x = (np.arange(n) - (n - 1) / 2) * h
+    r = np.hypot(*np.meshgrid(x, x))
+    p0 = torch.tensor(np.exp(-0.5 * (r / SIGMA) ** 2), dtype=torch.float32)
+    prop = PropTorch(Acoustic(spatial_order=8), impl="eager", shape=(n, n), dev="cpu", dh=h,
+                     dt=T_END / nt, abcn=20, memory=Full(), eager_options=EagerOptions(use_compile=False))
+    vp = torch.full((n, n), C)
+    state = at_rest(prop, p0, [vp], start=start)
+    _, final = prop(torch.zeros(nt), np.array([[0, 0]]), np.array([[[0, 0]]]), models=[vp],
+                    initial_state=state, return_final_state=True)
+    u = prop.crop(prop._crop_runtime_halo(final["h1"][0])).numpy()
+    inside = r < RADIUS
+    ref = _hankel_solution(r[inside], T_END)
+    return np.abs(u[inside] - ref).max() / np.abs(ref).max()
+
+
+def test_at_rest_against_hankel_solution():
+    """Grid and time step halved together at a fixed CFL number (so = 8, so
+    the time step dominates): the Taylor start converges at second order,
+    repeating u^0 as u^-1 at first order (its p_t(0) is O(dt))."""
+    pytest.importorskip("scipy")
+    taylor = [_gaussian_error(h, "taylor") for h in (8.0, 4.0)]
+    repeat = [_gaussian_error(h, "repeat") for h in (8.0, 4.0)]
+    order_taylor = np.log2(taylor[0] / taylor[1])
+    order_repeat = np.log2(repeat[0] / repeat[1])
+    assert 1.8 < order_taylor < 2.3, (taylor, order_taylor)
+    assert 0.8 < order_repeat < 1.2, (repeat, order_repeat)
+    assert taylor[1] < 0.05 * repeat[1]
+    assert taylor[1] < 5e-4
+
+
+# ---------------------------------------------------------------------------
+# 4. gradients
+# ---------------------------------------------------------------------------
+
+def _to64(obj, seen):
+    """Every float32 tensor an equation holds, as float64 (test_eager_dd.py)."""
+    if torch.is_tensor(obj):
+        return obj.double() if obj.dtype == torch.float32 else obj
+    if isinstance(obj, (list, tuple)) and not hasattr(obj, "_fields"):
+        return type(obj)(_to64(o, seen) for o in obj)
+    if isinstance(obj, dict):
+        return {k: _to64(v, seen) for k, v in obj.items()}
+    if hasattr(obj, "__dict__") and type(obj).__module__.startswith("sweep.") and id(obj) not in seen:
+        seen.add(id(obj))
+        for k, v in list(vars(obj).items()):
+            nv = _to64(v, seen)
+            if nv is not v:
+                setattr(obj, k, nv)
+    return obj
+
+
+@pytest.fixture
+def eager_fp64(monkeypatch):
+    """The FD eager path hard-codes float32; map it to float64 for this test
+    (same discrete operator, double arithmetic), as test_eager_dd.py does."""
+    import sweep.propagator._torch_eager as te
+
+    class _Torch64:
+        float32 = torch.float64
+
+        def __getattr__(self, n):
+            return getattr(torch, n)
+    monkeypatch.setattr(te, "torch", _Torch64())
+
+
+def test_state_gradient_element_wise_in_float64(eager_fp64):
+    """d<record, r>/d state at single cells -- in the model, next to its edge,
+    in the PML, in the halo -- of h1 and h2, against <J e_i, r>."""
+    prop = _prop("full")
+    _to64(prop._backend_impl.equation, set())
+    vp = _vp().double()
+    rt = tuple(prop._runtime_shape())
+    zero = torch.zeros(NT2, dtype=torch.float64)
+    r = torch.randn((1, NT2, REC2.shape[1], 1), generator=torch.Generator().manual_seed(8), dtype=torch.float64)
+    u = {n: torch.zeros(rt, dtype=torch.float64, requires_grad=True) for n in ("h1", "h2")}
+    rec = prop(zero, SRC2, REC2, models=[vp], initial_state=u)
+    assert rec.dtype == torch.float64
+    (rec * r).sum().backward()
+    halo, pad = prop._runtime_fd_halo(), ABCN2
+    cells = [(halo + pad + 20, halo + pad + 30), (halo + pad, halo + pad + 5),
+             (halo + 10, halo + pad + 28), (1, 60)]
+    for name in u:
+        for cell in cells:
+            e = torch.zeros(rt, dtype=torch.float64)
+            e[cell] = 1.0
+            ref = float((prop(zero, SRC2, REC2, models=[vp], initial_state={name: e}) * r).sum())
+            got = float(u[name].grad[cell])
+            assert ref != 0.0 and abs(got - ref) <= 1e-12 * abs(ref), (name, cell, got, ref)
+
+
+@pytest.mark.parametrize("memory", list(MEMORIES))
+def test_state_gradient_is_the_adjoint(memory):
+    """<J v, r> = <v, J^T r> for J: (h1, h2) -> record, the source off."""
+    prop = _prop(memory)
+    vp = _vp()
+    v = {"h1": _bump(seed=1), "h2": _bump(seed=2)}
+    jv = prop(torch.zeros(NT2), SRC2, REC2, models=[vp], initial_state=v)
+    r = torch.randn(jv.shape, generator=torch.Generator().manual_seed(3))
+    u = {n: torch.zeros(SHAPE2, requires_grad=True) for n in v}
+    (prop(torch.zeros(NT2), SRC2, REC2, models=[vp], initial_state=u) * r).sum().backward()
+    lhs = _dot(jv, r)
+    rhs = sum(_dot(v[n], u[n].grad) for n in v)
+    assert abs(lhs - rhs) / abs(lhs) < 1e-5, (lhs, rhs)
+
+
+def test_at_rest_gradient_is_the_adjoint():
+    """The Taylor state is linear in p0 as well: the same check through it."""
+    prop = _prop("full")
+    vp = _vp()
+    v = _bump(seed=4)
+    jv = prop(torch.zeros(NT2), SRC2, REC2, models=[vp], initial_state=at_rest(prop, v, [vp]))
+    r = torch.randn(jv.shape, generator=torch.Generator().manual_seed(5))
+    p0 = torch.zeros(SHAPE2, requires_grad=True)
+    (prop(torch.zeros(NT2), SRC2, REC2, models=[vp], initial_state=at_rest(prop, p0, [vp])) * r).sum().backward()
+    lhs, rhs = _dot(jv, r), _dot(v, p0.grad)
+    assert abs(lhs - rhs) / abs(lhs) < 1e-5, (lhs, rhs)
+
+
+def _joint_gradient(memory):
+    prop = _prop(memory, boundary_buffer=RIM)
+    vp = _vp().requires_grad_()
+    p0 = (5.0 * _bump(seed=6)).requires_grad_()
+    rec = prop(_wavelet(NT2), SRC2, REC2, models=[vp], initial_state=at_rest(prop, p0, [vp]))
+    rec.square().sum().backward()
+    return rec.detach(), vp.grad, p0.grad
+
+
+def test_memory_strategies_agree_on_state_and_model_gradients():
+    ref = _joint_gradient("full")
+    for memory in ("ckpt", "boundary"):
+        rec, g_vp, g_p0 = _joint_gradient(memory)
+        assert torch.equal(rec, ref[0]), memory
+        assert _rel(g_p0, ref[2]) < 1e-5, (memory, _rel(g_p0, ref[2]))
+        assert _rel(g_vp, ref[1]) < 1e-5, (memory, _rel(g_vp, ref[1]))
+
+
+@pytest.mark.parametrize("free_surface", [False, True], ids=["pml", "free_surface"])
+def test_state_reaching_the_model_edge_under_boundary_saving(free_surface):
+    """A state that is non-zero up to the model edge, its two levels
+    different there (the boundary-saving ring takes in model cells next to the
+    PML, and lies inside the model below a free surface).  The state's
+    gradient is the full tape's; the model's too, away from the rim of M + 1
+    cells that boundary saving leaves at float32 level next to an absorbing
+    face (docs/user-guide/memory.md), as without a state."""
+    g = torch.Generator().manual_seed(11)
+    f = 5.0 * torch.nn.functional.avg_pool2d(torch.randn((1, 1) + SHAPE2, generator=g), 7, 1, 3)[0, 0]
+    grads = {}
+    for memory in ("full", "boundary"):
+        prop = _prop(memory, free_surface=free_surface)
+        vp = _vp().requires_grad_()
+        h1, h2 = f.clone().requires_grad_(), (0.9 * f).requires_grad_()
+        rec = prop(_wavelet(NT2), SRC2, REC2, models=[vp], initial_state={"h1": h1, "h2": h2})
+        rec.square().sum().backward()
+        grads[memory] = (vp.grad, h1.grad, h2.grad)
+    (vp_bs, *state_bs), (vp_full, *state_full) = grads["boundary"], grads["full"]
+    for a, b in zip(state_bs, state_full):
+        assert _rel(a, b) < 1e-6, _rel(a, b)
+    inner = (slice(RIM, -RIM),) * 2
+    assert _rel(vp_bs[inner], vp_full[inner]) < 1e-5, _rel(vp_bs[inner], vp_full[inner])
+
+
+def test_state_alone_records_the_rollout():
+    """Neither model nor wavelet requires grad: the state alone makes the
+    rollout one autograd records, under every strategy."""
+    for memory in MEMORIES:
+        prop = _prop(memory)
+        p0 = _bump(seed=7).requires_grad_()
+        rec = prop(_wavelet(NT2), SRC2, REC2, models=[_vp()], initial_state={"p": p0})
+        assert rec.requires_grad, memory
+        rec.square().sum().backward()
+        assert p0.grad is not None and p0.grad.abs().max() > 0, memory
+
+
+# ---------------------------------------------------------------------------
+# 5. refusals
+# ---------------------------------------------------------------------------
+
+def _call(prop, **kw):
+    return prop(_wavelet(20), SRC2, REC2, models=[_vp()], **kw)
+
+
+@pytest.mark.parametrize("state, match", [
+    ({"nope": torch.zeros(SHAPE2)}, "not a wavefield"),
+    ({"p": torch.zeros(SHAPE2), "h1": torch.zeros(SHAPE2)}, "twice"),
+    ({"p": torch.zeros((10, 10))}, "has shape"),
+    ({"p": torch.zeros((3,) + SHAPE2)}, "3 shots"),
+    ({"p": torch.zeros(SHAPE2, dtype=torch.int32)}, "floating-point"),
+    ({"p": None}, "leave the field out"),
+    ([torch.zeros(SHAPE2)], "must be a dict"),
+])
+def test_bad_state_is_refused(state, match):
+    with pytest.raises((ValueError, TypeError), match=match):
+        _call(_prop(), initial_state=state)
+
+
+def test_return_final_state_must_be_a_bool():
+    with pytest.raises(TypeError, match="True or False"):
+        _call(_prop(), return_final_state=1)
+
+
+def test_boundary_saving_refuses_a_state_in_the_pml():
+    prop = _prop("boundary")
+    vp = _vp().requires_grad_()
+    pml = torch.zeros(prop.shape)
+    pml[1, 1] = 1.0
+    with pytest.raises(NotImplementedError, match="outside the model grid"):
+        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"p": pml})
+    with pytest.raises(NotImplementedError, match="CPML memory field"):
+        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"psix": pml})
+    # the same state without a gradient to save a boundary for runs
+    prop(_wavelet(20), SRC2, REC2, models=[_vp()], initial_state={"p": pml})
+
+
+def test_state_between_the_cpml_strips_is_refused():
+    prop = _prop("full", eq=Acoustic3D(spatial_order=SO), shape=SHAPE3, abcn=ABCN3)
+    psi = torch.zeros(prop.shape)
+    psi[tuple(s // 2 for s in prop.shape)] = 1.0
+    name = next(n for n, ax in zip(prop.wavefield_names, prop._backend_impl._strips.axes) if ax is not None)
+    with pytest.raises(ValueError, match="between the CPML strips"):
+        prop(_wavelet(10), SRC3, REC3, models=[_vp(SHAPE3)], initial_state={name: psi})
+
+
+def test_free_surface_refuses_a_state_in_its_halo():
+    prop = _prop(free_surface=True)
+    grid = torch.zeros(prop._runtime_shape())
+    grid[0, 20] = 1.0
+    with pytest.raises(ValueError, match="free surface"):
+        _call(prop, initial_state={"p": grid})
+    _call(prop, initial_state={"p": _bump()})        # the model grid has no halo
+
+
+def test_free_surface_of_a_first_order_equation_is_refused():
+    eq = Elastic(spatial_order=SO)
+    prop = _prop(eq=eq, free_surface=True)
+    with pytest.raises(NotImplementedError, match="free surface"):
+        prop(_wavelet(10), SRC2, REC2, models=[_vp(), _vp() / 1.73, torch.full(SHAPE2, 1000.0)],
+             initial_state={"sxx": torch.zeros(SHAPE2)})
+
+
+def test_custom_gradient_is_refused():
+    prop = _prop()
+    prop.register_gradient("vp", lambda fwd, adj, models, dt, dh: torch.zeros_like(models[0]))
+    with pytest.raises(NotImplementedError, match="custom gradient"):
+        prop(_wavelet(10), SRC2, REC2, models=[_vp().requires_grad_()], return_final_state=True)
+
+
+def test_curvilinear_grid_is_refused():
+    eq = AcousticCurvilinear(spatial_order=SO, device="cpu", backend="torch")
+    prop = PropTorch(eq, shape=SHAPE2, free_surface=True, abcn=20, dh=DH, dt=0.001, memory=Full(),
+                     impl="eager", eager_options=EagerOptions(use_compile=False))
+    with pytest.raises(NotImplementedError, match="curvilinear"):
+        _call(prop, initial_state={"p": torch.zeros(SHAPE2)})
+
+
+def test_at_rest_needs_one_second_order_pair():
+    eq = Elastic(spatial_order=SO)
+    with pytest.raises(NotImplementedError, match="velocities at zero"):
+        at_rest(_prop(eq=eq), torch.zeros(SHAPE2))
+    with pytest.raises(ValueError, match="taylor"):
+        at_rest(_prop(), torch.zeros(SHAPE2), start="euler")
+
+
+def test_impl_c_refuses_even_the_defaults():
+    prop = PropTorch(Acoustic(spatial_order=SO), impl="c", shape=SHAPE2, dev="cpu", dh=DH, dt=DT,
+                     abcn=ABCN2)
+    if prop.impl != "c":
+        pytest.skip("no compiled core here")
+    for kw in ({"initial_state": None}, {"return_final_state": False}):
+        with pytest.raises(NotImplementedError, match="impl='eager'"):
+            _call(prop, **kw)
+
+
+@pytest.mark.parametrize("where", ["jax", "sem", "model_parallel", "eager_dd"])
+def test_other_backends_refuse(where):
+    """Refused first thing in the entry point, before it reads any state of
+    its own (so an unbuilt instance shows it)."""
+    if where == "jax":
+        pytest.importorskip("jax")
+        from sweep.propagator.jax import PropJax as cls
+        call = cls.__call__
+    elif where == "sem":
+        from sweep.sem.prop_base import PropSEM as cls
+        call = cls.forward
+    elif where == "model_parallel":
+        from sweep.parallel.dd_propagator import ModelParallel as cls
+        call = cls.__call__
+    else:
+        from sweep.parallel.eager_dd import EagerModelParallel as cls
+        call = cls.forward
+    with pytest.raises(NotImplementedError, match="initial_state="):
+        call(object.__new__(cls), _wavelet(10), SRC2, REC2, initial_state={})

@@ -37,6 +37,7 @@ _LAZY_SUBMODULES = {
     "autodiff",
     "backend",
     "equations",
+    "initial_state",
     "memory",
     "operators",
     "propagator",

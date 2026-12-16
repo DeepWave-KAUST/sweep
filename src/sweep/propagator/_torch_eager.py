@@ -23,6 +23,7 @@ from sweep.propagator._second_order import (DIFFERENCE_ALTERNATIVES, JVP_ALTERNA
                                             substitute_for)
 from sweep.propagator._eager_boundary_saving import _EagerBoundarySavingMixin
 from sweep.propagator._torch_eager_custom_grad import _CustomGradientMixin
+from sweep import initial_state as _state
 
 
 _DYNAMO_LIMIT_WARNED = False
@@ -730,12 +731,13 @@ class _PropTorchEager(
         return _default_steps_per_call(self.ndim, self.dev, records)
 
     @staticmethod
-    def _records(models, wavelet_steps):
-        """Whether autograd records a rollout of ``models`` and the wavelet:
-        grad mode on and one of them requires grad."""
+    def _records(models, wavelet_steps, fields=()):
+        """Whether autograd records a rollout of ``models``, the wavelet and
+        the initial ``fields``: grad mode on and one of them requires grad."""
         return torch.is_grad_enabled() and (
             any(m.requires_grad for m in models)
-            or any(w.requires_grad for w in wavelet_steps[:1]))
+            or any(w.requires_grad for w in wavelet_steps[:1])
+            or any(f.requires_grad for f in fields))
 
     def _steps_fn(self, k):
         """The compiled ``steps_func`` for calls of ``k`` steps (one wrapper
@@ -956,7 +958,7 @@ class _PropTorchEager(
         time (an ElasticTTI rollout 7x slower without gradients, too).
         """
         models = runtime_models
-        records = self._records(models, wavelet_steps)
+        records = self._records(models, wavelet_steps, wavefield)
         k = self._resolved_steps_per_call(records)
         chunk_size = -(-int(max(1, self.ckpt_chunks)) // k) * k
         num_wavefields = len(wavefield)
@@ -1009,7 +1011,7 @@ class _PropTorchEager(
         state after its step.  Returns ``(wavefield, record)``; the snapshots,
         which are detached host copies, are still written in place.
         """
-        records = self._records(runtime_models, wavelet_steps)
+        records = self._records(runtime_models, wavelet_steps, wavefield)
         k = 1 if return_wavefield else self._resolved_steps_per_call(records)
         # Set up compiling the calls (nothing compiles yet), then decide on the
         # dict, which follows use_compile: off from construction before torch
@@ -1063,6 +1065,10 @@ class _PropTorchEager(
                 f"snapshot_grid must be 'physical' or 'computational'; got {snapshot_grid!r}")
         if models is not None and not isinstance(models, (list, tuple)):
             models = list(models)
+        # A forward from a given state (sweep.initial_state), and the state it
+        # ends in; both refused below where the rollout cannot honour them.
+        initial_state = kwargs.pop("initial_state", None)
+        return_final_state = kwargs.pop("return_final_state", False)
         self._warn_pml_reference_velocity(
             models if models is not None else self.parameters(), kwargs)
 
@@ -1072,9 +1078,12 @@ class _PropTorchEager(
         # forward modelling on the full tape only, and refuses the rest. A
         # call that records no such gradient takes the standard path.
         registered = self._registered_recording(models)
+        _state.check_call(self, initial_state, return_final_state, registered)
+        state_tensors = [v for v in (initial_state or {}).values() if isinstance(v, torch.Tensor)]
         # a dual tensor is refused whenever such a condition is registered,
         # whether or not this call records its gradient
-        self._refuse_forward_ad(wavelet, models, bool(self._registered_indices("gradient")))
+        self._refuse_forward_ad(wavelet, list(models or ()) + state_tensors,
+                                bool(self._registered_indices("gradient")))
         if registered:
             self._refuse_custom_gradient_call(adj, return_wavefield)
             return self._custom_gradient_forward(
@@ -1153,8 +1162,17 @@ class _PropTorchEager(
         # zeroed in place by every call, but a chunk checkpoint saves its
         # inputs, the first chunk's being these: a second forward before the
         # first one's backward bumped their version, and that backward raised.
-        wavefield = [torch.zeros(shape, dtype=torch.float32, device=self.dev)
-                     for shape in shapes]
+        # A given initial state is padded into them out of place (its own copy,
+        # so its gradient comes back through the padding).
+        given = _state.resolve(self, initial_state, batch_size, dtype=torch.float32)
+        if given:
+            idx = sorted(given)
+            for k, t in zip(idx, self._guard_create_graph([given[k] for k in idx])):
+                given[k] = t
+        wavefield = _state.initial_wavefield(self, given, shapes, dtype=torch.float32)
+        # Boundary saving keeps a non-zero step-0 input for its backward (an
+        # all-zero one is rebuilt as before, so it matches the call without it).
+        self._initial_state_given = any(bool(t.detach().ne(0).any()) for t in given.values())
         if self.use_ckpt and self.ckpt_mode != "chunk":
             raise ValueError(f"Unsupported ckpt_mode '{self.ckpt_mode}' for PropTorch. Expected 'chunk'.")
         if self.use_ckpt and return_wavefield:
@@ -1162,20 +1180,21 @@ class _PropTorchEager(
 
         # Every rollout builds its record fresh (stacked, never a workspace
         # buffer), so it is returned without a defensive copy.
-        if self.use_ckpt and self._records(runtime_models, wavelet_steps):
+        records = self._records(runtime_models, wavelet_steps, wavefield)
+        if self.use_ckpt and records:
             # A call autograd does not record has nothing to recompute: under
             # checkpointing it takes the plain steps below, as under boundary
             # saving (return_wavefield still raises, above).
             wavefield, record = self._rollout_ckpt(
                 wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj
             )
-        elif getattr(self, "_eager_bs", False) and (
-                return_wavefield or self._records(runtime_models, wavelet_steps)):
+        elif getattr(self, "_eager_bs", False) and (return_wavefield or records):
             # A call autograd does not record has no backward to save a boundary
             # for: under boundary saving it takes the plain steps below, as
             # impl='c' skips its boundary (return_wavefield still raises).
             if return_wavefield:
                 raise ValueError("return_wavefield is not supported with eager boundary saving.")
+            _state.check_boundary_saving(self, given)
             wavefield, record = self._rollout_eager_bs(
                 wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj
             )
@@ -1186,12 +1205,13 @@ class _PropTorchEager(
             )
 
         self.last_wavefields = tuple(self._full_wavefields(wavefield)) if self.store_last_wavefield else None
+        final = (_state.final_state(self, wavefield),) if return_final_state else ()
         if not has_aux:
-            return record
+            return (record, *final) if final else record
         # ``snapshots`` is allocated per call above, so it aliases no workspace
         # and needs no defensive copy -- and may be mapped in place.
         if snapshot_grid != "computational":
             snapshots = self._curvilinear_snapshots(snapshots)
-        return record, snapshots
+        return (record, snapshots, *final)
 
     forward_base = forward

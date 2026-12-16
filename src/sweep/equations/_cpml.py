@@ -285,6 +285,28 @@ class StripLayout:
             out.append(f)
         return out
 
+    def split_full(self, field, full, name=None):
+        """The eager state of wavefield ``field`` from its full-grid tensor
+        ``full``: ``[full]`` for a field held on the full grid, ``[lo, hi]``
+        (views of ``full``) for a strip-held one -- the inverse of
+        :meth:`full_fields`. A strip-held field has no cells between its
+        strips, so a non-zero value there raises instead of being dropped."""
+        ax = self.axes[field]
+        if ax is None:
+            return [full]
+        (w0, w1), _, _ = self.strips[ax]
+        n = full.shape[ax]
+        gap = full.narrow(ax, w0, n - w0 - w1)
+        if bool(gap.detach().ne(0).any()):
+            label = f"{name!r}" if name is not None else f"field {field}"
+            raise ValueError(
+                f"initial_state[{label}] is non-zero between the CPML strips (cells {w0}.."
+                f"{n - w1 - 1} of axis {ax} on the runtime grid). The memory field only exists on "
+                "the absorbing strips, where its profiles are non-zero, so those values would be "
+                "dropped. Zero them, or build the propagator with "
+                "eager_options=EagerOptions(cpml_strips=False) to keep the field on the full grid.")
+        return [full.narrow(ax, 0, w0), full.narrow(ax, n - w1, w1)]
+
 
 def _dilate(mask, r):
     out = mask.clone()
