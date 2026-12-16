@@ -109,6 +109,13 @@ and this project adheres to
   ("aot_autograd does not currently support double backward"). `Ckpt()`'s
   refusal, which named `Full()` alone, names `use_compile=False` too. First
   derivatives are unchanged.
+- Eager, `register_gradient`: an exception raised during the backward by the
+  registered condition reached the caller, but on the CPU the process then
+  aborted at exit (`Fatal Python error: gilstate_tss_set`, exit code 134). The
+  backward steps PyTorch had already queued stay on the calling thread until
+  its next backward, and they kept a receiver index that shares memory with a
+  NumPy array until after the interpreter had finalized. Such an exception now
+  makes one trivial CPU backward run at exit, which releases them first.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients
