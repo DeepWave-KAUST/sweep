@@ -205,6 +205,30 @@ and this project adheres to
   gradient stays finite up to 2**48 times a unit Ricker in 2-D and 2**52 in
   3-D (eager up to 2**46 and 2**50), where it overflowed from 2**40 and 2**44.
   The step time is the same within 1% (A100).
+- SEM: a receiver exactly on an element edge, face or corner was located in
+  whichever element the search tried first. On a Quad9 / Hex27 mesh that order
+  follows the element centres' round-off, so the float32 and the float64 mesh
+  of one model took opposite sides (205 of a 2-D model's 633 edge grid points;
+  in 3-D the y faces), and `impl='c'`, which runs float32, read other elements
+  than an eager float64 run. The fields the elements hold apart jump across the
+  edge: there the Biot records (`BiotVSSEM2DDeformed`, `BiotVSSEM3DDeformed`)
+  differed by 2.5e-2 in `qz` and 5e-4 to 3e-3 in the stresses. On a Quad4 /
+  Hex8 mesh `int(x / dx_e)` put the point on the lower side wherever a grid
+  spacing float64 does not hold (0.1, 7.3) rounds the quotient down. Every mesh
+  now puts a point on a face in the element with the higher index along each
+  axis (to its right, below it, at larger y), at local coordinate -1 there, in
+  both dtypes; on a float32 Quad9 / Hex27 mesh the band that counts as on the
+  face grows with the largest coordinate over the element size (a 58 km line
+  of 29 m elements puts its edge points 1.1e-4 off the edges, past the fixed
+  1e-4 there was). The element-local records of such receivers now come from
+  those elements; float64 took the one above before, and in 3-D mostly the
+  lower one in x and y. Continuous fields change at round-off. Sources are
+  stamped on the shared nodes, or by `EdgeStamp` over every element at the
+  point, and do not change, except a moment source on a long float32 mesh that
+  the fixed band missed, now spread over the elements there too. On
+  `AcousticElasticSEM2D` a receiver exactly on the sea floor takes the rock's
+  recipe in both dtypes (`p` is `-kappa div u`); put a hydrophone just above
+  the floor.
 - A source or receiver outside the model ran without a word, and what it gave
   depended on where it sat and on the impl. In the absorbing pad it was damped
   (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);

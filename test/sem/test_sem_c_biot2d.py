@@ -18,6 +18,8 @@ by the relative L2 error (bounds and measured values at ``REC_TOL`` / ``GRAD_TOL
   where the moduli gradients are ~1e-33 per pascal and the C kernels' flush to zero
   put them off by 4e-3 to 0.75 before PropSEM scaled its backward by a power of two
   (``sweep.sem.backward_scale``);
+* receivers on element edges and corners, where the flux and the stresses of the
+  elements jump;
 * the checkpointed adjoint (PropSEM's default here) against the save-all.
 
 A cosine bound cannot stand in for these: cos >= 1 - 1e-4 admits a 1.4% error
@@ -53,6 +55,7 @@ RECV = ["vx", "vz", "p", "qx", "qz", "sxx", "szz", "sxz"]
 #
 #   records                                  9.7e-6  (9.0e-6)
 #   records, pore-pressure injection         5.0e-4  (4.3e-4), all eight fields
+#   records on element edges (EDGE_REC)      2.4e-5  (2.6e-5), q_x, A100 and Ada
 #   gradient in M                            3.8e-4  (2.9e-4)
 #   gradient in M, pore-pressure injection   2.4e-3  (2.1e-3)
 #   gradient in m                            1.9e-5  (2.1e-5)
@@ -71,7 +74,7 @@ RECV = ["vx", "vz", "p", "qx", "qz", "sxx", "szz", "sxz"]
 # 1.1e-4 in m / b against the float64 of now -- the backward of the drag operators'
 # matrix_exp, the less accurate the larger its cotangent -- and passed all the same:
 # the unscaled eager float64 they were compared with was off as much.
-REC_TOL, REC_TOL_INJECTION = 3e-5, 1.5e-3
+REC_TOL, REC_TOL_INJECTION, REC_TOL_EDGE = 3e-5, 1.5e-3, 8e-5
 GRAD_TOL = 3e-5
 GRAD_TOL_PER_MODEL = {"M": 1.5e-3, "m": 6e-5}
 GRAD_TOL_M_INJECTION = 5e-3
@@ -118,12 +121,13 @@ def _rel(a, b):
 
 def _run(impl, models, src_type, *, eq=BiotVSSEM2DDeformed, free_surface=False,
          memory=None, equation_options=None, src=(20, 10), amp=1e10,
-         dtype=torch.float32, scale=None, misfit="weighted", recv=RECV, rec_z=22.5):
+         dtype=torch.float32, scale=None, misfit="weighted", recv=RECV, rec_z=22.5,
+         rec=None):
     """Records, ``{model: gradient}`` and the misfit's scale of one run.
     ``misfit="weighted"`` weighs every field by ``1 / scale`` (its peak in the run, or the
     ``scale`` given -- the reference's, so that both runs differentiate the same
     function); ``"l2"`` is ``sum(s**2)``. ``recv=None`` records PropSEM's default
-    fields."""
+    fields. The receivers are eight at depth ``rec_z`` (model cells), or ``rec``."""
     kw = {} if memory is None else {"memory": memory}
     if equation_options:
         kw["equation_options"] = equation_options
@@ -132,11 +136,10 @@ def _run(impl, models, src_type, *, eq=BiotVSSEM2DDeformed, free_surface=False,
                 impl=impl, source_type=src_type, receiver_type=recv, **kw)
     assert p.impl == impl
     ms = [t.to(dtype).clone().cuda().requires_grad_(True) for t in models]
-    # inside an element row (rows are 4 cells): on an edge, as at z = 24, a receiver
-    # records the stress and flux copies of whichever element the locator tries first,
-    # which follows the rounding of the element centres in the mesh dtype -- the
-    # float64 reference then records the other element's copies (qz 2.5e-2 away)
-    rec = np.stack([np.arange(6, 36, 4), np.full(8, rec_z)], 1)[None]
+    if rec is None:
+        # inside an element row (rows are 4 cells), where the bounds above were measured;
+        # receivers on edges are test_receivers_on_element_edges_match_eager_float64's
+        rec = np.stack([np.arange(6, 36, 4), np.full(8, rec_z)], 1)[None]
     s = p((amp * _ricker(NT, DT, F0)).to(dtype).cuda(), np.array([list(src)]), rec,
           models=ms)
     if misfit == "l2":
@@ -204,6 +207,24 @@ def test_water_over_porous_rock_over_dry_rock_matches_eager():
     dry = biot_elastic(4200.0, 2400.0, 2500.0)
     models = _layered(mesh, [0.0, 80.0, 240.0], [water, poro, dry])
     _check(models, src_type=["p"], src=(20, 4), free_surface=True, memory=Full())
+
+
+#: receivers on a row edge, on corners, on a column edge (model cells)
+EDGE_REC = np.array([[[x, 24] for x in (6, 14, 22, 30)] + [[x, 24] for x in (8, 16, 24, 32)]
+                     + [[x, 22] for x in (12, 20, 28)]], dtype=float)
+
+
+def test_receivers_on_element_edges_match_eager_float64():
+    """A receiver on an element edge or corner records the flux and the stresses of the
+    element it is located in, and these jump across the edge. The locator chose that
+    element by the mesh dtype's round-off, so c (float32) and eager float32 read other
+    elements than eager float64: q_z 1.9e-2 off, the stresses 3.9e-4 to 2.8e-3, the
+    gradients 0.28 to 0.90 (A100, before the fix). Both take the element below / right
+    of the edge now (test_sem_point_locator_batch): over five c runs on an A100 and an
+    RTX 6000 Ada the records are within 2.4e-5 (q_x; eager float32 2.6e-5), the gradients
+    within 1.0e-5 (m 1.9e-5, M 3.0e-4)."""
+    _check(_rock(), src_type=["sxx", "szz"], memory=Full(), rec=EDGE_REC,
+           rec_tol=REC_TOL_EDGE)
 
 
 def test_viscous_memory_matches_eager():

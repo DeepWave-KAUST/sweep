@@ -424,7 +424,10 @@ so give these models on the GLL nodes (`(E, ngll, ngll)` arrays, e.g. from
 the centre depth of each element in `solver.mesh.z_e` -- the mesh includes
 the absorbing layer) with the interfaces on element edges. In a fluid, `q` is the fluid velocity (the `qx` / `qz`
 receivers) and `p` the pressure; `v` and the stresses are zero there, as `p`
-and `q` are in a dry solid.
+and `q` are in a dry solid. The stresses and `q` are element-local and jump
+across an element edge; a receiver on one records those of the element to its
+right or below it (and at larger y in 3-D), on both backends and in both
+dtypes.
 
 The interfaces are those of SPECFEM2D. Between a solid (porous or dry) and a
 fluid, the fluid's pressure acts on the solid and the solid's normal
