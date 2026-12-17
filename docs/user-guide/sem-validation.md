@@ -523,10 +523,13 @@ flag is refused on paths that ring nodes only, rather than silently doing
 nothing. Read the split as `u` being inside the
 march recursion (`march_fin` injects it, `march_asm` reads it back to
 rebuild the histories and the acceleration) while the element histories only
-feed the imaging transpose. That reading is not established: the coupled
-path has the same `u` rings and shows none of the cost, and neither the
-checkpoints (disabling them changes nothing) nor march length (the ratio is
-flat in nt) account for the difference. The elastic and fluid-solid
+feed the imaging transpose. That reading is not established. The solid of
+the coupled path has the same `u` rings, and its int8 ring costs too (rim:
+3.8e-05 / 1.1e-04 / 2.6e-04 against the fp32 rim's 5.9e-06 / 1.3e-05 /
+6.6e-06, above), but how that cost splits between its node and element rings
+has not been measured; and neither the checkpoints (disabling them changes
+nothing) nor march length (the ratio is flat in nt) account for the
+difference. The elastic and fluid-solid
 paths are fp32-only regardless — `SemElasticCpml*Input` carries no
 `band_kind`/`band_scale` — and say so rather than silently storing fp32.
 
