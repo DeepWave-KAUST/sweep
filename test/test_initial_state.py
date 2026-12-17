@@ -460,6 +460,49 @@ def test_velocity_stress_free_surface_state_gradient():
             assert _rel(grads[memory][n], grads["full"][n]) < 1e-5, (memory, n)
 
 
+@pytest.mark.parametrize("name", ["AcousticVTI", "AcousticTTI"])
+@pytest.mark.parametrize("mode", ["adjoint", "frozen"])
+def test_qp_state_gradient_needs_the_exact_mode(name, mode):
+    """The qP step is nonlinear in the field, and the 'adjoint' / 'frozen'
+    backwards are not its derivative in the field (83% / 69% off a central
+    difference on AcousticVTI / AcousticTTI 'adjoint'): a state that requires
+    grad is refused; detached, or under no_grad, it runs."""
+    from sweep.equations import _registry
+    eq = _registry.get_equation(name)(spatial_order=SO, s_gradient=mode)
+    prop = _prop(eq=eq)
+    models = [_vp()] + [torch.full(SHAPE2, v) for v in (0.1, 0.05, 0.3)][:len(eq.models) - 1]
+    state = {"h1": _bump().requires_grad_()}
+    with pytest.raises(NotImplementedError, match="s_gradient='exact'"):
+        prop(_wavelet(10), SRC2, REC2, models=models, initial_state=state)
+    prop(_wavelet(10), SRC2, REC2, models=models, initial_state={"h1": state["h1"].detach()})
+    with torch.no_grad():
+        prop(_wavelet(10), SRC2, REC2, models=models, initial_state=state)
+
+
+def test_qp_exact_state_gradient_against_central_difference(eager_fp64):
+    """AcousticVTI(s_gradient='exact'): <d record / d state, v> against a
+    central difference of the record along v, in float64."""
+    from sweep.equations import AcousticVTI
+    prop = _prop(eq=AcousticVTI(spatial_order=SO, s_gradient="exact"))
+    _to64(prop._backend_impl.equation, set())
+    models = [_vp().double(), torch.full(SHAPE2, 0.1, dtype=torch.float64),
+              torch.full(SHAPE2, 0.05, dtype=torch.float64)]
+    g = torch.Generator().manual_seed(4)
+    u = {n: _bump(seed=s).double() for n, s in (("h1", 1), ("h2", 2))}
+    v = {n: _bump(seed=s).double() for n, s in (("h1", 3), ("h2", 4))}
+    zero = torch.zeros(60, dtype=torch.float64)
+    r = torch.randn((1, 60, REC2.shape[1], 1), generator=g, dtype=torch.float64)
+    x = {n: t.clone().requires_grad_() for n, t in u.items()}
+    (prop(zero, SRC2, REC2, models=models, initial_state=x) * r).sum().backward()
+    got = sum(float((x[n].grad * v[n]).sum()) for n in u)
+    eps = 1e-5
+    with torch.no_grad():
+        fp = prop(zero, SRC2, REC2, models=models, initial_state={n: u[n] + eps * v[n] for n in u})
+        fm = prop(zero, SRC2, REC2, models=models, initial_state={n: u[n] - eps * v[n] for n in u})
+    ref = float(((fp - fm) * r).sum()) / (2 * eps)
+    assert abs(got - ref) <= 1e-5 * abs(ref), (got, ref)   # measured 2e-7; adjoint mode 0.36
+
+
 def test_custom_gradient_is_refused():
     prop = _prop()
     prop.register_gradient("vp", lambda fwd, adj, models, dt, dh: torch.zeros_like(models[0]))

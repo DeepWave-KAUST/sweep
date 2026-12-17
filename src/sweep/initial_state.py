@@ -35,7 +35,10 @@
 Only the finite-difference eager backend starts from a given state; impl='c',
 PropJax, PropSEM and ModelParallel refuse both arguments.  On the eager backend
 they are refused with a registered custom gradient or imaging condition and on
-a boundary-fitted (curvilinear) grid.  With a free surface, a field of the
+a boundary-fitted (curvilinear) grid.  A state that requires grad is refused on
+the qP equations (AcousticVTI, AcousticTTI) unless they are built with
+``s_gradient='exact'``: their default and 'frozen' backwards are by design not
+the derivative of the forward in the field.  With a free surface, a field of the
 state must be zero on the cells the surface holds at zero after every step: the
 stencil halo of a free face and the air above a topography for the
 second-order equations, the normal stress (and the Biot pressure) on the
@@ -105,6 +108,17 @@ def check_call(prop, initial_state, return_final_state, registered):
         raise TypeError(
             "initial_state must be a dict from wavefield name to tensor; got "
             f"{type(initial_state).__name__}.")
+    eq = prop.equation
+    mode = getattr(eq, "s_gradient", None)
+    if (initial_state is not None and mode not in (None, "exact") and torch.is_grad_enabled()
+            and any(isinstance(v, torch.Tensor) and v.requires_grad for v in initial_state.values())):
+        raise NotImplementedError(
+            f"initial_state= that requires grad on {type(eq).__name__}(s_gradient={mode!r}): the "
+            "qP step is nonlinear in the field (S_n takes its direction from the field's own "
+            f"gradient), and the {mode!r} backward is by design not the derivative of the forward "
+            "in the field, so the state's gradient would be wrong by tens of percent. Build the "
+            f"equation with {type(eq).__name__}(s_gradient='exact') and memory=Full() for the "
+            "state's gradient, or pass the state detached for the model gradient alone.")
 
 
 def _names(prop):
