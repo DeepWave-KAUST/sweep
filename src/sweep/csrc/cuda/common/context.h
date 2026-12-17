@@ -299,6 +299,40 @@ struct SolverContext {
     inline bool in_pml_3d(int ix, int iy, int iz, int halo) const {
         return in_pml_x(ix, halo) || in_pml_y(iy, halo) || in_pml_z(iz, halo);
     }
+    // ---- The same band for staggered-grid (half-node) kernels -------------
+    // A field on the half node i + 1/2 takes the half-node profile there, and
+    // on a high face that profile is already nonzero one cell before the band
+    // (at phys_*1(M) - 1, whose half node lies inside it).  A staggered kernel
+    // must run its CPML branch on that cell too, or it drops the memory
+    // variable there.  sg_hi(axis) is that extra cell: 1 on a high face with a
+    // pad, 0 on a free-surface face (pad 0), a zero-width face or a DD cut.
+    // The low faces need nothing: there the half node of the band's last cell
+    // is still inside the band.
+    __host__ __device__
+    inline int sg_hi(int axis) const {
+        const bool cut = axis == 0 ? cut_z_hi() : (axis == 1 ? cut_y_hi() : cut_x_hi());
+        return (!cut && padHi(axis) > 0) ? 1 : 0;
+    }
+    __host__ __device__
+    inline bool in_sg_pml_x(int ix, int halo) const {
+        return ix < phys_x0(halo) || ix >= phys_x1(halo) - sg_hi(2);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_y(int iy, int halo) const {
+        return iy < phys_y0(halo) || iy >= phys_y1(halo) - sg_hi(1);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_z(int iz, int halo) const {
+        return iz < phys_z0(halo) || iz >= phys_z1(halo) - sg_hi(0);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_2d(int ix, int iz, int halo) const {
+        return in_sg_pml_x(ix, halo) || in_sg_pml_z(iz, halo);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_3d(int ix, int iy, int iz, int halo) const {
+        return in_sg_pml_x(ix, halo) || in_sg_pml_y(iy, halo) || in_sg_pml_z(iz, halo);
+    }
     // ---- Cells a CPML update must run on: the band plus the db leak cell ----
     // db = np.gradient(b) (equations/pml.py) is nonzero on the first cell past
     // a band, so a kernel whose CPML branch carries db * du must run it there

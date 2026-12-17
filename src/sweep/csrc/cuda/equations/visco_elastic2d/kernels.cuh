@@ -95,9 +95,9 @@ __device__ __forceinline__ long visco_elastic2d_strip_x(const SolverContext& sol
 __device__ __forceinline__ bool visco_elastic2d_in_cpml(const SolverContext& solver, int ix, int iz, int halo)
 {
     return (!solver.cut_x_lo() && ix < solver.padLo(2) + halo) ||
-           (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo) ||
+           (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo - solver.sg_hi(2)) ||
            (!solver.cut_z_lo() && iz < solver.padLo(0) + halo) ||
-           (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo);
+           (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
 }
 
 // One cell of visco_elastic2d_stress_kernel: everything after the kernel's

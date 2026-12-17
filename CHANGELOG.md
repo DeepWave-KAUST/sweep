@@ -161,6 +161,15 @@ and this project adheres to
     after the stress half-step. Records now agree with `impl='c'` to the
     float32 rounding of eager. Uncompiled, a step is 0-4% (second-order) and
     3-14% (first-order) slower; compiled, it is unchanged.
+- `impl='c'`, the staggered-grid classes `Elastic`, `ElasticBorn`,
+  `ElasticVRR`, `ElasticTTISG`, `ViscoElastic`, `DASMu`, `DASZhao`,
+  `AcousticVTI1st` (2-D) and `DASZhao3D`, `AcousticVTI1st3D`: on the high side
+  of an axis the CPML branch started one cell late, so the memory variable of
+  the half-cell fields was dropped in the cell just before the absorbing band.
+  With a 10-cell layer the records of `Elastic` differed from eager's by
+  2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
+  CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
+  a 3-D one about 1%.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients
