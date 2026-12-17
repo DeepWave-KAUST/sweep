@@ -16,11 +16,11 @@ and this project adheres to
   the fused adjoint runs the interior cells on the interior kernel's own body.
   Bit-identical to `"split"` at every `spatial_order`. Three kernels per
   forward step instead of nine (six instead of eighteen per gradient step);
-  per-step GPU time with one shot and a 20-cell CPML, fused/split, is 0.58 to
-  0.67 at 32^3, 0.76 to 0.80 at 64^3 and 0.93 to 0.96 at 128^3 forward on a
-  V100, A100 PCIe and RTX 6000 Ada, up to 1.07 at 192^3; `"split"` stays the
-  default. The fused forward is 1.00 to 1.04 times v0.3.5's on the V100, 1.02
-  to 1.07 on the A100 and 0.87 to 1.09 on the Ada (32^3 to 192^3, 1 and 4
+  per-step GPU time with one shot and a 20-cell CPML, fused/split, is 0.56 to
+  0.64 at 32^3, 0.72 to 0.77 at 64^3 and 0.90 to 0.93 at 128^3 forward on a
+  V100, A100 PCIe and RTX 6000 Ada, up to 1.04 at 192^3; `"split"` stays the
+  default. The fused forward is 0.96 to 1.00 times v0.3.5's on the V100, 0.99
+  to 1.04 on the A100 and 0.79 to 1.13 on the Ada (32^3 to 192^3, 1 and 4
   shots).
 - `impl="c"`, `Acoustic` (2-D): `CUDAOptions(step_launch="split" | "fused")`.
   `"split"` (the default, unchanged) runs the interior and the CPML ring as two
@@ -148,8 +148,10 @@ and this project adheres to
   they now use the stencil of `spatial_order` too. The records of `impl='c'`
   and eager float64 now agree to 3e-7 to 3e-6, the float32 rounding of eager.
   Boundary saving for the two VRZ classes keeps a band 2M-1 cells wide (it
-  was M+1). The 3-D forward with `spatial_order=8` is 6-12% slower; order 4
-  is unchanged.
+  was M+1). With `spatial_order=8`, a 3-D `Acoustic3D` step takes 0.96 to
+  1.04 times as long as before on a V100 and an A100 PCIe for the forward and
+  0.82 to 0.96 for the gradient; on an RTX 6000 Ada 0.97 to 1.12 for the
+  forward and 0.90 to 1.00 for the gradient (32^3 to 192^3, 1 and 4 shots).
 - Eager: two differences from `impl='c'` at the edges of the grid.
   - On an axis with an absorbing layer on one side only (a free surface, or a
     face of width 0), the CPML strips split the axis at its middle, so a

@@ -310,16 +310,16 @@ Per-step GPU time, 2-D, FD8, 1 shot, 50-cell CPML, `fused` / `split`:
 
 | GPU | 32³ | 64³ | 96³ | 128³ | 192³ |
 | --- | --- | --- | --- | --- | --- |
-| V100 forward | 0.67 | 0.77 | 0.86 | 0.93 | 1.07 |
-| V100 gradient | 0.73 | 0.85 | 0.93 | 0.98 | 1.04 |
-| A100 PCIe forward | 0.58 | 0.76 | 0.88 | 0.96 | 1.06 |
-| A100 PCIe gradient | 0.61 | 0.78 | 0.90 | 0.97 | 1.05 |
-| RTX 6000 Ada forward | 0.63 | 0.80 | 0.97 | 0.93 | 0.86 |
-| RTX 6000 Ada gradient | 0.63 | 0.94 | 0.93 | 0.96 | 0.94 |
+| V100 forward | 0.64 | 0.75 | 0.82 | 0.90 | 1.04 |
+| V100 gradient | 0.70 | 0.80 | 0.88 | 0.93 | 0.99 |
+| A100 PCIe forward | 0.56 | 0.72 | 0.84 | 0.93 | 1.02 |
+| A100 PCIe gradient | 0.59 | 0.76 | 0.88 | 0.95 | 1.03 |
+| RTX 6000 Ada forward | 0.58 | 0.77 | 0.90 | 0.92 | 0.88 |
+| RTX 6000 Ada gradient | 0.58 | 0.87 | 0.90 | 0.90 | 0.93 |
 
-With 4 shots the `"fused"` forward is ahead up to about 96³ on a V100 or an
-A100 (0.81–0.95) and behind by up to 12% at 128³–192³; on an RTX 6000 Ada it
-is ahead at every size measured (0.86–0.93).
+With 4 shots the `"fused"` forward is ahead up to 128³ on a V100 (0.82–0.96)
+and up to 96³ on an A100 (0.80–0.97), and behind beyond that, by up to 8% at
+192³; on an RTX 6000 Ada it is ahead at every size measured (0.85–0.92).
 
 Below 1 means `"fused"` is faster. More shots per call act like a larger grid:
 in 2-D, with 8 to 16 shots the break-even edge drops to about 300² on an A100 or an
