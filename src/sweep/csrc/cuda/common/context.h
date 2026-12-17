@@ -326,6 +326,31 @@ struct SolverContext {
     inline bool in_cpml_3d(int ix, int iy, int iz, int halo) const {
         return in_cpml_x(ix, halo) || in_cpml_y(iy, halo) || in_cpml_z(iz, halo);
     }
+    // ---- Cells the fused CPML term d(a psi)/dx reaches: the band plus halo ----
+    // A d(a psi) taken as one stencil (operators/gradient.cuh fused_d_aPsi, as
+    // the eager reference takes it) is nonzero up to halo cells past a band
+    // (which also covers the db leak cell, halo >= 1).  A kernel running that
+    // term must run its CPML branch there.  A DD cut face has no band.
+    __host__ __device__
+    inline bool in_cpml_fused_x(int ix, int halo) const {
+        return ix < phys_x0(halo) + (cut_x_lo() ? 0 : halo) || ix >= phys_x1(halo) - (cut_x_hi() ? 0 : halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_y(int iy, int halo) const {
+        return iy < phys_y0(halo) + (cut_y_lo() ? 0 : halo) || iy >= phys_y1(halo) - (cut_y_hi() ? 0 : halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_z(int iz, int halo) const {
+        return iz < phys_z0(halo) + (cut_z_lo() ? 0 : halo) || iz >= phys_z1(halo) - (cut_z_hi() ? 0 : halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_2d(int ix, int iz, int halo) const {
+        return in_cpml_fused_x(ix, halo) || in_cpml_fused_z(iz, halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_3d(int ix, int iy, int iz, int halo) const {
+        return in_cpml_fused_x(ix, halo) || in_cpml_fused_y(iy, halo) || in_cpml_fused_z(iz, halo);
+    }
     // A stencil reaching `reach` cells either side of a cell meets the in_cpml
     // cells of a band face.  Cut faces are skipped: their halo is the
     // neighbour tile's interior, which in_cpml (like in_pml) counts as outside

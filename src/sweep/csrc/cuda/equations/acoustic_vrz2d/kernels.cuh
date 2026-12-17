@@ -283,12 +283,13 @@ __device__ __forceinline__ float vrz2d_split_grad_q_gradp(
 }
 
 // The cells the boundary-saving reverse step reconstructs, [x0, x1) x [z0, z1):
-// the physical box less its first cell on every face that carries a saved
-// band, which the strip restore (offset -M, width M + 1) writes instead.  A DD
-// cut face carries no band (common/boundary/strip.cuh drops it), so the box
-// keeps its cell at phys_*0() == M there and reconstructs it from the
-// exchanged halo.  Inset on a cut face as well, that cell was neither restored
-// nor reconstructed: it kept what the triple buffer held three steps earlier.
+// the physical box less its first M cells on every face that carries a saved
+// band -- the cells the fused CPML term d(a psi) reaches, which the strip
+// restore (offset -(M-1), width 2M-1) writes instead.  A DD cut face carries
+// no band (common/boundary/strip.cuh drops it), so the box keeps its cell at
+// phys_*0() == M there and reconstructs it from the exchanged halo.  Inset on
+// a cut face as well, that cell was neither restored nor reconstructed: it
+// kept what the triple buffer held three steps earlier.
 // One definition for acoustic_vrz2nd_nopml, the fused step of grad_tiled.cu
 // and the host core's rows (kernels.cu vrz2d_nopml_box); the 3-D twin is
 // acoustic_vrz3d/forward_split.cu launch_nopml.
@@ -296,8 +297,8 @@ struct Vrz2dReconBox { int x0, x1, z0, z1; };
 
 __host__ __device__ __forceinline__ Vrz2dReconBox vrz2d_recon_box(const SolverContext& s)
 {
-    return {s.phys_x0() + (s.cut_x_lo() ? 0 : 1), s.phys_x1() - (s.cut_x_hi() ? 0 : 1),
-            s.phys_z0() + (s.cut_z_lo() ? 0 : 1), s.phys_z1() - (s.cut_z_hi() ? 0 : 1)};
+    return {s.phys_x0() + (s.cut_x_lo() ? 0 : s.M), s.phys_x1() - (s.cut_x_hi() ? 0 : s.M),
+            s.phys_z0() + (s.cut_z_lo() ? 0 : s.M), s.phys_z1() - (s.cut_z_hi() ? 0 : s.M)};
 }
 
 // One cell of acoustic_vrz2nd_nopml: everything after the kernel's guards

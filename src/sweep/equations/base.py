@@ -859,8 +859,7 @@ class SecondOrderEquation(LaplaceGradientOps, WaveEquation):
         device, or its CPU and CUDA runs solve different schemes.
 
         Call after :meth:`init_separable_laplace`. Only meaningful for 2-D
-        equations — 3-D variants currently build their own
-        ``self.grad_kernels`` dict from a custom 3-D stencil.
+        equations; 3-D equations call :meth:`init_grad_kernels_3d`.
         """
         self.gkernel_x = to_backend(
             self.kf(self.so, derivative_order=1, mode='x',
@@ -873,6 +872,34 @@ class SecondOrderEquation(LaplaceGradientOps, WaveEquation):
             backend=self.backend, device=self.device,
         )
         self.grad_kernels = {-2: self.gkernel_z, -1: self.gkernel_x}
+        if self.backend == 'torch':
+            from sweep.operators.torch import register_stencil
+            for k in self.grad_kernels.values():
+                register_stencil(k)
+
+    def init_grad_kernels_3d(self):
+        """Build 3-D 1st-derivative fixed-stencil kernels of the equation's FD order.
+
+        The 3-D twin of :meth:`init_grad_kernels`: ``self.grad_kernels =
+        {-3: z, -2: y, -1: x}``, each a ``(1, 1, n, n, n)`` stencil with the
+        ``spatial_order`` first-derivative coefficients along its axis -- the
+        operator ``impl='c'`` takes the CPML derivatives with.  Without them
+        ``self.gradient`` falls back to ``torch.gradient`` (second order), and
+        eager runs another CPML scheme than ``impl='c'``.
+        """
+        from .acoustic_vrz import _gradient_kernel3d
+        c = self.so // 2
+        thin = {-3: (slice(None), slice(c, c + 1), slice(c, c + 1)),
+                -2: (slice(c, c + 1), slice(None), slice(c, c + 1)),
+                -1: (slice(c, c + 1), slice(c, c + 1), slice(None))}
+        # One axis of the (n, n, n) stencil cube, (1, 1, n, 1, 1) and its
+        # rotations: the same taps, so the same values, but an uncompiled
+        # conv3d over n instead of n**3 cells (all but n of them zero).
+        self.grad_kernels = {
+            ax: to_backend(np.ascontiguousarray(_gradient_kernel3d(self.so, ax)[(0, 0) + thin[ax]][None, None]),
+                           backend=self.backend, device=self.device)
+            for ax in (-3, -2, -1)
+        }
         if self.backend == 'torch':
             from sweep.operators.torch import register_stencil
             for k in self.grad_kernels.values():

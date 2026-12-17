@@ -243,7 +243,6 @@ __global__ void __launch_bounds__(256) adj3d_shell(
     float Lx_glx, Dx_ggx = 0.0f;
     if (inx) {
         float ax_ = cpml.ax[ix], bx_ = cpml.bx[ix];
-        float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
         float gtmpx0 = bx_ * f.zetax[idx] + (1.0f + bx_) * gw;
         float lx0 = (1.0f + bx_) * gtmpx0;   // centre tap, difference form
         Lx_glx = 0.0f;
@@ -256,10 +255,10 @@ __global__ void __launch_bounds__(256) adj3d_shell(
             Lx_glx += lc[k] * (tap_diff((1.0f + bxp) * tp, lx0) + tap_diff((1.0f + bxm) * tm, lx0));
             Dx_ggx += gc[k] * ((bxp * f.psix[np] + cpml.dbxdx[nixp] * tp)
                              - (bxm * f.psix[nm] + cpml.dbxdx[nixm] * tm));
-            Dx_gqx += gc[k] * (cpml.ax[nixp] * tp - cpml.ax[nixm] * tm);
+            Dx_gqx += gc[k] * (tp - tm);   // d(gtmp)/dx (ax applied at psix_out)
         }
         Lx_glx *= invdx2; Dx_ggx *= invdx; Dx_gqx *= invdx;
-        psix_out[oidx]  = ax_ * f.psix[idx] + daxdx * gtmpx0 - Dx_gqx;
+        psix_out[oidx]  = ax_ * (f.psix[idx] - Dx_gqx);
         zetax_out[oidx] = ax_ * (f.zetax[idx] + gw);
     } else {
         Lx_glx = 0.0f;
@@ -272,7 +271,6 @@ __global__ void __launch_bounds__(256) adj3d_shell(
     float Ly_gly, Dy_ggy = 0.0f;
     if (iny) {
         float ay_ = cpml.ay[iy], by_ = cpml.by[iy];
-        float daydy = gradient<2, Order, X>(cpml.ay, iy, 0, 0, grad_ctx_y);
         float gtmpy0 = by_ * f.zetay[idx] + (1.0f + by_) * gw;
         float ly0 = (1.0f + by_) * gtmpy0;   // centre tap, difference form
         Ly_gly = 0.0f;
@@ -285,10 +283,10 @@ __global__ void __launch_bounds__(256) adj3d_shell(
             Ly_gly += lc[k] * (tap_diff((1.0f + byp) * tp, ly0) + tap_diff((1.0f + bym) * tm, ly0));
             Dy_ggy += gc[k] * ((byp * f.psiy[np] + cpml.dbydy[niyp] * tp)
                              - (bym * f.psiy[nm] + cpml.dbydy[niym] * tm));
-            Dy_gqy += gc[k] * (cpml.ay[niyp] * tp - cpml.ay[niym] * tm);
+            Dy_gqy += gc[k] * (tp - tm);   // d(gtmp)/dy (ay applied at psiy_out)
         }
         Ly_gly *= invdy2; Dy_ggy *= invdy; Dy_gqy *= invdy;
-        psiy_out[oidx]  = ay_ * f.psiy[idx] + daydy * gtmpy0 - Dy_gqy;
+        psiy_out[oidx]  = ay_ * (f.psiy[idx] - Dy_gqy);
         zetay_out[oidx] = ay_ * (f.zetay[idx] + gw);
     } else {
         Ly_gly = 0.0f;
@@ -301,7 +299,6 @@ __global__ void __launch_bounds__(256) adj3d_shell(
     float Lz_glz, Dz_ggz = 0.0f;
     if (inz) {
         float az_ = cpml.az[iz], bz_ = cpml.bz[iz];
-        float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
         float gtmpz0 = bz_ * f.zetaz[idx] + (1.0f + bz_) * gw;
         float lz0 = (1.0f + bz_) * gtmpz0;   // centre tap, difference form
         Lz_glz = 0.0f;
@@ -314,10 +311,10 @@ __global__ void __launch_bounds__(256) adj3d_shell(
             Lz_glz += lc[k] * (tap_diff((1.0f + bzp) * tp, lz0) + tap_diff((1.0f + bzm) * tm, lz0));
             Dz_ggz += gc[k] * ((bzp * f.psiz[np] + cpml.dbzdz[nizp] * tp)
                              - (bzm * f.psiz[nm] + cpml.dbzdz[nizm] * tm));
-            Dz_gqz += gc[k] * (cpml.az[nizp] * tp - cpml.az[nizm] * tm);
+            Dz_gqz += gc[k] * (tp - tm);   // d(gtmp)/dz (az applied at psiz_out)
         }
         Lz_glz *= invdz2; Dz_ggz *= invdz; Dz_gqz *= invdz;
-        psiz_out[oidx]  = az_ * f.psiz[idx] + dazdz * gtmpz0 - Dz_gqz;
+        psiz_out[oidx]  = az_ * (f.psiz[idx] - Dz_gqz);
         zetaz_out[oidx] = az_ * (f.zetaz[idx] + gw);
     } else {
         Lz_glz = 0.0f;

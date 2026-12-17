@@ -129,6 +129,20 @@ and this project adheres to
   its next backward, and they kept a receiver index that shares memory with a
   NumPy array until after the interpreter had finalized. Such an exception now
   makes one trivial CPU backward run at exit, which releases them first.
+- `impl='c'`, `AcousticBorn`, `AcousticVRZ`, `Acoustic3D`, `AcousticBorn3D`,
+  `AcousticVRZ3D`: the records differed from eager's by 2e-5 to 3e-4
+  (relative), and a data residual magnified that into gradient differences of
+  1e-3 to 1e-2. The C-PML term d(a psi)/dx was taken by the product rule,
+  a dpsi/dx + da/dx psi, in these kernels and by differencing the product in
+  eager. Both now difference the product with the stencil of `spatial_order`,
+  as `Acoustic` already did, and the adjoint is its exact transpose. Eager
+  `Acoustic3D` and `AcousticBorn3D` (and the 3-D equations `sweep.symbolic`
+  generates) took the first derivatives with second-order `torch.gradient`;
+  they now use the stencil of `spatial_order` too. The records of `impl='c'`
+  and eager float64 now agree to 3e-7 to 3e-6, the float32 rounding of eager.
+  Boundary saving for the two VRZ classes keeps a band 2M-1 cells wide (it
+  was M+1). The 3-D forward with `spatial_order=8` is 6-12% slower; order 4
+  is unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients

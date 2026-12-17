@@ -154,15 +154,19 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
     float*       u_this_b = u_this ? u_this + spatial_size * b : nullptr;
     const float* vp_b     = vp     + spatial_size * b;
 
-    // Per axis, the CPML branch runs on the band plus the one cell past it
-    // where db = np.gradient(b) is still nonzero (a and the own psi are 0
-    // there, so only db * du survives); a DD cut face has no band, no margin.
-    const bool in_pml_x = (ix < solver.phys_x0() + (solver.cut_x_lo() ? 0 : 1)) ||
-                          (ix >= solver.phys_x1() - (solver.cut_x_hi() ? 0 : 1));
-    const bool in_pml_y = (iy < solver.phys_y0() + (solver.cut_y_lo() ? 0 : 1)) ||
-                          (iy >= solver.phys_y1() - (solver.cut_y_hi() ? 0 : 1));
-    const bool in_pml_z = (iz < solver.phys_z0() + (solver.cut_z_lo() ? 0 : 1)) ||
-                          (iz >= solver.phys_z1() - (solver.cut_z_hi() ? 0 : 1));
+    constexpr bool is_runtime = (Order == -1);
+    constexpr int  M_static  = is_runtime ? 0 : (Order / 2);
+    const int halo = is_runtime ? solver.M : M_static;
+
+    // Per axis, the CPML branch runs on the band plus halo cells past it: the
+    // fused d(a psi) taps reach halo cells past the band (and db = np.gradient(b)
+    // leaks one).  A DD cut face has no band, no margin.
+    const bool in_pml_x = (ix < solver.phys_x0() + (solver.cut_x_lo() ? 0 : halo)) ||
+                          (ix >= solver.phys_x1() - (solver.cut_x_hi() ? 0 : halo));
+    const bool in_pml_y = (iy < solver.phys_y0() + (solver.cut_y_lo() ? 0 : halo)) ||
+                          (iy >= solver.phys_y1() - (solver.cut_y_hi() ? 0 : halo));
+    const bool in_pml_z = (iz < solver.phys_z0() + (solver.cut_z_lo() ? 0 : halo)) ||
+                          (iz >= solver.phys_z1() - (solver.cut_z_hi() ? 0 : halo));
 
     float lap_x = laplace<3, Order, X>(f.u_now, ix, iy, iz, lap_ctx);
     float lap_y = laplace<3, Order, Y>(f.u_now, ix, iy, iz, lap_ctx);
@@ -173,15 +177,13 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
     if (in_pml_x) {
         float dudx = gradient<3, Order, X>(f.u_now, ix, iy, iz, grad_ctx);
         long xi = solver.aux_rd_x3(iz, iy, ix);
-        float dpsixdx = gradient_at<Order>(f.psix, (int)xi, grad_ctx.sx,
-                                           grad_ctx.M, grad_ctx.coeff, grad_ctx.dx);
+        float daipsix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, (int)xi, grad_ctx.sx,
+                                                 halo, grad_ctx.coeff, grad_ctx.dx);
         float ax_ = cpml.ax[ix];
         float bx_ = cpml.bx[ix];
         float dbxdx_ = cpml.dbxdx[ix];
-        float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
 
-        float tmpx = ((1.f + bx_) * lap_x + dbxdx_ * dudx)
-                     + ax_ * dpsixdx + daxdx * f.psix[xi];
+        float tmpx = ((1.f + bx_) * lap_x + dbxdx_ * dudx) + daipsix_dx;
 
         w_sum += (1.f + bx_) * tmpx + ax_ * f.zetax[xi];
 
@@ -196,15 +198,13 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
     if (in_pml_y) {
         float dudy = gradient<3, Order, Y>(f.u_now, ix, iy, iz, grad_ctx);
         long yi = solver.aux_rd_y3(iz, iy, ix);
-        float dpsiydy = gradient_at<Order>(f.psiy, (int)yi, grad_ctx.sy,
-                                           grad_ctx.M, grad_ctx.coeff, grad_ctx.dy);
+        float daipsiy_dy = fused_d_aPsi<Order>(cpml.ay, f.psiy, iy, (int)yi, grad_ctx.sy,
+                                                 halo, grad_ctx.coeff, grad_ctx.dy);
         float ay_ = cpml.ay[iy];
         float by_ = cpml.by[iy];
         float dbydy_ = cpml.dbydy[iy];
-        float daydy = gradient<2, Order, X>(cpml.ay, iy, 0, 0, grad_ctx_y);
 
-        float tmpy = ((1.f + by_) * lap_y + dbydy_ * dudy)
-                     + ay_ * dpsiydy + daydy * f.psiy[yi];
+        float tmpy = ((1.f + by_) * lap_y + dbydy_ * dudy) + daipsiy_dy;
 
         w_sum += (1.f + by_) * tmpy + ay_ * f.zetay[yi];
 
@@ -219,15 +219,13 @@ __global__ void __launch_bounds__(256) a3d_fwd_shell(
     if (in_pml_z) {
         float dudz = gradient<3, Order, Z>(f.u_now, ix, iy, iz, grad_ctx);
         long zi = solver.aux_rd_z3(iz, iy, ix);
-        float dpsizdz = gradient_at<Order>(f.psiz, (int)zi, grad_ctx.sz,
-                                           grad_ctx.M, grad_ctx.coeff, grad_ctx.dz);
+        float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, (int)zi, grad_ctx.sz,
+                                                 halo, grad_ctx.coeff, grad_ctx.dz);
         float az_ = cpml.az[iz];
         float bz_ = cpml.bz[iz];
         float dbzdz_ = cpml.dbzdz[iz];
-        float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
 
-        float tmpz = ((1.f + bz_) * lap_z + dbzdz_ * dudz)
-                     + az_ * dpsizdz + dazdz * f.psiz[zi];
+        float tmpz = ((1.f + bz_) * lap_z + dbzdz_ * dudz) + daipsiz_dz;
 
         w_sum += (1.f + bz_) * tmpz + az_ * f.zetaz[zi];
 
@@ -486,8 +484,10 @@ template<int Order>
 void launch_fwd(const FwdArgs& a, const SolverContext& ctx)
 {
     const Box all = fdtd::computed_box(ctx);
-    // the cells with no axis in its CPML band or on the db leak cell past it
-    const RowBox in{fdtd::intersect(fdtd::phys_box(ctx, 1), all)};
+    // the cells no axis' CPML terms reach: the coefficient band plus halo (the
+    // d(a psi) taps reach halo cells past the band; the adjoint's clear box
+    // uses M + 1).  Cut faces keep the halo.
+    const RowBox in{fdtd::intersect(fdtd::phys_box(ctx, ctx.M), all)};
     if (ctx.single_launch) {   // step_launch="fused": one launch, same cells, same bits
         const RowBox r{all};
         if (fdtd::empty(r)) return;

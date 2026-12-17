@@ -358,3 +358,35 @@ struct GradientGPU<-1, ND, Direction> {
         return grad;
     }
 };
+
+// ---- CPML: the fused product derivative d(a*psi)/dx ----------------------
+// Shared by every second-order CPML kernel (acoustic2d, acoustic3d, acoustic_born2d/3d,
+// acoustic_vrz2d/3d), so that all of them run the scheme the eager reference runs
+// (sweep.equations._cpml.cpml_axis_update: grad_op(a * psi)).
+// Accessor returning (a · psi) at a stencil tap: a is a 1-D profile (neighbour
+// stride 1 along the differencing axis), psi a 2-D field at linear index idx
+// with the given stride.  Feeding this to centered_gradient_stencil computes the
+// FUSED product derivative  d(a·psi)/dx  in a single stencil — matching the
+// eager reference grad_op(a*psi) (and deepwave's DIFFX1(AX_PSIX)).  Replaces the
+// product-rule split  a·d(psi) + d(a)·psi, which needs d(psi) AND d(a) held live
+// at once -> higher register pressure.
+struct AProductAccessor {
+    const float* __restrict__ a;
+    const float* __restrict__ psi;
+    int a_pos;
+    int idx;
+    int psi_stride;
+    __device__ __forceinline__ float operator()(int offset) const {
+        return a[a_pos + offset] * psi[idx + offset * psi_stride];
+    }
+};
+
+template<int Order>
+__device__ __forceinline__
+float fused_d_aPsi(const float* __restrict__ a, const float* __restrict__ psi,
+                   int a_pos, int idx, int psi_stride,
+                   int M, const float* __restrict__ coeff, float h)
+{
+    return centered_gradient_stencil<Order>(
+        AProductAccessor{a, psi, a_pos, idx, psi_stride}, M, coeff, h);
+}

@@ -1572,7 +1572,9 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             batch,
             staging_interval if staged else transfer_interval,
             self._image_method_active,
-            self.equation.so // 2 * cuda_layout.boundary_save_reach + 1 + frame,
+            (cuda_layout.boundary_save_width(self.equation.so // 2)
+             if cuda_layout.boundary_save_width is not None
+             else self.equation.so // 2 * cuda_layout.boundary_save_reach + 1) + frame,
             tangent_pad=cuda_layout.boundary_tangent_pad + frame,
             pad=self.pml_pad,   # ramp only: the C side's phys box includes the buffer
             cut_mask=getattr(self, "_dd_cut_mask", 0),
