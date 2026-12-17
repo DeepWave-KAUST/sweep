@@ -34,6 +34,13 @@ and this project adheres to
   0.96 gradient on an RTX 6000 Ada. Equations other than `Acoustic` and
   `Acoustic3D` refuse `"fused"`; `DDPropagator` runs `"split"`. The core ABI goes from 5 to 6 (one
   new input field), so a core built from an older tree is refused.
+- Finite differences: `forward(..., pml_r_val=...)` sets the target
+  reflection coefficient of the `cpmls` and `cpmlr` damping profiles, until
+  now fixed at 1e-3 (still the default; records without the argument are
+  unchanged, bit for bit). `sweep.equations.pml.suggested_r_val(kind, width)`
+  gives a value that follows the PML width, for use with `max_vel` = the
+  model's maximum velocity; on Acoustic and Elastic from 20 cells on it
+  reflects 3–1000 times less than the defaults. `spml` refuses the argument.
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,
   `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
