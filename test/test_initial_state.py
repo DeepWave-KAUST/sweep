@@ -391,12 +391,73 @@ def test_free_surface_refuses_a_state_in_its_halo():
     _call(prop, initial_state={"p": _bump()})        # the model grid has no halo
 
 
-def test_free_surface_of_a_first_order_equation_is_refused():
+# A velocity-stress free surface (image method): each step zeroes the normal
+# stress on the surface row (szz on the top face, sxx on a left face) and
+# rebuilds the halo above it from the interior, so the halo is never read.
+def _elastic(memory="full", faces=True):
     eq = Elastic(spatial_order=SO)
-    prop = _prop(eq=eq, free_surface=True)
-    with pytest.raises(NotImplementedError, match="free surface"):
-        prop(_wavelet(10), SRC2, REC2, models=[_vp(), _vp() / 1.73, torch.full(SHAPE2, 1000.0)],
-             initial_state={"sxx": torch.zeros(SHAPE2)})
+    return _prop(memory, eq=eq, free_surface=faces, pml_type=eq.default_pml_type,
+                 source_type=["sxx", "szz"], receiver_type=["vx", "vz"])
+
+
+def _elastic_models():
+    return [_vp(), _vp() / 1.73, torch.full(SHAPE2, 1000.0)]
+
+
+def _elastic_state(seed):
+    """A smooth state on every non-CPML field, zero on the outer model cells
+    (so on the surface row, and inside the boundary-saving box)."""
+    return {n: 1e-3 * _bump(seed=seed + i) for i, n in enumerate(("vx", "vz", "sxx", "szz", "sxz"))}
+
+
+@pytest.mark.parametrize("faces", [True, ("top", "left")], ids=["top", "top_left"])
+def test_velocity_stress_free_surface(faces):
+    prop = _elastic(faces=faces)
+    w, k = _wavelet(NT2), NT2 // 2
+    with torch.no_grad():
+        straight = prop(w, SRC2, REC2, models=_elastic_models())
+        first, final = prop(w[:k], SRC2, REC2, models=_elastic_models(), return_final_state=True)
+        second = prop(w[k:], SRC2, REC2, models=_elastic_models(), initial_state=final)
+    assert torch.equal(torch.cat([first, second], 1), straight)
+    pad = prop._backend_impl._runtime_padding()      # (x low, x high, z low, z high)
+    top, left = int(pad[2]), int(pad[0])               # model row 0 / column 0 on the runtime grid
+    # the halo above the surface is not held at zero, and its values change nothing
+    # (right of a left face's surface column, which reaches into the corner)
+    assert bool(final["sxx"][:, :top, left + 1:].ne(0).any())
+    halo = {n: t.clone() for n, t in final.items()}
+    for t in halo.values():
+        t[:, :top, left + 1:] += 1.0
+    with torch.no_grad():
+        again = prop(w[k:], SRC2, REC2, models=_elastic_models(), initial_state=halo)
+    assert torch.equal(again, second)
+    # the normal stress on the surface row is held at zero: a state there is refused
+    held = [("szz", (top, 20))] + ([("sxx", (20, left))] if isinstance(faces, tuple) else [])
+    for name, cell in held:
+        bad = {n: t.clone() for n, t in final.items()}
+        bad[name][(slice(None),) + cell] = 1.0
+        with pytest.raises(ValueError, match="free surface"):
+            prop(w[k:], SRC2, REC2, models=_elastic_models(), initial_state=bad)
+
+
+def test_velocity_stress_free_surface_state_gradient():
+    """The state gradient under a velocity-stress free surface: a dot-product
+    test on Full, and Ckpt and boundary saving against Full."""
+    zw = torch.zeros(60)
+    r = torch.randn(_elastic()(zw, SRC2, REC2, models=_elastic_models()).shape,
+                    generator=torch.Generator().manual_seed(5))
+    grads = {}
+    for memory in MEMORIES:
+        state = {n: t.requires_grad_() for n, t in _elastic_state(0).items()}
+        (_elastic(memory)(zw, SRC2, REC2, models=_elastic_models(), initial_state=state) * r).sum().backward()
+        grads[memory] = {n: t.grad for n, t in state.items()}
+    v = _elastic_state(10)
+    with torch.no_grad():
+        jv = _elastic()(zw, SRC2, REC2, models=_elastic_models(), initial_state=v)
+    lhs, rhs = _dot(jv, r), sum(_dot(v[n], grads["full"][n]) for n in v)
+    assert abs(lhs - rhs) <= 1e-5 * abs(lhs)
+    for memory in ("ckpt", "boundary"):
+        for n in v:
+            assert _rel(grads[memory][n], grads["full"][n]) < 1e-5, (memory, n)
 
 
 def test_custom_gradient_is_refused():

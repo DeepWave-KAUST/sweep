@@ -34,10 +34,17 @@
 
 Only the finite-difference eager backend starts from a given state; impl='c',
 PropJax, PropSEM and ModelParallel refuse both arguments.  On the eager backend
-they are refused with a registered custom gradient or imaging condition, on a
-boundary-fitted (curvilinear) grid, and with a free surface on an equation
-whose surface is not the pressure-release zeroing of the second-order
-equations.  Under eager boundary saving the given state must be zero in the
+they are refused with a registered custom gradient or imaging condition and on
+a boundary-fitted (curvilinear) grid.  With a free surface, a field of the
+state must be zero on the cells the surface holds at zero after every step: the
+stencil halo of a free face and the air above a topography for the
+second-order equations, the normal stress (and the Biot pressure) on the
+surface row for the velocity-stress ones.  Those cells are found by running
+one step of the propagator itself from a random state, so the rule follows
+each equation's own surface (per-edge faces and 3-D included).  The halo of a
+velocity-stress surface is not held at zero, but its step never reads it (the
+image method rebuilds it from the interior), so a value there, a final state's
+included, is accepted and has no effect.  Under eager boundary saving the given state must be zero in the
 PML (and stencil halo) and in the CPML memory fields: the reconstruction
 replaces both with zeros.  Use ``memory=Full()`` or ``memory=Ckpt()`` for
 such a state.
@@ -174,38 +181,43 @@ def resolve(prop, initial_state, batch_size, dtype=torch.float32):
                 f"initial_state names {spec.name!r} twice, as {keys[k]!r} and {key!r}.")
         keys[k] = key
         given[k] = on_runtime_grid(prop, key, value, batch_size, dtype)
-    _check_free_surface(prop, given, keys)
     return given
 
 
-def _check_free_surface(prop, given, keys):
-    """A free surface zeroes its cells after every step (the halo band of each
-    free face, or the air above a topography); a given state that is not zero
-    there is refused instead of being changed."""
+def check_free_surface(prop, given, step_once, dtype=torch.float32):
+    """Refuse a given field that is non-zero where a free surface holds it at
+    zero.  ``step_once(fields)`` runs one source-free step of the rollout from
+    ``{index: (B, 1, *runtime) tensor}`` (the other fields at zero) and returns
+    the full fields after it.  Run from a random state, every cell it leaves at
+    exactly zero is one the step zeroes whatever its input: the surface's own
+    condition, which no forward reaches past, so a state non-zero there is one
+    no rollout produces.  The CPML memory fields are not checked here."""
     eq = prop.equation
     if not given or not getattr(eq, "free_surface", False):
         return
-    from sweep.equations.base import SecondOrderEquation
-    if not isinstance(eq, SecondOrderEquation):
-        raise NotImplementedError(
-            f"initial_state= with a free surface on {type(eq).__name__}: its surface condition is "
-            "not a zeroing a given state can be checked against yet. Build the propagator with "
-            "free_surface=False, or use a second-order acoustic equation.")
-    topo = getattr(prop, "_topo_rows_runtime", None)
-    for k, f in given.items():
-        g = f.detach()
-        if topo is not None:
-            from sweep.equations._free_surface import zero_above_topo
-            kept = zero_above_topo(g, topo, axis=-2 if prop.ndim == 2 else -3)
-            where = "above the topography (the air cells)"
-        else:
-            kept = eq._apply_free_surface((g,))[0]
-            where = "in the stencil halo of a free-surface face"
-        if not torch.equal(kept, g):
+    plain = [k for k, n in enumerate(prop.wavefield_names)
+             if not getattr(prop._wavefield_spec_index.get(n), "boundary_related", False)]
+    if not any(k in given for k in plain):
+        return
+    shape = next(iter(given.values())).shape
+    gen = torch.Generator().manual_seed(0)
+    probe = {k: torch.randn(shape, generator=gen).to(device=prop.dev, dtype=dtype) for k in plain}
+    with torch.no_grad():
+        after = step_once(probe)
+    for k in plain:
+        if k not in given:
+            continue
+        held = after[k] == 0
+        bad = held & given[k].detach().ne(0)
+        if bool(bad.any()):
+            name = prop.wavefield_names[k]
+            n_bad = int(bad[0, 0].sum()) if bad.dim() > 2 else int(bad.sum())
             raise ValueError(
-                f"initial_state[{keys[k]!r}] is non-zero {where}, where the free surface holds "
-                "every field at zero. Zero those cells (a state on the model grid or the PML grid "
-                "has no halo), or build the propagator with free_surface=False.")
+                f"initial_state[{name!r}] is non-zero on {n_bad} cell(s) the free surface of "
+                f"{type(eq).__name__} holds at zero after every step (the stencil halo of a free "
+                "face or the air above a topography for a second-order equation, the normal stress "
+                "on the surface row for a velocity-stress one), so no rollout reaches it. Zero those "
+                "cells, or build the propagator with free_surface=False.")
 
 
 def initial_wavefield(prop, given, shapes, dtype=torch.float32):

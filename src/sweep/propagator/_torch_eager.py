@@ -1169,6 +1169,14 @@ class _PropTorchEager(
             idx = sorted(given)
             for k, t in zip(idx, self._guard_create_graph([given[k] for k in idx])):
                 given[k] = t
+        if given:
+            def _one_step(fields):
+                out, _ = self._rollout_full(
+                    _state.initial_wavefield(self, fields, shapes, dtype=torch.float32),
+                    runtime_models, [torch.zeros_like(wavelet_steps[0])], src, rec, receivers,
+                    1, adj, False, None, {})
+                return self._full_wavefields(out)
+            _state.check_free_surface(self, given, _one_step, dtype=torch.float32)
         wavefield = _state.initial_wavefield(self, given, shapes, dtype=torch.float32)
         # Boundary saving keeps a non-zero step-0 input for its backward (an
         # all-zero one is rebuilt as before, so it matches the call without it).
