@@ -304,7 +304,10 @@ Per-step GPU time, FD8, 1 shot, 50-cell CPML, `fused` / `split`:
 | RTX 6000 Ada forward | 0.76 | 0.80 | 0.93 | 1.11 | 1.19 |
 | RTX 6000 Ada gradient | 0.73 | 0.82 | 0.88 | 0.99 | 0.96 |
 
-Below 1 means `"fused"` is faster. More shots per call act like a larger grid.
+Below 1 means `"fused"` is faster. More shots per call act like a larger grid:
+with 8 to 16 shots the break-even edge drops to about 300² on an A100 or an
+RTX 6000 Ada and to about 130²–240² on a V100, and `"fused"` gains at most
+about 10% below it.
 Domain decomposition (`DDPropagator`) always runs `"split"`.
 
 ## A full Option composition example
