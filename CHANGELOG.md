@@ -11,13 +11,17 @@ and this project adheres to
 
 ### Added
 - `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
-  3-D step runs the CPML shell kernel over every cell, with the interior cells
-  on the interior kernel's own body, so it is bit-identical to `"split"` at
-  every `spatial_order`. Three kernels per forward step instead of nine (six
-  instead of eighteen per gradient step); per-step GPU time with one shot and
-  a 20-cell CPML, fused/split, is 0.60 to 0.72 at 32^3 and 0.79 to 0.85 at
-  64^3 forward on a V100, A100 PCIe and RTX 6000 Ada, about 1 at 128^3 and up
-  to 1.08 at 192^3; `"split"` stays the default.
+  3-D forward runs the CPML shell kernel over every cell (a cell outside every
+  band takes the interior kernel's arithmetic there) in v0.3.5's 32x4x2 block;
+  the fused adjoint runs the interior cells on the interior kernel's own body.
+  Bit-identical to `"split"` at every `spatial_order`. Three kernels per
+  forward step instead of nine (six instead of eighteen per gradient step);
+  per-step GPU time with one shot and a 20-cell CPML, fused/split, is 0.58 to
+  0.67 at 32^3, 0.76 to 0.80 at 64^3 and 0.93 to 0.96 at 128^3 forward on a
+  V100, A100 PCIe and RTX 6000 Ada, up to 1.07 at 192^3; `"split"` stays the
+  default. The fused forward is 1.00 to 1.04 times v0.3.5's on the V100, 1.02
+  to 1.07 on the A100 and 0.87 to 1.09 on the Ada (32^3 to 192^3, 1 and 4
+  shots).
 - `impl="c"`, `Acoustic` (2-D): `CUDAOptions(step_launch="split" | "fused")`.
   `"split"` (the default, unchanged) runs the interior and the CPML ring as two
   kernels per step; `"fused"` runs one kernel over the whole grid, the one

@@ -129,25 +129,19 @@ __global__ void a3d_fwd_interior(
 }
 
 // ----------------------------------------------------------------- CPML shell
-// Fused (CUDAOptions(step_launch="fused")): one launch over every computed
-// cell; a cell inside `inner` (the interior launch's box) runs the interior
-// kernel's own body, so the step is the split one bit for bit.
-template<int Order, bool Fused = false>
+// Also the whole fused step (CUDAOptions(step_launch="fused")), launched over
+// every computed cell: a cell with no axis in a band takes w_sum = 0 + lap_x +
+// lap_y + lap_z here, the interior kernel's bits.  No branch to the interior
+// body: a warp straddling a band edge would run both.
+template<int Order>
 __global__ void __launch_bounds__(256) a3d_fwd_shell(
     AcousticWavefieldPointer wf, float* __restrict__ u_this, const float* __restrict__ vp,
     LaplaceParam lap_ctx, GradParam grad_ctx,
     GradParam grad_ctx_x, GradParam grad_ctx_y, GradParam grad_ctx_z,
-    AcousticCPMLPointer cpml, SolverContext solver, RowBox reg, Box inner = Box{})
+    AcousticCPMLPointer cpml, SolverContext solver, RowBox reg)
 {
     int ix, iy, iz, b;
     if (!box_index(reg, solver.B, ix, iy, iz, b, solver.nx, solver.ny, (long)solver.nx * solver.ny * solver.nz)) return;
-    if constexpr (Fused) {
-        if (ix >= inner.xlo && ix < inner.xhi && iy >= inner.ylo && iy < inner.yhi &&
-            iz >= inner.zlo && iz < inner.zhi) {
-            a3d_fwd_interior_cell<Order>(A3dCell{ix, iy, iz, b}, wf, u_this, vp, lap_ctx, solver);
-            return;
-        }
-    }
     int stride_y = solver.nx;
     int stride_z = solver.nx * solver.ny;
     int spatial_size = solver.nx * solver.ny * solver.nz;
@@ -497,9 +491,11 @@ void launch_fwd(const FwdArgs& a, const SolverContext& ctx)
     if (ctx.single_launch) {   // step_launch="fused": one launch, same cells, same bits
         const RowBox r{all};
         if (fdtd::empty(r)) return;
-        const auto L = launch_of(r, ctx.B);
-        SWEEP_LAUNCH((a3d_fwd_shell<Order, true>), L.grid, L.block, a.wf, a.u_this, a.vp, a.lap, a.g,
-                     a.gx, a.gy, a.gz, a.cpml, ctx, r, static_cast<const Box&>(in));
+        // 32x4x2, v0.3.5's block for this step: 3-5 % faster than kBoxBlock on
+        // the whole grid (RTX 6000 Ada, 32^3..128^3).
+        const auto L = fdtd::box_launch(r, ctx.B, dim3(32, 4, 2));
+        SWEEP_LAUNCH((a3d_fwd_shell<Order>), L.grid, L.block, a.wf, a.u_this, a.vp, a.lap, a.g,
+                     a.gx, a.gy, a.gz, a.cpml, ctx, r);
         return;
     }
     if (!fdtd::empty(in)) {
