@@ -10,6 +10,14 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
+  3-D step runs the CPML shell kernel over every cell, with the interior cells
+  on the interior kernel's own body, so it is bit-identical to `"split"` at
+  every `spatial_order`. Three kernels per forward step instead of nine (six
+  instead of eighteen per gradient step); per-step GPU time with one shot and
+  a 20-cell CPML, fused/split, is 0.60 to 0.72 at 32^3 and 0.79 to 0.85 at
+  64^3 forward on a V100, A100 PCIe and RTX 6000 Ada, about 1 at 128^3 and up
+  to 1.08 at 192^3; `"split"` stays the default.
 - `impl="c"`, `Acoustic` (2-D): `CUDAOptions(step_launch="split" | "fused")`.
   `"split"` (the default, unchanged) runs the interior and the CPML ring as two
   kernels per step; `"fused"` runs one kernel over the whole grid, the one
@@ -19,8 +27,8 @@ and this project adheres to
   with one shot and a 50-cell CPML, fused/split, is 0.75 (128^2) to 1.25
   (2048^2) forward and 0.76 to 1.22 gradient on a V100, 0.81 to 1.16 forward
   and 0.76 to 1.21 gradient on an A100 PCIe, 0.76 to 1.19 forward and 0.73 to
-  0.96 gradient on an RTX 6000 Ada. Other equations refuse
-  `"fused"`; `DDPropagator` runs `"split"`. The core ABI goes from 5 to 6 (one
+  0.96 gradient on an RTX 6000 Ada. Equations other than `Acoustic` and
+  `Acoustic3D` refuse `"fused"`; `DDPropagator` runs `"split"`. The core ABI goes from 5 to 6 (one
   new input field), so a core built from an older tree is refused.
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,

@@ -164,7 +164,11 @@ struct Adj3dInteriorRows {
 // The launch covers region `reg` (lo corner + extent): one of the shell slabs.
 struct Region { int x0, y0, z0, nx, ny, nz; };
 
-template<int Order>
+// Fused (CUDAOptions(step_launch="fused")): one launch over every computed
+// cell; a cell inside `box` runs the interior kernel's guards and body
+// instead of leaving it to the interior launch, so the step is the split one
+// bit for bit.
+template<int Order, bool Fused = false>
 __global__ void __launch_bounds__(256) adj3d_shell(
     AcousticWavefieldPointer wf, const float* __restrict__ vp,
     LaplaceParam lap_ctx, GradParam grad_ctx_x, GradParam grad_ctx_y, GradParam grad_ctx_z,
@@ -189,7 +193,14 @@ __global__ void __launch_bounds__(256) adj3d_shell(
         iy < halo || iy >= solver.ny - halo ||
         iz < halo || iz >= solver.nz - halo) return;
     if (ix >= box.xlo && ix < box.xhi && iy >= box.ylo && iy < box.yhi &&
-        iz >= box.zlo && iz < box.zhi) return;   // pure interior: the interior launch
+        iz >= box.zlo && iz < box.zhi) {         // pure interior: the interior launch
+        if constexpr (Fused) {
+            if (solver.has_topo && iz < solver.topo_rows[iy * solver.nx + ix]) return;
+            adj3d_interior_percell_cell<Order>(A3dCell{ix, iy, iz, b}, wf, vp, lap_ctx, solver,
+                                               grad_forward_img, grad_out);
+        }
+        return;
+    }
     // per-axis: can this cell's taps on that axis touch a non-zero a/b/db?
     const bool inx = ix < clear.xlo || ix >= clear.xhi;
     const bool iny = iy < clear.ylo || iy >= clear.yhi;
@@ -342,6 +353,23 @@ void launch_shell(const AcousticWavefieldPointer& w, const float* vp,
     });
 }
 
+// step_launch="fused": the shell kernel over all the computed cells, the
+// interior box's cells on the interior body
+template<int Order>
+void launch_fused(const AcousticWavefieldPointer& w, const float* vp,
+                  const LaplaceParam& lap, const GradParam& gx, const GradParam& gy,
+                  const GradParam& gz, const AcousticCPMLPointer& cpml, const SolverContext& ctx,
+                  const Box& box, float* const out[6], const float* img, float* grad)
+{
+    const Box clear = fdtd::phys_box(ctx, ctx.M + 1);
+    const Box r = fdtd::computed_box(ctx);
+    if (fdtd::empty(r)) return;
+    const auto L = fdtd::box_launch(r, ctx.B, fdtd::kBoxBlock);
+    SWEEP_LAUNCH((adj3d_shell<Order, true>), L.grid, L.block, w, vp, lap, gx, gy, gz, cpml, ctx, box, clear,
+        Region{r.xlo, r.ylo, r.zlo, r.xhi - r.xlo, r.yhi - r.ylo, r.zhi - r.zlo},
+        out[0], out[1], out[2], out[3], out[4], out[5], img, grad);
+}
+
 template<int Order>
 void launch_interior(const AcousticWavefieldPointer& w, const float* vp, const LaplaceParam& lap,
                      const SolverContext& ctx, const Box& box, const float* img, float* grad)
@@ -367,6 +395,18 @@ void launch_acoustic3d_adjoint(
     // it (the forward applies db there), the shell's per-axis M + 1 margin
     const Box box = fdtd::phys_box(ctx, ctx.M + 1);
     float* const out[6] = {psixn, psiyn, psizn, zetaxn, zetayn, zetazn};
+    if (ctx.single_launch) {   // step_launch="fused": one launch, same cells, same bits
+#define FUSED(O) launch_fused<O>(adj_view, vp, lap_ctx, gx, gy, gz, cpml, ctx, box, out, grad_forward_img, grad_out)
+        switch (order) {
+            case 2:  FUSED(2); break;
+            case 4:  FUSED(4); break;
+            case 6:  FUSED(6); break;
+            case 8:  FUSED(8); break;
+            default: FUSED(-1); break;
+        }
+#undef FUSED
+        return;
+    }
     if (!fdtd::empty(box)) {
         switch (order) {
             case 2:  launch_interior<2>(adj_view, vp, lap_ctx, ctx, box, grad_forward_img, grad_out); break;
