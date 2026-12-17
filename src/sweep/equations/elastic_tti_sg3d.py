@@ -10,6 +10,7 @@ from .fields import FieldSpec, ModelSpec
 from ._registry import register_equation
 from ._cpml import cpml_update
 from ._invariants import once
+from ._halo_wall import halo_wall
 
 
 # Full 21-component Voigt upper triangle produced by the 3-D Bond rotation.
@@ -51,6 +52,7 @@ def step(
     dt, h, b, pd,
     pml=None,
     invariants=None,
+    halo_keep=None,
 ):
     """One axis-aligned staggered-grid 3-D elastic-TTI step.
 
@@ -98,6 +100,8 @@ def step(
     vx = vx + once(invariants, "dt/rho", lambda: dt / rho) * (dsxx_dx + dsxy_dy + dsxz_dz)
     vy = vy + once(invariants, "dt/rho", lambda: dt / rho) * (dsxy_dx + dsyy_dy + dsyz_dz)
     vz = vz + once(invariants, "dt/rho", lambda: dt / rho) * (dsxz_dx + dsyz_dy + dszz_dz)
+    # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP)
+    vx, vy, vz = halo_wall(halo_keep, vx, vy, vz)
 
     dvx_dx = pd.x_backward(vx)
     dvx_dy = pd.y_forward(vx)
@@ -136,6 +140,7 @@ def step(
     syz = syz + dt * (C14 * e1 + C24 * e2 + C34 * e3 + C44 * e4 + C45 * e5 + C46 * e6)
     sxz = sxz + dt * (C15 * e1 + C25 * e2 + C35 * e3 + C45 * e4 + C55 * e5 + C56 * e6)
     sxy = sxy + dt * (C16 * e1 + C26 * e2 + C36 * e3 + C46 * e4 + C56 * e5 + C66 * e6)
+    sxx, syy, szz, syz, sxz, sxy = halo_wall(halo_keep, sxx, syy, szz, syz, sxz, sxy)
 
     return (
         vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
@@ -183,6 +188,7 @@ class ElasticTTISG3D(FirstOrderEquation):
 
     prepare_models_for_c = True
     default_pml_type = "cpmls"
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
 
     C_NAME = "elastic_tti_sg3d"
@@ -387,6 +393,7 @@ class ElasticTTISG3D(FirstOrderEquation):
             b,
             pd=self.pd,
             pml=self.b,
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 

@@ -1035,7 +1035,7 @@ class _EagerBoundarySavingMixin:
         ]
         ring_fields = [now for now, _ in second_order_pairs] if is_2nd else phys_indices
 
-        bs_plain = self._grouped(self.equation.func)
+        bs_plain = self._walled(self._grouped(self.equation.func))
         reach = (_memory_reach(bs_plain, wavefield, runtime_models, self.dt, self._equation_spacing,
                                cpml_indices, ring_fields, self.ndim, offsets, halo)
                  if reverse_mode == "swap2nd" else 0)
@@ -1149,7 +1149,7 @@ class _EagerBoundarySavingMixin:
             return z, torch.stack(columns, dim=1)
 
         if cfg["reverse"] == "swap2nd":
-            func = self._grouped(self.equation.func)
+            func = self._walled(self._grouped(self.equation.func))
             pairs = tuple(tuple(p) for p in cfg["pairs"])
 
             def steps_rev(frame, models, dt, h, samples, source, rows, zero):
@@ -1237,6 +1237,18 @@ class _EagerBoundarySavingMixin:
             "steps_back": self._maybe_compile(steps_back, what=f"the {name} boundary-saving backward"),
         }
         return calls
+
+    def _walled(self, fn):
+        """``fn`` (a step on the flat eager state) with the next wavefield kept
+        zero on the grid-edge halo, as the eager step keeps it
+        (``apply_halo_wall``): the boundary-saving forward and its reverse
+        reconstruction step the same physics as ``memory=Full()``."""
+        from ._torch_eager import apply_halo_wall, halo_wall_slots
+        equation = self.equation
+        wall = halo_wall_slots(equation, self.wavefield_names, self._strips)
+        if not wall:
+            return fn
+        return lambda wavefields, *args: apply_halo_wall(equation, wall, fn(wavefields, *args))
 
     def _grouped(self, fn):
         """``fn(wavefields, *args)`` on the flat eager state, its strip-held

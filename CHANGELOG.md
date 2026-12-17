@@ -143,6 +143,24 @@ and this project adheres to
   Boundary saving for the two VRZ classes keeps a band 2M-1 cells wide (it
   was M+1). The 3-D forward with `spatial_order=8` is 6-12% slower; order 4
   is unchanged.
+- Eager: two differences from `impl='c'` at the edges of the grid.
+  - On an axis with an absorbing layer on one side only (a free surface, or a
+    face of width 0), the CPML strips split the axis at its middle, so a
+    layer that reached past the middle was cut in two and d(a psi) at the cut
+    did not see the other side. With a free surface `Acoustic3D` and
+    `AcousticBorn3D` differed from `impl='c'` by 5e-5 to 1.7e-4. The strips
+    now split an axis at its longest run of non-absorbing cells.
+  - The compiled kernels never update the outermost `spatial_order // 2`
+    cells, which stay zero; eager updated them. With a thin absorbing layer,
+    or a fast medium, the records differed by up to 2.7e-5 for the
+    second-order acoustic classes and 4.7e-3 for the first-order staggered
+    ones (4500 m/s). Eager now zeroes those cells: the second-order classes
+    once a step, and `Elastic`, `ElasticVRR`, `ElasticBorn`, `ElasticTTISG`,
+    `ViscoElastic`, `DASMu`, `AcousticVTI1st`, `Elastic3D`, `DASMu3D`,
+    `AcousticVTI1st3D` and `ElasticTTISG3D` after the velocity half-step and
+    after the stress half-step. Records now agree with `impl='c'` to the
+    float32 rounding of eager. Uncompiled, a step is 0-4% (second-order) and
+    3-14% (first-order) slower; compiled, it is unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients
