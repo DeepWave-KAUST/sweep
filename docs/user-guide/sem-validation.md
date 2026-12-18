@@ -529,9 +529,7 @@ the coupled path has the same `u` rings, and its int8 ring costs too (rim:
 6.6e-06, above), but how that cost splits between its node and element rings
 has not been measured; and neither the checkpoints (disabling them changes
 nothing) nor march length (the ratio is flat in nt) account for the
-difference. The elastic and fluid-solid
-paths are fp32-only regardless — `SemElasticCpml*Input` carries no
-`band_kind`/`band_scale` — and say so rather than silently storing fp32.
+difference.
 
 One 3-D caveat worth knowing before reaching for it: a C-PML rim is a shell
 on five of six faces, so the band is a much larger fraction of the volume
