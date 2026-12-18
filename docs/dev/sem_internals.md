@@ -11,27 +11,14 @@ are [Speed and memory](../user-guide/sem-memory.md),
 
 ## Boundary-saving storage
 
-### One index set per field
-
-The acoustic paths (2-D potential, 3-D, and their DD strips, `impl='c'` and
-`'eager'`) do not ring every saved field on the whole band. A C-PML memory
-field `psi_x` / `zeta_x` is updated as `b_x · (…) + a_x · psi_x` from a zero
-start, so it is **exactly zero** wherever `b_x == 0` — on the whole band except
-the two x-slabs — and storing it there stores zeros. Each memory field
-therefore rings only the band nodes its own coefficient is non-zero on
-(`band_idx_x/y/z` in the consts); the wavefield itself keeps the whole band.
-The union of the three slabs is about 2.4× any one of them, so the seven 3-D
-rings shrink from `7 · |band|` to about half (measured: 244,699 → 122,077
-node-slots on a 33³ grid; DD rank memory for forward + backward 921 → 581
-B per global node at 161³). In `'rim'` mode they cover the band's first
-element layer only, like the wavefield ring. Nothing changes in
-what is reconstructed — `test_sem_bs_ring_split.py` checks on the stored
-bytes that the dropped entries were all zero, and the eager path is bitwise
-identical to the old layout.
+What the acoustic rings hold, and the fp32 copy of their nodes on the model
+that a bf16 / int8 ring keeps, is in
+[Speed and memory](../user-guide/sem-memory.md#the-ring-holds-the-field-alone).
 
 ### The memory fields live on their slabs
 
-The same fact shrinks the fields themselves, not just their rings. On the
+A memory field `psi_d` / `zeta_d` is updated as `b_d · (…) + a_d · psi_d`
+from a zero start, so it is exactly zero wherever `b_d == 0`. On the
 3-D acoustic C path (`AcousticSEM3D`, `AcousticSEM3DDeformed`, single domain
 and every DD strip) the fifteen per-node arrays that carry `psi_d`, `zeta_d`,
 their double buffers and `a_d·psi_d` used to be `n_global` long each — 60
@@ -49,11 +36,12 @@ tapes with the wave inside the layers. Measured on one RTX 6000 Ada rank:
 |---|---|---|
 | 193³ nodes (`nex=48`) | 180.2 B/node | **131.0** B/node |
 | 257³ nodes (`nex=64`) | 177.2 B/node | **125.9** B/node |
-| forward + backward, boundary saving, 161³ | 580.6 B/node | 554.3 B/node |
+| forward + backward, boundary saving, 161³, 1000 steps, full band | 2429.6 B/node | 2330.5 B/node |
+| the same, rim | 780.6 B/node | 681.8 B/node |
 
 The saving grows with the grid (the slabs are a fixed number of planes); at
-the 1000³ scale it is ~58 B/node. The backward's six restores and three
-products follow the same layout. A save-all tape (no boundary saving,
+the 1000³ scale it is ~58 B/node. The backward's three products follow
+the same layout. A save-all tape (no boundary saving,
 gradient requested) keeps the full layout, since the tape copies whole
 arrays — production runs boundary saving, where the slabs apply.
 

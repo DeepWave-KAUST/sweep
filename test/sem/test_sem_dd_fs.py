@@ -27,8 +27,8 @@ from sweep.sem.dd import (SEMModelParallel, StripTopology,
                           _SEMFluidSolidDDC)
 from sweep.sem.equations import AcousticElasticSEM2D
 from sweep.sem.prop_c import _SEMFluidSolidC, sem_c_available
-from sweep.sem.drivers.fluid_solid import (_FS_TAPES, _FS_RINGS_AC, _FS_RINGS_EL,
-                                           _FS_FIN, _FS_CK)
+from sweep.sem.drivers.fluid_solid import (_FS_TAPES, _FS_RINGS_AC, _FS_RETIRED,
+                                           _FS_RINGS_EL, _FS_FIN, _FS_CK)
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and sem_c_available()),
@@ -364,6 +364,8 @@ def test_fs_dd_boundary_saving_actually_rings():
         assert nband > 0 and nbn > 0 and nbe > 0
         for k in _FS_RINGS_AC:
             assert tuple(cr[k].shape) == (NT, nband)
+        # the fluid ring is chi alone: the C-PML memories are not ringed
+        assert all(cr[k].numel() == 0 for k in _FS_RETIRED), "memory ring allocated"
         for k in _FS_RINGS_EL[:2]:
             assert tuple(cr[k].shape) == (NT, nbn)
         for k in _FS_RINGS_EL[2:]:

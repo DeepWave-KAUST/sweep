@@ -244,7 +244,9 @@ Knobs:
   wired on **every** C-PML path (acoustic 2-D/3-D, elastic, fluid-solid, and
   their decomposed twins). What it costs differs sharply by path — see [Ring
   precision](#ring-precision) — and the constructor's `bs_store_dtype_elem` sets a separate
-  dtype for the ELEMENT rings (`impl='c'`). In the
+  dtype for the ELEMENT rings (`impl='c'`). On the acoustic paths and the
+  fluid of the coupled path a bf16 / int8 ring keeps its nodes on the model in
+  fp32 beside it (see [The ring holds the field alone](#the-ring-holds-the-field-alone)). In the
   shot batch the int8 quantisation scale is **per (field, step, shot)**, so one
   loud shot cannot degrade a quiet shot's reconstruction. `'fp16'`, which
   PropTorch takes, is refused: a plain fp16 ring flushes the SEM's small field
@@ -254,14 +256,86 @@ Knobs:
   band (default) or only its first element layer, the one touching the model.
   Both give the full-tape gradient over the whole model. See [Rim mode](#rim-mode).
 
+### The ring holds the field alone
+
+The ring stores the wavefield (`chi`, `u`) and none of the C-PML memory fields
+`psi` / `zeta` on the acoustic paths (2-D potential, 3-D, the fluid of the
+coupled path and their DD strips, `impl='c'` and `'eager'`). The step is linear
+in the fields, so the adjoint never reads a memory's value; the memories reach
+the model gradient only through the stiffness force `w_sum` that the `kappa`
+gradient reads, and on the coupled path through the fluid force on the
+interface. On the ring the reverse march reads the memories as zero and sets
+`w_sum` from the three field levels the ring holds,
+
+    w_sum^k = ((chi^{k+1} - 2 chi^k + chi^{k-1}) / dt^2 - M^{-1} f^k) / kappa,
+
+the forward's own acceleration (`kappa = 0` nodes are skipped). Off the ring
+nothing changes. The ring is one field per node instead of five (2-D) or seven
+(3-D), and in `'rim'` mode it covers the band's first element layer only.
+
+The second difference divides the ring's error by `dt^2`, and on the nodes the
+ring shares with the model (the model's edge line in rim mode, its outermost
+element layer in full mode) `w_sum` is what the `kappa` gradient reads. A ring
+stored as `'bf16'` or `'int8'` therefore keeps those nodes in fp32 beside it,
+one row per step, and the reverse march writes them over each restored level;
+the ring's other nodes do not reach the vp gradient. On `impl='c'` the ring's
+own save and load kernels write and read the copy, so it adds no launch per
+step, and a forward and backward takes 0.995 to 1.003 times as long as without
+it (RTX 6000 Ada and A100; potential, coupled and 3-D rim rings, bf16 and
+int8). With the copy a quantised ring gives the fp32 ring's gradient. Measured
+with `impl='c'` on a 49×65 grid (vp gradient against eager float64, relative
+L2 over the model; the save-all tape is at 4.3e-06):
+
+| ring | without the fp32 copy | with it |
+|---|---|---|
+| rim, bf16 | 1.6e-04 | 4.7e-06 |
+| rim, int8 | 8.3e-04 | 4.0e-06 |
+| full, int8 | 1.5e-03 | 5.3e-06 |
+
+The copy is 4 bytes per step for each ring node on the model. On that grid the
+rim ring has 1200 nodes, 224 of them on the model, so an int8 rim ring takes
+2.1 kB per step instead of 1.2 kB (an fp32 one 4.8 kB); the full ring has 8816
+nodes, 1040 on the model. On a 49³ grid the full ring has 258,145 nodes, 50,725
+on the model.
+
+The SH form runs on the potential's kernels and keeps the copy too, but its `vs`
+gradient is element-wise and reads the nodes of the band's first element layer,
+so there the copy cuts the error without reaching the floor (rim int8, the same
+grid: `vs` 6.1e-04 → 2.6e-05, `rho` 9.9e-04 → 2.0e-05, the tape 3.1e-06 and
+5.1e-06). On the coupled path the copy covers the fluid's ring; the solid's
+rings are not pinned and carry no copy (see [Ring precision](#ring-precision)).
+
+`AcousticSEM2D` and `AcousticSEM2DDeformed`, which run on eager only, pin and
+keep the copy as well: in float64 on a 49×65 grid an int8 ring moves their vp
+gradient against the full tape by 1e-15, against 1.1e-04 (rim) and 2.2e-04
+(full) without it. Their ring holds `u` alone, so the copy adds to it: on a
+97×193 grid over 1500 steps 3.3 MB beside a 4.2 MB int8 rim ring and 16.0 MB
+beside a 22.9 MB full one, the peak of a forward and backward of
+`AcousticSEM2D` going from 18.8 to 22.1 MB and from 37.5 to 54.4 MB (float32,
+on an A100 and an RTX 6000 Ada alike; the deformed class 0.6 MB above both),
+for 0.94 to 1.05 times the time on the A100 and 0.99 to 1.04 on the Ada. The
+velocity-stress classes pin on eager too but keep no copy: with one, an int8
+ring's vp, vs and rho error fell only to 1/3 to 1/12 of itself, what was left
+lying in the model's outermost element layer.
+
 ### Ring precision
 
-- **Keep the source outside the band** for `int8`. int8 keeps one amax per
-  (field, step) over the saved set, so a source inside it quantises every other
-  node toward zero. A band large enough to hold the source is most of the
-  domain, where boundary saving saves little anyway; keep fp32 there.
-- **Acoustic and fluid-solid rings** take `bf16` and `int8` at the fp32 ring's
-  own reconstruction error.
+- **Acoustic rings** (the 2-D potential, `AcousticSEM2D` and
+  `AcousticSEM2DDeformed`, the 3-D acoustic classes, their decomposed strips,
+  and the fluid of the coupled path) keep their nodes on the
+  model in fp32 beside a `bf16` or `int8` ring and give the fp32 ring's vp
+  gradient wherever the source is (see [The ring holds the field
+  alone](#the-ring-holds-the-field-alone)); the SH form keeps the copy too but
+  stays above that floor.
+- **Keep the source outside the band** for `int8` on the elastic path and the
+  solid of the coupled path. int8 keeps one amax per (field, step) over the
+  saved set, so a source inside it quantises every other node toward zero. A
+  band large enough to hold the source is most of the domain, where boundary
+  saving saves little anyway; keep fp32 there.
+- **Fluid-solid**: the solid's rings carry no fp32 copy, so a `bf16` or `int8`
+  ring moves all three gradients even with the source outside the band (rim,
+  vp / vs / rho: int8 3.8e-05 / 1.1e-04 / 2.6e-04, fp32 5.9e-06 / 1.3e-05 /
+  6.6e-06).
 - **Elastic**: all-int8 is about 8× less accurate than bf16, and the whole cost is
   the two `u` node rings (18% of the ring memory). Store the element rings in
   int8 and the rest in bf16 (the flag is refused on paths that ring nodes only).
@@ -290,49 +364,60 @@ is the case for production-sized runs. How the rings and tapes are laid out is i
 
 `bs_band_mode='rim'` rings only the band's **first element layer**, the one
 that touches the model, instead of the whole band: one element deep instead of
-`abcn` cells. That layer is all the model gradient reads. The reverse march
-rebuilds the model's own wavefield once the layer's inner edge (the model's
-edge line) is restored, and the model's edge nodes share their material with
-the layer's elements, whose stiffness and C-PML memories enter the edge nodes'
-update. Deeper band elements hold no model node and are cut from the gradient
-(the band is an edge extension of the model, see `_interp_to_gll`), so their
-wavefield is never needed. Rim and full give the same gradient over the
+`abcn` cells. The reverse march rebuilds the model's own wavefield once the
+layer's inner edge (the model's edge line) is restored. On the acoustic paths
+the ring pins the force on those nodes from the field it holds there, and for
+the acoustic `vp` gradient the edge line alone already gives the full tape.
+The rest of the layer is for what reads the elements touching the model inside
+the element: the elastic path, which does not pin and takes the force on the
+edge line from the layer's fields and element memories, and the
+stiffness-type gradients (`rho` on the coupled path, `vs` on SH). Deeper band
+elements hold no model node and are cut from the gradient (the band is an
+edge extension of the model, see `_interp_to_gll`), so their wavefield is
+never needed. Rim and full give the same gradient over the
 **whole model**, its edge included. It is honoured on every path: the
 single-domain acoustic/elastic/coupled propagators and every DD strip.
 
 Measured on one shot 300 m from the left edge of a 97×193 grid (2-D, `abcn=20`,
-4-sided band) and a 41×41×65 grid (3-D, `abcn=12`), against `Full()` over the
-whole model (fluid-solid: element-local models, over the elements inside the
-model):
+4-sided band, 1500 steps) and a 41×41×65 grid (3-D, `abcn=12`, 500 steps): the
+peak memory of one forward and backward on an RTX 6000 Ada (eager uncompiled),
+and the gradient's relative L2 against the same path's `Full()` over the whole
+model (fluid-solid: element-local models, over the elements inside the model;
+the largest of the path's parameters):
 
-| path | peak MB: `Full()` / full band / rim | `1 - cos`, rim |
+| path | peak MB: `Full()` / full band / rim / rim int8 | rim / rim int8 against `Full()` |
 |---|---|---|
-| 2-D acoustic potential, `impl='c'` | 755 / 553 / 114 | 1e-11 |
-| 2-D acoustic potential, eager | 403 / 555 / 116 | 1e-11 |
-| 2-D acoustic potential, DD px=2 | 766 / 556 / 121 | 5e-11 |
-| 2-D elastic, `impl='c'` | 4155 / 1773 / 1525 | 5e-13 |
-| 2-D elastic, eager | 4370 / 7140 / 6893 | 3e-12 |
-| 2-D elastic, DD px=2 | 4198 / 1784 / 1532 | 3e-12 |
-| fluid-solid, `impl='c'` | 5107 / 1892 / 1235 | 2e-11 |
-| fluid-solid, DD px=2 | 5135 / 1927 / 1263 | 1e-11 |
-| 3-D `AcousticSEM3D`, `impl='c'` | 2103 / 5875 / 1330 | 2e-16 |
-| 3-D `AcousticSEM3D`, eager | 2363 / 6123 / 1561 | 9e-15 |
-| 3-D `AcousticSEM3D`, DD px=2 | 2199 / 6012 / 1418 | 2e-15 |
-| 3-D `AcousticSEM3DDeformed`, `impl='c'` | 2459 / 6291 / 1723 | 8e-16 |
-| 3-D `AcousticSEM3DDeformed`, eager | 4316 / 2065 / 758 | 8e-13 |
+| 2-D acoustic potential, `impl='c'` | 391 / 119 / 44 / 34 | 6.2e-06 / 8.4e-06 |
+| 2-D acoustic potential, eager | 3838 / 131 / 56 / 47 | 5.1e-06 / 6.0e-06 |
+| 2-D acoustic potential, DD px=2 | 403 / 128 / 53 / 44 | 3.6e-06 / 1.5e-05 |
+| 2-D elastic, `impl='c'` | 2109 / 920 / 220 / 100 | 2.3e-06 / 2.8e-03 |
+| 2-D elastic, eager | 5303 / 3608 / 3484 / 3459 | 3.3e-06 / 6.7e-03 |
+| 2-D elastic, DD px=2 | 2128 / 924 / 222 / 107 | 3.3e-06 / 2.3e-03 |
+| fluid-solid, `impl='c'` | 3049 / 1064 / 289 / 160 | 1.0e-05 / 7.1e-05 |
+| fluid-solid, DD px=2 | 3048 / 1041 / 263 / 136 | 1.0e-05 / 5.6e-05 |
+| 3-D `AcousticSEM3D`, `impl='c'` | 818 / 726 / 260 / 172 | 5.2e-07 / 5.2e-07 |
+| 3-D `AcousticSEM3D`, eager | 16363 / 986 / 518 / 431 | 3.6e-07 / 1.8e-07 |
+| 3-D `AcousticSEM3D`, DD px=2 | 881 / 790 / 317 / 230 | 4.8e-07 / 1.1e-07 |
+| 3-D `AcousticSEM3DDeformed`, `impl='c'` | 1130 / 1038 / 571 / 484 | 2.2e-07 / 1.7e-07 |
+| 3-D `AcousticSEM3DDeformed`, eager | 16321 / 1011 / 544 / 456 | 2.2e-07 / 1.6e-07 |
 
-The full band is the same at round-off on every row. The rim keeps the band's
-first element layer and its C-PML memories, 2.7-4.9x less than the full band on
-the acoustic paths. On these small test grids the 3-D full band is most of the
-mesh, so boundary saving there costs more than the tape; that is unrelated to
-rim.
+The fp32 rim is at the float32 floor of its path on every row (two runs of the
+same path differ by as much; the DD rows scatter more, on an A100 every 2-D DD
+column is 1.7e-05 to 2.4e-05), and so is the int8 rim on the acoustic rows,
+which keep the ring's nodes on the model in fp32 (see [The ring holds the
+field alone](#the-ring-holds-the-field-alone)). The int8 rim of the elastic rows is their quantisation, and
+that of the coupled rows the quantisation of the solid's rings (see [Ring
+precision](#ring-precision)). The rim is 2.7× to 4.2× smaller than the full band in 2-D and
+1.8× to 2.8× in 3-D, where on these small grids the full band covers most of
+the mesh.
 
-**Element rings are exempt** and always cover the whole band. The elastic C-PML
-memory fields live only inside it, and zeroing them corrupts the adjoint
-entering the *interior*, not just the band gradient — dropping them takes even
-full-band node mode to cos 0.755. So rim shrinks the node rings only: a big win
-where the rings are node-only (acoustic), a small one on elastic and coupled,
-where the element rings are the bulk of the bytes.
+The **element rings** (elastic, and the solid of the coupled path) shrink with
+the node ring: in rim mode they hold the band's first element layer, the
+elements all of whose nodes the node ring holds. The elastic C-PML memories
+reach the model gradient through the force on the nodes of the element that
+holds them, so a deeper element's memories never meet a model node. The first
+layer itself is needed: dropping every element ring takes even full-band node
+mode to cos 0.755.
 
 A model given element-local (GLL-native) covers the band too, and those
 entries are not reproduced beyond the first layer; crop the band before
@@ -354,8 +439,8 @@ tape is tens of GB.)
 
 ### Coupled fluid-solid
 
-`AcousticElasticSEM2D` stores both domains' rings (the acoustic chi/psi/zeta
-node ring, the elastic u ring + six element-local history rings) **plus a
+`AcousticElasticSEM2D` stores both domains' rings (the acoustic chi node
+ring, the elastic u ring + six element-local history rings) **plus a
 full-state re-anchor checkpoint every ~50 steps** — the coupled reverse map
 can amplify roundoff, and the checkpoints bound any drift to one segment.
 With the rings the measured anchor-free drift is already flat in nt; the

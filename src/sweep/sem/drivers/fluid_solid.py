@@ -7,10 +7,11 @@ one shared model, C-PML optional) and the strip Function of ``dd``
 materials and the wavelet.
 
 Boundary saving rings BOTH domains' bands per domain -- the fluid band on
-nodes, the solid band on nodes (u) and on ELEMENTS (its six histories) --
-and re-anchors the reverse march on full-state checkpoints every
-``ckpt_every`` steps, because the coupled march accumulates error the
-acoustic and elastic ones do not.
+nodes (chi alone: its C-PML memories are not ringed, the backward pins
+w_sum to the chi ring), the solid band on nodes (u) and on ELEMENTS (its
+six histories) -- and re-anchors the reverse march on full-state
+checkpoints every ``ckpt_every`` steps, because the coupled march
+accumulates error the acoustic and elastic ones do not.
 """
 
 from __future__ import annotations
@@ -35,7 +36,9 @@ _FS_MEM = ("psi_x", "psi_z", "zeta_x", "zeta_z")             # fluid C-PML memor
 _FS_HIST = ("sd_xx", "sd_zx", "sd_xz", "sd_zz", "apx", "apz")  # solid, per element-node
 _FS_TAPES = (("save_chi", "save_ux", "save_uz")
              + tuple("save_" + f for f in _FS_MEM + _FS_HIST))
-_FS_RINGS_AC = ("band_chi",) + tuple("band_" + f for f in _FS_MEM)
+_FS_RINGS_AC = ("band_chi",)
+# the retired fluid memory rings: always empty (the C entries refuse others)
+_FS_RETIRED = tuple("band_" + f for f in _FS_MEM)
 _FS_RINGS_EL = ("band_ux", "band_uz") + tuple("band_" + f for f in _FS_HIST)
 _FS_SCR = ("sd_scr_xx", "sd_scr_zx", "sd_scr_xz", "sd_scr_zz", "ap_scr_x", "ap_scr_z")
 _FS_FIN = ("fin_chi", "fin_chi_prev", "fin_ux", "fin_uz", "fin_ux_prev", "fin_uz_prev")
@@ -47,9 +50,10 @@ _FS_R4 = tuple("r_" + f for f in _FS_MEM)
 _FS_REC = tuple("rec_" + f for f in _FS_HIST)
 _FS_REC_R6 = ("rec_rxx", "rec_rxz", "rec_rzx", "rec_rzz", "rec_rdx", "rec_rdz")
 _FS_REC_NODE = ("rec_chi_dd", "rec_Acc_x", "rec_Acc_z", "rec_f_x", "rec_f_z")
-_FS_CARRY = (_FS_TAPES + _FS_RINGS_AC + _FS_RINGS_EL + _FS_FIN + _FS_CK + _FS_BANDS
+_FS_CARRY = (_FS_TAPES + _FS_RINGS_AC + _FS_RETIRED + _FS_RINGS_EL + _FS_FIN
+             + _FS_CK + _FS_BANDS
              + ("ckpt_every", "band_scale", "band_scale_e", "band_kind",
-                "band_kind_e", "bs", "ifc_pml_tape"))
+                "band_kind_e", "bs", "ifc_pml_tape", "band_edge_idx", "band_edge"))
 _FS_PML = ("ifc_pml_g", "ifc_pml_cf")      # the band interface points (coupling.InterfaceCPML)
 
 
@@ -74,7 +78,7 @@ def _fs_forward_input(c, mats, wavelet, mode, B=1):
     (``c["has_cpml"] == 0``, fused path only) the memory fields and the ring
     mode do not exist: ``mode`` falls back to the tape."""
     import sweep._C as _C
-    from ..prop_c import _BAND_DTYPE
+    from ..prop_c import _BAND_DTYPE, _band_edge
     dev, ng, nt = wavelet.device, c["n_global"], c["nt"]
     E, m = c["n_elements"], c["ngll"] ** 2
     cp = bool(c.get("has_cpml", 1))
@@ -115,14 +119,17 @@ def _fs_forward_input(c, mats, wavelet, mode, B=1):
         fill(s, c, ("elem_band",))
     else:
         put(s, ("elem_band",), lambda: A.empty.to(torch.int32))
-    put(s, _FS_TAPES + _FS_RINGS_AC + _FS_RINGS_EL + _FS_SCR + _FS_FIN + _FS_CK
-        + ("band_scale", "band_scale_e"), A.empty)
+    put(s, _FS_TAPES + _FS_RINGS_AC + _FS_RETIRED + _FS_RINGS_EL + _FS_SCR
+        + _FS_FIN + _FS_CK + ("band_scale", "band_scale_e"), A.empty)
+    s.band_edge_idx, s.band_edge = _band_edge(c, 0, nt, dev)
     if mode == "ring":
         nband = int(c["band_idx"].numel())
         nbn, nbe = int(c["band_node_idx"].numel()), int(c["band_elem_idx"].numel())
-        # the seven NODE rings (5 fluid + 2 solid) share one amax table, the
-        # six ELEMENT rings get one amax per band element; fin_* / ck_* stay
-        # fp32 (they seed and re-anchor the march, they are not ring rows)
+        # the three NODE rings (fluid chi, solid u) share one amax table of
+        # seven slots (chi 0, u 5..6; 1..4 were the retired fluid memory
+        # rings), the six ELEMENT rings get one amax per band element;
+        # fin_* / ck_* stay fp32 (they seed and re-anchor the march, they
+        # are not ring rows)
         s.band_kind = int(c.get("bs_kind", 0))
         s.band_kind_e = int(c.get("bs_kind_e", s.band_kind))
         lead = (B,) if B > 1 else ()
@@ -132,6 +139,8 @@ def _fs_forward_input(c, mats, wavelet, mode, B=1):
             s.band_scale_e = torch.zeros(6, nt, *lead, nbe, dtype=torch.float32, device=dev)
         rdt, rdt_e = _BAND_DTYPE[s.band_kind], _BAND_DTYPE[s.band_kind_e]
         put(s, _FS_RINGS_AC, lambda: torch.zeros(nt, B * nband, dtype=rdt, device=dev))
+        # under bf16 / int8 the fluid ring's model nodes, exact beside it
+        s.band_edge_idx, s.band_edge = _band_edge(c, s.band_kind, nt, dev, B)
         put(s, ("band_ux", "band_uz"), lambda: torch.zeros(nt, B * nbn, dtype=rdt, device=dev))
         put(s, tuple("band_" + f for f in _FS_HIST),
             lambda: torch.zeros(nt, B * nbe * m, dtype=rdt_e, device=dev))
@@ -197,8 +206,8 @@ def _fs_backward_input(c, mats, wavelet, carry, grads, B=1, own=None):
             b.chi_hi, b.chi_lo = b.fin_chi.clone(), b.fin_chi_prev.clone()
             b.u_hi_x, b.u_hi_z = b.fin_ux.clone(), b.fin_uz.clone()
             b.u_lo_x, b.u_lo_z = b.fin_ux_prev.clone(), b.fin_uz_prev.clone()
-        # the rebuilt fluid memories and the six solid scratch buffers,
-        # each family contiguous for one memset per reverse step
+        # the fluid memories the reverse step reads (zero: not ringed) and
+        # the six solid scratch buffers, each family contiguous
         (b.r_psi_x, b.r_psi_z, b.r_zeta_x, b.r_zeta_z) = A.block(4)
         put(b, _FS_REC, lambda: A.zeros(B * E * m))
         (b.rec_rxx, b.rec_rxz, b.rec_rzx,

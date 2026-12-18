@@ -11,7 +11,9 @@ them one step stale (3e-6, 7e-5; 1e-6 of the SH rho gradient); 5e-5 to 6e-4
 with the source next to the band. Every case below was red then (the smallest
 2.6e-9). Checked here to fp64 round-off: both ring modes, a free
 top, topography, the source next to the band on a strong contrast over a long
-record, the vmapped multi-shot rollout, the compiled step and source encoding.
+record, the vmapped multi-shot rollout, the compiled step and source encoding;
+and an int8 ring on the two eager-only classes, which keeps its nodes on the
+model exact beside it.
 """
 from __future__ import annotations
 
@@ -87,17 +89,25 @@ def _run(eq, memory, fs, *, topo=False, mode="full", nshots=1, compile=False,
 _FULL = {}
 
 
-def _check(eq, fs, *, topo=False, stress=False, **bs):
-    """BoundarySaving(**bs) against the full tape of the same configuration."""
+def _vs_full(eq, fs, *, topo=False, stress=False, store=None, **bs):
+    """BoundarySaving(storage_dtype=store) against the full tape of the same
+    configuration: the relative error of the record and of each gradient."""
     nshots = bs.get("nshots", 1)
     key = (eq.__name__, fs, topo, stress, nshots)
     if key not in _FULL:
         _FULL[key] = _run(eq, Full(), fs, topo=topo, stress=stress, nshots=nshots)
     r0, g0, names = _FULL[key]
-    r1, g1, _ = _run(eq, BoundarySaving(), fs, topo=topo, stress=stress, **bs)
-    assert float((r1 - r0).norm() / r0.norm()) < 1e-12
-    for name, a, b in zip(names, g1, g0):
-        rel = float((a - b).norm() / b.norm())
+    memory = BoundarySaving() if store is None else BoundarySaving(storage_dtype=store)
+    r1, g1, _ = _run(eq, memory, fs, topo=topo, stress=stress, **bs)
+    return (float((r1 - r0).norm() / r0.norm()),
+            {name: float((a - b).norm() / b.norm()) for name, a, b in zip(names, g1, g0)})
+
+
+def _check(eq, fs, **kw):
+    """BoundarySaving against the full tape of the same configuration."""
+    rec, grads = _vs_full(eq, fs, **kw)
+    assert rec < 1e-12
+    for name, rel in grads.items():
         assert rel < 1e-12, f"{name}: boundary saving vs full tape {rel:.2e}"
 
 
@@ -122,6 +132,29 @@ def test_source_next_to_the_band(eq):
     """Energy in the band: 5e-5 (AcousticSEM3D) to 6e-4 (AcousticSEM3DDeformed)
     before."""
     _check(eq, False, stress=True)
+
+
+@pytest.mark.parametrize("eq", [AcousticSEM2D, AcousticSEM2DDeformed],
+                         ids=["AcousticSEM2D", "AcousticSEM2DDeformed"])
+def test_int8_ring_keeps_its_model_nodes_exact(eq):
+    """An int8 ring keeps the nodes it shares with the model in the march's
+    dtype beside it (boundary_saving.ring_exact_positions): rim mode, the band
+    loaded, the full tape to round-off (measured 1e-15)."""
+    _check(eq, False, stress=True, mode="rim", store="int8")
+
+
+# Without the copy the int8 rim ring of the test above moves the vp gradient by
+# 1.5e-4 (both classes; bf16 5.2e-5); a tenth of that is the bar.
+INT8_LEAST = 1.5e-5
+
+
+def test_the_int8_check_discriminates(monkeypatch):
+    """The copy switched off, the quantised values reach the vp gradient through
+    the pin: the exactness test above would fail without the copy."""
+    monkeypatch.setattr(BS, "_EXACT_EDGE", False)
+    _, grads = _vs_full(AcousticSEM2D, False, stress=True, mode="rim", store="int8")
+    assert grads["vp"] > INT8_LEAST, (
+        f"int8 rim without the copy moved vp by {grads['vp']:.2e} only")
 
 
 @pytest.mark.parametrize("eq", [AcousticSEM2DDeformed, AcousticPotentialSEM2D,

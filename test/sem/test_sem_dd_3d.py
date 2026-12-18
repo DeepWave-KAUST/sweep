@@ -276,11 +276,10 @@ def test_dd3d_band_membership_agrees_across_the_cut(px):
 
 def test_dd3d_boundary_saving_actually_rings():
     """Mechanism check, independent of any grid: under BoundarySaving() the
-    save-all tapes must be EMPTY and the rings must be (nt, |band|) for u and
-    (nt, |band & b_ax != 0|) for the C-PML memory fields psi_ax / zeta_ax --
-    the per-field ring split (test_sem_bs_ring_split.py owns its proof).
-    Without this a silently ignored flag would still pass every equality
-    test."""
+    save-all tapes must be EMPTY and the ring must be (nt, |band|) for u
+    alone -- the C-PML memories are not ringed (the backward pins w_sum on
+    the band to the u ring). Without this a silently ignored flag would
+    still pass every equality test."""
     prop = _prop(BoundarySaving())
     vp, wav = _vp(grad=True), _wav()
     src, rec = _geometry(prop, vp)
@@ -294,8 +293,7 @@ def test_dd3d_boundary_saving_actually_rings():
                          for cr in ctx.carry]
         seen["saves"] = [[cr[k] for k in _AC3D_TAPES] for cr in ctx.carry]
         seen["nband"] = [int(p.c["band_idx"].numel()) for p in parts]
-        seen["support"] = [{ax: int(p.c[f"band_idx_{ax}"].numel()) for ax in "xyz"}
-                           for p in parts]
+        seen["keys"] = [set(cr) for cr in ctx.carry]
         return out
 
     _SEMAcoustic3DCpmlDDC.forward = staticmethod(spy)
@@ -306,14 +304,12 @@ def test_dd3d_boundary_saving_actually_rings():
     assert seen, "the DD Function never ran"
     for tapes in seen["saves"]:
         assert all(t.numel() == 0 for t in tapes), "save-all tape allocated"
-    axes = ("x", "y", "z", "x", "y", "z")             # psi_x..z, zeta_x..z
-    for ring, nb, sup in zip(seen["rings"], seen["nband"], seen["support"]):
+    for ring, nb, keys in zip(seen["rings"], seen["nband"], seen["keys"]):
         assert nb > 0
         assert tuple(ring[0].shape) == (NT, nb), f"u ring {tuple(ring[0].shape)}"
-        for r, ax in zip(ring[1:7], axes):
-            assert 0 < sup[ax] <= nb
-            assert tuple(r.shape) == (NT, sup[ax]), f"{ax} ring {tuple(r.shape)}"
-        for f in ring[7:9]:                      # fin_u, fin_u_prev
+        assert not any(k.startswith(("band_psi", "band_zeta")) for k in keys), (
+            "a C-PML memory ring was carried")
+        for f in ring[1:3]:                      # fin_u, fin_u_prev
             assert f.numel() > 0 and float(f.abs().max()) > 0.0
 
 
@@ -411,7 +407,8 @@ def test_dd3d_boundary_saving_on_a_real_rim():
 
 def test_dd3d_boundary_saving_saves_memory():
     """The ring must actually buy memory. The bar is the ANALYTIC saving --
-    7 histories x nt x (ng - |band|) x 4 B per strip -- not an arbitrary
+    (7 ng - |band|) x nt x 4 B per strip, seven full tapes against u alone
+    on the band -- not an arbitrary
     ratio, because in 3-D a C-PML rim is a shell on five of six faces and
     stays a large fraction of the volume at any test size. Asserting a fixed
     ratio would only be asserting the grid; asserting that the predicted
@@ -426,8 +423,8 @@ def test_dd3d_boundary_saving_saves_memory():
     import sweep.sem.prop_c as PC
     prop, vp, wav, src, rec = _rim()
     parts, _frac = _rim_band_fraction(prop, vp, src, rec)
-    predicted = sum(7 * RIM["nt"]
-                    * (p.c["n_global"] - int(p.c["band_idx"].numel())) * 4
+    predicted = sum(RIM["nt"]
+                    * (7 * p.c["n_global"] - int(p.c["band_idx"].numel())) * 4
                     for p in parts)
     assert predicted > 0, "the band covers the whole domain: pick a wider grid"
     v = vp(grad=True)
@@ -511,8 +508,8 @@ def test_dd3d_low_precision_ring(store):
         for k in _AC3D_RINGS:
             assert cr[k].dtype == want, f"ring is {cr[k].dtype}, wanted {want}"
         scale = cr["band_scale"]
-        if store == "int8":       # one amax per (field, step), 7 fields
-            assert tuple(scale.shape) == (7, RIM["nt"])
+        if store == "int8":       # one amax per step: u is the only ring
+            assert tuple(scale.shape) == (1, RIM["nt"])
             assert float(scale.max()) > 0
         else:
             assert scale.numel() == 0
