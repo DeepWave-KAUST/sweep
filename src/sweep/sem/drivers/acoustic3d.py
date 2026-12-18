@@ -9,7 +9,7 @@ from __future__ import annotations
 import torch
 
 from ..cdrive import (METRIC_NAMES, Alloc, check_filled, dd_grads, dims,
-                      fill, give, need_backward, put,
+                      fill, give, need_backward, put, refuse_c_create_graph,
                       roll, swap, take)
 
 _AC3D_CONSTS = ("ibool", "D", "w_jac", "w_jx", "w_jy", "w_jz", "inv_M",
@@ -254,6 +254,7 @@ class _SEMAcoustic3DCpmlDDC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         wavelet, *mats = ctx.saved_tensors
         parts, exchange = ctx.parts, ctx.exchange

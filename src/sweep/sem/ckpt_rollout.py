@@ -320,11 +320,10 @@ class _CkptRolloutFn(torch.autograd.Function):
         # and dropped inside, so there is nothing to differentiate again -- and
         # once_differentiable would not say so: its error node hangs off fresh
         # leaves, which a second derivative w.r.t. the model never reaches.
-        if torch.is_grad_enabled():
-            raise RuntimeError(
-                "memory=Ckpt gives first derivatives only (it rebuilds each chunk's "
-                "tape inside the backward pass); use memory=Full() for create_graph=True "
-                "/ higher-order gradients.")
+        from sweep.propagator._second_order import SEM_HESSIAN_ALTERNATIVES, refuse_create_graph
+        refuse_create_graph("PropSEM memory=Ckpt()",
+                            "it rebuilds each chunk's tape inside the backward pass and "
+                            "drops it there", instead=SEM_HESSIAN_ALTERNATIVES)
         R = ctx.R
         if R is None:
             raise RuntimeError(

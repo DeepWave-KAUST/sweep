@@ -38,7 +38,7 @@ Three things speed it up, and they combine:
   states plus one chunk's tape. On CUDA each chunk is captured once per call as
   a CUDA graph and replayed `nt/K` times, so the time loop issues no kernels
   from the host. First derivatives only (`create_graph=True` raises; second
-  derivatives need `Full()`).
+  derivatives need `Full()` and `use_compile=False`).
 - **The C-PML on the absorbing band only.** The elastic C-PML equations
   (`ElasticSEM2DDeformed`, `ElasticVSSEM2DDeformed`, `ElasticVTISEM2DDeformed`,
   `ElasticTTISEM2DDeformed`, `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed`) run the bare
@@ -90,7 +90,9 @@ long per forward step, and 1.5–2.8× as long per forward + backward step as
 runs everything else: the equations without CUDA kernels
 (`AcousticSEM2DDeformed`, for one), the CPU, fp64,
 [wavefield snapshots](sem.md#wavefield-snapshots) and second derivatives
-(`create_graph=True` with `Full()`). On a GPU, its defaults — the compiled
+(`create_graph=True` with `Full()` and `use_compile=False`). `impl='c'`,
+`BoundarySaving()`, `Ckpt()` and the compiled step give first derivatives only:
+`create_graph=True` raises on them in the first backward. On a GPU, its defaults — the compiled
 step and `Ckpt(chunks=8)` — are its fastest configuration for single shots, at
 about the memory of `impl='c'` with `BoundarySaving()`. Longer chunks cost more
 there: the CUDA graphs are rebuilt per call, at a cost that grows with the

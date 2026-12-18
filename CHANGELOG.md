@@ -98,6 +98,17 @@ and this project adheres to
   `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
+- SEM: `create_graph=True` (a Hessian-vector product by double backward)
+  through `impl='c'` or `memory=BoundarySaving()` came back without an error
+  and wrong: their backward is off the autograd tape, so the second derivative
+  saw only the chain from vp to the moduli (2-D acoustic, 41 x 81, 700 steps:
+  1/27 of the difference of two gradients, cosine -0.37). Both now raise,
+  pointing to eager `Full()` with `use_compile=False` or a difference of
+  gradients. The compiled eager step now refuses in the first backward with
+  the same pointer; it used to fail in the second, in torch's words
+  ("aot_autograd does not currently support double backward"). `Ckpt()`'s
+  refusal, which named `Full()` alone, names `use_compile=False` too. First
+  derivatives are unchanged.
 - Eager, `register_gradient`: an exception raised during the backward by the
   registered condition reached the caller, but on the CPU the process then
   aborted at exit (`Fatal Python error: gilstate_tss_set`, exit code 134). The

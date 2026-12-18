@@ -150,6 +150,19 @@ def need_backward(c):
             "(the forward cannot see an outer torch.no_grad())") from None
 
 
+def refuse_c_create_graph():
+    """The first statement of every driver Function's backward: refuse
+    ``create_graph=True``. The compiled adjoint returns its gradients off the
+    autograd tape, so a second derivative saw only the curvature of the
+    build chain (vp -> moduli) and came back wrong without an error. Raised
+    in the driver itself, as the FD ``impl='c'`` does: a driver is one node
+    for the whole time loop, not one per step."""
+    from sweep.propagator._second_order import SEM_HESSIAN_ALTERNATIVES, refuse_create_graph
+    refuse_create_graph("PropSEM impl='c'", "its backward is the compiled adjoint, which "
+                        "autograd cannot differentiate again",
+                        instead=SEM_HESSIAN_ALTERNATIVES)
+
+
 # The nine inv_J streams of a deformed 3-D mesh, under the names every deformed
 # kernel indexes them by and in the ``eq._I`` order the producer emits. The
 # drivers' fill lists are built FROM this instead of repeating it: there were
