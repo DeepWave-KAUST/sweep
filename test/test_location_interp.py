@@ -478,6 +478,29 @@ def test_points_outside_the_model_are_refused(impl):
     li(_wavelet(nt=40), np.array([[nx - 1.5, 6.0]]), rec, models=m)
 
 
+def test_points_outside_the_model_are_refused_by_jax():
+    """PropJax goes through the same entry check as the torch impls."""
+    pytest.importorskip("jax")
+    import sweep.equations as eqs
+    from sweep.propagator.jax import PropJax
+    from sweep.propagator.options import Full
+
+    nz, nx = SHAPE
+    p = PropJax(eqs.Acoustic(spatial_order=4, device="cpu", backend="jax"), SHAPE, abcn=12,
+                dh=DH, dt=DT, nt=40, device="cpu", memory=Full())
+    m = [np.full(SHAPE, 2000.0, np.float32)]
+    wav = np.asarray(_wavelet(nt=40), np.float32)
+    rec = np.array([[[30, 6]]])
+    for src, r, match in (
+            (np.array([[[nx + 5000, 6]]]), rec, "source 0 of shot 0.*outside the model along x"),
+            (np.array([[[20, -3]]]), rec, "source 0 of shot 0.*outside the model along z"),
+            (np.array([[[20, 6]]]), np.array([[[nx + 5000, 6]]]),
+             "receiver 0 of shot 0.*outside the model along x")):
+        with pytest.raises(ValueError, match=match):
+            p(wav, src, r, models=m)
+    p(wav, np.array([[[nx - 1, nz - 1]]]), rec, models=m)
+
+
 def test_taps_above_topography_are_refused():
     topo = np.full(SHAPE[1], 4, np.int64)
     p = _prop("eager", location_interp="linear", topography=topo)
