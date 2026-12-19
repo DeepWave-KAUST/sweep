@@ -84,6 +84,10 @@ class ElasticBorn(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    # Receiver fields that are identically zero on the top free-surface row
+    # (z = 0) under free_surface=True: the traction szz and its scattered
+    # counterpart sszz (see WaveEquation.free_surface_zero_fields).
+    free_surface_zero_fields = ("szz", "sszz")
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="born", parameterization=None, ndim=2)
 

@@ -894,7 +894,51 @@ class PropBase:
                 # the whole-index points location_interp spreads a point over
                 # may reach into the pad; the plan checked them and the point
                 self._refuse_points_outside_model(sources, receivers)
+                # a tap on the surface row is fine (its neighbours are not
+                # zero); _location_plan checks the points themselves
+                self._refuse_zero_field_receivers(receivers)
         return out
+
+    def _refuse_zero_field_receivers(self, receivers):
+        """Raise for a receiver on the top free-surface row (z index 0) that
+        records a field the free surface holds at zero there
+        (``equation.free_surface_zero_fields``, e.g. the traction ``szz`` of the
+        elastic families): its record would be zeros at every step, silently.
+
+        Flat top free surface only: with ``topography=`` the surface row varies
+        per column and is not checked here, and a curvilinear grid places its
+        points itself. Receivers off the grid are not refused (a fractional
+        ``z`` in ``(0, 1)`` also reads row 1).
+        """
+        zero = tuple(getattr(self.equation, "free_surface_zero_fields", ()) or ())
+        if not zero or not self.fs_faces or not self.fs_faces[0]:
+            return
+        if self.topography is not None or self.curvilinear_grid is not None:
+            return
+        hit = [f for f in self.receiver_type if f in zero]
+        if not hit:
+            return
+        c = np.asarray(offgrid._as_numpy(receivers), dtype=np.float64)
+        if c.ndim < 2 or c.shape[-1] != self.ndim:
+            return
+        on_row = np.abs(c[..., -1]) <= offgrid.EPS
+        if not on_row.any():
+            return
+        where = tuple(int(i) for i in np.argwhere(on_row)[0])
+        shot, i = (0, where[0]) if len(where) == 1 else where[-2:]
+        names = "xyz" if self.ndim == 3 else "xz"
+        point = ", ".join(f"{v:g}" for v in c[where].tolist())
+        ok = [s.name for s in self.wavefield_specs
+              if getattr(s, "supports_receiver", False) and s.name not in zero]
+        n = int(on_row.sum())
+        raise ValueError(
+            f"receiver {i} of shot {shot} at ({', '.join(names)}) = ({point}) lies on the "
+            f"free-surface row z = 0 and records {', '.join(repr(f) for f in hit)}, which "
+            f"{type(self.equation).__name__} holds at zero on that row (free_surface=True "
+            f"sets it there), so its record would be all zeros"
+            + (f"; {n} receivers are on that row" if n > 1 else "") + ". "
+            f"Move the receivers to z >= 1, or record another field"
+            + (f" ({', '.join(ok)})" if ok else "") + ".")
 
     def _refuse_points_outside_model(self, sources, receivers):
         """Raise for a source or receiver outside the model, ``0 <= c <= n - 1``
@@ -945,6 +989,7 @@ class PropBase:
                     receivers if off else offgrid.round_to_grid(receivers))
         validation.normalize_io(np.zeros(1), sources, receivers, self.ndim)  # shapes only
         self._refuse_points_outside_model(sources, receivers)   # the points, not their taps
+        self._refuse_zero_field_receivers(receivers)
         lo, hi, fs = [], [], []
         for c in range(self.ndim):                 # (x, [y,] z) -> axis-major
             ax = self.ndim - 1 - c

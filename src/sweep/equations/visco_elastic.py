@@ -342,6 +342,11 @@ class ViscoElastic(FirstOrderEquation):
     # models, and repeats them: shots with their own models would all run in
     # shot 0's.
     supports_batched_models = False
+    # Receiver fields that are identically zero on the top free-surface row
+    # (z = 0) under free_surface=True: the image method sets the traction
+    # szz there. A receiver on that row recording them is refused (see
+    # WaveEquation.free_surface_zero_fields).
+    free_surface_zero_fields = ("szz",)
     traits = dict(physics="elastic", symmetry="iso", attenuation="gsls", formulation="velocity-stress",
                   grid="sg", purpose="forward", parameterization=None, ndim=2)
     MODEL_SPECS = (

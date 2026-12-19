@@ -54,6 +54,11 @@ class PseudoelasticP(Elastic):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    # Receiver fields that are identically zero on the top free-surface row
+    # (z = 0) under free_surface=True: the surface row is water, so
+    # sxx = szz = -p, and p is released there (see
+    # WaveEquation.free_surface_zero_fields).
+    free_surface_zero_fields = ("sxx", "szz")
     traits = dict(physics="pseudoelastic")
     C_NAME = None                                 # eager only
     supports_per_edge_free_surface = False        # top-only mirror in the projection
