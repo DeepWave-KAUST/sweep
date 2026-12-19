@@ -163,9 +163,9 @@ static void sem3d_check_slab(const Sem3dCpmlBackwardInputCore& in) {
     SWEEP_CHECK(in.tab_x.element_size() == 4 && in.planes_x.element_size() == 4
                 && in.tab_y.element_size() == 4 && in.tab_z.element_size() == 4,
                 "psi_slab: tables must be int32");
-    SWEEP_CHECK(in.ring_slot_x.element_size() == 8
-                && in.ring_slot_y.element_size() == 8
-                && in.ring_slot_z.element_size() == 8,
+    SWEEP_CHECK(in.dir_slot_x.element_size() == 8
+                && in.dir_slot_y.element_size() == 8
+                && in.dir_slot_z.element_size() == 8,
                 "psi_slab: slot lists must be int64");
     const long n[3] = {sem3d_slab_len(0, in), sem3d_slab_len(1, in), sem3d_slab_len(2, in)};
     const Buf* f[30] = {&in.r_psi_x, &in.r_psi_y, &in.r_psi_z,
@@ -240,6 +240,7 @@ void acoustic3d_cpml_dd_bwd_pre(const Sem3dCpmlBackwardInputCore& in, int64_t k)
     SWEEP_CHECK(!(slab && !bs && !wt), "psi_slab: not with the full save-all "
                 "tapes (they are full-length); boundary saving or the w_sum tape");
     sem3d_check_slab(in);
+    if (bs) sem2d::sem3d_check_no_memory_rings(in, "acoustic3d_cpml_dd_bwd_pre");
     const SemSlabs sl = sem3d_slabs(in);
     const int nsl[3] = {slab ? sem3d_slab_len(0, in) : ng,
                         slab ? sem3d_slab_len(1, in) : ng,
@@ -290,52 +291,22 @@ void acoustic3d_cpml_dd_bwd_pre(const Sem3dCpmlBackwardInputCore& in, int64_t k)
         float* apz = in.apz.data_ptr<float>();
         // state^k comes from the save-all tape, or -- under boundary saving
         // -- is reconstructed: u_lo carries the reverse march, and the C-PML
-        // memories are zero outside the band and restored from the ring
-        // inside it (a cut plane is outside, so both strips agree there).
+        // memories are read as zero (exact outside the band; inside it they
+        // are not ringed, and the w_sum they spoil there is pinned to the
+        // ring in bwd_mid). Nothing writes r_*: the first reverse step zeroes
+        // them for the whole march.
         const float* psx = bs ? nullptr : in.save_psi_x.data_ptr<float>() + o;
         const float* psy = bs ? nullptr : in.save_psi_y.data_ptr<float>() + o;
         const float* psz = bs ? nullptr : in.save_psi_z.data_ptr<float>() + o;
         if (bs) {
-            float* r_px = in.r_psi_x.data_ptr<float>();
-            float* r_py = in.r_psi_y.data_ptr<float>();
-            float* r_pz = in.r_psi_z.data_ptr<float>();
-            float* r_zx = in.r_zeta_x.data_ptr<float>();
-            float* r_zy = in.r_zeta_y.data_ptr<float>();
-            float* r_zz = in.r_zeta_z.data_ptr<float>();
-            const int nr[6] = {nsl[0], nsl[1], nsl[2], nsl[0], nsl[1], nsl[2]};
-            const bool r6 = (r_py == r_px + nr[0]) && (r_pz == r_py + nr[1])
-                         && (r_zx == r_pz + nr[2]) && (r_zy == r_zx + nr[3])
-                         && (r_zz == r_zy + nr[4]);
-            if (r6) {
-                const size_t nrb = static_cast<size_t>(nr[0] + nr[1] + nr[2]) * 2 * sizeof(float);
-                if (nrb > 0) cudaMemsetAsync(r_px, 0, nrb, stream);
-            } else {
-                float* r[6] = {r_px, r_py, r_pz, r_zx, r_zy, r_zz};
+            float* r[6] = {in.r_psi_x.data_ptr<float>(), in.r_psi_y.data_ptr<float>(),
+                           in.r_psi_z.data_ptr<float>(), in.r_zeta_x.data_ptr<float>(),
+                           in.r_zeta_y.data_ptr<float>(), in.r_zeta_z.data_ptr<float>()};
+            if (k == nt - 1)
                 for (int j = 0; j < 6; ++j)
-                    if (nr[j] > 0)
-                        cudaMemsetAsync(r[j], 0, static_cast<size_t>(nr[j]) * sizeof(float), stream);
-            }
-            const int nband = static_cast<int>(in.band_idx.numel());
-            if (nband > 0) {
-                const long* bg = in.band_idx.data_ptr<int64_t>();
-                const int bk = in.band_kind;
-                float* r[6] = {r_px, r_py, r_pz, r_zx, r_zy, r_zz};
-                const Buf* rg[6] = {&in.band_psi_x, &in.band_psi_y,
-                                              &in.band_psi_z, &in.band_zeta_x,
-                                              &in.band_zeta_y, &in.band_zeta_z};
-                const bool bsplit = in.band_split != 0;
-                SWEEP_CHECK(!(slab && !bsplit), "psi_slab needs band_split: the "
-                            "union ring index addresses nodes off the slab");
-                const sem2d::SemBandIdx bi_x = sem2d::sem_band_idx(bsplit, slab ? in.ring_slot_x : in.band_idx_x, bg, nband);
-                const sem2d::SemBandIdx bi_y = sem2d::sem_band_idx(bsplit, slab ? in.ring_slot_y : in.band_idx_y, bg, nband);
-                const sem2d::SemBandIdx bi_z = sem2d::sem_band_idx(bsplit, slab ? in.ring_slot_z : in.band_idx_z, bg, nband);
-                const sem2d::SemBandIdx bi[6] = {bi_x, bi_y, bi_z, bi_x, bi_y, bi_z};
-                for (int j = 0; j < 6; ++j)   // ring slots 1..6 (0 is u)
-                    sem2d::sem2d_band_load(
-                        sem2d::sem_hist(*rg[j], in.band_scale, bk, j + 1, nt),
-                        static_cast<int>(k) - 1, bi[j].idx, r[j], bi[j].n, TPB, stream);
-            }
-            psx = r_px; psy = r_py; psz = r_pz;
+                    if (nsl[j % 3] > 0)
+                        cudaMemsetAsync(r[j], 0, static_cast<size_t>(nsl[j % 3]) * sizeof(float), stream);
+            psx = r[0]; psy = r[1]; psz = r[2];
         }
         {
             const float* ps[3] = {psx, psy, psz};
@@ -411,8 +382,8 @@ void acoustic3d_cpml_dd_bwd_mid(const Sem3dCpmlBackwardInputCore& in, int64_t k)
     SWEEP_CHECK(!(slab && !bs && !wt), "psi_slab: not with the full save-all tapes");
     sem3d_check_slab(in);
     const SemSlabs sl = sem3d_slabs(in);
-    // zeta^k: tape, or the ring copies bwd_pre already restored this step
-    // (unread under the w_sum tape)
+    // zeta^k: tape, or the zeros of boundary saving (see bwd_pre; unread
+    // under the w_sum tape)
     const float* zsx = wt ? nullptr : bs ? in.r_zeta_x.data_ptr<float>()
                           : in.save_zeta_x.data_ptr<float>() + o;
     const float* zsy = wt ? nullptr : bs ? in.r_zeta_y.data_ptr<float>()
@@ -475,13 +446,15 @@ void acoustic3d_cpml_dd_bwd_mid(const Sem3dCpmlBackwardInputCore& in, int64_t k)
     if (bs) {
         // Reverse-march u one level: u^{k-1} = 2 u^k - u^{k+1}
         // + dt2 (vp2 w_sum^k + invM pat wav[k]), then dirichlet + the exact
-        // band restore. Every operation is POINTWISE and w_sum came out of
-        // the already-exchanged assembly (step_T above), so the march needs
-        // NO extra interface exchange: both copies of a cut-plane node carry
-        // the same inputs and reproduce the same value. src_pattern is the
-        // full slice here, not the ownership-masked one -- this rebuilds the
-        // physical field, it is not the wavelet's global reduction. The
-        // caller rotates u_hi/u_lo/u_km1 after this call.
+        // band restore, then w_sum^k pinned on the band to the three u
+        // levels (sem2d_acoustic_cpml_pin_wsum; bwd_end's vp2 gradient reads
+        // it). Every operation is POINTWISE and w_sum came out of the
+        // already-exchanged assembly (step_T above), so the march needs NO
+        // extra interface exchange: both copies of a cut-plane node carry the
+        // same inputs and band membership, and reproduce the same value.
+        // src_pattern is the full slice here, not the ownership-masked one --
+        // this rebuilds the physical field, it is not the wavelet's global
+        // reduction. The caller rotates u_hi/u_lo/u_km1 after this call.
         const float dt2 = static_cast<float>(in.dt * in.dt);
         const int nt = in.nt;
         float* u_km1 = in.u_km1.data_ptr<float>();
@@ -506,8 +479,18 @@ void acoustic3d_cpml_dd_bwd_mid(const Sem3dCpmlBackwardInputCore& in, int64_t k)
                     sem2d::sem_hist(in.band_u, in.band_scale, in.band_kind,
                                     0, nt),
                     static_cast<int>(k) - 2, in.band_idx.data_ptr<int64_t>(),
-                    u_km1, nband, TPB, stream);
+                    u_km1, nband, TPB, stream, 1, 0,
+                    sem2d::sem_edge(true, in.band_edge_idx, in.band_edge, in.band_kind,
+                                    nt, 1, "acoustic3d_cpml_dd_bwd_mid"));
         }
+        const int nbandp = static_cast<int>(in.band_idx.numel());
+        if (nbandp > 0)
+            SWEEP_LAUNCH_ON(sem2d::sem2d_acoustic_cpml_pin_wsum, (nbandp + TPB - 1) / TPB, TPB, 0, stream,
+                in.u_hi.data_ptr<float>(), in.u_lo.data_ptr<float>(), u_km1,
+                in.vp2_node.data_ptr<float>(), in.inv_M.data_ptr<float>(),
+                in.src_pattern.data_ptr<float>(), in.wavelet.data_ptr<float>(),
+                static_cast<int>(k), nullptr, dt2, in.band_idx.data_ptr<int64_t>(),
+                nbandp, in.w_sum.data_ptr<float>(), ng, 0, 0);
     }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }

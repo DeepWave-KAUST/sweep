@@ -18,14 +18,16 @@ Three separate claims, one test each:
   cover the band too, and the band beyond its first layer is not rebuilt) once
   the band is cropped. The configurations drive energy into the band head-on
   (source one element off it); ``test_the_configuration_actually_discriminates``
-  checks that storing less than the layer is visibly wrong on them.
+  checks that a ring without the layer's edge line is visibly wrong on them.
 
-ELEMENT rings are deliberately EXEMPT from rim and stay whole-band. The elastic
-C-PML memory fields live only inside the band, and zeroing them corrupts the
-adjoint entering the INTERIOR, not merely the band gradient (measured, see
-``SEMReconState``); dropping them takes even *full* node mode to cos 0.755 on
-the fs case below. ``test_fs_rim_keeps_the_element_rings`` pins that they are
-untouched, and the fs gradient test is what would catch it if they were not.
+Rim thins the ELEMENT rings (elastic, the coupled solid) the same way: to the
+band's first element layer, the elements all of whose nodes the node ring
+holds. The elastic C-PML memories reach the model gradient only through the
+force on those elements' nodes -- the adjoint never reads them, the step being
+linear in the fields -- so a deeper element's memories never meet a model
+node. The first layer itself is needed: zeroing every element ring takes even
+*full* node mode to cos 0.755 on the fs case below. The ring-size tests pin
+the thinning; the cropped gradient tests are what would catch a layer too few.
 
 Cropping is in ELEMENTS of C-PML thickness, not pixels: the fs models are
 element-local, and the band is ``abcn // n_order`` elements thick.
@@ -86,20 +88,21 @@ def _rel(a, b):
 # save-all runs against each other -- the run-to-run floor -- in brackets:
 #
 #                                      RTX 6000 Ada        A100
-#   acoustic strips, rim / full band   1.1e-5 (1.0e-5)     9.4e-6 (8.1e-6)
+#   acoustic strips, rim / full band   8.5e-6 (6.5e-6)     1.3e-5 (3.7e-6)
 #     and rim px=2 against px=1
-#   fluid-solid, the band cropped      1.6e-5 (8.5e-6)     1.4e-5 (1.6e-5)
-#   elastic, the band cropped          2.3e-5 (2.7e-5)     2.3e-5 (1.9e-5)
+#   fluid-solid, the band cropped      1.5e-5 (1.5e-5)     2.4e-5 (1.5e-5)
+#   elastic, the band cropped          2.3e-5 (1.9e-5)     2.5e-5 (1.9e-5)
 #
-# and the least error a rim storing too little must show (*_MIN), about a third of what
-# it shows (the same on both GPUs): 0.54 storing the acoustic edge line only; the
-# worst model of the uncropped rim 0.58 (vs) fluid-solid, 7.7 (vp) elastic.
+# and the least error a rim storing too little must show (*_MIN), a third of what it
+# shows or less (the same on both GPUs): 1.4e-4 for the acoustic ring without its edge
+# line, which has to miss DD_TOL itself (the edge line alone: 4.8e-6, at the floor);
+# the worst model of the uncropped rim 0.73 (vs) fluid-solid, 1.4 (rho) elastic.
 DD_TOL = 4e-5              # acoustic strips, over the whole model
-DISCRIM_MIN = 0.15         # acoustic strips, the edge line only
-FS_TOL = 5e-5              # fluid-solid, the band cropped
+DISCRIM_MIN = DD_TOL       # acoustic strips, the ring without its edge line
+FS_TOL = 7e-5              # fluid-solid, the band cropped
 FS_DISCRIM_MIN = 0.15      # fluid-solid rim, the band not cropped
 EL_TOL = 8e-5              # elastic, the band cropped
-EL_DISCRIM_MIN = 2.5       # elastic rim, the band not cropped
+EL_DISCRIM_MIN = 0.45      # elastic rim, the band not cropped
 
 
 def _wav(nt, dt, amp=1.0):
@@ -187,17 +190,16 @@ def test_dd_rim_bargain_does_not_depend_on_px():
     assert r <= DD_TOL, f"rim px=2 vs px=1 rel {r:.2e}"
 
 
-def _edge_line_only(monkeypatch):
-    """Store only the model's edge line of the rim: enough to rebuild the
-    model's interior, not the band elements its edge nodes share material
-    with."""
+def _without_the_edge_line(monkeypatch):
+    """Store the rim without its inner edge, the model's edge line: the part
+    a ring cannot do without (the edge line alone matches the full tape)."""
     import sweep.sem.boundary_saving as bsm
     real = bsm.band_from_active
 
     def patched(active, elem_nodes, mode="full", model=None):
         band, has = real(active, elem_nodes, mode, model)
         if mode == "rim":
-            band &= model
+            band &= ~model
         return band, has
 
     monkeypatch.setattr(bsm, "band_from_active", patched)
@@ -205,12 +207,14 @@ def _edge_line_only(monkeypatch):
 
 def test_the_configuration_actually_discriminates(monkeypatch):
     """If the band never saw the wavefield, a rim storing too little would
-    agree everywhere and the exactness tests above would prove nothing."""
+    agree everywhere and the exactness tests above would prove nothing. A
+    ring without the edge line must miss their bound, DD_TOL."""
     ref, _ = _dd("full", 1, None)
-    _edge_line_only(monkeypatch)
+    _without_the_edge_line(monkeypatch)
     rim, _ = _dd_run("rim", 1, "boundary")
     r = _rel(rim, ref)
-    assert r >= DISCRIM_MIN, f"edge-line-only rel {r:.2e} -- band is not excited"
+    assert r >= DISCRIM_MIN, (
+        f"ring without the edge line rel {r:.2e} -- band is not excited")
 
 
 # ============================== fluid-solid =============================== #
@@ -270,28 +274,30 @@ def _fs_interior(ze, xe, k=FS_CROP_E):
 
 
 def test_fs_rim_shrinks_both_domains_node_rings():
-    """Fluid band on nodes, solid band on nodes AND elements; rim is a node
-    notion, so the two node rings shrink and the element ring does not."""
+    """Fluid band on nodes, solid band on nodes AND elements: the two node
+    rings shrink to the band's first element layer."""
     _, (ac_f, el_f, _), _ = _fs("full", 1, "boundary")
     _, (ac_r, el_r, _), _ = _fs("rim", 1, "boundary")
     assert ac_r * 3 < ac_f, f"fluid ring {ac_r} vs {ac_f}"
     assert el_r * 2 < el_f, f"solid node ring {el_r} vs {el_f}"
 
 
-def test_fs_rim_keeps_the_element_rings():
-    """Exempt on purpose -- see the module docstring. If this ever flips,
-    ``test_fs_rim_matches_full_tape_beyond_the_band`` is what breaks."""
+def test_fs_rim_rings_the_first_element_layer():
+    """The solid's element ring shrinks with its node ring -- to the band's
+    first element layer, not to nothing (see the module docstring). A layer
+    too few is what ``test_fs_rim_matches_full_tape_beyond_the_band``
+    catches."""
     _, (_, _, e_full), _ = _fs("full", 1, "boundary")
     _, (_, _, e_rim), _ = _fs("rim", 1, "boundary")
-    assert e_rim == e_full > 0, f"element ring {e_rim} vs {e_full}"
+    assert 0 < e_rim and e_rim * 2 < e_full, f"element ring {e_rim} vs {e_full}"
 
 
 @pytest.mark.parametrize("px", [1, 2])
 def test_fs_rim_matches_full_tape_beyond_the_band(px):
     """The models are element-local over the whole mesh, so the band's
     elements carry model entries too; crop them and rim is the full tape.
-    Measured worst-model rel 1.6e-5 at K=abcn, full-band BS the same, two save-all
-    runs up to 1.6e-5 apart.
+    Measured worst-model rel up to 2.4e-5 at K=abcn, full-band BS 1.3e-5, two
+    save-all runs up to 1.5e-5 apart.
 
     This used to plateau at 1-cos ~2e-5 however far in it was cropped, and the
     docstring here guessed at the seabed. It was the rim itself: it stored the
@@ -421,18 +427,19 @@ def _el_interior(ze, xe, k=EL_CROP_E):
     return keep
 
 
-def test_el_rim_shrinks_node_rings_and_keeps_element_rings():
+def test_el_rim_shrinks_node_and_element_rings():
+    """Both rings hold the band's first element layer (of five here)."""
     _, (n_full, e_full), _ = _el("full", 1, "boundary")
     _, (n_rim, e_rim), _ = _el("rim", 1, "boundary")
     assert n_rim * 4 < n_full, f"node ring {n_rim} vs {n_full}"
-    assert e_rim == e_full > 0, f"element ring {e_rim} vs {e_full}"
+    assert 0 < e_rim and e_rim * 3 < e_full, f"element ring {e_rim} vs {e_full}"
 
 
 @pytest.mark.parametrize("px", [1, 2])
 def test_el_rim_matches_full_tape_beyond_the_band(px):
     """Exact once the band (whose elements carry model entries here) is
-    cropped: measured worst-model rel 2.3e-5 at K=abcn, two save-all runs up to
-    2.7e-5 apart. The old rim needed K=abcn+1 (cos 0.99746 at K=abcn): it got the
+    cropped: measured worst-model rel 2.0e-5 at K=abcn, two save-all runs up to
+    1.9e-5 apart. The old rim needed K=abcn+1 (cos 0.99746 at K=abcn): it got the
     model's outermost element wrong."""
     ref, _, _ = _el("full", px, None)
     rim, _, (ze, xe) = _el("rim", px, "boundary")

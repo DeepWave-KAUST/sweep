@@ -9,14 +9,14 @@ from __future__ import annotations
 import torch
 
 from ..cdrive import (METRIC_NAMES, Alloc, check_filled, dd_grads, dims,
-                      fill, give, need_backward, put,
+                      fill, give, need_backward, put, refuse_c_create_graph,
                       roll, swap, take)
 
 _AC3D_CONSTS = ("ibool", "D", "w_jac", "w_jx", "w_jy", "w_jz", "inv_M",
                 "a_x", "b_x", "dbx_dx", "a_y", "b_y", "dby_dy",
                 "a_z", "b_z", "dbz_dz", "src_pattern", "rec_G", "rec_W",
                 "dirichlet_idx", "ihx", "ihy", "ihz", "band_node",
-                "band_idx", "band_idx_x", "band_idx_y", "band_idx_z",
+                "band_idx",
                 # which elements may carry a non-zero psi_d, per axis: the
                 # assembly skips the a*psi half where they cannot (slab.py)
                 "elem_slab")
@@ -41,38 +41,43 @@ def _ac3d_metric(s, c, A):
 _AC3D_MEM = tuple(f"{f}_{ax}" for f in ("psi", "zeta") for ax in "xyz")
 _AC3D_STATE_TAPES = ("save_u",) + tuple("save_" + f for f in _AC3D_MEM)
 _AC3D_TAPES = _AC3D_STATE_TAPES + ("save_w_sum",)
-_AC3D_RINGS = ("band_u",) + tuple("band_" + f for f in _AC3D_MEM)
+# boundary saving rings u alone: the backward reads the C-PML memories as
+# zero and pins w_sum on the band to the ring (sem2d_acoustic_cpml_pin_wsum).
+# The struct's memory rings and per-axis ring indices are retired and go over
+# empty -- the C entries refuse anything else.
+_AC3D_RINGS = ("band_u",)
+_AC3D_RETIRED = (tuple("band_" + f for f in _AC3D_MEM)
+                 + ("band_idx_x", "band_idx_y", "band_idx_z"))
 _AC3D_R6 = tuple("r_" + f for f in _AC3D_MEM)
 _AC3D_ADJ = (tuple("l" + f for f in _AC3D_MEM)
              + tuple("l" + f + "_n" for f in _AC3D_MEM) + ("apx", "apy", "apz"))
 # what the forward hands the backward, by name
 _AC3D_CARRY = (_AC3D_TAPES + _AC3D_RINGS
-               + ("fin_u", "fin_u_prev", "band_scale", "band_kind",
-                  "band_split", "bs"))
+               + ("fin_u", "fin_u_prev", "band_scale", "band_kind", "bs",
+                  "band_edge_idx", "band_edge"))
 
 
 def _ac3d_mode(c, need_bwd):
     """``(mode, wtape, slab)`` of one run.
 
-    ``mode`` is what the forward keeps for the backward: ``'ring'`` (the
-    C-PML band per step), ``'tape'`` (save-all: the w_sum tape alone under
-    ``wtape``, else the seven state tapes) or ``'none'``. ``slab`` says
-    whether the memory fields live on their axis slab (slab.py): they do
-    unless a state tape copies them or the rings are not split.
+    ``mode`` is what the forward keeps for the backward: ``'ring'`` (u on
+    the C-PML band per step), ``'tape'`` (save-all: the w_sum tape alone
+    under ``wtape``, else the seven state tapes) or ``'none'``. ``slab``
+    says whether the memory fields live on their axis slab (slab.py): they
+    do unless a state tape copies them.
     """
-    from ..prop_c import _BS_RING_SPLIT, _PSI_SLAB, _WSUM_TAPE
+    from ..prop_c import _PSI_SLAB, _WSUM_TAPE
     mode = ("ring" if bool(c.get("bs")) and need_bwd
             else "tape" if need_bwd else "none")
     wtape = mode == "tape" and _WSUM_TAPE
-    slab = (_PSI_SLAB and (mode != "tape" or wtape)
-            and (mode != "ring" or _BS_RING_SPLIT))
+    slab = _PSI_SLAB and (mode != "tape" or wtape)
     return mode, wtape, slab
 
 
 def _ac3d_forward_input(c, vp2, wavelet, mode, wtape, slab):
     """One strip's filled ``Sem3dCpmlForwardInput`` and its g9 block."""
     import sweep._C as _C
-    from ..prop_c import _BS_RING_SPLIT, _band_alloc
+    from ..prop_c import _band_alloc, _band_edge
     from ..slab import set_slab_fields, field_len
     dev, nt = wavelet.device, c["nt"]
     A = Alloc(dev, c["n_global"], nt)
@@ -90,19 +95,19 @@ def _ac3d_forward_input(c, vp2, wavelet, mode, wtape, slab):
     (s.gx, s.gy, s.gz, s.kx, s.ky, s.kz, s.mx, s.my, s.mz) = g9
     put(s, ("gax", "gay", "gaz"), A.empty)   # retired: read by nothing
     s.seis = torch.zeros(c["n_rec"], nt, dtype=torch.float32, device=dev)
-    s.bs, s.band_split = int(mode == "ring"), int(_BS_RING_SPLIT)
+    s.bs, s.band_split = int(mode == "ring"), 0
     s.band_kind, s.band_scale = 0, A.empty
-    put(s, _AC3D_TAPES + _AC3D_RINGS + ("fin_u", "fin_u_prev"), A.empty)
+    put(s, _AC3D_TAPES + _AC3D_RINGS + _AC3D_RETIRED + ("fin_u", "fin_u_prev"),
+        A.empty)
+    s.band_edge_idx, s.band_edge = _band_edge(c, 0, nt, dev)
     if mode == "ring":
-        # rings are per STRIP, O(nt * |local band|): u on the union band,
-        # psi_d / zeta_d on their own axis's band when split
+        # the ring is per STRIP, O(nt * |local band|): u on the band, and
+        # under bf16 / int8 its model nodes exact beside it
         s.band_kind = int(c.get("bs_kind", 0))
-        ring, s.band_scale = _band_alloc(s.band_kind, 7, nt,
+        ring, s.band_scale = _band_alloc(s.band_kind, 1, nt,
                                          int(c["band_idx"].numel()), dev)
         s.band_u = ring()
-        for nm in _AC3D_MEM:
-            key = f"band_idx_{nm[-1]}" if s.band_split else "band_idx"
-            setattr(s, "band_" + nm, ring(int(c[key].numel())))
+        s.band_edge_idx, s.band_edge = _band_edge(c, s.band_kind, nt, dev)
         s.fin_u, s.fin_u_prev = A.zeros(), A.zeros()
     elif mode == "tape":
         put(s, ("save_w_sum",) if wtape else _AC3D_STATE_TAPES,
@@ -184,10 +189,11 @@ def _ac3d_backward_input(c, vp2, wavelet, own, carry, grad_syn, mode, slab):
     give(b, carry)
     b.grad_syn = grad_syn
     set_slab_fields(b, c, slab)
-    put(b, ("u_hi", "u_lo", "u_km1") + _AC3D_R6, A.empty)
+    b.band_split = 0
+    put(b, ("u_hi", "u_lo", "u_km1") + _AC3D_R6 + _AC3D_RETIRED, A.empty)
     if mode == "ring":
         # reverse-march levels seeded from the forward's finals; the six
-        # memory-rebuild buffers contiguous for one memset per step
+        # memory fields the reverse step reads, zero (never written)
         b.u_hi, b.u_lo, b.u_km1 = b.fin_u.clone(), b.fin_u_prev.clone(), A.zeros()
         sizes = [field_len(nm, c, slab) for nm in _AC3D_R6]
         for nm, t in zip(_AC3D_R6, A.chunks(sizes)):
@@ -254,6 +260,7 @@ class _SEMAcoustic3DCpmlDDC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         wavelet, *mats = ctx.saved_tensors
         parts, exchange = ctx.parts, ctx.exchange

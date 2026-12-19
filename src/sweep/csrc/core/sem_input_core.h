@@ -164,10 +164,10 @@ struct SemAcousticCpmlForwardInputCore {
     Buf save_zeta_z;
     Buf save_w_sum;
     Buf band_idx;   // (nband,) int64
-    Buf band_chi;   // (nt, nband)
+    Buf band_chi;   // (nt, nband); band_psi_* retired: must be empty
     Buf band_psi_x;
     Buf band_psi_z;
-    Buf band_zeta_x;   // (nt, nband)
+    Buf band_zeta_x;   // retired: must be empty
     Buf band_zeta_z;
     int band_split = 0;
     Buf band_idx_x;
@@ -187,6 +187,8 @@ struct SemAcousticCpmlForwardInputCore {
     int B = 1;
     int Bm = 1;
     Buf illum;
+    Buf band_edge_idx;
+    Buf band_edge;
 };
 
 struct SemAcousticCpmlBackwardInputCore {
@@ -221,22 +223,22 @@ struct SemAcousticCpmlBackwardInputCore {
     Buf save_zeta_z;
     Buf save_w_sum;
     Buf band_idx;
-    Buf band_chi;
+    Buf band_chi;   // band_psi_* / band_zeta_* retired: empty
     Buf band_psi_x;
     Buf band_psi_z;
     Buf band_zeta_x;
     Buf band_zeta_z;
     Buf fin_chi;
     Buf fin_chi_prev;
-    int band_split = 0;   // see the forward struct
+    int band_split = 0;   // retired: see the forward struct
     Buf band_idx_x;
     Buf band_idx_z;
     int band_kind = 0;   // 0 fp32, 1 bf16, 2 int8
-    Buf band_scale;   // (5, nt) fp32, int8 only
+    Buf band_scale;   // (1, nt[, B]) fp32, int8 only
     Buf chi_hi;   // rolling chi levels
     Buf chi_lo;
     Buf chi_km1;
-    Buf r_psi_x;   // rebuilt memory fields
+    Buf r_psi_x;
     Buf r_psi_z;
     Buf r_zeta_x;
     Buf r_zeta_z;
@@ -288,6 +290,8 @@ struct SemAcousticCpmlBackwardInputCore {
     int B = 1;
     int Bm = 1;
     Buf illum;
+    Buf band_edge_idx;
+    Buf band_edge;
 };
 
 struct SemElasticCpmlForwardInputCore {
@@ -522,10 +526,10 @@ struct SemFluidSolidForwardInputCore {
     Buf save_apz;
     int bs = 0;
     Buf band_idx;   // acoustic nodes
-    Buf band_chi;   // (nt, nband)
+    Buf band_chi;   // (nt, nband); band_psi_* retired: empty
     Buf band_psi_x;
     Buf band_psi_z;
-    Buf band_zeta_x;
+    Buf band_zeta_x;   // retired: must be empty
     Buf band_zeta_z;
     Buf fin_chi;
     Buf fin_chi_prev;
@@ -575,6 +579,8 @@ struct SemFluidSolidForwardInputCore {
     Buf ifc_pml_mem;   // (B, n_p, 4), zeroed
     Buf ifc_pml_tape;
     Buf illum;
+    Buf band_edge_idx;
+    Buf band_edge;
 };
 
 struct SemFluidSolidBackwardInputCore {
@@ -731,11 +737,11 @@ struct SemFluidSolidBackwardInputCore {
     Buf grad_el_w_rho_J;
     Buf grad_wavelet;
     int bs = 0;
-    Buf band_idx;
+    Buf band_idx;   // band_psi_* retired: empty
     Buf band_chi;
     Buf band_psi_x;
     Buf band_psi_z;
-    Buf band_zeta_x;
+    Buf band_zeta_x;   // band_zeta_* retired: empty
     Buf band_zeta_z;
     Buf fin_chi;
     Buf fin_chi_prev;
@@ -743,7 +749,7 @@ struct SemFluidSolidBackwardInputCore {
     Buf chi_lo;
     Buf chi_km1;
     Buf rec_chi_dd;
-    Buf r_psi_x;   // rebuilt memories
+    Buf r_psi_x;
     Buf r_psi_z;
     Buf r_zeta_x;
     Buf r_zeta_z;
@@ -813,6 +819,8 @@ struct SemFluidSolidBackwardInputCore {
     Buf ifc_pml_lmem;   // (B, n_p, 4), zeroed
     Buf ifc_pml_scr;   // (B, n_p, 2), zeroed
     Buf illum;
+    Buf band_edge_idx;
+    Buf band_edge;
 };
 
 struct SemElasticCpmlBackwardInputCore {
@@ -1487,11 +1495,11 @@ struct Sem3dCpmlForwardInputCore {
     Buf save_zeta_z;
     Buf save_w_sum;
     Buf band_idx;   // (nband,) int64
-    Buf band_u;
+    Buf band_u;   // (nt, nband); band_psi_* retired: must be empty
     Buf band_psi_x;
     Buf band_psi_y;
     Buf band_psi_z;
-    Buf band_zeta_x;
+    Buf band_zeta_x;   // retired: must be empty
     Buf band_zeta_y;
     Buf band_zeta_z;
     int band_split = 0;
@@ -1499,7 +1507,7 @@ struct Sem3dCpmlForwardInputCore {
     Buf band_idx_y;
     Buf band_idx_z;
     int band_kind = 0;
-    Buf band_scale;   // (nt, nband)
+    Buf band_scale;
     Buf fin_u;
     Buf fin_u_prev;
     int bs = 0;
@@ -1547,6 +1555,8 @@ struct Sem3dCpmlForwardInputCore {
     int n_rec = 0;
     int ndim = 3;
     int batch = 1;
+    Buf band_edge_idx;
+    Buf band_edge;
 };
 
 struct Sem3dCpmlBackwardInputCore {
@@ -1595,14 +1605,14 @@ struct Sem3dCpmlBackwardInputCore {
     Buf save_zeta_z;
     Buf save_w_sum;   // see the forward struct; non-empty => no recompute
     Buf band_idx;
-    Buf band_u;
+    Buf band_u;   // band_psi_* retired: must be empty
     Buf band_psi_x;
     Buf band_psi_y;
     Buf band_psi_z;
-    Buf band_zeta_x;
+    Buf band_zeta_x;   // retired: must be empty
     Buf band_zeta_y;
     Buf band_zeta_z;
-    int band_split = 0;   // see the forward struct
+    int band_split = 0;   // retired: see the forward struct
     Buf band_idx_x;
     Buf band_idx_y;
     Buf band_idx_z;
@@ -1700,6 +1710,8 @@ struct Sem3dCpmlBackwardInputCore {
     int ndim = 3;
     int batch = 1;
     Buf src_pattern_own;
+    Buf band_edge_idx;
+    Buf band_edge;
 };
 
 struct Sem3dElasticForwardInputCore {

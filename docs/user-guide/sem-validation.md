@@ -433,37 +433,41 @@ on the single domain:
 prop = PropSEM(..., memory=BoundarySaving(storage_dtype="int8"))
 ```
 
-The decomposition adds nothing here: DD's degradation matches the fused
-single-domain driver's to three digits on the same problem, which is what
-the tests assert. What *does* decide whether int8 is usable is one property
-of the setup — **is the source cell inside the band?** "Band" here is the
-saved set, not the absorbing layer: every node of every element that touches
-a node with a non-zero C-PML coefficient, i.e. the rim widened by one
-element. int8 keeps a single amax per (field, step) over that whole set, so
-a source inside it makes the amax the source's near-field spike and
-quantises every other node toward zero (the band's amax/median runs 1e6 to
-1e9 there). Measured on the 2-D acoustic path, same code, same bars:
+The decomposition adds nothing here: DD's error matches the fused
+single-domain driver's to three digits on the same problem. On the acoustic
+paths, which keep the ring's nodes on the model in fp32 (see [The ring holds
+the field alone](sem-memory.md#the-ring-holds-the-field-alone)), a bf16 or int8 ring gives the fp32 ring's vp gradient
+wherever the source is. On the elastic path and the solid of the coupled path
+one property of the setup decides whether int8 is usable — **is the source
+cell inside the band?** "Band" here is the saved set, not the absorbing
+layer: every node of every element that touches a node with a non-zero C-PML
+coefficient, i.e. the rim widened by one element. int8 keeps a single amax
+per (field, step) over that whole set, so a source inside it makes the amax
+the source's near-field spike and quantises every other node toward zero.
+Measured on one strip with the source inside the left C-PML layer, one to two
+elements in (relative L2 of the gradient over the model against the save-all
+tape):
 
-| source | bf16 | int8 |
-|---|---|---|
-| inside the band (small test grid, band 90%) | 1.3e+01 | 1.3e+03 |
-| outside the band (24×12 elements, band 57%) | 6.2e-06 | 3.5e-06 |
+| path, ring | fp32 | bf16 | int8 |
+|---|---|---|---|
+| 2-D acoustic potential, rim: vp | 3.7e-06 | 4.0e-06 | 3.6e-06 |
+| 2-D acoustic potential, full: vp | 2.7e-06 | 2.8e-06 | 2.7e-06 |
+| fluid-solid, rim: vp / vs / rho | 9.6e-06 / 4.4e-06 / 3.5e-06 | 8.1e-04 / 1.0e-03 / 1.4e-03 | 3.7e-03 / 1.7e-03 / 4.7e-03 |
+| fluid-solid, full: vp / vs / rho | 1.5e-05 / 3.7e-06 / 4.8e-06 | 7.0e-04 / 1.1e-03 / 1.4e-03 | 8.9e-03 / 9.4e-03 / 1.5e-02 |
 
-The regimes line up conveniently: a band big enough to swallow the source
-is a band that is most of the domain, and there the ring is barely smaller
-than the tape — so the configurations where int8 fails are the ones where
-boundary saving was not worth enabling anyway (band 100% → 0% saved → int8
-L2 ~1e0; band 57% → 43% saved → 3.5e-06). Low-precision rings are for
-production geometries, where the rim is a rim and sources sit in the
-interior; on a domain small enough for the band to reach the source, keep
-fp32 — and expect little memory back either way.
+On those paths low-precision rings are for production geometries, where the
+rim is a rim and sources sit in the interior; when the band reaches the
+source, keep fp32 there.
 
-**The coupled fluid-solid ring takes it too**, and takes it well: three ring
-families (five fluid node rings + two solid node rings on one amax table, six
-solid ELEMENT rings on their own) all reach the fp32 ring's *own*
-reconstruction error — measured on a 24×12-element grid, fp32-vs-tape
-1.4–8.3e-06 against bf16 1.2–8.3e-06 and int8 1.5–9.6e-06. The march seeds
-and re-anchor checkpoints stay fp32 by design; they are what the march
+**The coupled fluid-solid ring takes it too.** The fluid's `chi` ring keeps
+its model nodes in fp32; the solid's two `u` node rings (one amax table with
+`chi`) and six ELEMENT rings (their own) are quantised as they are, and
+their error reaches all three gradients. With the source outside the band
+(a 33×49 grid with a 200 m water layer; relative L2 over the model's
+elements against eager float64, vp / vs / rho): the save-all tape 4.9e-06 /
+1.3e-05 / 5.9e-06, an fp32 rim ring 5.9e-06 / 1.3e-05 / 6.6e-06, bf16 rim
+1.4e-05 / 4.2e-05 / 4.4e-05, int8 rim 3.8e-05 / 1.1e-04 / 2.6e-04. The march
+seeds and re-anchor checkpoints stay fp32 by design; they are what the march
 restarts from.
 
 **The elastic ring is coarser.** It is two rings — `u` on band nodes and six
@@ -519,12 +523,13 @@ flag is refused on paths that ring nodes only, rather than silently doing
 nothing. Read the split as `u` being inside the
 march recursion (`march_fin` injects it, `march_asm` reads it back to
 rebuild the histories and the acceleration) while the element histories only
-feed the imaging transpose. That reading is not established: the coupled
-path has the same `u` rings and shows none of the cost, and neither the
-checkpoints (disabling them changes nothing) nor march length (the ratio is
-flat in nt) account for the difference. The elastic and fluid-solid
-paths are fp32-only regardless — `SemElasticCpml*Input` carries no
-`band_kind`/`band_scale` — and say so rather than silently storing fp32.
+feed the imaging transpose. That reading is not established. The solid of
+the coupled path has the same `u` rings, and its int8 ring costs too (rim:
+3.8e-05 / 1.1e-04 / 2.6e-04 against the fp32 rim's 5.9e-06 / 1.3e-05 /
+6.6e-06, above), but how that cost splits between its node and element rings
+has not been measured; and neither the checkpoints (disabling them changes
+nothing) nor march length (the ratio is flat in nt) account for the
+difference.
 
 One 3-D caveat worth knowing before reaching for it: a C-PML rim is a shell
 on five of six faces, so the band is a much larger fraction of the volume
