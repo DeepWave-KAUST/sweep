@@ -436,6 +436,32 @@ class WaveEquation:
         if self.backend != 'jax':
             self.b = to_backend(self.b, self.backend, self.device)
 
+    def _halo_keep_for(self, shape):
+        """On the torch backend, a bool tensor of the runtime grid ``shape`` that
+        is False on the outermost ``so // 2`` cells of every face (None on JAX
+        or without a shape).
+
+        The compiled kernels never step those cells (the stencil does not fit),
+        so every field stays zero there.  The eager step updates them like any
+        other cell, with zero padding past the grid, and a wave that reaches the
+        grid edge comes back differently.  The mask is grid-shaped and lives on
+        the equation, so eager domain decomposition cuts it with the profiles:
+        a cut face, whose halo is the neighbour's cells, keeps them."""
+        if self.backend != 'torch' or shape is None:
+            return None
+        import torch
+        shape = tuple(int(s) for s in shape)
+        halo = self.so // 2
+        device = self.b[0].device if len(self.b) and hasattr(self.b[0], 'device') else self.device
+        keep = torch.ones(shape, dtype=torch.bool, device=device)
+        for axis, n in enumerate(shape):
+            band = [slice(None)] * len(shape)
+            band[axis] = slice(0, min(halo, n))
+            keep[tuple(band)] = False
+            band[axis] = slice(max(n - halo, 0), None)
+            keep[tuple(band)] = False
+        return keep
+
     # Each of the four properties below resolves in the same order:
     #   1. an instance-level write (``self.wavefields = ...`` etc.) wins,
     #      so legacy equations like ``Acoustic1st`` that set names from
@@ -675,6 +701,25 @@ class FirstOrderEquation(WaveEquation, ):
     def init(self, shape, device='cpu', h=1.0):
         self.k, self.kx, self.kz = [to_backend(d, self.backend, device) for d in init_wavenumbers(shape, h)]
 
+    #: Whether the step keeps every field zero on the grid-edge halo, as the
+    #: compiled kernels do: a class that sets it passes ``self.halo_keep`` to
+    #: its step, which zeroes the velocities after the velocity half step and
+    #: the stresses after the stress half step (``_halo_wall.halo_wall``).
+    HALO_WALL_IN_STEP = False
+
+    def init_abc(self, type='cpml', **kwargs):
+        """Set up the absorbing profiles, then ``halo_keep``
+        (:meth:`WaveEquation._halo_keep_for`) for a class with
+        ``HALO_WALL_IN_STEP``, else None.
+
+        The compiled velocity and stress kernels both skip the outermost
+        ``so // 2`` cells, so the stress half reads zero velocities there and
+        the next velocity half reads zero stresses.  A wall once per step is not
+        enough: the stress half would read the velocities the eager velocity
+        half has just written into the halo."""
+        super().init_abc(type=type, **kwargs)
+        self.halo_keep = self._halo_keep_for(kwargs.get('shape')) if self.HALO_WALL_IN_STEP else None
+
     def _axis_spacing(self, h, axis):
         axis = axis if axis >= 0 else self.ndim + axis
         if axis < 0 or axis >= self.ndim:
@@ -727,6 +772,18 @@ class SecondOrderEquation(LaplaceGradientOps, WaveEquation):
                 fields, halo, axis=field_axis, side=("low" if side == 0 else "high")
             )
         return fields
+
+    #: The fields that hold the next wavefield after a step; the eager
+    #: propagator keeps them zero on the grid-edge halo (``halo_keep``).
+    HALO_WALL_FIELDS = ("h1", "sh1")
+
+    def init_abc(self, type='cpml', **kwargs):
+        """Set up the absorbing profiles, then ``halo_keep``
+        (:meth:`WaveEquation._halo_keep_for`): the eager propagator zeroes the
+        ``HALO_WALL_FIELDS`` outside it after each step, a ``u = 0`` wall one
+        halo out, as in the compiled kernels."""
+        super().init_abc(type=type, **kwargs)
+        self.halo_keep = self._halo_keep_for(kwargs.get('shape'))
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch', **kwargs):
         """
@@ -859,8 +916,7 @@ class SecondOrderEquation(LaplaceGradientOps, WaveEquation):
         device, or its CPU and CUDA runs solve different schemes.
 
         Call after :meth:`init_separable_laplace`. Only meaningful for 2-D
-        equations — 3-D variants currently build their own
-        ``self.grad_kernels`` dict from a custom 3-D stencil.
+        equations; 3-D equations call :meth:`init_grad_kernels_3d`.
         """
         self.gkernel_x = to_backend(
             self.kf(self.so, derivative_order=1, mode='x',
@@ -873,6 +929,34 @@ class SecondOrderEquation(LaplaceGradientOps, WaveEquation):
             backend=self.backend, device=self.device,
         )
         self.grad_kernels = {-2: self.gkernel_z, -1: self.gkernel_x}
+        if self.backend == 'torch':
+            from sweep.operators.torch import register_stencil
+            for k in self.grad_kernels.values():
+                register_stencil(k)
+
+    def init_grad_kernels_3d(self):
+        """Build 3-D 1st-derivative fixed-stencil kernels of the equation's FD order.
+
+        The 3-D twin of :meth:`init_grad_kernels`: ``self.grad_kernels =
+        {-3: z, -2: y, -1: x}``, each a ``(1, 1, n, n, n)`` stencil with the
+        ``spatial_order`` first-derivative coefficients along its axis -- the
+        operator ``impl='c'`` takes the CPML derivatives with.  Without them
+        ``self.gradient`` falls back to ``torch.gradient`` (second order), and
+        eager runs another CPML scheme than ``impl='c'``.
+        """
+        from .acoustic_vrz import _gradient_kernel3d
+        c = self.so // 2
+        thin = {-3: (slice(None), slice(c, c + 1), slice(c, c + 1)),
+                -2: (slice(c, c + 1), slice(None), slice(c, c + 1)),
+                -1: (slice(c, c + 1), slice(c, c + 1), slice(None))}
+        # One axis of the (n, n, n) stencil cube, (1, 1, n, 1, 1) and its
+        # rotations: the same taps, so the same values, but an uncompiled
+        # conv3d over n instead of n**3 cells (all but n of them zero).
+        self.grad_kernels = {
+            ax: to_backend(np.ascontiguousarray(_gradient_kernel3d(self.so, ax)[(0, 0) + thin[ax]][None, None]),
+                           backend=self.backend, device=self.device)
+            for ax in (-3, -2, -1)
+        }
         if self.backend == 'torch':
             from sweep.operators.torch import register_stencil
             for k in self.grad_kernels.values():

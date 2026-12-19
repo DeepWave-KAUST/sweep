@@ -80,7 +80,7 @@ CellBox vti2d_halo_box(const SolverContext& solver)
 }
 
 // Where velocity_kernel_cell / stress_kernel_cell may run off their own path:
-// past the halo guard and outside the PML band (solver.in_pml_2d false).
+// past the halo guard and outside the PML band (solver.in_sg_pml_2d false).
 template<int Order>
 __device__ __forceinline__
 CellBox vti2d_pml_interior_box(const SolverContext& solver)
@@ -88,8 +88,8 @@ CellBox vti2d_pml_interior_box(const SolverContext& solver)
     constexpr bool is_runtime = (Order == -1);
     constexpr int  M_static   = is_runtime ? 0 : (Order / 2);
     int halo = is_runtime ? solver.M : M_static;
-    return CellBox{solver.phys_x0(halo), solver.phys_x1(halo),
-                   solver.phys_z0(halo), solver.phys_z1(halo)}
+    return CellBox{solver.phys_x0(halo), solver.phys_x1(halo) - solver.sg_hi(2),
+                   solver.phys_z0(halo), solver.phys_z1(halo) - solver.sg_hi(0)}
         .intersect(vti2d_halo_box<Order>(solver));
 }
 
@@ -138,7 +138,7 @@ void velocity_kernel_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml =
-            solver.in_pml_2d(ix, iz, halo);
+            solver.in_sg_pml_2d(ix, iz, halo);
 
     if (!in_pml) {
         f.vx[idx] += solver.dt * inv_rho_val * dsH_dx;
@@ -247,7 +247,7 @@ void stress_kernel_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml =
-            solver.in_pml_2d(ix, iz, halo);
+            solver.in_sg_pml_2d(ix, iz, halo);
 
     if (!in_pml) {
         f.sH[idx] += solver.dt * (C11 * dvx_dx + C13 * dvz_dz);
@@ -527,7 +527,7 @@ SWEEP_BY_ORDER_DECL(stress_kernel_nopml_fn, stress_kernel_nopml_by_order);
 // elsewhere p_out = p and the interior is bit-identical to the plain adjoint.
 //
 // The two pre-multiply kernels are pointwise with no guard past the grid's
-// own; their cells' interior box is in_pml_2d's interior at halo M
+// own; their cells' interior box is in_sg_pml_2d's interior at halo M
 // (backward.cu vti2d_premultiply_box), where the band's transpose is dead
 // code, and the band and the grid's edge run through the kernels themselves.
 // The pointer structs and the context are taken by value, as the kernels take
@@ -562,7 +562,7 @@ void adjoint_premultiply_stress_cell(
     if constexpr (!interior_path<Path>) {
         const int halo = solver.M;
         if (ix >= halo && ix < solver.nx - halo && iz >= halo && iz < solver.nz - halo &&
-            solver.in_pml_2d(ix, iz, halo)) {
+            solver.in_sg_pml_2d(ix, iz, halo)) {
             const float tx = a.m_vxx[idx] + p_x;
             const float tz = a.m_vzz[idx] + p_z;
             p_x += cpml.bx[ix] * tx;
@@ -625,7 +625,7 @@ void adjoint_premultiply_vel_cell(
     if constexpr (!interior_path<Path>) {
         const int halo = solver.M;
         if (ix >= halo && ix < solver.nx - halo && iz >= halo && iz < solver.nz - halo &&
-            solver.in_pml_2d(ix, iz, halo)) {
+            solver.in_sg_pml_2d(ix, iz, halo)) {
             const float tx = a.m_sHx[idx] + q_x;
             const float tz = a.m_sVz[idx] + q_z;
             q_x += cpml.bxh[ix] * tx;

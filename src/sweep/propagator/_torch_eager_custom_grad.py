@@ -323,8 +323,10 @@ class _CustomGradientMixin:
                     uf_snaps_by_name.clear()
             return cb
 
+        from sweep.propagator._torch_eager import apply_halo_wall, halo_wall_slots
+        wall = halo_wall_slots(eq, self.wavefield_names)    # full-grid fields here
         for i in range(nt):
-            wf = list(eq.func(wf, runtime_models, dt, h, None))
+            wf = list(apply_halo_wall(eq, wall, eq.func(wf, runtime_models, dt, h, None)))
             for k in self.source_indices:
                 wf[k] = src(wf[k], wavelet_steps[i])
 

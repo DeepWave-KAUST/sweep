@@ -1,7 +1,7 @@
 """sweep.symbolic: first-order (staggered-grid) systems and coefficients.
 
 * Restating Acoustic1st and the 2-D Elastic reproduces them bit for bit, record
-  and gradient, uncompiled: spatial orders 4 and 8, with and without
+  and gradient, uncompiled (Elastic taken without its grid-edge wall, below): spatial orders 4 and 8, with and without
   strip-held CPML memory, and under eager boundary saving (the generated
   interior sub-steps). The generated step takes the derivatives, the CPML
   corrections and the updates in their order, and makes the same products of
@@ -114,13 +114,25 @@ def elastic3d_pde():
                 Eq(syz.dt, mu * (vy.dz + vz.dy))], name="SymElastic3D")
 
 
+# Elastic and Elastic3D zero the velocities and the stresses on the outermost
+# spatial_order // 2 cells after each half step, where the compiled kernels
+# leave them zero (FirstOrderEquation.HALO_WALL_IN_STEP). A generated class has
+# no compiled kernels to agree with and steps those cells, as Acoustic1st does,
+# so the restatements are held to the shipped classes without that wall.
+class _ElasticNoWall(Elastic):
+    HALO_WALL_IN_STEP = False
+
+
+class _Elastic3DNoWall(get_equation("Elastic3D")):
+    HALO_WALL_IN_STEP = False
+
 KINDS = {
     # kind: (hand-written class, generated class, ndim, source_type, receiver_type)
     "acoustic1st": (lambda so: Acoustic1st(so, device=DEV, backend="torch"),
                     acoustic1st_pde().build(2), 2, ["p"], ["p", "vx", "vz"]),
-    "elastic": (lambda so: Elastic(so, device=DEV), elastic2d_pde().build(2), 2,
+    "elastic": (lambda so: _ElasticNoWall(so, device=DEV), elastic2d_pde().build(2), 2,
                 ["sxx", "szz"], ["vx", "vz", "sxx"]),
-    "elastic3d": (lambda so: get_equation("Elastic3D")(so, device=DEV), elastic3d_pde().build(3), 3,
+    "elastic3d": (lambda so: _Elastic3DNoWall(so, device=DEV), elastic3d_pde().build(3), 3,
                   ["sxx", "syy", "szz"], ["vx", "vy", "vz"]),
 }
 

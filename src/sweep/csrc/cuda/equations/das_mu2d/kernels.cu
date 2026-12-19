@@ -31,12 +31,12 @@ CellBox das_mu2d_stress_strain_interior_box(const SolverContext& s)
 {
     const int h = das_mu2d_half<Order>(s);
     const int top_pml = s.free_surface ? (h + 1) : (s.abcn + h);
-    const CellBox box = CellBox{s.abcn + h, s.nx - s.abcn - h, top_pml, s.nz - s.abcn - h}
+    const CellBox box = CellBox{s.abcn + h, s.nx - s.abcn - h - s.sg_hi(2), top_pml, s.nz - s.abcn - h - s.sg_hi(0)}
                             .intersect(CellBox{h, s.nx - h, h, s.nz - h});
     return sweep::host::elastic_fs_box_2d(box, s, h, false);
 }
 
-// das_mu2d_stress_strain_adjoint_prepare's interior: the !in_pml_2d box (the
+// das_mu2d_stress_strain_adjoint_prepare's interior: the !in_sg_pml_2d box (the
 // kernel has no halo guard), without the z free-surface rows its is_fs test
 // picks (elastic_is_top_free_surface_row(solver, iz): phys_z0() on a z-low
 // face, phys_z1() - 1 on a z-high one).
@@ -44,7 +44,7 @@ template<int Order>
 CellBox das_mu2d_stress_strain_adjoint_prepare_interior_box(const SolverContext& s)
 {
     const int h = das_mu2d_half<Order>(s);
-    CellBox box = CellBox{s.phys_x0(h), s.phys_x1(h), s.phys_z0(h), s.phys_z1(h)}
+    CellBox box = CellBox{s.phys_x0(h), s.phys_x1(h) - s.sg_hi(2), s.phys_z0(h), s.phys_z1(h) - s.sg_hi(0)}
                       .intersect(CellBox{0, s.nx, 0, s.nz});
     if (s.fsLo(0)) box.z0 = std::max(box.z0, s.phys_z0() + 1);
     if (s.fsHi(0)) box.z1 = std::min(box.z1, s.phys_z1() - 1);

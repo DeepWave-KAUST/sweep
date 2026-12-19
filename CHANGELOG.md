@@ -10,6 +10,38 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
+  3-D forward runs the CPML shell kernel over every cell (a cell outside every
+  band takes the interior kernel's arithmetic there) in v0.3.5's 32x4x2 block;
+  the fused adjoint runs the interior cells on the interior kernel's own body.
+  Bit-identical to `"split"` at every `spatial_order`. Three kernels per
+  forward step instead of nine (six instead of eighteen per gradient step);
+  per-step GPU time with one shot and a 20-cell CPML, fused/split, is 0.56 to
+  0.64 at 32^3, 0.72 to 0.77 at 64^3 and 0.90 to 0.93 at 128^3 forward on a
+  V100, A100 PCIe and RTX 6000 Ada, up to 1.04 at 192^3; `"split"` stays the
+  default. The fused forward is 0.96 to 1.00 times v0.3.5's on the V100, 0.99
+  to 1.04 on the A100 and 0.79 to 1.13 on the Ada (32^3 to 192^3, 1 and 4
+  shots).
+- `impl="c"`, `Acoustic` (2-D): `CUDAOptions(step_launch="split" | "fused")`.
+  `"split"` (the default, unchanged) runs the interior and the CPML ring as two
+  kernels per step; `"fused"` runs one kernel over the whole grid, the one
+  `ViscoAcoustic` uses. Results are bit-identical up to `spatial_order=8` and
+  agree to float32 rounding at 16. `"fused"` is one launch fewer per step (two
+  per gradient step) and is the faster one on small grids: per-step GPU time
+  with one shot and a 50-cell CPML, fused/split, is 0.75 (128^2) to 1.25
+  (2048^2) forward and 0.76 to 1.22 gradient on a V100, 0.81 to 1.16 forward
+  and 0.76 to 1.21 gradient on an A100 PCIe, 0.76 to 1.19 forward and 0.73 to
+  0.96 gradient on an RTX 6000 Ada. Equations other than `Acoustic` and
+  `Acoustic3D` refuse `"fused"`; `DDPropagator` runs `"split"`. The core ABI goes from 5 to 7 (one
+  new input field, with the SEM ring fields below), so a core built from an
+  older tree is refused.
+- Finite differences: `forward(..., pml_r_val=...)` sets the target
+  reflection coefficient of the `cpmls` and `cpmlr` damping profiles, until
+  now fixed at 1e-3 (still the default; records without the argument are
+  unchanged, bit for bit). `sweep.equations.pml.suggested_r_val(kind, width)`
+  gives a value that follows the PML width, for use with `max_vel` = the
+  model's maximum velocity; on Acoustic and Elastic from 20 cells on it
+  reflects 3–1000 times less than the defaults. `spml` refuses the argument.
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,
   `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
@@ -116,6 +148,49 @@ and this project adheres to
   its next backward, and they kept a receiver index that shares memory with a
   NumPy array until after the interpreter had finalized. Such an exception now
   makes one trivial CPU backward run at exit, which releases them first.
+- `impl='c'`, `AcousticBorn`, `AcousticVRZ`, `Acoustic3D`, `AcousticBorn3D`,
+  `AcousticVRZ3D`: the records differed from eager's by 2e-5 to 3e-4
+  (relative), and a data residual magnified that into gradient differences of
+  1e-3 to 1e-2. The C-PML term d(a psi)/dx was taken by the product rule,
+  a dpsi/dx + da/dx psi, in these kernels and by differencing the product in
+  eager. Both now difference the product with the stencil of `spatial_order`,
+  as `Acoustic` already did, and the adjoint is its exact transpose. Eager
+  `Acoustic3D` and `AcousticBorn3D` (and the 3-D equations `sweep.symbolic`
+  generates) took the first derivatives with second-order `torch.gradient`;
+  they now use the stencil of `spatial_order` too. The records of `impl='c'`
+  and eager float64 now agree to 3e-7 to 3e-6, the float32 rounding of eager.
+  Boundary saving for the two VRZ classes keeps a band 2M-1 cells wide (it
+  was M+1). With `spatial_order=8`, a 3-D `Acoustic3D` step takes 0.96 to
+  1.04 times as long as before on a V100 and an A100 PCIe for the forward and
+  0.82 to 0.96 for the gradient; on an RTX 6000 Ada 0.97 to 1.12 for the
+  forward and 0.90 to 1.00 for the gradient (32^3 to 192^3, 1 and 4 shots).
+- Eager: two differences from `impl='c'` at the edges of the grid.
+  - On an axis with an absorbing layer on one side only (a free surface, or a
+    face of width 0), the CPML strips split the axis at its middle, so a
+    layer that reached past the middle was cut in two and d(a psi) at the cut
+    did not see the other side. With a free surface `Acoustic3D` and
+    `AcousticBorn3D` differed from `impl='c'` by 5e-5 to 1.7e-4. The strips
+    now split an axis at its longest run of non-absorbing cells.
+  - The compiled kernels never update the outermost `spatial_order // 2`
+    cells, which stay zero; eager updated them. With a thin absorbing layer,
+    or a fast medium, the records differed by up to 2.7e-5 for the
+    second-order acoustic classes and 4.7e-3 for the first-order staggered
+    ones (4500 m/s). Eager now zeroes those cells: the second-order classes
+    once a step, and `Elastic`, `ElasticVRR`, `ElasticBorn`, `ElasticTTISG`,
+    `ViscoElastic`, `DASMu`, `AcousticVTI1st`, `Elastic3D`, `DASMu3D`,
+    `AcousticVTI1st3D` and `ElasticTTISG3D` after the velocity half-step and
+    after the stress half-step. Records now agree with `impl='c'` to the
+    float32 rounding of eager. Uncompiled, a step is 0-4% (second-order) and
+    3-14% (first-order) slower; compiled, it is unchanged.
+- `impl='c'`, the staggered-grid classes `Elastic`, `ElasticBorn`,
+  `ElasticVRR`, `ElasticTTISG`, `ViscoElastic`, `DASMu`, `DASZhao`,
+  `AcousticVTI1st` (2-D) and `DASZhao3D`, `AcousticVTI1st3D`: on the high side
+  of an axis the CPML branch started one cell late, so the memory variable of
+  the half-cell fields was dropped in the cell just before the absorbing band.
+  With a 10-cell layer the records of `Elastic` differed from eager's by
+  2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
+  CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
+  a 3-D one about 1%.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients
@@ -296,6 +371,19 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- **`Acoustic` (2-D) on `impl='c'`: one launch a step for the sources and
+  receivers.**  The forward's source injection and receiver sampling, and the
+  backward's adjoint-source injection and source-wavelet sampling, each ran as
+  two tiny launches a step; they are now one (a block per shot adds the
+  sources, then reads the receivers).  Records and gradients are bit-identical
+  (Full, boundary saving and checkpointing, orders 4-16, CPML 20 and 50 cells,
+  free surface on and off, a receiver on each source cell).  Launches per step
+  4 -> 3 forward, 8 -> 6 with the backward.  On small grids, where each step is
+  ~10 us and the launches are most of it, a call runs 3-17% faster (forward)
+  and 0-29% (gradient) at 128^2-512^2 with a 50-cell CPML, most at one shot on
+  the smallest grids (RTX 6000 Ada, 1 and 4 shots); 1024^2 and up are
+  unchanged.  Other equations keep the two launches: the
+  generic driver takes the one-launch hooks only where an equation has them.
 - SEM: `BoundarySaving()` on the acoustic paths (`AcousticPotentialSEM2D` and
   `ElasticSHSEM2DDeformed` on its kernels, `AcousticSEM3D`,
   `AcousticSEM3DDeformed`, the fluid of `AcousticElasticSEM2D`; single domain
@@ -354,7 +442,8 @@ and this project adheres to
   the coupled path and `AcousticSEM3D`, single domain and an `AcousticSEM3D`
   DD pair, full band and rim). `AcousticSEM3D` with a full band on the A100:
   0.61 s -> 0.17 s, its scale kernel 458 ms -> 5.5 ms of GPU time.
-- Core C ABI 5 -> 6: the forward and backward input structs of the SEM
+- Core C ABI 5 -> 7 (with `single_step_launch` above): the forward and
+  backward input structs of the SEM
   acoustic, fluid-solid and 3-D C-PML entries end with `band_edge_idx` (the
   order a bf16 / int8 node ring is stored in: `band_idx` with its `n` nodes
   on the model first, whose copy the ring's kernels find by position;
