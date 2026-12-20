@@ -164,7 +164,7 @@ and this project adheres to
   1.04 times as long as before on a V100 and an A100 PCIe for the forward and
   0.82 to 0.96 for the gradient; on an RTX 6000 Ada 0.97 to 1.12 for the
   forward and 0.90 to 1.00 for the gradient (32^3 to 192^3, 1 and 4 shots).
-- Eager: two differences from `impl='c'` at the edges of the grid.
+- Eager: three differences from `impl='c'` at the edges of the grid.
   - On an axis with an absorbing layer on one side only (a free surface, or a
     face of width 0), the CPML strips split the axis at its middle, so a
     layer that reached past the middle was cut in two and d(a psi) at the cut
@@ -182,6 +182,16 @@ and this project adheres to
     after the stress half-step. Records now agree with `impl='c'` to the
     float32 rounding of eager. Uncompiled, a step is 0-4% (second-order) and
     3-14% (first-order) slower; compiled, it is unchanged.
+  - `DASZhao` and `DASZhao3D` take their second derivatives as a difference
+    of first derivatives that the compiled kernels compute only inside the
+    outermost `spatial_order // 2` cells, so their compiled update never
+    reaches the outermost `spatial_order` cells; eager updated them. With a
+    10-cell absorbing layer the records differed by 1.9e-3 (2-D) and 9.3e-4
+    (3-D) at `spatial_order=6`, 2.0e-2 and 1.1e-2 at 8. Eager now zeroes the
+    strain rates there after each update (`FirstOrderEquation.HALO_WALL_STENCILS`
+    = 2), and the records agree with `impl='c'` to the float32 rounding of
+    eager. A step takes the same time and memory as before (forward and
+    uncompiled gradient 0.98 to 1.00 on an RTX 6000 Ada).
 - `impl='c'`, the staggered-grid classes `Elastic`, `ElasticBorn`,
   `ElasticVRR`, `ElasticTTISG`, `ViscoElastic`, `DASMu`, `DASZhao`,
   `AcousticVTI1st` (2-D) and `DASZhao3D`, `AcousticVTI1st3D`: on the high side

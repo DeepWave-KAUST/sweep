@@ -436,10 +436,10 @@ class WaveEquation:
         if self.backend != 'jax':
             self.b = to_backend(self.b, self.backend, self.device)
 
-    def _halo_keep_for(self, shape):
+    def _halo_keep_for(self, shape, width=None):
         """On the torch backend, a bool tensor of the runtime grid ``shape`` that
-        is False on the outermost ``so // 2`` cells of every face (None on JAX
-        or without a shape).
+        is False on the outermost ``width`` cells of every face, ``so // 2`` by
+        default (None on JAX or without a shape).
 
         The compiled kernels never step those cells (the stencil does not fit),
         so every field stays zero there.  The eager step updates them like any
@@ -451,7 +451,7 @@ class WaveEquation:
             return None
         import torch
         shape = tuple(int(s) for s in shape)
-        halo = self.so // 2
+        halo = self.so // 2 if width is None else int(width)
         device = self.b[0].device if len(self.b) and hasattr(self.b[0], 'device') else self.device
         keep = torch.ones(shape, dtype=torch.bool, device=device)
         for axis, n in enumerate(shape):
@@ -707,6 +707,12 @@ class FirstOrderEquation(WaveEquation, ):
     #: the stresses after the stress half step (``_halo_wall.halo_wall``).
     HALO_WALL_IN_STEP = False
 
+    #: How deep that wall is, in half-stencils of ``so // 2`` cells: 2 for a
+    #: step whose compiled update differentiates a derivative that is itself
+    #: only computed inside the first halo (``DASZhao``, ``DASZhao3D``), so the
+    #: update reaches no closer to the grid edge than ``2 * (so // 2)`` cells.
+    HALO_WALL_STENCILS = 1
+
     def init_abc(self, type='cpml', **kwargs):
         """Set up the absorbing profiles, then ``halo_keep``
         (:meth:`WaveEquation._halo_keep_for`) for a class with
@@ -718,7 +724,8 @@ class FirstOrderEquation(WaveEquation, ):
         enough: the stress half would read the velocities the eager velocity
         half has just written into the halo."""
         super().init_abc(type=type, **kwargs)
-        self.halo_keep = self._halo_keep_for(kwargs.get('shape')) if self.HALO_WALL_IN_STEP else None
+        self.halo_keep = (self._halo_keep_for(kwargs.get('shape'), self.HALO_WALL_STENCILS * (self.so // 2))
+                          if self.HALO_WALL_IN_STEP else None)
 
     def _axis_spacing(self, h, axis):
         axis = axis if axis >= 0 else self.ndim + axis

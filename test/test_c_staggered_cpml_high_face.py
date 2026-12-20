@@ -11,11 +11,11 @@ waves reaching the right or bottom face.  This compares impl='c' with eager on a
 staggered-grid class with a compiled kernel (the host core on the CPU, and CUDA
 when there is a GPU).
 
-DASZhao and DASZhao3D are left out: their update kernel does not step the
-outermost 2M cells (eager steps them), which keeps them above the floor on a
-thin pad for a reason of their own.  ElasticVRR runs with zero reflectivity: its
-reflectivity terms leave eager's by ~1e-5 near a thin high-face pad, which is
-not this gate either.
+DASZhao and DASZhao3D also check their deeper grid-edge wall: their compiled
+update does not step the outermost 2M cells, and eager used to (5.9e-4 .. 2.8e-3
+here; ``FirstOrderEquation.HALO_WALL_STENCILS``).  ElasticVRR runs with zero
+reflectivity: its reflectivity terms leave eager's by ~1e-5 near a thin
+high-face pad, which is not this gate either.
 """
 from __future__ import annotations
 
@@ -36,8 +36,8 @@ DT = 1.0e-3
 NT = 260
 SHAPE = {2: (32, 36), 3: (14, 16, 18)}
 CLASSES_2D = ["Elastic", "ElasticBorn", "ElasticVRR", "ElasticTTISG", "ViscoElastic", "DASMu",
-              "AcousticVTI1st"]
-CLASSES_3D = ["AcousticVTI1st3D"]
+              "AcousticVTI1st", "DASZhao"]
+CLASSES_3D = ["AcousticVTI1st3D", "DASZhao3D"]
 # c against eager float32 on this setup, relative L2 of the record.  Before the
 # fix 5e-3 .. 3e-2; after it 4e-7 .. 3e-6 (the float32 floor).
 TOL = 2e-5
