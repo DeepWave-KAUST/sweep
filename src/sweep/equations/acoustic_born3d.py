@@ -42,31 +42,34 @@ def step_cpml(
     lap_sz,
     pml,
     grad_op,
+    grad_kernels=None,
     src=None,
     ssrc=None,
     invariants=None,
 ):
     az, bz, dbzdz, ay, by, dbydy, ax, bx, dbxdx = pml
 
-    dudz = grad_op(u_now, h, -3)
-    dudy = grad_op(u_now, h, -2)
-    dudx = grad_op(u_now, h, -1)
-    dsudz = grad_op(su_now, h, -3)
-    dsudy = grad_op(su_now, h, -2)
-    dsudx = grad_op(su_now, h, -1)
+    # FD-order stencils (``grad_kernels``), as impl='c' takes these derivatives;
+    # ``None`` falls back to torch.gradient, second order.
+    dudz = grad_op(u_now, h, -3, kernels=grad_kernels)
+    dudy = grad_op(u_now, h, -2, kernels=grad_kernels)
+    dudx = grad_op(u_now, h, -1, kernels=grad_kernels)
+    dsudz = grad_op(su_now, h, -3, kernels=grad_kernels)
+    dsudy = grad_op(su_now, h, -2, kernels=grad_kernels)
+    dsudx = grad_op(su_now, h, -1, kernels=grad_kernels)
 
     w_sum = 0.0
 
     contrib_z, psizn, zetaz = cpml_axis_update(
-        lap_z, dudz, psiz, zetaz, az, bz, dbzdz, h, -3, grad_op, src=src)
+        lap_z, dudz, psiz, zetaz, az, bz, dbzdz, h, -3, grad_op, grad_kernels, src=src)
     w_sum += contrib_z
 
     contrib_y, psiyn, zetay = cpml_axis_update(
-        lap_y, dudy, psiy, zetay, ay, by, dbydy, h, -2, grad_op, src=src)
+        lap_y, dudy, psiy, zetay, ay, by, dbydy, h, -2, grad_op, grad_kernels, src=src)
     w_sum += contrib_y
 
     contrib_x, psixn, zetax = cpml_axis_update(
-        lap_x, dudx, psix, zetax, ax, bx, dbxdx, h, -1, grad_op, src=src)
+        lap_x, dudx, psix, zetax, ax, bx, dbxdx, h, -1, grad_op, grad_kernels, src=src)
     w_sum += contrib_x
 
     u_next = 2 * u_now - u_pre + once(invariants, "vp2dt2", lambda: vp**2 * dt**2) * w_sum
@@ -74,15 +77,15 @@ def step_cpml(
     sw_sum = 0.0
 
     contrib_sz, spsizn, szetaz = cpml_axis_update(
-        lap_sz, dsudz, spsiz, szetaz, az, bz, dbzdz, h, -3, grad_op, src=ssrc)
+        lap_sz, dsudz, spsiz, szetaz, az, bz, dbzdz, h, -3, grad_op, grad_kernels, src=ssrc)
     sw_sum += contrib_sz
 
     contrib_sy, spsiyn, szetay = cpml_axis_update(
-        lap_sy, dsudy, spsiy, szetay, ay, by, dbydy, h, -2, grad_op, src=ssrc)
+        lap_sy, dsudy, spsiy, szetay, ay, by, dbydy, h, -2, grad_op, grad_kernels, src=ssrc)
     sw_sum += contrib_sy
 
     contrib_sx, spsixn, szetax = cpml_axis_update(
-        lap_sx, dsudx, spsix, szetax, ax, bx, dbxdx, h, -1, grad_op, src=ssrc)
+        lap_sx, dsudx, spsix, szetax, ax, bx, dbxdx, h, -1, grad_op, grad_kernels, src=ssrc)
     sw_sum += contrib_sx
 
     su_next = (2 * su_now - su_pre + once(invariants, "vp2dt2", lambda: vp**2 * dt**2) * sw_sum
@@ -209,6 +212,8 @@ class AcousticBorn3D(SecondOrderEquation):
         """
         super().__init__(spatial_order, device, backend, dim=3)
         super().init_separable_laplace()
+        # FD-order first derivatives (CPML du and d(a psi)), as impl='c' takes them
+        super().init_grad_kernels_3d()
 
     @property
     def default_source_fields(self):
@@ -236,6 +241,7 @@ class AcousticBorn3D(SecondOrderEquation):
             lap_sz,
             self.b,
             self.gradient,
+            self.grad_kernels,
             src=(wavefields[0], self.laplace_kernels, (hz, hy, hx)),
             ssrc=(wavefields[8], self.laplace_kernels, (hz, hy, hx)),
             invariants=invariants,

@@ -519,8 +519,9 @@ the three material gradients against the fp32 ring):
 
 The last row is the one to use on this path: 12% more memory than all-int8
 for 6× the accuracy, and 29% less than all-bf16 at 1.3× its error. The
-flag is refused on paths that ring nodes only, rather than silently doing
-nothing. Read the split as `u` being inside the
+flag is refused on paths that ring nodes only, on one shot and in a shot
+batch alike, rather than silently doing nothing. Read the split as `u`
+being inside the
 march recursion (`march_fin` injects it, `march_asm` reads it back to
 rebuild the histories and the acceleration) while the element histories only
 feed the imaging transpose. That reading is not established. The solid of

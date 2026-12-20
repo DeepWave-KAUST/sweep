@@ -201,8 +201,13 @@ record = prop(wavelet, sources, receivers, models=[vp])
     [Propagator Options](../api/propagators/options.md).
 
 - **cuda_options**{: #cuda_options } (*`CUDAOptions`*, default `None`) –
-  Options of `impl="c"`. Its only field is `memory`, which is the same as
-  passing `memory=` directly; pass one or the other, not both.
+  Options of `impl="c"`. `memory` is the same as passing `memory=` directly;
+  pass one or the other, not both. `step_launch` (`Acoustic` 2-D and `Acoustic3D` only) picks
+  how each time step is launched: `"split"` (the default) runs the interior and
+  the CPML band as separate kernels, `"fused"` runs one kernel over the whole grid.
+  The results are the same (bit for bit up to `spatial_order=8`); which is
+  faster depends on the GPU and the grid size, see
+  [Step launch](propagators.md#step-launch). Other equations refuse `"fused"`.
 
 ### Gradient memory
 

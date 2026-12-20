@@ -106,6 +106,10 @@ class CUDALayoutSpec:
     # ``BOUNDARY_BUFFER_REACH`` instead: the propagator then pads a sigma=0
     # buffer so the shell sits out of the imaging stencil's reach.
     boundary_save_reach: int = 1
+    # Cells per saved face as ``fn(M)``, in place of ``reach*M + 1``; must
+    # match the C driver's save_width.  VRZ: 2M - 1 (its shell also covers
+    # the physical cells the fused CPML term d(a psi) reaches).
+    boundary_save_width: Callable | None = None
     # The saved shell reaches outward through the whole absorbing pad: each
     # face's band starts ``abcn`` cells outside the physical box (offset
     # -abcn), is ``abcn + reach*M + 1`` wide and runs ``abcn`` cells past the

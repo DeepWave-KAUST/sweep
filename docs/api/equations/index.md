@@ -121,8 +121,8 @@ d_0 = -\frac{3\, v_{\max} \ln R}{2 L_{\max}},
 \alpha_x = \pi f_{\mathrm{pml}} \left( 1 - \frac{\ell}{L} \right),
 $$
 
-that is, a power $n = 2$ in $d_0 = -(n+1)\, v_{\max} \ln R / (2L_{\max})$,
-with $R = 10^{-3}$. Here $\ell/L \in [0, 1]$ is the distance into the layer
+that is, a power $n = 2$ in $d_0 = -(n+1)\, v_{\max} \ln R / (2L_{\max})$.
+Here $\ell/L \in [0, 1]$ is the distance into the layer
 on that side, measured in cells from its inner edge and divided by the
 layer's width; $L_{\max}$ is the physical thickness of the thicker of the
 two layers along the axis. $v_{\max}$ and $f_{\mathrm{pml}}$ are the keyword
@@ -130,6 +130,27 @@ arguments `max_vel` (default 4500 m/s) and `pml_freq` (default 25 Hz) of the
 propagator call; $v_{\max}$ is not taken from the model. Where $\ell = 0$,
 which includes the whole interior, $a_x = b_x = 0$, so the memory variables
 stay zero and the derivatives are unchanged.
+
+The target reflection $R$ is the call argument `pml_r_val` (default
+$10^{-3}$). With a fixed $R$ a wide layer is damped no harder in total than a
+thin one, so its reflection stays near $R$ however wide it is. For a wide
+layer, pass `max_vel` = the model's maximum velocity together with
+`pml_r_val=sweep.equations.pml.suggested_r_val(pml_type, abcn)`, which reads
+$\log_{10}(1/R)$ off the width in cells (linear between the listed widths,
+constant beyond them):
+
+| Width (cells) | 5 | 10 | 15 | 20 | 30 and more |
+|---|---|---|---|---|---|
+| `cpmls` | 3 | 4 | 7 | 10 | 12 |
+| `cpmlr` | 4 | 5 | 10 | 15 | 15 |
+
+These values were measured on homogeneous media of 2000 and 5000 m/s at
+5–15 Hz with 10 m cells (`cpmls` on `Elastic` with $v_s = v_p/1.8$,
+`cpmlr` on `Acoustic`), and checked on layered models with a water layer and
+a fast layer. There, from 20 cells on, the reflection is within 1.0–1.9 times
+the best $R$ at every frequency, and 3–1000 times smaller than with the
+defaults. With the default `max_vel` (4500 m/s) they overdamp media much
+slower than that, and other equation classes were not measured with them.
 
 ### `cpmlr`: second-order equations
 
@@ -197,7 +218,7 @@ its update ($z$ likewise). The profile is
 $d_x = -3\, v_{\max} \ln R\, (\ell / L)^2 / (2L)$ with $R = 10^{-5}$,
 $\ell$ the physical distance into the layer (one cell at its inner edge)
 and $L$ the thickness of the thicker of the two layers along the axis.
-`pml_freq` has no effect in this mode.
+`pml_freq` has no effect in this mode, and `pml_r_val` is refused.
 
 ### References
 

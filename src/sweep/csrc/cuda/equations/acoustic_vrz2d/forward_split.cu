@@ -154,17 +154,17 @@ __global__ void __launch_bounds__(256) vrz2d_fwd_ring(
     float dbxdx_ = cpml.dbxdx[ix];
     float dbzdz_ = cpml.dbzdz[iz];
 
-    float dpsixdx = gradient<2, Order, X>(f.psix, ix, 0, iz, grad_ctx);
-    float dpsizdz = gradient<2, Order, Z>(f.psiz, ix, 0, iz, grad_ctx);
+    constexpr bool is_runtime = (Order == -1);
+    constexpr int  m_static  = is_runtime ? 0 : (Order / 2);
+    const int halo = is_runtime ? solver.M : m_static;
+    float daipsix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, idx, grad_ctx.sx, halo, grad_ctx.coeff, grad_ctx.dx);
+    float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, idx, grad_ctx.sz, halo, grad_ctx.coeff, grad_ctx.dz);
 
-    float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
-    float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
-
-    float tmpx = ((1.0f + bx_) * lap_x + dbxdx_ * dudx) + (daxdx * f.psix[idx] + ax_ * dpsixdx);
+    float tmpx = ((1.0f + bx_) * lap_x + dbxdx_ * dudx) + daipsix_dx;
     float psixn = bx_ * dudx + ax_ * f.psix[idx];
     float zetaxn = bx_ * tmpx + ax_ * f.zetax[idx];
 
-    float tmpz = ((1.0f + bz_) * lap_z + dbzdz_ * dudz) + (dazdz * f.psiz[idx] + az_ * dpsizdz);
+    float tmpz = ((1.0f + bz_) * lap_z + dbzdz_ * dudz) + daipsiz_dz;
     float psizn = bz_ * dudz + az_ * f.psiz[idx];
     float zetazn = bz_ * tmpz + az_ * f.zetaz[idx];
 
@@ -192,10 +192,10 @@ template<int Order>
 void launch_fwd(const FwdArgs& a, const SolverContext& ctx)
 {
     const Box all = fdtd::computed_box(ctx);
-    // interior = the physical box less the db leak cell next to each band
-    // (in_cpml_2d false): the ring runs the CPML update there, where
-    // db = np.gradient(b) is still nonzero (dropping it reflected off the CPML)
-    const Box in = fdtd::intersect(fdtd::phys_box(ctx, 1), all);
+    // interior = the physical box less the halo cells next to each band: the
+    // ring runs the CPML update there, where the fused d(a psi) taps still
+    // reach the band (and db = np.gradient(b) is nonzero on the first cell)
+    const Box in = fdtd::intersect(fdtd::phys_box(ctx, ctx.M), all);
     if (!fdtd::empty(in)) {
         const auto L = fdtd::box_launch(in, ctx.B, fdtd::kBoxBlock);
         SWEEP_LAUNCH_ROWS((vrz2d_fwd_interior<Order>), Vrz2dFwdInteriorRows<Order>::run, L.grid, L.block,

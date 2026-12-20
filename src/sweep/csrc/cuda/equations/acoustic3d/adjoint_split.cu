@@ -164,7 +164,11 @@ struct Adj3dInteriorRows {
 // The launch covers region `reg` (lo corner + extent): one of the shell slabs.
 struct Region { int x0, y0, z0, nx, ny, nz; };
 
-template<int Order>
+// Fused (CUDAOptions(step_launch="fused")): one launch over every computed
+// cell; a cell inside `box` runs the interior kernel's guards and body
+// instead of leaving it to the interior launch, so the step is the split one
+// bit for bit.
+template<int Order, bool Fused = false>
 __global__ void __launch_bounds__(256) adj3d_shell(
     AcousticWavefieldPointer wf, const float* __restrict__ vp,
     LaplaceParam lap_ctx, GradParam grad_ctx_x, GradParam grad_ctx_y, GradParam grad_ctx_z,
@@ -189,7 +193,14 @@ __global__ void __launch_bounds__(256) adj3d_shell(
         iy < halo || iy >= solver.ny - halo ||
         iz < halo || iz >= solver.nz - halo) return;
     if (ix >= box.xlo && ix < box.xhi && iy >= box.ylo && iy < box.yhi &&
-        iz >= box.zlo && iz < box.zhi) return;   // pure interior: the interior launch
+        iz >= box.zlo && iz < box.zhi) {         // pure interior: the interior launch
+        if constexpr (Fused) {
+            if (solver.has_topo && iz < solver.topo_rows[iy * solver.nx + ix]) return;
+            adj3d_interior_percell_cell<Order>(A3dCell{ix, iy, iz, b}, wf, vp, lap_ctx, solver,
+                                               grad_forward_img, grad_out);
+        }
+        return;
+    }
     // per-axis: can this cell's taps on that axis touch a non-zero a/b/db?
     const bool inx = ix < clear.xlo || ix >= clear.xhi;
     const bool iny = iy < clear.ylo || iy >= clear.yhi;
@@ -232,7 +243,6 @@ __global__ void __launch_bounds__(256) adj3d_shell(
     float Lx_glx, Dx_ggx = 0.0f;
     if (inx) {
         float ax_ = cpml.ax[ix], bx_ = cpml.bx[ix];
-        float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
         float gtmpx0 = bx_ * f.zetax[idx] + (1.0f + bx_) * gw;
         float lx0 = (1.0f + bx_) * gtmpx0;   // centre tap, difference form
         Lx_glx = 0.0f;
@@ -245,10 +255,10 @@ __global__ void __launch_bounds__(256) adj3d_shell(
             Lx_glx += lc[k] * (tap_diff((1.0f + bxp) * tp, lx0) + tap_diff((1.0f + bxm) * tm, lx0));
             Dx_ggx += gc[k] * ((bxp * f.psix[np] + cpml.dbxdx[nixp] * tp)
                              - (bxm * f.psix[nm] + cpml.dbxdx[nixm] * tm));
-            Dx_gqx += gc[k] * (cpml.ax[nixp] * tp - cpml.ax[nixm] * tm);
+            Dx_gqx += gc[k] * (tp - tm);   // d(gtmp)/dx (ax applied at psix_out)
         }
         Lx_glx *= invdx2; Dx_ggx *= invdx; Dx_gqx *= invdx;
-        psix_out[oidx]  = ax_ * f.psix[idx] + daxdx * gtmpx0 - Dx_gqx;
+        psix_out[oidx]  = ax_ * (f.psix[idx] - Dx_gqx);
         zetax_out[oidx] = ax_ * (f.zetax[idx] + gw);
     } else {
         Lx_glx = 0.0f;
@@ -261,7 +271,6 @@ __global__ void __launch_bounds__(256) adj3d_shell(
     float Ly_gly, Dy_ggy = 0.0f;
     if (iny) {
         float ay_ = cpml.ay[iy], by_ = cpml.by[iy];
-        float daydy = gradient<2, Order, X>(cpml.ay, iy, 0, 0, grad_ctx_y);
         float gtmpy0 = by_ * f.zetay[idx] + (1.0f + by_) * gw;
         float ly0 = (1.0f + by_) * gtmpy0;   // centre tap, difference form
         Ly_gly = 0.0f;
@@ -274,10 +283,10 @@ __global__ void __launch_bounds__(256) adj3d_shell(
             Ly_gly += lc[k] * (tap_diff((1.0f + byp) * tp, ly0) + tap_diff((1.0f + bym) * tm, ly0));
             Dy_ggy += gc[k] * ((byp * f.psiy[np] + cpml.dbydy[niyp] * tp)
                              - (bym * f.psiy[nm] + cpml.dbydy[niym] * tm));
-            Dy_gqy += gc[k] * (cpml.ay[niyp] * tp - cpml.ay[niym] * tm);
+            Dy_gqy += gc[k] * (tp - tm);   // d(gtmp)/dy (ay applied at psiy_out)
         }
         Ly_gly *= invdy2; Dy_ggy *= invdy; Dy_gqy *= invdy;
-        psiy_out[oidx]  = ay_ * f.psiy[idx] + daydy * gtmpy0 - Dy_gqy;
+        psiy_out[oidx]  = ay_ * (f.psiy[idx] - Dy_gqy);
         zetay_out[oidx] = ay_ * (f.zetay[idx] + gw);
     } else {
         Ly_gly = 0.0f;
@@ -290,7 +299,6 @@ __global__ void __launch_bounds__(256) adj3d_shell(
     float Lz_glz, Dz_ggz = 0.0f;
     if (inz) {
         float az_ = cpml.az[iz], bz_ = cpml.bz[iz];
-        float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
         float gtmpz0 = bz_ * f.zetaz[idx] + (1.0f + bz_) * gw;
         float lz0 = (1.0f + bz_) * gtmpz0;   // centre tap, difference form
         Lz_glz = 0.0f;
@@ -303,10 +311,10 @@ __global__ void __launch_bounds__(256) adj3d_shell(
             Lz_glz += lc[k] * (tap_diff((1.0f + bzp) * tp, lz0) + tap_diff((1.0f + bzm) * tm, lz0));
             Dz_ggz += gc[k] * ((bzp * f.psiz[np] + cpml.dbzdz[nizp] * tp)
                              - (bzm * f.psiz[nm] + cpml.dbzdz[nizm] * tm));
-            Dz_gqz += gc[k] * (cpml.az[nizp] * tp - cpml.az[nizm] * tm);
+            Dz_gqz += gc[k] * (tp - tm);   // d(gtmp)/dz (az applied at psiz_out)
         }
         Lz_glz *= invdz2; Dz_ggz *= invdz; Dz_gqz *= invdz;
-        psiz_out[oidx]  = az_ * f.psiz[idx] + dazdz * gtmpz0 - Dz_gqz;
+        psiz_out[oidx]  = az_ * (f.psiz[idx] - Dz_gqz);
         zetaz_out[oidx] = az_ * (f.zetaz[idx] + gw);
     } else {
         Lz_glz = 0.0f;
@@ -342,6 +350,23 @@ void launch_shell(const AcousticWavefieldPointer& w, const float* vp,
     });
 }
 
+// step_launch="fused": the shell kernel over all the computed cells, the
+// interior box's cells on the interior body
+template<int Order>
+void launch_fused(const AcousticWavefieldPointer& w, const float* vp,
+                  const LaplaceParam& lap, const GradParam& gx, const GradParam& gy,
+                  const GradParam& gz, const AcousticCPMLPointer& cpml, const SolverContext& ctx,
+                  const Box& box, float* const out[6], const float* img, float* grad)
+{
+    const Box clear = fdtd::phys_box(ctx, ctx.M + 1);
+    const Box r = fdtd::computed_box(ctx);
+    if (fdtd::empty(r)) return;
+    const auto L = fdtd::box_launch(r, ctx.B, fdtd::kBoxBlock);
+    SWEEP_LAUNCH((adj3d_shell<Order, true>), L.grid, L.block, w, vp, lap, gx, gy, gz, cpml, ctx, box, clear,
+        Region{r.xlo, r.ylo, r.zlo, r.xhi - r.xlo, r.yhi - r.ylo, r.zhi - r.zlo},
+        out[0], out[1], out[2], out[3], out[4], out[5], img, grad);
+}
+
 template<int Order>
 void launch_interior(const AcousticWavefieldPointer& w, const float* vp, const LaplaceParam& lap,
                      const SolverContext& ctx, const Box& box, const float* img, float* grad)
@@ -367,6 +392,18 @@ void launch_acoustic3d_adjoint(
     // it (the forward applies db there), the shell's per-axis M + 1 margin
     const Box box = fdtd::phys_box(ctx, ctx.M + 1);
     float* const out[6] = {psixn, psiyn, psizn, zetaxn, zetayn, zetazn};
+    if (ctx.single_launch) {   // step_launch="fused": one launch, same cells, same bits
+#define FUSED(O) launch_fused<O>(adj_view, vp, lap_ctx, gx, gy, gz, cpml, ctx, box, out, grad_forward_img, grad_out)
+        switch (order) {
+            case 2:  FUSED(2); break;
+            case 4:  FUSED(4); break;
+            case 6:  FUSED(6); break;
+            case 8:  FUSED(8); break;
+            default: FUSED(-1); break;
+        }
+#undef FUSED
+        return;
+    }
     if (!fdtd::empty(box)) {
         switch (order) {
             case 2:  launch_interior<2>(adj_view, vp, lap_ctx, ctx, box, grad_forward_img, grad_out); break;

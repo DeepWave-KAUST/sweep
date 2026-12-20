@@ -245,7 +245,7 @@ void elastic_tti_sg_velocity_cell(
     // gradients just feed through to the velocity update.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_2d(ix, iz, halo);
+        in_pml = solver.in_sg_pml_2d(ix, iz, halo);
     if (!in_pml) {
         f.vx[idx] += scale * (dsxx_dx + dsxz_dz);
         f.vy[idx] += scale * (dsxy_dx + dsyz_dz);
@@ -320,8 +320,8 @@ bool elastic_tti_sg_stress_in_pml(CellIndex2 cell, SolverContext solver, int hal
 {
     const int ix = cell.ix, iz = cell.iz;
     const int top_pml = solver.free_surface ? (halo + 1) : (solver.abcn + halo);
-    const bool in_pml = (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo) ||
-                        (iz < top_pml) || (iz >= solver.nz - solver.abcn - halo);
+    const bool in_pml = (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo - solver.sg_hi(2)) ||
+                        (iz < top_pml) || (iz >= solver.nz - solver.abcn - halo - solver.sg_hi(0));
     return in_pml;
 }
 
@@ -794,7 +794,7 @@ void elastic_tti_sg_stress_adjoint_prepare_cell(
     const int shift = b * spatial_size + idx;
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_2d(ix, iz, halo);
+        in_pml = solver.in_sg_pml_2d(ix, iz, halo);
     if (!in_pml) {
         q_vxx[shift] = bar_dvx_dx;
         q_vxz[shift] = bar_dvx_dz_full;
@@ -986,7 +986,7 @@ void elastic_tti_sg_velocity_adjoint_prepare_cell(
     // 0 -> 0. Skip them.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_2d(ix, iz, halo);
+        in_pml = solver.in_sg_pml_2d(ix, iz, halo);
     if (!in_pml) {
         q_txxx[shift] = bar_dsxx_dx;
         q_txzz[shift] = bar_dsxz_dz;

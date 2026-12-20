@@ -37,8 +37,8 @@ template<int Order>
 CellBox visco_elastic2d_cpml_box(const SolverContext& s)
 {
     const int h = visco_elastic2d_half<Order>(s);
-    return CellBox{s.cut_x_lo() ? h : s.padLo(2) + h, s.nx - (s.cut_x_hi() ? h : s.padHi(2) + h),
-                   s.cut_z_lo() ? h : s.padLo(0) + h, s.nz - (s.cut_z_hi() ? h : s.padHi(0) + h)}
+    return CellBox{s.cut_x_lo() ? h : s.padLo(2) + h, s.nx - (s.cut_x_hi() ? h : s.padHi(2) + h) - s.sg_hi(2),
+                   s.cut_z_lo() ? h : s.padLo(0) + h, s.nz - (s.cut_z_hi() ? h : s.padHi(0) + h) - s.sg_hi(0)}
         .intersect(CellBox{h, s.nx - h, h, s.nz - h});
 }
 

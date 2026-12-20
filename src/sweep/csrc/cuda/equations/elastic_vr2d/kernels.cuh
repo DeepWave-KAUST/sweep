@@ -142,7 +142,7 @@ void evr_momentum_cell(
     // physical rows take the plain (non-PML) update path.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_2d(ix, iz, halo);
+        in_pml = solver.in_sg_pml_2d(ix, iz, halo);
 
     if (!in_pml) {
         f.vx[idx] += solver.dt * (dsxx_dx + dsxz_dz);   // px += ...
@@ -326,7 +326,7 @@ void evr_stress_cell(
     // Free surface: top physical rows are not in the PML zone.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_2d(ix, iz, halo);
+        in_pml = solver.in_sg_pml_2d(ix, iz, halo);
 
     if (in_pml) {
         // CPML on the momentum derivatives (same memvar layout as elastic m_vxx etc.).
@@ -791,8 +791,8 @@ void evr_stress_adjoint_prepare_cell(
     // ax/az/bx/bz coefficients vanish, m_v* aux fields stay 0 -> 0.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo) ||
-                 (iz < solver.abcn + halo) || (iz >= solver.nz - solver.abcn - halo);
+        in_pml = (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo - solver.sg_hi(2)) ||
+                 (iz < solver.abcn + halo) || (iz >= solver.nz - solver.abcn - halo - solver.sg_hi(0));
     if (!in_pml) {
         qxx_b[idx] = bar_dpx_dx;
         qzz_b[idx] = bar_dpz_dz;
@@ -995,8 +995,8 @@ void evr_momentum_adjoint_prepare_cell(
 
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo) ||
-                 (iz < solver.abcn + halo) || (iz >= solver.nz - solver.abcn - halo);
+        in_pml = (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo - solver.sg_hi(2)) ||
+                 (iz < solver.abcn + halo) || (iz >= solver.nz - solver.abcn - halo - solver.sg_hi(0));
     if (!in_pml) {
         pxx_b[idx] = bar_dsxx_dx;
         pxz_b[idx] = bar_dsxz_dz;

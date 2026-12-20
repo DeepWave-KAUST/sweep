@@ -295,6 +295,27 @@ struct Driver {
         );
     }
 
+    // inject_source_fwd then record as one launch (common.cu add_source_record):
+    // the generic forward loop takes it over the pair when an equation has it.
+    static void inject_source_and_record(const State& s, const SolverContext& ctx,
+                                         const AcousticWavefieldPointer& view,
+                                         Buf& record, const ForwardInputCore& p,
+                                         int it, int nsrc, int nrec)
+    {
+        const auto L = source_record_launch(ctx.B, nsrc, nrec);
+        SWEEP_LAUNCH(add_source_record, L.grid, L.block,
+            view.u_next,
+            p.source.data_ptr<float>(),
+            p.sources_loc.data_ptr<int>(),
+            nsrc,
+            record.data_ptr<float>(),
+            p.receivers_loc.data_ptr<int>(),
+            nrec,
+            it,
+            ctx
+        );
+    }
+
     static void rotate_buffers(Wavefield& wf)
     {
         wf.swap_pml();   // rotate u AND psi<->psin: race-free psi double-buffer
@@ -405,6 +426,29 @@ struct Driver {
     static void rotate_adjoint_buffers(Wavefield& wf)
     {
         wf.swap_aux();   // fused adjoint: rotate u + psi + zeta double-buffer
+    }
+
+    // inject_adjoint_source, then accumulate_source_grad's sampling of that same
+    // field (the u_now it reads after rotate_adjoint_buffers is this u_next), as
+    // one launch (common.cu add_source_sample_grad); the caller rotates after.
+    static void inject_adjoint_and_source_grad(const State& s, const SolverContext& ctx,
+                                               const AcousticWavefieldPointer& adj_view,
+                                               const BackwardInputCore& p,
+                                               std::vector<Buf>& grads,
+                                               int it, int nadj, int nsrc, BwdWorkspace&)
+    {
+        const auto L = source_record_launch(ctx.B, nadj, nsrc);
+        SWEEP_LAUNCH(add_source_sample_grad, L.grid, L.block,
+            adj_view.u_next,
+            p.adjoint_source.data_ptr<float>(),
+            p.adjoint_sources_loc.data_ptr<int>(),
+            nadj,
+            grads[0].data_ptr<float>(),
+            p.forward_sources_loc.data_ptr<int>(),
+            nsrc,
+            it,
+            ctx
+        );
     }
 
     static void accumulate_source_grad(const State& s, const SolverContext& ctx,

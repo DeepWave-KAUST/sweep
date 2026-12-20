@@ -113,19 +113,21 @@ def sem_c_model_batchable(eq) -> bool:
             and getattr(eq, "cpml", None) is not None)
 
 
-def _fs_batch_consts(props, memory):
+def _fs_batch_consts(props, memory, store=None, store_elem=None):
     """Batched fluid-solid consts: shared geometry/receivers from ``props[0]``,
-    the three source patterns stacked ``(B, ng)``, ``B``/``bs``/band keys set.
-    Shared by :func:`sem_c_forward_shot_batch` and the CUDA-graph runner so the
-    two batched entry points cannot drift. ``B == 1`` (a single prop) keeps the
+    the three source patterns stacked ``(B, ng)``, ``B``, the three
+    boundary-saving flags of :func:`_bs_flags` and the band keys set. Shared
+    by :func:`sem_c_forward_shot_batch` and the CUDA-graph runner so the two
+    batched entry points cannot drift. ``B == 1`` (a single prop) keeps the
     historical single-shot layout up to a leading length-1 pattern axis, which
-    the C driver reads identically. Sets ``bs`` only (no store kinds): the
-    batched coupled path has always run fp32 rings -- see _stamp_bs."""
+    the C driver reads identically. ``store`` / ``store_elem`` are the node
+    and the (already resolved) element ring dtypes, as for ``_bs_flags``; the
+    graph runner takes no store dtype and leaves both None, i.e. fp32 rings."""
     p0 = props[0]
     c = _stack_patterns(p0._fluid_solid_consts(), props,
                         ("pat_chi", "pat_x", "pat_z"))
     c["B"] = len(props)
-    c["bs"] = memory == "boundary"
+    c.update(_bs_flags(memory, store, store_elem))
     if p0.eq.cpml is not None:             # see _forward_fluid_solid
         c.update(p0._fluid_solid_bands())
     return c
@@ -145,6 +147,10 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
     backward on the batched C-PML band ring -- (nt, B, nband) histories
     instead of the (nt, B, ng) save-all fields, which is what makes LARGE
     batches affordable in fwd+bwd. Returns ``(B, n_rec, nt)``.
+    ``bs_store_dtype`` / ``bs_store_dtype_elem`` store the batched rings as
+    the per-shot ``forward`` stores each shot's (the int8 scale is per field,
+    step and shot), and ``bs_store_dtype_elem`` is refused on the paths that
+    ring nodes only, as there.
 
     The coupled fluid-solid and standalone elastic C-PML paths batch too
     (same conditions), except the model is ALWAYS shared (``materials`` must
@@ -160,12 +166,13 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
             f"{type(eq).__name__} has no shot-batched impl='c' kernel (only "
             "AcousticPotentialSEM2D, ElasticSHSEM2DDeformed, AcousticElasticSEM2D and "
             "ElasticSEM2DDeformed with a C-PML do); use impl='eager'.")
+    _refuse_node_ring_elem_store(eq, bs_store_dtype_elem)
     B = len(props)
     t = lambda x: x.to("cuda", torch.float32)
     wav = wavelet.to("cuda", torch.float32)
-    flags = lambda: _bs_flags(memory, bs_store_dtype,
-                              bs_store_dtype if bs_store_dtype_elem is None
-                              else bs_store_dtype_elem)
+    store_elem = (bs_store_dtype if bs_store_dtype_elem is None
+                  else bs_store_dtype_elem)
+    flags = lambda: _bs_flags(memory, bs_store_dtype, store_elem)
     if isinstance(eq, ElasticSEM2DDeformed):
         if materials is not None:
             raise NotImplementedError(
@@ -182,7 +189,8 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
             raise NotImplementedError(
                 "per-shot materials are not wired for the fluid-solid batch "
                 "(the coupled path always shares one model across the batch)")
-        c = dict(_fs_batch_consts(props, memory), illum=p0.illumination)
+        c = dict(_fs_batch_consts(props, memory, bs_store_dtype, store_elem),
+                 illum=p0.illumination)
         ac, el = eq.ac, eq.el
         comps = apply_recorded(
             _SEMFluidSolidC, t(ac._inv_rho), t(ac._inv_M), t(ac.kappa_node),
@@ -264,6 +272,18 @@ def _has_element_rings(eq):
     """
     from .equations import AcousticElasticSEM2D, ElasticSEM2DDeformed
     return type(eq) in (ElasticSEM2DDeformed, AcousticElasticSEM2D)
+
+
+def _refuse_node_ring_elem_store(eq, bs_store_dtype_elem):
+    """Refuse ``bs_store_dtype_elem`` on an equation whose rings hold nodes
+    only (:func:`_has_element_rings`). The single shot and the shot batch
+    both call it before anything runs; the acoustic drivers read the node
+    ring dtype alone, so the knob would otherwise do nothing."""
+    if bs_store_dtype_elem is not None and not _has_element_rings(eq):
+        raise ValueError(
+            "bs_store_dtype_elem only applies to rings with ELEMENT "
+            "histories (the elastic and coupled fluid-solid paths); "
+            f"{type(eq).__name__} has node rings only")
 
 
 def _band_store(store):
@@ -926,11 +946,7 @@ class SEMCudaPropagator(SEMPropagator):
         # bs_store_dtype.
         self._c_bs_store_elem = (bs_store_dtype if bs_store_dtype_elem is None
                                  else bs_store_dtype_elem)
-        if bs_store_dtype_elem is not None and not _has_element_rings(self.eq):
-            raise ValueError(
-                "bs_store_dtype_elem only applies to rings with ELEMENT "
-                "histories (the elastic and coupled fluid-solid paths); "
-                f"{type(self.eq).__name__} has node rings only")
+        _refuse_node_ring_elem_store(self.eq, bs_store_dtype_elem)
         if source_wavelet.dim() != 1 or source_wavelet.shape[0] != self.nt:
             raise ValueError(f"needs a shared (nt={self.nt},) wavelet; "
                              f"got {tuple(source_wavelet.shape)}")

@@ -93,6 +93,28 @@ _CPP_WRAPPER_FAILED: dict = {}
 _COMBO_FAILED_WARNED = False
 
 
+def halo_wall_slots(equation, names, strips=None):
+    """The slots of the eager state (``strips``: its ``StripLayout``, or None)
+    that hold the equation's ``HALO_WALL_FIELDS``: the next wavefield of a
+    second-order equation, which the compiled kernels keep zero on the
+    grid-edge halo (``SecondOrderEquation.init_abc``)."""
+    fields = getattr(equation, "HALO_WALL_FIELDS", ())
+    return tuple(i if strips is None else strips.slots(i)[0]
+                 for i, name in enumerate(names) if name in fields)
+
+
+def apply_halo_wall(equation, wall, out):
+    """``out`` (a step's flat outputs) with the ``wall`` slots zeroed outside
+    ``equation.halo_keep`` (unchanged without the mask)."""
+    keep = getattr(equation, "halo_keep", None) if wall else None
+    if keep is None:
+        return out
+    out = list(out)
+    for k in wall:
+        out[k] = torch.where(keep, out[k], out[k].new_zeros(()))
+    return out
+
+
 def _takes_invariants(equation):
     """Whether the class that defines the equation's ``func`` declares
     ``takes_invariants`` itself: a subclass that overrides ``func`` is not
@@ -385,6 +407,7 @@ class _PropTorchEager(
         strips = self._strips
         num_wavefields = len(self.wavefield_names) if strips is None else len(strips)
         source_indices = tuple(self.source_indices)
+        wall = halo_wall_slots(equation, self.wavefield_names, strips)
 
         def step_func(*flat_args, source=None, invariants=None):
             wavefields = flat_args[:num_wavefields]
@@ -400,6 +423,7 @@ class _PropTorchEager(
                 out = equation.func(wavefields, models, dt, h, b, invariants=invariants)
             if strips is not None:
                 out = strips.flatten(out)
+            out = apply_halo_wall(equation, wall, out)
             if source is None:
                 return out
             # Injected inside the step, the compiled graph scatters the source

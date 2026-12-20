@@ -117,7 +117,7 @@ __device__ __forceinline__ void das3d_scatter_sgradient_adjoint(
 }
 
 // Where das3d_first_derivatives_cell may run off its own path: the cells its
-// in_pml_3d(ix, iy, iz, halo) test puts outside the band (the physical box,
+// in_sg_pml_3d(ix, iy, iz, halo) test puts outside the band (the physical box,
 // spelled with the same phys_*(halo) calls), inside the kernel's halo guard.
 template<int Order>
 __device__ __forceinline__
@@ -126,8 +126,9 @@ CellBox3 das3d_first_interior_box(const SolverContext& solver)
     constexpr bool is_runtime = (Order == -1);
     constexpr int M_static = is_runtime ? 0 : (Order / 2);
     int halo = is_runtime ? solver.M : M_static;
-    return CellBox3{solver.phys_x0(halo), solver.phys_x1(halo), solver.phys_y0(halo),
-                    solver.phys_y1(halo), solver.phys_z0(halo), solver.phys_z1(halo)}
+    return CellBox3{solver.phys_x0(halo), solver.phys_x1(halo) - solver.sg_hi(2), solver.phys_y0(halo),
+                    solver.phys_y1(halo) - solver.sg_hi(1), solver.phys_z0(halo),
+                    solver.phys_z1(halo) - solver.sg_hi(0)}
         .intersect({halo, solver.nx - halo, halo, solver.ny - halo, halo, solver.nz - halo});
 }
 
@@ -186,7 +187,7 @@ void das3d_first_derivatives_cell(
     // pass the raw gradients through to the tmp_* arrays.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_3d(ix, iy, iz, halo);
+        in_pml = solver.in_sg_pml_3d(ix, iy, iz, halo);
 
     if (!in_pml) {
         tmp_sxx_x_b[idx] = dsxx_dx;

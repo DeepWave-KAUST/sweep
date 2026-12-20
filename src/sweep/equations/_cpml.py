@@ -295,12 +295,27 @@ def _dilate(mask, r):
 
 
 def _extent(live):
-    """``(lo, hi)``: cells from each end of the axis up to its last live cell."""
-    n = live.numel()
-    idx = torch.arange(n)
-    lo_cells, hi_cells = idx[live & (idx < n // 2)], idx[live & (idx >= n // 2)]
-    return (int(lo_cells.max()) + 1 if lo_cells.numel() else 0,
-            n - int(hi_cells.min()) if hi_cells.numel() else 0)
+    """``(lo, hi)``: the cells on either side of the axis's longest run of dead
+    cells (the earliest, on a tie), which lies between the two strips.  With no
+    dead cell the whole axis is one strip, ``(n, 0)``.
+
+    Not a split at mid-axis: with one end of the axis carrying no band (a free
+    surface, or a pad of width 0) the other end's band can reach past the
+    middle, and a split there cut it in two -- ``grad(a psi)`` then lost the
+    neighbours across the cut."""
+    dead = (~live.bool()).tolist()
+    n, best, i = len(dead), (0, 0), 0
+    while i < n:
+        if not dead[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and dead[j]:
+            j += 1
+        best = max(best, (j - i, -i))
+        i = j
+    length, start = best[0], -best[1]
+    return (n, 0) if length == 0 else (start, n - start - length)
 
 
 def _halo(kernel):
