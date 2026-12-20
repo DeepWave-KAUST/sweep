@@ -405,6 +405,13 @@ and this project adheres to
   the smallest grids (RTX 6000 Ada, 1 and 4 shots); 1024^2 and up are
   unchanged.  Other equations keep the two launches: the
   generic driver takes the one-launch hooks only where an equation has them.
+- SEM: `build_axis_aligned_quad9` and `build_topography_quad9`, and through
+  them `PropSEM` on the 2-D `Deformed` equations and the 2-D DD strips, pack
+  the per-element control nodes with tensor operations instead of a Python
+  loop over the elements. A 310 x 515 element mesh builds in 0.010 s instead
+  of 44.7 s on an A100 and in 0.052 s instead of 23.2 s on the CPU; the loop
+  was most of a 2-D `PropSEM`'s first call. The meshes are unchanged bit for
+  bit.
 - SEM: `BoundarySaving()` on the acoustic paths (`AcousticPotentialSEM2D` and
   `ElasticSHSEM2DDeformed` on its kernels, `AcousticSEM3D`,
   `AcousticSEM3DDeformed`, the fluid of `AcousticElasticSEM2D`; single domain
