@@ -55,13 +55,13 @@ CellBox sg2d_halo_box(const SolverContext& s)
     return {h, s.nx - h, h, s.nz - h};
 }
 
-// The interior of solver.in_pml_2d(ix, iz, halo): the velocity kernel and
+// The interior of solver.in_sg_pml_2d(ix, iz, halo): the velocity kernel and
 // both adjoint prepares.
 template<int Order>
 CellBox sg2d_pml_box(const SolverContext& s)
 {
     const int h = sg2d_half<Order>(s);
-    return {s.phys_x0(h), s.phys_x1(h), s.phys_z0(h), s.phys_z1(h)};
+    return {s.phys_x0(h), s.phys_x1(h) - s.sg_hi(2), s.phys_z0(h), s.phys_z1(h) - s.sg_hi(0)};
 }
 
 // The interior of the stress kernel's LEGACY in_pml test, as that kernel
@@ -72,7 +72,7 @@ CellBox sg2d_stress_box(const SolverContext& s)
 {
     const int h = sg2d_half<Order>(s);
     const int top_pml = s.free_surface ? (h + 1) : (s.abcn + h);
-    return {s.abcn + h, s.nx - s.abcn - h, top_pml, s.nz - s.abcn - h};
+    return {s.abcn + h, s.nx - s.abcn - h - s.sg_hi(2), top_pml, s.nz - s.abcn - h - s.sg_hi(0)};
 }
 
 // The two _nopml kernels' guard: abcn + M + 1 from every face, M from the

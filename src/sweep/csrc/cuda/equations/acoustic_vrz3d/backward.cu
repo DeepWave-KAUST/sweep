@@ -458,12 +458,16 @@ void Vrz3dBackwardBsRunner::setup()
     cpml_tensor.bind(p.pml_vals, 3);
     cpml = cpml_tensor.view();
 
-    // M+1 at offset -M: what the reverse step needs.  The VRZ imaging stencil
-    // (a divergence of a gradient) reaches 2M, one M past the shell; the
-    // Python-side sigma=0 boundary buffer (BOUNDARY_BUFFER_REACH) keeps that
-    // reach inside reconstructed cells, so the shell stays at M+1.
-    save_width = p.M + 1;
-    boundary_offset = -p.M;
+    // The shell: cells [1-M, M-1] of every saved face (offset -(M-1), 2M-1
+    // wide).  [0, M-1] are the physical cells whose forward update the fused
+    // CPML term d(a psi) reaches -- the reverse step cannot rebuild them, so
+    // they are restored (launch_nopml's box starts at M); [1-M, -1] are
+    // pad cells the imaging stencil (a divergence of a gradient, reach 2M)
+    // reads from the first cell past the Python-side sigma=0 buffer of M+1
+    // (BOUNDARY_BUFFER_REACH).  Python sizes the store from
+    // cuda_layout.boundary_save_width.
+    save_width = 2 * p.M - 1;
+    boundary_offset = -(p.M - 1);
     SWEEP_CHECK(p.boundary_compress.empty(), "boundary compression (BoundarySaving(compress=...)) is not implemented on this driver");
     staged_boundary = p.boundary_on_cpu || p.boundary_on_disk;
     // Must match Python boundary_tangent_pad (= so//2 = M for VRZ) so the FP32

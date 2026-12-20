@@ -31,6 +31,7 @@ from ._elastic_step_core import (
 )
 from ._free_surface import FS_MOD_SXX, overwrite_surface_row
 from ._invariants import once
+from ._halo_wall import halo_wall
 from ._registry import register_equation
 from .elastic import Elastic
 
@@ -96,6 +97,7 @@ class ElasticBorn(FirstOrderEquation):
     C_NAME = "elastic_born2d"
 
     default_pml_type = "cpmls"
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
     supports_per_edge_free_surface = True
     supports_per_edge_free_surface_c = True
@@ -218,8 +220,16 @@ class ElasticBorn(FirstOrderEquation):
         kw = self._kw(models, dt, h, b, self.b)
         if invariants is not None:
             kw["invariants"] = invariants
+        keep = getattr(self, "halo_keep", None)
         wf = self._velocity_substep(list(wavefields), models, kw)
-        return tuple(self._stress_substep(wf, models, kw))
+        # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP),
+        # background and scattered alike
+        for o in (0, _NF):
+            wf[o:o + 2] = halo_wall(keep, *wf[o:o + 2])
+        out = self._stress_substep(wf, models, kw)
+        for o in (0, _NF):
+            out[o + 2:o + 5] = halo_wall(keep, *out[o + 2:o + 5])
+        return tuple(out)
 
     def interior_substeps(self):
         """The two half-steps of :meth:`func` (background and scattered

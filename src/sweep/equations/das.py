@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from ._free_surface import zero_top_row
+from ._halo_wall import halo_wall
 from .base import FirstOrderEquation
 from .cuda_layout import CUDALayoutSpec, history_fields, record_multi
 
@@ -540,6 +541,7 @@ def step_das_mu_2d(
     pml=None,
     free_surface=False,
     invariants=None,
+    halo_keep=None,
 ):
     """One Mu velocity-stress-strain DAS step in 2D.
 
@@ -557,12 +559,17 @@ def step_das_mu_2d(
               rho_x=rho, rho_z=rho, dt=dt, h=h, b=b, pd=pd, pml=pml,
               free_surface=free_surface, lame_lambda_2mu=lame_lambda_2mu,
               invariants=invariants)
-    fields = das_mu_velocity_substep_2d(
+    fields = list(das_mu_velocity_substep_2d(
         vx, vz, sxx, szz, sxz, exx, ezz, exz,
         m_vxx, m_vxz, m_vzx, m_vzz,
         m_txxx, m_txxz, m_tzzx, m_tzzz,
-        m_txzx, m_txzz, **kw)
-    return das_mu_stress_substep_2d(*fields, **kw)
+        m_txzx, m_txzz, **kw))
+    # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP);
+    # the strains are never differentiated, so they need no wall
+    fields[0:2] = halo_wall(halo_keep, *fields[0:2])
+    out = list(das_mu_stress_substep_2d(*fields, **kw))
+    out[2:5] = halo_wall(halo_keep, *out[2:5])
+    return tuple(out)
 
 
 def das_mu_velocity_substep_3d(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
@@ -637,6 +644,7 @@ def step_das_mu_3d(
     pml=None,
     free_surface=False,
     invariants=None,
+    halo_keep=None,
 ):
     """One Mu velocity-stress-strain DAS step in 3D.
 
@@ -660,7 +668,12 @@ def step_das_mu_3d(
         m_sxzx, m_sxzz,
         m_syyy,
         m_syzy, m_syzz, rho=rho, **kw)
-    return das_mu_stress_substep_3d(*fields, lame_lambda=lame_lambda, lame_mu=lame_mu, **kw)
+    # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP)
+    fields = list(fields)
+    fields[0:3] = halo_wall(halo_keep, *fields[0:3])
+    out = list(das_mu_stress_substep_3d(*fields, lame_lambda=lame_lambda, lame_mu=lame_mu, **kw))
+    out[3:9] = halo_wall(halo_keep, *out[3:9])
+    return tuple(out)
 
 
 def step_das_zhao_2d(
@@ -692,12 +705,20 @@ def step_das_zhao_2d(
     pd,
     pml=None,
     invariants=None,
+    halo_keep=None,
 ):
     """One 2D stress and normal-strain-rate elastic step.
 
     This is the 2D, y-invariant reduction of Eq. (9) in Zhao et al. The dynamic
     variables are normal strain-rates ``exx``/``ezz``, normal stresses
     ``sxx``/``szz``, and auxiliary variables ``txx``/``tzz``.
+
+    ``halo_keep`` (``HALO_WALL_IN_STEP``, two half-stencils deep) zeroes the
+    strain rates outside it as soon as they are updated: the compiled update
+    takes the second derivatives as a difference of first derivatives that it
+    computes only inside the first halo, so it never steps the outermost
+    ``2 * (so // 2)`` cells.  The stresses and the fibre responses there are
+    pointwise in the strain rates and stay zero with them.
     """
 
     az, bz, azh, bzh, ax, bx, axh, bxh = pml
@@ -710,6 +731,7 @@ def step_das_zhao_2d(
 
     exx = exx + once(invariants, "dt/rho", lambda: dt / rho) * (dxx_sxx + shear_xz)
     ezz = ezz + once(invariants, "dt/rho", lambda: dt / rho) * (dzz_szz + shear_xz)
+    exx, ezz = halo_wall(halo_keep, exx, ezz)
 
     sxx = sxx + dt * (once(invariants, "lam+2mu", lambda: lame_lambda + 2 * lame_mu) * exx + lame_lambda * ezz)
     szz = szz + dt * (once(invariants, "lam+2mu", lambda: lame_lambda + 2 * lame_mu) * ezz + lame_lambda * exx)
@@ -784,8 +806,10 @@ def step_das_zhao_3d(
     pd,
     pml=None,
     invariants=None,
+    halo_keep=None,
 ):
-    """One 3D stress and normal-strain-rate elastic step from Eq. (9)."""
+    """One 3D stress and normal-strain-rate elastic step from Eq. (9);
+    ``halo_keep`` as in :func:`step_das_zhao_2d`."""
 
     az, bz, azh, bzh, ay, by, ayh, byh, ax, bx, axh, bxh = pml
 
@@ -802,6 +826,7 @@ def step_das_zhao_3d(
     exx = exx + once(invariants, "dt/rho", lambda: dt / rho) * (dxx_sxx + dyy_txx + dxx_tyy + dzz_txx + dxx_tzz)
     eyy = eyy + once(invariants, "dt/rho", lambda: dt / rho) * (dyy_syy + dyy_txx + dxx_tyy + dzz_tyy + dyy_tzz)
     ezz = ezz + once(invariants, "dt/rho", lambda: dt / rho) * (dzz_szz + dzz_txx + dxx_tzz + dzz_tyy + dyy_tzz)
+    exx, eyy, ezz = halo_wall(halo_keep, exx, eyy, ezz)
 
     div_e = exx + eyy + ezz
     sxx = sxx + dt * (lame_lambda * div_e + once(invariants, "2*mu", lambda: 2 * lame_mu) * exx)
@@ -921,6 +946,9 @@ class DASZhao(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"  # staggered-grid CPML: step_das_zhao_2d unpacks 8 profiles
+    # das2d_update_kernel steps [2M, n - 2M) only (see step_das_zhao_2d)
+    HALO_WALL_IN_STEP = True
+    HALO_WALL_STENCILS = 2
     takes_invariants = True
     # The step has no free-surface treatment (eager or CUDA): a free surface
     # would only drop the top PML and leave the bare grid edge.
@@ -978,7 +1006,8 @@ class DASZhao(FirstOrderEquation):
             lame_mu = rho * vs**2
         else:
             raise ValueError(f"DASZhao.func expected 3 or 5 models, got {len(models)}")
-        return step_das_zhao_2d(*wavefields, vp, vs, rho, lame_lambda, lame_mu, dt, h, b, pd=self.pd, pml=self.b, **kwargs)
+        return step_das_zhao_2d(*wavefields, vp, vs, rho, lame_lambda, lame_mu, dt, h, b, pd=self.pd, pml=self.b,
+                                halo_keep=getattr(self, "halo_keep", None), **kwargs)
 
     @property
     def cuda_layout(self):
@@ -1076,6 +1105,9 @@ class DASZhao3D(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"  # staggered-grid CPML: step_das_zhao_3d unpacks 12 profiles
+    # das3d_update_kernel steps [2M, n - 2M) only (see step_das_zhao_2d)
+    HALO_WALL_IN_STEP = True
+    HALO_WALL_STENCILS = 2
     takes_invariants = True
     # No free-surface treatment in the step (eager or CUDA); see DASZhao.
     supports_free_surface = False
@@ -1132,7 +1164,8 @@ class DASZhao3D(FirstOrderEquation):
             lame_mu = rho * vs**2
         else:
             raise ValueError(f"DASZhao3D.func expected 3 or 5 models, got {len(models)}")
-        return step_das_zhao_3d(*wavefields, vp, vs, rho, lame_lambda, lame_mu, dt, h, b, pd=self.pd, pml=self.b, **kwargs)
+        return step_das_zhao_3d(*wavefields, vp, vs, rho, lame_lambda, lame_mu, dt, h, b, pd=self.pd, pml=self.b,
+                                halo_keep=getattr(self, "halo_keep", None), **kwargs)
 
     @property
     def cuda_layout(self):
@@ -1213,6 +1246,7 @@ class DASMu(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"  # staggered-grid CPML: step_das_mu_2d unpacks 8 profiles
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
     supports_bs_free_surface = True  # interior_substeps keep the free-surface rows
 
@@ -1279,6 +1313,7 @@ class DASMu(FirstOrderEquation):
             pd=self.pd,
             pml=self.b,
             free_surface=getattr(self, "free_surface", False),
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 
@@ -1399,6 +1434,7 @@ class DASMu3D(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"  # staggered-grid CPML: step_das_mu_3d unpacks 12 profiles
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
     supports_bs_free_surface = True  # interior_substeps keep the free-surface rows
 
@@ -1462,6 +1498,7 @@ class DASMu3D(FirstOrderEquation):
             pd=self.pd,
             pml=self.b,
             free_surface=getattr(self, "free_surface", False),
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 

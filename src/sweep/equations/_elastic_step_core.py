@@ -15,6 +15,7 @@ zero-copy tensor reference assignments, no extra memory.
 from __future__ import annotations
 
 from ._cpml import cpml_update
+from ._halo_wall import halo_wall
 from ._invariants import once
 from ._free_surface import (
     FS_MOD_SXX,
@@ -286,6 +287,7 @@ def elastic_step_core(
     fs_faces=None,
     lame_lambda_2mu=None,
     invariants=None,
+    halo_keep=None,
 ):
     """One leapfrog step on the 2-D first-order velocity-stress elastic
     equations: ``stress ∘ velocity``.  Pure stencil + CPML + state update; NO
@@ -300,7 +302,10 @@ def elastic_step_core(
     8-tuple ``(az, bz, azh, bzh, ax, bx, axh, bxh)``; ``free_surface``/
     ``fs_faces`` select the image-method derivatives; ``lame_lambda_2mu`` is
     an optional precomputed ``λ + 2 μ``; ``invariants`` the rollout's dict of
-    time-invariant coefficients (``sweep.equations._invariants``).
+    time-invariant coefficients (``sweep.equations._invariants``); ``halo_keep``
+    the grid-edge mask (``FirstOrderEquation.HALO_WALL_IN_STEP``): the
+    velocities are zeroed outside it after the velocity half step, the
+    stresses after the stress half step.
     """
     kw = dict(
         lame_lambda=lame_lambda, lame_mu=lame_mu, mu_xz=mu_xz,
@@ -308,10 +313,13 @@ def elastic_step_core(
         free_surface=free_surface, fs_faces=fs_faces,
         lame_lambda_2mu=lame_lambda_2mu, invariants=invariants,
     )
-    state = elastic_velocity_substep(
+    state = list(elastic_velocity_substep(
         vx, vz, sxx, szz, sxz,
         m_vxx, m_vxz, m_vzx, m_vzz,
         m_txxx, m_txxz, m_tzzx, m_tzzz,
         m_txzx, m_txzz, **kw,
-    )
-    return elastic_stress_substep(*state, **kw)
+    ))
+    state[0:2] = halo_wall(halo_keep, *state[0:2])
+    out = list(elastic_stress_substep(*state, **kw))
+    out[2:5] = halo_wall(halo_keep, *out[2:5])
+    return tuple(out)

@@ -291,6 +291,14 @@ void launch_acoustic2d_adjoint(
     SWEEP_CHECK(ctx.x_base == 0 && ctx.x_limit < 0,
                 "acoustic2d adjoint: an x-ranged context is not supported (the adjoint "
                 "step always covers the whole tile)");
+    if (ctx.single_launch) {
+        // step_launch='fused': one launch over the tile (see the forward).
+        const auto L = fdtd::Wave2D::make(ctx.nx, ctx.nz, ctx.B);
+        ACOUSTIC2D_ADJOINT_FUSED(order, L.grid, L.block, wf, vp, lap_ctx, grad_ctx_x, grad_ctx_z,
+                                 cpml, ctx, psix_out, psiz_out, zetax_out, zetaz_out,
+                                 grad_forward_img, grad_out);
+        return;
+    }
     const AdjArgs a{wf, vp, lap_ctx, grad_ctx_x, grad_ctx_z, cpml,
                     psix_out, psiz_out, zetax_out, zetaz_out, grad_forward_img, grad_out};
     switch (order) {
