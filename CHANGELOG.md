@@ -98,6 +98,17 @@ and this project adheres to
   `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
+- SEM, `impl='c'`: a fluid-solid (`AcousticElasticSEM2D`) shot batch stored
+  its boundary-saving rings in fp32 whatever `BoundarySaving(storage_dtype=...)`
+  and `bs_store_dtype_elem` asked for, without an error: the batch handed the
+  coupled driver no store dtype. It took fp32's memory (two shots, 49 x 81,
+  nt=1000, int8 asked for: a 395.6 MB peak, against 148.7 MB on the per-shot
+  loop) and gave the fp32 ring's gradient. It now stores them as the loop
+  does (int8: 153.3 MB), with one int8 scale per field, step and shot, and
+  its gradient equals the loop's at the same precision to the CUDA-atomics
+  floor. The acoustic and SH batches ran with `bs_store_dtype_elem`, which
+  their node-only rings cannot use and a single shot refuses; they refuse it
+  now too. The CUDA-graph runner takes no store dtype and keeps fp32 rings.
 - SEM: `create_graph=True` (a Hessian-vector product by double backward)
   through `impl='c'` or `memory=BoundarySaving()` came back without an error
   and wrong: their backward is off the autograd tape, so the second derivative

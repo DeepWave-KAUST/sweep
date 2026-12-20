@@ -175,7 +175,9 @@ the per-shot loop, which is equally correct, just unamortised:
   [Choosing an equation](sem.md#choosing-an-equation));
 - every shot has the **same receiver rows** (a fixed spread, or a streamer in
   window-local coordinates);
-- `memory` is `None` or `'boundary'`;
+- `memory` is `None` or `'boundary'` (a boundary-saving batch stores its
+  rings at the precision asked for, as the loop does: see [In the shot
+  batch](#in-the-shot-batch));
 - the wavelet is `(nt,)` shared or `(nshots, nt)` per-shot.
 
 Gradient semantics are unchanged from the loop: a model tensor shared by the
@@ -338,7 +340,8 @@ lying in the model's outermost element layer.
   6.6e-06).
 - **Elastic**: all-int8 is about 8× less accurate than bf16, and the whole cost is
   the two `u` node rings (18% of the ring memory). Store the element rings in
-  int8 and the rest in bf16 (the flag is refused on paths that ring nodes only).
+  int8 and the rest in bf16 (the flag is refused on paths that ring nodes only,
+  in a shot batch too).
 - **3-D**: the C-PML rim is a shell on five faces, so the band is a large part of
   small volumes (65% of a 25×49×129 grid); the saving grows with the domain.
 
@@ -436,6 +439,25 @@ become `(nt, B, nband)` instead of the save-all histories `(nt, B, n_global)`
 large batches affordable in forward + backward. (On the fluid-solid path this
 is also what makes the batch *usable* for FWI at all: the eight-shot save-all
 tape is tens of GB.)
+
+`storage_dtype` and `bs_store_dtype_elem` store the batched rings as they
+store each shot's in the per-shot loop. `int8` keeps one amax per field,
+step and shot, so a quiet shot is not quantised against a loud one. On the
+coupled path the batched gradient equals the loop's at the same precision
+to the CUDA-atomics floor (`test/sem/test_sem_fs_shot_batch.py`). Two
+shots, 49×81, order 4, nt=1000, peak of the whole propagation (RTX 6000
+Ada):
+
+| ring | batched | per-shot loop |
+| --- | --- | --- |
+| fp32 | 395.6 MB | 389.5 MB |
+| bf16 | 231.1 MB | 223.7 MB |
+| nodes bf16, elements int8 | 177.8 MB | 171.2 MB |
+| int8 | 153.3 MB | 148.7 MB |
+
+The batch peaks a few MB higher at every precision: it holds both shots'
+working arrays at once. `bs_store_dtype_elem` is refused on the acoustic
+and SH batches, whose rings hold nodes only, as it is on one shot.
 
 ### Coupled fluid-solid
 
