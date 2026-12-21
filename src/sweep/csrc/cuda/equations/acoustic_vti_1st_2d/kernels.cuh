@@ -13,6 +13,8 @@
 
 namespace acoustic_vti_1st_2d {
 
+// sgradient: kSGradAddrRtOriginal (staggered.cuh) on every call.
+
 // ---------------------------------------------------------------------------
 // Wavefield pointer view: 4 physical fields + 4 CPML memory variables
 // Layout in Python field order (matches AcousticVTI1st.FIELD_SPECS):
@@ -128,8 +130,8 @@ void velocity_kernel_cell(
     // Stress spatial derivatives at velocity locations.
     //   ∂σ_H/∂x  : center→x-face  → forward staggered
     //   ∂σ_V/∂z  : center→z-face  → forward staggered
-    float dsH_dx = sgradient<2, Order, X, DIFF_FORWARD>(f.sH, ix, 0, iz, grad_ctx);
-    float dsV_dz = sgradient<2, Order, Z, DIFF_FORWARD>(f.sV, ix, 0, iz, grad_ctx);
+    float dsH_dx = sgradient<2, Order, X, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.sH, ix, 0, iz, grad_ctx);
+    float dsV_dz = sgradient<2, Order, Z, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.sV, ix, 0, iz, grad_ctx);
 
     float inv_rho_val = inv_rho_b[idx];
 
@@ -237,8 +239,8 @@ void stress_kernel_cell(
     // Velocity spatial derivatives at stress locations (cell centre):
     //   ∂v_x/∂x  : x-face→center → backward staggered
     //   ∂v_z/∂z  : z-face→center → backward staggered
-    float dvx_dx = sgradient<2, Order, X, DIFF_BACKWARD>(f.vx, ix, 0, iz, grad_ctx);
-    float dvz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(f.vz, ix, 0, iz, grad_ctx);
+    float dvx_dx = sgradient<2, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vx, ix, 0, iz, grad_ctx);
+    float dvz_dz = sgradient<2, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vz, ix, 0, iz, grad_ctx);
 
     float C11 = c11_b[idx];
     float C33 = c33_b[idx];
@@ -346,8 +348,8 @@ void velocity_kernel_nopml_cell(
     auto f = wf.offset(b, spatial_size);
     const float* inv_rho_b = inv_rho + b * spatial_size;
 
-    float dsH_dx = sgradient<2, Order, X, DIFF_FORWARD>(f.sH, ix, 0, iz, grad_ctx);
-    float dsV_dz = sgradient<2, Order, Z, DIFF_FORWARD>(f.sV, ix, 0, iz, grad_ctx);
+    float dsH_dx = sgradient<2, Order, X, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.sH, ix, 0, iz, grad_ctx);
+    float dsV_dz = sgradient<2, Order, Z, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.sV, ix, 0, iz, grad_ctx);
 
     float ir = inv_rho_b[idx];
     // Time-reverse: subtract one forward step.
@@ -404,8 +406,8 @@ void stress_kernel_nopml_cell(
     const float* c33_b = c33 + b * spatial_size;
     const float* c13_b = c13 + b * spatial_size;
 
-    float dvx_dx = sgradient<2, Order, X, DIFF_BACKWARD>(f.vx, ix, 0, iz, grad_ctx);
-    float dvz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(f.vz, ix, 0, iz, grad_ctx);
+    float dvx_dx = sgradient<2, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vx, ix, 0, iz, grad_ctx);
+    float dvz_dz = sgradient<2, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vz, ix, 0, iz, grad_ctx);
 
     float C11 = c11_b[idx];
     float C33 = c33_b[idx];
@@ -682,8 +684,8 @@ void adjoint_stress_to_vel_cell(
     const float* px_b = px + b * spatial_size;
     const float* pz_b = pz + b * spatial_size;
 
-    float dpx_dx = sgradient<2, Order, X, DIFF_FORWARD>(px_b, ix, 0, iz, grad_ctx);
-    float dpz_dz = sgradient<2, Order, Z, DIFF_FORWARD>(pz_b, ix, 0, iz, grad_ctx);
+    float dpx_dx = sgradient<2, Order, X, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(px_b, ix, 0, iz, grad_ctx);
+    float dpz_dz = sgradient<2, Order, Z, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(pz_b, ix, 0, iz, grad_ctx);
 
     a.vx[idx] += -solver.dt * dpx_dx;
     a.vz[idx] += -solver.dt * dpz_dz;
@@ -741,8 +743,8 @@ void adjoint_vel_to_stress_cell(
     const float* qx_b = qx + b * spatial_size;
     const float* qz_b = qz + b * spatial_size;
 
-    float dqx_dx = sgradient<2, Order, X, DIFF_BACKWARD>(qx_b, ix, 0, iz, grad_ctx);
-    float dqz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(qz_b, ix, 0, iz, grad_ctx);
+    float dqx_dx = sgradient<2, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(qx_b, ix, 0, iz, grad_ctx);
+    float dqz_dz = sgradient<2, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(qz_b, ix, 0, iz, grad_ctx);
 
     a.sH[idx] += -solver.dt * dqx_dx;
     a.sV[idx] += -solver.dt * dqz_dz;
@@ -864,10 +866,10 @@ void calculate_grad_cell(
     //                   (= u_forward[it])
     // dsH_dx, dsV_dz : at the "velocity" location, use sH,sV AT START of step
     //                   (= u_forward[it-1])
-    float dvx_dx = sgradient<2, Order, X, DIFF_BACKWARD>(fvx_b, ix, 0, iz, grad_ctx);
-    float dvz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(fvz_b, ix, 0, iz, grad_ctx);
-    float dsH_dx = sgradient<2, Order, X, DIFF_FORWARD> (fsH_b, ix, 0, iz, grad_ctx);
-    float dsV_dz = sgradient<2, Order, Z, DIFF_FORWARD> (fsV_b, ix, 0, iz, grad_ctx);
+    float dvx_dx = sgradient<2, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(fvx_b, ix, 0, iz, grad_ctx);
+    float dvz_dz = sgradient<2, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(fvz_b, ix, 0, iz, grad_ctx);
+    float dsH_dx = sgradient<2, Order, X, DIFF_FORWARD, kSGradAddrRtOriginal<Order>> (fsH_b, ix, 0, iz, grad_ctx);
+    float dsV_dz = sgradient<2, Order, Z, DIFF_FORWARD, kSGradAddrRtOriginal<Order>> (fsV_b, ix, 0, iz, grad_ctx);
 
     float lSH = a.sH[idx];
     float lSV = a.sV[idx];

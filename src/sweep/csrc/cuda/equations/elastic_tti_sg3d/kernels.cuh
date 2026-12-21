@@ -369,17 +369,18 @@ void elastic_tti_sg3d_stress_kernel_cell(
     int z0 = solver.phys_z0();
     int z1 = solver.phys_z1();
 
-    float dvx_dx = sgradient<3, Order, X, DIFF_BACKWARD>(f.vx, ix, iy, iz, grad_ctx);
-    float dvx_dy = sgradient<3, Order, Y, DIFF_FORWARD >(f.vx, ix, iy, iz, grad_ctx);
-    float dvx_dz = sgradient<3, Order, Z, DIFF_FORWARD >(f.vx, ix, iy, iz, grad_ctx);
+    // Run-time order on the original operator code: see kSGradAddrRtOriginal.
+    float dvx_dx = sgradient<3, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vx, ix, iy, iz, grad_ctx);
+    float dvx_dy = sgradient<3, Order, Y, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.vx, ix, iy, iz, grad_ctx);
+    float dvx_dz = sgradient<3, Order, Z, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.vx, ix, iy, iz, grad_ctx);
 
-    float dvy_dx = sgradient<3, Order, X, DIFF_FORWARD >(f.vy, ix, iy, iz, grad_ctx);
-    float dvy_dy = sgradient<3, Order, Y, DIFF_BACKWARD>(f.vy, ix, iy, iz, grad_ctx);
-    float dvy_dz = sgradient<3, Order, Z, DIFF_FORWARD >(f.vy, ix, iy, iz, grad_ctx);
+    float dvy_dx = sgradient<3, Order, X, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.vy, ix, iy, iz, grad_ctx);
+    float dvy_dy = sgradient<3, Order, Y, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vy, ix, iy, iz, grad_ctx);
+    float dvy_dz = sgradient<3, Order, Z, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.vy, ix, iy, iz, grad_ctx);
 
-    float dvz_dx = sgradient<3, Order, X, DIFF_FORWARD >(f.vz, ix, iy, iz, grad_ctx);
-    float dvz_dy = sgradient<3, Order, Y, DIFF_FORWARD >(f.vz, ix, iy, iz, grad_ctx);
-    float dvz_dz = sgradient<3, Order, Z, DIFF_BACKWARD>(f.vz, ix, iy, iz, grad_ctx);
+    float dvz_dx = sgradient<3, Order, X, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.vz, ix, iy, iz, grad_ctx);
+    float dvz_dy = sgradient<3, Order, Y, DIFF_FORWARD, kSGradAddrRtOriginal<Order>>(f.vz, ix, iy, iz, grad_ctx);
+    float dvz_dz = sgradient<3, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(f.vz, ix, iy, iz, grad_ctx);
 
     bool interior = true;
     if constexpr (!interior_path<Path>) {

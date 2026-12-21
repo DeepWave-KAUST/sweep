@@ -237,8 +237,16 @@ void das3d_first_derivatives_cell(
     tmp_tzz_y_b[idx] = dtzz_dy + f.m_tzz_yf[idx];
 }
 
+// Fixed-order stencils fit in 32 registers (full occupancy, 8 blocks of 256);
+// left to itself nvcc gives the order 6/8 update 40 since the staggered
+// operator went to a base pointer per field, which costs this latency-bound
+// kernel 10% (A100).  The run-time-order kernels are bounded by one block only
+// (they get 48 registers; order 10 still runs 1-2% faster than before).
+// Register allocation only: the float operations, and the results, are the
+// same.
+#define DAS3D_LB_MINBLOCKS(Order) ((Order) == -1 ? 1 : 8)
 template<int Order>
-__global__ void das3d_first_derivatives_kernel(
+__global__ void __launch_bounds__(256, DAS3D_LB_MINBLOCKS(Order)) das3d_first_derivatives_kernel(
     DasWavefieldPointer3D wf,
     float* __restrict__ tmp_sxx_x,
     float* __restrict__ tmp_syy_y,
@@ -452,7 +460,7 @@ void das3d_update_cell(
 }
 
 template<int Order>
-__global__ void das3d_update_kernel(
+__global__ void __launch_bounds__(256, DAS3D_LB_MINBLOCKS(Order)) das3d_update_kernel(
     DasWavefieldPointer3D wf,
     const float* __restrict__ tmp_sxx_x,
     const float* __restrict__ tmp_syy_y,

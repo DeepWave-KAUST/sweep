@@ -359,10 +359,11 @@ void tti2nd_displacement_kernel_cell(
     const float* szz = szz_ws + shift;
     const float* sxz = sxz_ws + shift;
 
-    float dsxx_dx = sgradient<2, Order, X, DIFF_BACKWARD>(sxx, ix, 0, iz, grad_ctx);
-    float dsxz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(sxz, ix, 0, iz, grad_ctx);
-    float dsxz_dx = sgradient<2, Order, X, DIFF_BACKWARD>(sxz, ix, 0, iz, grad_ctx);
-    float dszz_dz = sgradient<2, Order, Z, DIFF_BACKWARD>(szz, ix, 0, iz, grad_ctx);
+    // Run-time order on the original operator code: see kSGradAddrRtOriginal.
+    float dsxx_dx = sgradient<2, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(sxx, ix, 0, iz, grad_ctx);
+    float dsxz_dz = sgradient<2, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(sxz, ix, 0, iz, grad_ctx);
+    float dsxz_dx = sgradient<2, Order, X, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(sxz, ix, 0, iz, grad_ctx);
+    float dszz_dz = sgradient<2, Order, Z, DIFF_BACKWARD, kSGradAddrRtOriginal<Order>>(szz, ix, 0, iz, grad_ctx);
 
     bool in_pml = false;
     if constexpr (!interior_path<Path>) {
