@@ -20,7 +20,7 @@ import torch
 
 from .nodes import first_copy_slot, node_values
 from .quad4 import BoundaryEdges
-from .conforming import is_conforming
+from .conforming import is_conforming, sided_boundary
 
 from ..basis.gll import gll_nodes_weights, lagrange_derivative_matrix
 from ..basis.quad9 import (
@@ -306,7 +306,7 @@ def boundary_element_edges(mesh: Quad9Mesh) -> BoundaryEdges:
     """Same convention as for Quad4: returns flat element indices on each side. A
     mesh with explicit connectivity carries its own (:mod:`.conforming`)."""
     if is_conforming(mesh):
-        return mesh.boundary
+        return sided_boundary(mesh, "boundary_element_edges")
     nex, nez = mesh.nex, mesh.nez
     ez = torch.arange(nez, device=mesh.ibool.device)
     ex = torch.arange(nex, device=mesh.ibool.device)

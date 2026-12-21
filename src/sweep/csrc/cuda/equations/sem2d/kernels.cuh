@@ -597,6 +597,74 @@ __global__ void sem2d_acoustic_cpml_grads_T(
     float* __restrict__ lchi, float* __restrict__ lapx, float* __restrict__ lapz,
     float* __restrict__ grad_inv_rho, int ngll, int E, int ng, int ms);
 
+// ================== acoustic C-PML, element form ==============================
+// cpml_form="element" (AcousticPotentialSEM2D.step_cpml): the inner memories
+// psi live at the GLL points of the band elements, (2, B, nbe, m) -- x then z
+// -- and are updated from the element's own flux q = inv_rho grad chi:
+//   psi_e <- a psi_e + b q_e;   k = assemble(mask * weak_div(q_e + psi_e)).
+// The outer memories zeta stay at the nodes:
+//   t = -k inv_Mg;  w_sum = (1+b_x) t_x + a_x zeta_x + (1+b_z) t_z + a_z zeta_z;
+//   zeta <- b t + a zeta;  chi_next = 2 chi - chi_prev + dt2 (kappa w_sum + ...).
+// row: (E,) int32, the element's row in psi or -1; ab: (4, nbe, m) = a_x, b_x,
+// a_z, b_z at the band elements' GLL points. psi == nullptr reads psi as zero
+// (the boundary-saving reverse step rebuilds w_sum that way) and writes nothing.
+
+// One block per element (m threads), gridDim.y = B; psi is updated in place.
+// kx, kz: (B, ng), zeroed by the caller, atomically assembled.
+__global__ void sem2d_acoustic_cpml_elem_div_f(
+    const float* __restrict__ chi, float* __restrict__ psi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ kx, float* __restrict__ kz, int ngll, int E, int ng, int ms);
+
+// The node step of the element form (w_sum, zeta, Newmark), with the
+// save-all rows: s_chi (the chi tape) and, under WSAVE, s_ws (the w_sum tape).
+using sem2d_acoustic_cpml_elem_newmark_f_fn = void (*)(const float*, const float*,
+    const float*, const float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, int, float, float*, float*, float*,
+    float*, float*, int, int, int);
+extern sem2d_acoustic_cpml_elem_newmark_f_fn const sem2d_acoustic_cpml_elem_newmark_f_by_flag[2];
+
+// Boundary saving's reverse step: w_sum with every memory read as zero, from
+// the k the element kernel assembled with psi == nullptr. Pinned on the ring
+// afterwards (sem2d_acoustic_cpml_pin_wsum), as on the nodal form.
+__global__ void sem2d_acoustic_cpml_elem_wsum(
+    const float* __restrict__ kx, const float* __restrict__ kz,
+    const float* __restrict__ inv_Mg, const float* __restrict__ b_x,
+    const float* __restrict__ b_z, float* __restrict__ w_sum, int ng);
+
+// Adjoint, node part: from gw = dt2 kappa lambda(chi^{k+1}) and the zeta
+// adjoints lzeta (after the dirichlet fill), the adjoint of k:
+//   lk = -inv_Mg ((1+b) gw + b lzeta).
+// combine_f finishes zeta's adjoint (a (lzeta + gw)) and chi's.
+__global__ void sem2d_acoustic_cpml_elem_step_T(
+    const float* __restrict__ gw, const float* __restrict__ lzeta_x,
+    const float* __restrict__ lzeta_z, const float* __restrict__ inv_Mg,
+    const float* __restrict__ b_x, const float* __restrict__ b_z,
+    float* __restrict__ lkx, float* __restrict__ lkz, int ng);
+
+// Adjoint, element part (one block per element, gridDim.y = B): the transpose
+// of elem_div_f at chi^k. From lk it forms the adjoint of g = q + psi, carries
+// the psi adjoint lpsi (2, B, nbe, m) one step back in place
+// (lpsi <- a (lpsi + lg)), adds the flux adjoint's G^T inv_rho to lchi
+// (atomic) and its product with grad chi^k to grad_inv_rho (per shot, (B, E m)).
+__global__ void sem2d_acoustic_cpml_elem_T(
+    const float* __restrict__ chi, const float* __restrict__ lkx,
+    const float* __restrict__ lkz, float* __restrict__ lpsi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ lchi, float* __restrict__ grad_inv_rho,
+    int ngll, int E, int ng, int ms);
+
 // ================== elastic C-PML forward kernels (P3e) =====================
 // The second-order displacement C-PML of Xie, Komatitsch, Martin & Matzen (2014),
 // as ElasticSEM2DDeformed._step_cpml runs it. All coefficient fields are element-local
@@ -854,6 +922,35 @@ __global__ void sem2d_elastic_newmark_force(
     const float* __restrict__ f_x, const float* __restrict__ f_z,
     const float* __restrict__ inv_M, float dt2,
     float* __restrict__ ux_next, float* __restrict__ uz_next, int ng);
+
+// Up to six float ranges sem2d_src_refresh zeroes in the same launch: the
+// step's own cudaMemsetAsync calls, folded in when the pattern is rewritten.
+struct SemZeroList {
+    float* p[6];
+    int64_t n[6];
+    int count;
+};
+
+// Per-source wavelets (sem_types.h, SemForwardInput): row u of the source
+// table rewrites one pattern node with this step's superposition,
+//   p_f[o] = sum_{j in [ptr[u], ptr[u+1])} w[j] * ws[k[j]],
+// f, o = divmod(dst[u], span), ``ws`` the step's S samples side by side (a row
+// of the block below). One thread per row, so no atomics: the sum runs in the
+// table's order (fixed on the host), the result is deterministic. The first
+// ``zblocks`` blocks instead zero the ranges of ``z`` (grid-stride), so a step
+// that clears its scratch anyway pays no launch for the rewrite.
+__global__ void sem2d_src_refresh(
+    const int64_t* __restrict__ dst, const int64_t* __restrict__ ptr,
+    const float* __restrict__ w, const int32_t* __restrict__ k,
+    const float* __restrict__ ws,
+    float* __restrict__ p0, float* __restrict__ p1, float* __restrict__ p2,
+    int64_t span, int U, SemZeroList z, int zblocks);
+
+// The refresh's block of samples, time-major: blk[t * S + s] = wav[s * nt + t0 + t]
+// for t < T (up to nt), from the (S, nt) wavelets. A thread a source.
+__global__ void sem2d_src_block(
+    const float* __restrict__ wav, float* __restrict__ blk,
+    int S, int nt, int t0, int T);
 
 // f = pattern * wav[n]   (force-field initialisation before the interface adds)
 __global__ void sem2d_fs_pat_wav(

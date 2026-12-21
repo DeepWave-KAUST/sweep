@@ -55,11 +55,17 @@ class ElasticSHSEM2DDeformed(AcousticPotentialSEM2D):
     def build(cls, mesh: Quad9Mesh, vs_e, rho_e, *,
               dirichlet: tuple[str, ...] = (),
               domain: Optional[DomainMask] = None,
-              cpml: Optional[CPMLProfile] = None) -> "ElasticSHSEM2DDeformed":
+              cpml: Optional[CPMLProfile] = None,
+              rigid: tuple[str, ...] = (),
+              cpml_form: str = "element") -> "ElasticSHSEM2DDeformed":
         """Build the equation from the shear velocity ``vs_e`` and the density ``rho_e``
         (``(E, ngll, ngll)``). ``dirichlet`` is accepted for PropSEM's call and ignored: an SH
-        surface is traction-free."""
+        surface is traction-free. ``rigid`` names the sides (or, on a mesh from
+        :meth:`~sweep.sem.PropSEM.from_mesh`, the face sets) held at ``u_y = 0``: the outer
+        wall of SPECFEM2D's absorbing layer. ``cpml_form`` places the C-PML's flux
+        memories (:meth:`AcousticPotentialSEM2D.step_cpml`)."""
         base = AcousticPotentialSEM2D.build(mesh, vs_e, 1.0 / (rho_e * vs_e * vs_e),
-                                            dirichlet=(), domain=domain, cpml=cpml)
+                                            dirichlet=tuple(rigid), domain=domain, cpml=cpml,
+                                            cpml_form=cpml_form)
         eq = cls(**{f.name: getattr(base, f.name) for f in fields(base) if f.init})
         return eq

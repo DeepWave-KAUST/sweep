@@ -289,6 +289,26 @@ solver = PropSEM(ElasticSHSEM2DDeformed, shape=(nz, nx), dh=5.0, dt=5e-4, free_s
 seis = solver(wavelet, sources, receivers, models=[vs, rho])
 ```
 
+The C-PML of the potential form, and so of SH, keeps two pairs of memory variables: `psi`,
+the convolution of the flux `q = (1/rho) grad chi` in the stretch, and `zeta`, that of the
+divergence. By default (`cpml_form="element"`) `psi` lives at the GLL points of each element of
+the layer, updated from that element's own flux, and the layer takes the weak divergence of
+`q + psi`, as the interior does and as SPECFEM2D keeps its memories; `zeta` stays at the nodes.
+`equation_options={"cpml_form": "nodal"}` keeps `psi` at the global nodes, updated from the flux
+projected there, and builds the stretched divergence from a weak divergence, a product rule and
+a strong derivative. The two agree to round-off until the waves reach the layer. On fine elements they
+absorb alike (a 16-cell layer at 12 Hz and 10 m: 1.6e-3 and 2.0e-3 of the peak against a padded
+box, acoustic and SH, for both); on coarse ones the element form is the better: SPECFEM2D's
+Tape (2007) SH example (12 km elements, a 12 s period, a 3-element layer) reflects 5.5e-3 with
+the nodal form and 1.8e-3 with the element form, SPECFEM2D's own C-PML 1.9e-3. Its memories take
+`(E_band, ngll, ngll)` per direction instead of `(n_global,)`, and its step is about 30 %
+faster on a CPU; on an A100 (`impl="c"`) 0.7 of the nodal form's forward and 0.8 of its
+forward+backward on large grids or shot batches, as fast on small ones, and in less
+GPU memory (a third less for the forward of 16 shots). Boundary saving (both band modes), checkpointing and shot batches give the
+full tape's gradient. `impl="c"` runs it within 5e-6 of eager float64 on the records, as the
+nodal form. The domain-decomposed strips run the nodal form only: SEM DD builds it when
+`cpml_form` is not given. The fluid-solid and visco-acoustic forms keep the nodal one.
+
 It runs flat or under a `topography`, and takes `interfaces`. On `impl='c'` it runs on the
 potential form's CUDA kernels, with their [shot batching](sem-memory.md#shot-batching-on-implc),
 per-shot models and `BoundarySaving()`; `impl=None` takes them on a GPU.

@@ -1166,6 +1166,163 @@ def _stamp_loads(stamp, kind, payload, alive=None, names=None):
     return [(p.elem_id, cs) for p, cs in zip(parts, out)]
 
 
+def _point_rows(mesh, stamps, kinds, payloads, alive, n_src):
+    """:func:`_stamp_loads` of many point sources at once: ``(G, Ws)``, ``G``
+    ``(P, m)`` the nodes of each source's element (``m = ngll**dim``) and ``Ws``
+    per source field ``(P, m)`` the loads, zero on the fields a payload does
+    not reach -- the same floats the per-source loop gives, in tensor ops over
+    all ``P`` instead of a dozen small ones per source. Built on the host,
+    whatever device the stamps are on: every reader but the eager per-source
+    scatter works there, and 10 000 3-D sources are 25 MB.
+
+    ``None`` where the loop has to run: an :class:`EdgeStamp`, 2-D and 3-D
+    stamps mixed, a kind or payload only the loop checks (and refuses), more
+    components than source fields, or a source whose fields all live
+    elsewhere (the loop says so).
+    """
+    if not stamps:
+        return None
+    three = type(stamps[0]) is PointStamp3D
+    if any(type(s) is not (PointStamp3D if three else PointStamp) for s in stamps):
+        return None
+    nm, nc = (6, 3) if three else (3, 2)      # a moment tensor's block, its loads
+    ncomp, rows = [], []
+    for kind, pay in zip(kinds, payloads):
+        if kind == "scalar":
+            n, row = 1, (pay[0],)
+        elif kind == "force":
+            n, row = len(pay), tuple(pay)
+        elif kind == "moment_tensor" and len(pay) % nm == 0:
+            n, row = len(pay) // nm * nc, tuple(pay)
+        elif kind == "explosion":
+            m0 = pay[0]
+            n, row = ((3, (m0, m0, m0, 0.0, 0.0, 0.0)) if three
+                      else (2, (m0, m0, 0.0)))
+        else:
+            return None
+        if n == 0 or n > n_src:
+            return None
+        ncomp.append(n)
+        rows.append(tuple(float(v) for v in row))
+    moment = [k in _DERIVATIVE_KINDS for k in kinds]
+    dws = ("dw_gamma", "dw_eta", "dw_xi") if three else ("dw_eta", "dw_xi")
+    if any(m and any(getattr(s, a) is None for a in dws)
+           for m, s in zip(moment, stamps)):
+        return None
+    P = len(stamps)
+    build = _point_comps_3d if three else _point_comps_2d
+    comps = build(stamps, rows, ncomp, moment, n_src).reshape(n_src, P, -1)
+    elem = torch.tensor([s.elem_id for s in stamps])
+    if alive is not None:         # _stamp_loads' media: one part, a share of 1
+        nz = comps.abs().amax(2) > 0                              # (n_src, P)
+        keep = torch.ones_like(nz)
+        for f in range(min(n_src, len(alive))):
+            a = alive[f].detach()
+            keep[f] = a[elem.to(a.device)].cpu().to(torch.bool)
+        for f in range(n_src):
+            comps[f] = torch.where(keep[f][:, None], comps[f] * 1.0, comps[f] * 0.0)
+        if bool((nz.any(0) & ~(nz & keep).any(0)).any()):
+            return None
+    G = mesh.ibool[elem.to(mesh.ibool.device)].reshape(P, -1).cpu()
+    return G, [comps[f] for f in range(n_src)]
+
+
+#: Up to this many sources the summed pattern is the per-source scatter, which keeps
+#: nothing. Where the sources are new every call the two builds break even between 3
+#: (3-D moment tensors) and 9 (2-D scalars) of them on an A100: one source takes
+#: 0.06-0.4 ms in the scatter, 0.3-0.8 ms in the rows.
+_FEW_SOURCES = 8
+
+
+def _host_weights(stamps, names):
+    """The 1-D weights ``names`` of every stamp on the host, ``(P, ngll)`` each,
+    in one copy."""
+    w = torch.stack([getattr(s, a) for s in stamps for a in names]).cpu()
+    return w.reshape(len(stamps), len(names), -1).unbind(1)
+
+
+def _point_comps_2d(stamps, rows, ncomp, moment, n_src):
+    """The loads of :func:`_point_rows` on :class:`PointStamp` s, ``(n_src, P,
+    ngll, ngll)``: :meth:`PointStamp.scalar_stamp` and
+    :meth:`PointStamp.moment_tensor_stamp` over every source at once, the same
+    operations in the same order."""
+    P = len(stamps)
+    we, wx = _host_weights(stamps, ("w_eta", "w_xi"))             # (P, ngll)
+    dt = we.dtype
+    col = lambda v: torch.tensor(v, dtype=dt)[:, None, None]
+    comps = torch.zeros((n_src, P, we.shape[1], wx.shape[1]), dtype=dt)
+    is_m = torch.tensor(moment)
+    lag = (~is_m).nonzero().reshape(-1).tolist()
+    if lag:                       # scalar / force: PointStamp.scalar_stamp
+        outer = we[lag][:, :, None] * wx[lag][:, None, :]
+        for f in range(n_src):
+            sel = [j for j, i in enumerate(lag) if ncomp[i] > f]
+            if sel:
+                idx = [lag[j] for j in sel]
+                comps[f, idx] = outer[sel] * col([rows[i][f] for i in idx])
+    mom = is_m.nonzero().reshape(-1).tolist()
+    if mom:                       # PointStamp.moment_tensor_stamp, block by block
+        dwe, dwx = _host_weights([stamps[i] for i in mom], ("dw_eta", "dw_xi"))
+        w_b_da = we[mom][:, :, None] * dwx[:, None, :]
+        w_da_b = dwe[:, :, None] * wx[mom][:, None, :]
+        g = lambda a: col([getattr(stamps[i], a) for i in mom])
+        dw_dx = w_b_da * g("ixx") + w_da_b * g("iex")
+        dw_dz = w_b_da * g("ixz") + w_da_b * g("iez")
+        for k in range(max(ncomp[i] for i in mom) // 2):
+            sel = [j for j, i in enumerate(mom) if ncomp[i] > 2 * k]
+            idx = [mom[j] for j in sel]
+            Mxx, Mzz, Mxz = (col([rows[i][3 * k + c] for i in idx]) for c in range(3))
+            comps[2 * k, idx] = -(Mxx * dw_dx[sel] + Mxz * dw_dz[sel])
+            comps[2 * k + 1, idx] = -(Mxz * dw_dx[sel] + Mzz * dw_dz[sel])
+    return comps
+
+
+# M[i][j] of a 3-D moment tensor in its payload (Mxx, Myy, Mzz, Mxy, Mxz, Myz)
+_M3_INDEX = ((0, 3, 4), (3, 1, 5), (4, 5, 2))
+
+
+def _point_comps_3d(stamps, rows, ncomp, moment, n_src):
+    """:func:`_point_comps_2d` on :class:`PointStamp3D` s, ``(n_src, P, ngll,
+    ngll, ngll)``: :meth:`PointStamp3D.scalar_stamp` and
+    :meth:`PointStamp3D.moment_tensor_stamp`, the same operations in the same
+    order (``(w_gamma * w_eta) * w_xi``, the inverse Jacobian summed from
+    ``m = 0``)."""
+    P = len(stamps)
+    wg, we, wx = _host_weights(stamps, ("w_gamma", "w_eta", "w_xi"))   # (P, ngll)
+    dt = we.dtype
+    col = lambda v: torch.tensor(v, dtype=dt)[:, None, None, None]
+    n = we.shape[1]
+    comps = torch.zeros((n_src, P, n, n, n), dtype=dt)
+    G_, E_, X_ = (lambda t: t[:, :, None, None], lambda t: t[:, None, :, None],
+                  lambda t: t[:, None, None, :])
+    is_m = torch.tensor(moment)
+    lag = (~is_m).nonzero().reshape(-1).tolist()
+    if lag:                       # scalar / force: PointStamp3D.scalar_stamp
+        outer = G_(wg[lag]) * E_(we[lag]) * X_(wx[lag])
+        for f in range(n_src):
+            sel = [j for j, i in enumerate(lag) if ncomp[i] > f]
+            if sel:
+                idx = [lag[j] for j in sel]
+                comps[f, idx] = outer[sel] * col([rows[i][f] for i in idx])
+    mom = is_m.nonzero().reshape(-1).tolist()
+    if mom:                       # PointStamp3D.moment_tensor_stamp, block by block
+        g, e, x = wg[mom], we[mom], wx[mom]
+        dg, de, dx = _host_weights([stamps[i] for i in mom],
+                                   ("dw_gamma", "dw_eta", "dw_xi"))
+        d_ref = (G_(g) * E_(e) * X_(dx), G_(g) * E_(de) * X_(x), G_(dg) * E_(e) * X_(x))
+        inv = lambda m, d: col([stamps[i].inv[m][d] for i in mom])
+        grad = [sum(d_ref[m] * inv(m, d) for m in range(3)) for d in range(3)]
+        for k in range(max(ncomp[i] for i in mom) // 3):
+            sel = [j for j, i in enumerate(mom) if ncomp[i] > 3 * k]
+            idx = [mom[j] for j in sel]
+            Mk = [col([rows[i][6 * k + c] for i in idx]) for c in range(6)]
+            for a in range(3):
+                M = [Mk[_M3_INDEX[a][b]] for b in range(3)]
+                comps[3 * k + a, idx] = -(M[0] * grad[0][sel] + M[1] * grad[1][sel]
+                                          + M[2] * grad[2][sel])
+    return comps
+
+
 # --------------------------------------------------------------------------- #
 # PML placement guard: a source or receiver inside the absorbing band records /
 # injects a *non-physical* (artificially damped) field — a silent seismogram
@@ -1282,6 +1439,9 @@ class SEMPropagator:
     _compiled_step: object = None     # cached torch.compile(eq.step), lazy
     _compiled_key: object = None      # the compile settings it was built with
     grid_label: str | None = None     # names the size in compile notices ("a 201x401 grid")
+    # the summed source rows (or impl='c''s per-source table) kept across calls by an
+    # owner that hands the same dict to every propagator of its shot: see _summed_rows
+    _src_cache: dict | None = None
 
     @classmethod
     def build(
@@ -1353,6 +1513,12 @@ class SEMPropagator:
         eq = self.eq
         mesh = eq.mesh
         n_src = sum(s.supports_source for s in eq.field_specs)
+        summed = self._summed_rows(dtype)
+        if summed is not None:
+            node, sums = summed
+            node = node.to(device)
+            return [torch.zeros(n_global, dtype=dtype, device=device).index_copy_(
+                        0, node, v.to(device)) for v in sums]
         # A LIST in source-field order, not a name-keyed dict: every caller
         # immediately re-ordered such a dict back into this list anyway, and
         # the positional order is already the equation's own field order.
@@ -1387,6 +1553,65 @@ class SEMPropagator:
         :meth:`_build_source_patterns`, which sums the ``P`` sources into one
         ``(n_global,)`` pattern (valid only when they share one time function).
         """
+        src_G, src_W = self._source_rows()
+        return src_G.to(device), [W.to(device=device, dtype=dtype) for W in src_W]
+
+    def _source_fingerprint(self):
+        """What the source rows are a function of, besides the mesh: the
+        stamps (by identity: an owner keeps them while its geometry stands),
+        kinds and payloads, and which source fields live in each source's
+        elements."""
+        alive, _ = self._source_media()
+        key = (tuple(map(id, self.sources)), tuple(self.source_kinds),
+               tuple(tuple(float(v) for v in p) for p in self.source_payloads))
+        if alive is None:
+            return key + (None,)
+        elems = torch.tensor([p.elem_id for s in self.sources
+                              for p in (getattr(s, "parts", None) or [s])])
+        return key + tuple(a.detach().cpu()[elems].numpy().tobytes() for a in alive)
+
+    def _point_rows(self):
+        """:func:`_point_rows` of this propagator's sources, or ``None``."""
+        alive, _ = self._source_media()
+        n_src = sum(s.supports_source for s in self.eq.field_specs)
+        return _point_rows(self.eq.mesh, self.sources, self.source_kinds,
+                           self.source_payloads, alive, n_src)
+
+    def _source_rows(self):
+        """``(G, Ws)`` of :meth:`_build_per_source_patterns`: :func:`_point_rows`
+        when it holds, the per-source loop otherwise."""
+        rows = self._point_rows()
+        return self._loop_rows() if rows is None else rows
+
+    def _summed_rows(self, dtype):
+        """``(node, sums)``: the nodes the sources load and per source field
+        their summed loads, on the host, or ``None`` where the per-source loop
+        runs: a few sources (``_FEW_SOURCES``), and what only it takes. The rows are added in source order one after another (a
+        1-D index_add_ there is a serial loop): the sums the loop's scatter
+        gives. Kept in ``_src_cache`` while :meth:`_source_fingerprint` stands,
+        so an owner calling again with the same sources builds nothing; its
+        size follows the sources, not the mesh."""
+        if len(self.sources) <= _FEW_SOURCES:
+            return None
+        cache = self._src_cache
+        key = (dtype, self._source_fingerprint()) if cache is not None else None
+        ent = cache.get("sum") if cache is not None else None
+        if ent is None or ent[0] != key:          # the latest sources only
+            rows, summed = self._point_rows(), None
+            if rows is not None:
+                G, Ws = rows
+                node, at = torch.unique(G.reshape(-1), return_inverse=True)
+                summed = node.long(), [
+                    torch.zeros(node.numel(), dtype=dtype).index_add_(
+                        0, at, W.reshape(-1).to(dtype)) for W in Ws]
+            ent = (key, summed)
+            if cache is not None:
+                cache["sum"] = ent
+        return ent[1]
+
+    def _loop_rows(self):
+        """The per-source loop behind :meth:`_source_rows`: every stamp kind,
+        an :class:`EdgeStamp` zero-padded to the widest source."""
         mesh = self.eq.mesh
         n_src = sum(s.supports_source for s in self.eq.field_specs)
         G_rows, W_rows = [], [[] for _ in range(n_src)]
@@ -1408,10 +1633,7 @@ class SEMPropagator:
             pad = lambda t: torch.cat([t, t.new_zeros(width - t.numel())])
             G_rows = [pad(g) for g in G_rows]
             W_rows = [[pad(w) for w in rows] for rows in W_rows]
-        src_G = torch.stack(G_rows).to(device)                    # (P, m)
-        src_W = [torch.stack(rows).to(device=device, dtype=dtype)
-                 for rows in W_rows]                              # per field (P, m)
-        return src_G, src_W
+        return torch.stack(G_rows), [torch.stack(rows) for rows in W_rows]   # (P, m)
 
     # ---- forward time loop ---------------------------------------------- #
     def forward(

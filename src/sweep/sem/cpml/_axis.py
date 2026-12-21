@@ -106,14 +106,16 @@ def gradient_on_lines(f, x, ibool, dim):
     lie on no grid lines: ``df/dx`` at every global node of the arrays ``f``
     and ``x`` (``(n_global,)``) from its nearest neighbours below and above in
     ``x`` among the nodes next to it on the element GLL lines along ``dim`` of
-    ``ibool`` (``(E, ngll, ngll)``: 1 the η lines, 2 the ξ lines), with
+    ``ibool`` (``(E, ngll, ngll)``: 1 the η lines, 2 the ξ lines, ``(1, 2)`` both,
+    for elements turned any way), with
     :func:`gradient_along`'s arithmetic (first order where one side has
     none). On a structured mesh these neighbours are the grid line's, and the
     result is :func:`gradient_along`'s. For a profile that depends on ``x``
     alone, as the C-PML's do, any neighbours make a divided difference."""
-    ng = ibool.shape[dim]
-    a = np.take(ibool, range(ng - 1), axis=dim).reshape(-1)
-    b = np.take(ibool, range(1, ng), axis=dim).reshape(-1)
+    dims = (dim,) if np.ndim(dim) == 0 else tuple(dim)
+    ng = ibool.shape[dims[0]]
+    a = np.concatenate([np.take(ibool, range(ng - 1), axis=d).reshape(-1) for d in dims])
+    b = np.concatenate([np.take(ibool, range(1, ng), axis=d).reshape(-1) for d in dims])
     i, j = np.concatenate([a, b]), np.concatenate([b, a])
     n = f.shape[0]
     lower, upper = x[j] < x[i], x[j] > x[i]

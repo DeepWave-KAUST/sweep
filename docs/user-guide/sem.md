@@ -374,6 +374,249 @@ plane-wave incidence, `return_wavefield` and the multi-GPU decomposition (`sweep
 cuts the mesh into strips of element columns, which a doubled mesh does not have). They
 refuse a doubled mesh by name.
 
+## SPECFEM2D input
+
+`sweep.sem.io.read_specfem2d` reads a SPECFEM2D case as it is: `DATA/Par_file`, `DATA/SOURCE`,
+`DATA/STATIONS` and the files they name. `to_sweep()` sets it up on `PropSEM.from_mesh`, a
+solver on a given mesh rather than one built from a model grid:
+
+```python
+from sweep.sem.io import read_specfem2d
+
+case = read_specfem2d("path/to/case")        # the directory that holds DATA/
+run = case.to_sweep()                        # mesh, models, sources, stations
+
+prop = run.propagator(impl="c", device="cuda")             # a PropSEM.from_mesh
+d = prop(run.wavelet, run.sources, run.receivers, models=run.models)   # (1, NSTEP, nrec, nfield)
+t, rec = run.seismograms(impl="c", device="cuda")   # as SPECFEM2D's: rec["BXZ_d"], rec["PRE"], ...
+t_s, theirs = run.specfem_seismograms()      # SPECFEM2D's own, read from OUTPUT_FILES/
+
+models = [m.clone().requires_grad_() for m in run.models]   # at the GLL nodes, (E, ngll, ngll)
+loss = 0.5 * ((prop(run.wavelet, run.sources, run.receivers, models=models) - obs) ** 2).sum()
+loss.backward()                              # models[k].grad
+```
+
+SPECFEM2D runs all its sources in one simulation, and the case is one sweep call too, with a
+[`source_type` per source](#a-source-type-per-source). A SPECFEM2D source is one sweep source
+per field it loads, at its point (a force at an angle two, `u_x` and `u_z`; a moment tensor
+one per stress component; a fluid source one, `chi`): `run.source_type` lists them,
+`run.wavelet` is `(nsrc, NSTEP)`, a row each, `run.sources` `(1, nsrc, 2)` in metres of the
+mesh and `run.source_index` the SPECFEM2D source each comes from. The call returns what any
+sweep propagator returns: `run.receiver_type`'s fields (`u_x` and `u_z` with `z` down, `chi`)
+at the stations (`run.receivers`, `(1, nrec, 2)`) or at any receivers, on sweep's steps. That
+is the form for a misfit or an inversion. `seismograms` runs the same call and reads
+SPECFEM2D's records instead, to lay over SPECFEM2D's output: the times as a NumPy array
+(SPECFEM2D's step `n + 1` is sweep's `n`) and the records, by SPECFEM2D's names, as float64
+tensors on the CPU, interpolated at the stations as SPECFEM2D does. It keeps the graph to the
+models when one requires grad.
+
+`specfem_seismograms` computes nothing: it reads the records SPECFEM2D wrote when it ran the
+case (`OUTPUT_FILES/*.sem?`, the text files), under the same names and on the same samples, so
+`rec["BXZ_d"][:len(t_s)] - theirs["BXZ_d"]` is the difference between the two codes. sweep's
+records have one sample more, at the end. With `NTSTEP_BETWEEN_OUTPUT_SAMPLE` above 1 only the
+steps written are there, at `rec["BXZ_d"][np.searchsorted(t, t_s)]`. It raises when SPECFEM2D
+has not run, or when the files are of another `DT` or start time.
+
+What is read:
+
+- **The mesh.** SPECFEM2D's mesher (`interfaces.dat`, rebuilt by meshfem2D's rules) or an
+  external mesh (`read_external_mesh`, e.g. written from Gmsh), with 4 or 9 control nodes.
+  The elements and their control nodes are kept; 4-node elements get straight sides. Elements
+  may be turned any way: a corner list may start at any corner.
+- **The model**, at every GLL node: the materials of type 1 (`vs = 0` is a fluid), a
+  tomographic material (a type -1 line with `MODEL = default`, as SPECFEM2D takes it: the
+  file's values bilinearly interpolated, held at its edge), or `MODEL = gll` / `binary`
+  (the `proc000000_{rho,vp,vs}.bin` files). The equation follows the materials: solids only
+  `ElasticSEM2DDeformed`, fluids only `AcousticPotentialSEM2D`, both `AcousticElasticSEM2D`.
+- **SH waves and attenuation**, in models without fluid elements. `P_SV = .false.` runs
+  `ElasticSHSEM2DDeformed` (models `vs`, `rho`); a force loads `u_y` whatever its angle, as
+  SPECFEM2D's does, and the records are `BXY_d` and `BXY`. `ATTENUATION_VISCOELASTIC` runs
+  `ViscoElasticSEM2DDeformed` (models `vp`, `vs`, `rho`, `Qkappa`, `Qmu`, a Q of 9999 on
+  both read as none) with `N_SLS` mechanisms at SPECFEM2D's reference frequency: the first
+  source's `f0`, or `ATTENUATION_f0_REFERENCE` for time functions 4 and 5. The velocities are
+  unrelaxed, or the ones at that frequency with `READ_VELOCITIES_AT_f0`; `USE_SOLVOPT` is the
+  nonlinear fit. `run.equation_options` holds what the solver gets. SH runs on both impls
+  (`impl=None` takes `"c"` on CUDA; loss and gradient eager's to 1e-5 in float32, with or
+  without the C-PML); attenuation on `impl="eager"` only: `impl="c"` has no kernel for it
+  and says so.
+- **The boundaries.** The free surface, and the C-PML from the elements' flags (the mesher's
+  `NELEM_PML_THICKNESS`, or an external mesh's `absorbing_cpml_file`), with SPECFEM2D's
+  damping profile and the rigid outer wall of its layer.
+- **Sources and records.** Forces at an angle and moment tensors in a solid, pressure sources
+  in a fluid, with `time_function_type` 1 (Ricker), 2 (first derivative of a Gaussian), 3 and
+  4 (a Gaussian, which is also SPECFEM2D's Dirac), 5 (Heaviside) or 8 (a file); displacement,
+  velocity and
+  pressure (`seismotype` 1, 2, 4), read at the stations as SPECFEM2D reads them. The velocity
+  and a fluid's pressure are central differences in time; sweep's last sample, one step past
+  SPECFEM2D's last, has no step after it and takes a second-order backward difference (about
+  1e-2 of the trace's peak off what a run one step longer gives).
+
+The conventions (see `sweep.sem.io.specfem_sweep`):
+
+| | SPECFEM2D | sweep |
+|---|---|---|
+| coordinates | `z` up | `x - xmin`, `zmax - z`: `z` down from the highest node (`run.to_mesh_frame`) |
+| force at angle `a` | `(sin a, -cos a) stf` | `u_x`, `u_z` sources `(sin a, cos a) stf` |
+| moment tensor `M` | `+M : grad phi` | stress sources `-M`, `M_xz` with its sign changed; wavelet `diff(stf) / dt` |
+| source in a fluid | `stf / kappa` into the potential's load | a `chi` source, `pressure_wavelet=False` |
+| time | step `n + 1` | step `n`; `case.times()` gives SPECFEM2D's axis |
+
+Against the double-precision SPECFEM2D 8.1.0 (eager, float64; maximum over each trace,
+relative to that trace's peak; "before the first echo" ends 1.5 dominant periods before an
+echo from the absorbing layer can arrive):
+
+| Case | Difference |
+|---|---|
+| The mesher, topography, a fluid layer between solids (no absorbing layer, the edge echoes included) | 4e-14 (displacement), 2e-13 (pressure) |
+| The same with its lowest layer from a tomography file | 2e-13; the models at the GLL nodes against SPECFEM2D's `.bin` files 4e-8 (single precision) |
+| An external mesh, inner nodes moved by up to 20 %, corners from a random corner, a moment tensor | 5e-6 (see below) |
+| The same with C-PML flags on three sides | 5e-5 inside, 3e-4 in the layer after the first echo (the layer's form, below) |
+| The mesher, topography, a fluid layer, C-PML on three sides; a force at 0 and 30 degrees, a source in the fluid, or all solid (stations off element sides and off the layer's outer wall) | 8e-13 before the first echo |
+| SPECFEM2D's Gmsh example (2942 elements turned every way), a fluid, no absorbing layer | 8e-12 |
+| The same, fluid disks in a solid, C-PML on three sides | 6e-12 before the first echo, 2e-5 after (6e-5 at a station in the layer) |
+| The same, a solid, C-PML on three sides, a moment tensor | 1e-6 before the first echo (the source's inverse Jacobian, below; 5e-11 with SPECFEM2D's), 3e-5 after |
+| The distorted external mesh, two solids, SH waves, a force at 30 degrees, no absorbing layer | 3e-14 |
+| The same, attenuation (`N_SLS = 3`, Qkappa / Qmu 40 / 25, and 9999 / 15 in a disk), velocities at the reference frequency | 6e-14 |
+| The same with C-PML flags on three sides (unrelaxed velocities) | 3e-5 inside, 3e-4 in the layer, as without attenuation |
+| SH with C-PML flags on three sides | 1.2e-3 inside, 1.3e-2 in the layer (SH's layer, below) |
+| SPECFEM2D's attenuation examples (C-PML, `N_SLS = 3`) | 3e-14 before the first echo, 2.3e-6 after |
+| SPECFEM2D's SH examples, Tape (2007) and Tromp (2005), the `Par_file` edited to the C-PML | 6e-14 before the first echo (3e-8 on one whose source SPECFEM2D places 0.25 % outside its element), 2e-5 to 2.3e-4 after |
+
+The 5e-6 and 1e-6 are a difference of convention, not of error: sweep stamps a source with the
+exact inverse Jacobian of the element's map at the source point, SPECFEM2D with the
+interpolation of its values at the GLL nodes (`compute_arrays_source.f90`). On distorted
+elements the two differ by a few parts in 1e7, and SPECFEM2D's interpolation in sweep gives
+1e-13. A station within about 1 % of an element's side can be read in either element;
+SPECFEM2D's locator picks one by a distance difference of 1e-13 m. sweep reads it in the
+element it lies in, and one on the side itself in the first of the two. In a solid the
+displacement and velocity are continuous and agree either way, except the tangential component
+on a fluid-solid interface, which slips (1e-2 of the trace's peak). In a fluid they are the
+potential's gradient, whose component across the side jumps (7e-2 on SPECFEM2D's flat
+ocean-bottom example, whose stations are all on sides). The pressure in a solid comes from the
+element's stress, which jumps across the side, and differs by that jump (8 % of the trace's
+peak at an element corner on a curved free surface). Taken from the element SPECFEM2D picked,
+these records agree to 1e-11. On the rigid outer wall of the absorbing layer SPECFEM2D's
+displacement is zero but its velocity is not (up to 2e-2 of the largest velocity in the
+experiment): in a one-process run it zeroes the wall nodes before the elements' forces are
+added, so the step's update leaves them a velocity of dt/2 times that acceleration; sweep's is
+zero. Place stations inside elements, and off the wall, when comparing.
+
+After the first echo the cases with a C-PML differ by 1e-5 to 5e-4, on a box with flat
+interfaces as much as on the distorted meshes. Two choices of form cause it, and neither is
+an error. First, SPECFEM2D's Newmark step gives the layer's memory variables, as the strain
+of the previous step, the strain of `(u_now + 2 u_prev + u_prev2) / 4` (its
+`displ_elastic_old = displ + dt²/4 accel`); sweep gives them the strain of `u_prev`. Both
+are second order, and they differ by `dt²/4` times the strain's second time derivative. On
+the box (a 3-element layer; a box three times as wide and twice as deep as the reference
+without echoes) the two echoes carry the same energy (0.91 to 1.03 of SPECFEM2D's over the
+stations) and differ by 3 % of the echo (median). Second, where a corner node's `alpha_x` and
+`alpha_z` are equal to rounding, the corner separation raises one of the two by comparing
+them, so the last bit decides which. sweep computes the profile in its mesh frame and raises
+the other one at 11 of the box's corner nodes, which gives up to 5e-5 after the echo. Taking
+both as SPECFEM2D takes them, as a diagnostic, gives agreement to 7e-12 over the whole trace
+on the box, the topography case, the distorted external mesh and the Gmsh example. sweep keeps
+its form: SPECFEM2D's would add a stored displacement to the layer, in eager and on the CUDA
+path, and absorbs no better.
+
+SH's layer is the potential form's C-PML, SPECFEM2D's the SH branch of its elastic one; both
+keep their inner memory variables per element (sweep's default `cpml_form="element"`, see
+[SH waves](sem-physics.md#sh-waves)), damp for the largest `vp` over the layer and hold its
+outer wall at `u_y = 0`. They part where the waves reach the layer. On the notebook's `stacey`
+case made all solid, with the C-PML grown by three elements, the records lie within 3.3e-4 of
+the case grown by 12 elements with no absorbing edges over 2 s (the largest difference over
+the peak), SPECFEM2D's C-PML on the same elements within 3.2e-4 and its Stacey run within
+2.4e-3; the two C-PMLs lie within 1.9e-5 of each other. On SPECFEM2D's Tape (2007) example (the
+C-PML in the case's outer three elements on all four sides, 12 km elements, a 12 s period,
+250 s of record) sweep's layer reflects 1.8e-3 against an echo-free box 28 elements larger,
+SPECFEM2D's 1.9e-3 and its Stacey run 2.0e-2, and the records lie within 8.9e-5 of
+SPECFEM2D's. On the test suite's SH case with C-PML flags the interior stations come within
+1.2e-3 of SPECFEM2D's; the rest is the outer memories and their time sampling. The nodal form
+(`equation_options={"cpml_form": "nodal"}`, the memories at the global nodes) gives 1.9e-4,
+1.5e-4, 5.5e-3, 3.6e-3 and 2.3e-3 there.
+
+Where a fluid-solid interface crosses the layer, the two codes load it differently
+([A sea floor through the absorbing layer](#a-sea-floor-through-the-absorbing-layer)) and the
+records part more: on the notebook's `stacey` case with its `Par_file` set to the C-PML (its
+fluid layer crosses the side layers), by up to 2e-2 of the peak in displacement and 3e-2 in
+pressure over the case's 2.0 s. Against the case grown by 12 elements on the three absorbing
+sides with no absorbing edges (3000 m at the sides), where no echo comes back within the record
+(the two codes agree on it to 1e-13), sweep's C-PML is the closer (median relative L2 over the
+stations 6.0e-3 against 1.1e-2 in vertical displacement, 1.5e-2 against 1.7e-2 in pressure).
+
+On `impl='c'` (float32) the records differ from SPECFEM2D's by 1e-5 to 5e-5 (median over the
+stations) and from eager's by 3e-5 at most, the gradient from eager's by 2.5e-5. The gradient matches central differences to 1e-8, and
+checkpointing gives the full-storage gradient to 2e-15. A misfit on `seismograms`' records,
+whose pressure and fluid displacement also read the models at the station, matches central
+differences to 4e-9 (eager, float64), and its gradient on `impl='c'` eager float64's to 1e-5.
+In float32, scale the sources as
+SPECFEM2D does (its `factor`): at unit amplitude on a model in metres the gradient falls
+below the smallest float32 normal number and is flushed to zero on the CUDA path.
+
+`read_specfem2d(path, stacey="cpml")` reads a case with Stacey edges
+(`STACEY_ABSORBING_CONDITIONS`) and runs a C-PML `NELEM_PML_THICKNESS` elements thick on the
+same sides instead. On the internal mesher the layer is grown outside the case, as `PropSEM`
+adds its layer outside the model: columns as wide as the case's with every element row
+carried on flat beyond the sides, rows below (above) as tall as its lowest (highest) on
+average down (up) to a level line, each new element taking the model at the nearest edge,
+constant across it (a `MODEL = gll` or tomographic model too). The case's elements are
+SPECFEM2D's, node for node; `case.mesh.pad_dir` marks the added ones, which are elements of
+`run.mesh` with models of their own. An external mesh cannot be grown: its C-PML is the
+elements its `absorbing_cpml_file` flags, inside the model as SPECFEM2D's own C-PML is, and
+one without that file is refused.
+
+On the notebook's `stacey` case (three elements on the left, right and bottom, a 3 Hz source),
+against the case grown by 12 elements with no absorbing edges (SPECFEM2D's records of it are
+the test's `bigbox_ref.npz`), the records lie within 1.3e-5 over the case's 2.0 s (median
+relative L2 over the stations, vertical displacement; 5.3e-5 in pressure), and within 2.1e-2
+over 4.0 s against the case padded by 24 elements. SPECFEM2D's Stacey run lies within 4.3e-3
+and 1.2e-1; the same C-PML in the case's own three outer elements (the `Par_file` edited to
+the C-PML) within 6.0e-3 and 6.6e-2, its echoes coming back sooner.
+
+On SPECFEM2D's own Stacey examples, all on its mesher, the case's elements are SPECFEM2D's
+node for node, and the records (eager, float64) against SPECFEM2D's runs with the `Par_file`
+edited to the C-PML, its layer in the case's outer elements, differ by (over the largest
+peak) 3e-13 on Claerbout's acoustic benchmark, whose record ends before any echo; 9e-4 on the
+elastic one, from its moment tensor on an element corner, as with the layer inside; 9e-4 and
+5e-3 on the tomographic ocean and Tromp (2005) kernel cases, where the two layers' echoes
+differ. Tromp (2005)'s `s100` records are zero in both codes: its source starts after them.
+
+**SPECFEM2D's own examples** are cases to try the reader on. They are in SPECFEM2D's
+repository, not in sweep's: [`EXAMPLES`, version 8.1.0](https://github.com/SPECFEM/specfem2d/tree/v8.1.0/EXAMPLES)
+(its development version has them in other folders).
+
+```bash
+git clone --depth 1 --branch v8.1.0 https://github.com/SPECFEM/specfem2d.git
+```
+
+```python
+run = read_specfem2d("specfem2d/EXAMPLES/thermocline").to_sweep()
+```
+
+These 24 cases are read; the others ask for something the reader refuses, and it says what.
+
+| Read | Examples |
+|---|---|
+| as downloaded | `thermocline`, `simple_topography_and_also_a_simple_fluid_layer`, `semi_infinite_homogeneous`, `infinite_homogeneous_moment_tensor_vertical_dip_slip`, `BENCHIE_water_PVC`, `fluid_solid/` (all three), `salt_dome_CUBIT_mesh_from_Ronan_Madec/CPML_*` (all three) |
+| with `stacey="cpml"` | `BENCHMARK_CLAERBOUT_ADJOINT/ACOUSTIC` and `/ELASTIC`, `Tape2007_kernel`, `Tromp2005`, `Tromp2005_kernel` |
+| once `Par_file` and `SOURCE` are in `DATA/`, copied from the variant's files as `run_this_example.sh` does | `attenuation/viscoelastic` (two variants), `check_absolute_amplitude_of_force_source_seismograms_elastic` (two), `check_absolute_amplitude_of_force_source_seismograms_viscoelastic` |
+| the same, with `stacey="cpml"` | `Tape2007` (`onerec`, with `SOURCE_001`), `Tromp2005` (`s100`), `tomographic_ocean_model` (its script writes the tomography file) |
+
+`specfem_seismograms` has records to read once SPECFEM2D has run the example.
+
+What is refused, by name: Stacey edges (unless `stacey="cpml"`), anisotropic and poroelastic
+materials, axisymmetric runs, attenuation in a fluid (`ATTENUATION_VISCOACOUSTIC`) or with SH
+waves, SH waves or attenuation in a model with fluid elements, a C-PML element with one of
+its two quality factors at 9999 (SPECFEM2D's layer has no attenuation there), the pressure
+record with SH waves or attenuation, a moment tensor with SH waves or in a fluid-solid model, a source in an
+element whose fluid modulus varies, `NPROC > 1` with `MODEL = gll`, and any `Par_file` or
+`SOURCE` parameter the reader does not know or that is set away from its default. A
+`from_mesh` solver has no model grid, so what reads one (grid models, per-shot models,
+snapshots on the grid, plane waves, illumination, `check_discretization`, the multi-GPU
+decomposition) refuses it;
+boundary saving runs, except on `AcousticElasticSEM2D` with C-PML elements on the fluid-solid
+interface. [SPECFEM2D input](../notebooks/sem/64_sem_specfem2d_input.ipynb) reads a case, lays
+its records over SPECFEM2D's and takes a gradient, and runs SH waves and attenuation.
+
 ## Checking a run before it starts
 
 `solver.check_discretization(models)` reads the mesh, `dt` and the models and reports the
@@ -588,6 +831,33 @@ solid angles there. A force needs none of this; its stamp has no derivative.
 `test/sem/test_sem_moment3d.py` checks the 3-D stamp against differences of
 the point load, the shares, the mirror symmetry of an explosion on a corner and
 Hex27 against Hex8.
+
+### A source type per source
+
+`source_type` also takes a list per source, for sources of different types fired in one
+run (mode B, `sources` of shape `(1, nsrc, nd)`), each with its own row of an
+`(nsrc, nt)` wavelet:
+
+```python
+solver = PropSEM(ElasticSEM2DDeformed, ..., source_type=[["vx"], ["sxx", "szz"], ["sxz"]])
+d = solver(wavelet, sources, receivers, models=models)   # wavelet (3, nt), sources (1, 3, 2)
+```
+
+Each entry means what it means alone (a stress entry still takes its row's running
+integral), and the run is the sum of a run per source. A force at an angle is two sources
+at one point, `["vx"]` and `["vz"]` with the sine and the cosine in their rows; a moment
+tensor is a stress source per component, its entries in their rows. On the acoustic
+equations the entries are their own fields, e.g. `[["chi"], ["chi"]]`. A per-call
+`source_vector` does not apply. `impl="c"` takes it on the 2-D displacement kernels
+(`AcousticPotentialSEM2D`, `ElasticSEM2DDeformed`, `ElasticSHSEM2DDeformed`,
+`AcousticElasticSEM2D`, bare or with the C-PML, any `memory`) and on the 3-D ones
+(`AcousticSEM3D` bare or with the C-PML, `ElasticSEM3D`, the `ElasticVSSEM3D` family,
+and their topography forms): every step it rebuilds the source pattern as the sum over
+sources of each one's pattern times its wavelet sample, then reads it as it reads a shared
+wavelet. The C backend does not give the wavelet's gradient there (it refuses a wavelet
+that requires grad); its backward reads your `float32` CUDA wavelet again rather than a
+copy, so changing it in place before the backward raises. It does not run it on the 2-D velocity-stress kernels, the Biot
+kernels or the domain-decomposed driver; `impl="eager"` does all of these but the last.
 
 ## Wavefield snapshots
 

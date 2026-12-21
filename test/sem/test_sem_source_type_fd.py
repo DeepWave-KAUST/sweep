@@ -313,3 +313,157 @@ def test_impl_c_carries_the_same_source(names):
     scale = float(out["eager"].abs().max())
     err = float((out["c"] - out["eager"]).abs().max())
     assert scale > 0 and err <= 1e-4 * scale, f"{names}: c vs eager {err / scale:.2e}"
+
+
+# ------------------------- a source_type per source -------------------------- #
+# Three sources in ONE run, each its own type and time function: a force along x,
+# an explosion and a shear moment (on the potential form three chi sources).
+_EACH = [["vx"], ["sxx", "szz"], ["sxz"]]
+_PTS = np.array([[[NX // 2 - 8, 12], [NX // 2, 16], [NX // 2 + 8, 12]]], dtype=np.int64)
+
+
+def _prop_each(equation=ElasticSEM2DDeformed, source_type=_EACH, abcn=4 * NO,
+               dtype=torch.float64, dev="cpu", impl="eager", **kw):
+    return PropSEM(equation, shape=(NZ, NX), dh=DH, dt=DT, nt=NT, n_order=NO,
+                   free_surface=("top",), abcn=abcn, f_dominant=F0, dev=dev,
+                   dtype=dtype, impl=impl, source_type=source_type, **kw)
+
+
+def _each_wavelets(w):
+    """Three time functions: the wavelet, minus it a little later, half of it."""
+    return torch.stack([w, -torch.roll(w, 7), 0.5 * w])
+
+
+def test_a_source_type_per_source_is_the_sum_of_one_type_runs():
+    # linear in the source: the one run is the sum of a run per source, each with its
+    # own source_type (a stress entry still takes its wavelet's running integral)
+    w, _, rec, models = _shot()
+    W, models = _each_wavelets(w.double()), [m.double() for m in models]
+    with torch.no_grad():
+        one = _prop_each()(W, _PTS, rec, models=models)
+        alone = sum(_prop_each(source_type=t)(W[k], _PTS[0, k:k + 1], rec, models=models)
+                    for k, t in enumerate(_EACH))
+    assert alone.abs().max() > 0
+    assert torch.allclose(one, alone, rtol=0, atol=1e-12 * alone.abs().max())
+
+
+def test_a_source_type_per_source_is_refused_where_it_does_not_hold():
+    w, _, rec, models = _shot()
+    W, models = _each_wavelets(w.double()), [m.double() for m in models]
+    p = _prop_each()
+    assert not p._default_source()
+    with pytest.raises(ValueError, match=r"must be \(1, 3, 2\)"):
+        p(W, _PTS[0], rec, models=models)                  # (nshots, 2): one per shot
+    with pytest.raises(ValueError, match="source_vector"):
+        p(W, _PTS, rec, models=models, source_vector=(0.0, 1.0))
+    with pytest.raises(ValueError, match="mixes names with lists"):
+        _prop_each(source_type=[["vx"], "vz"])
+    with pytest.raises(ValueError, match="every source needs a field"):
+        _prop_each(source_type=[["vx"], []])
+    with pytest.raises(ValueError, match="mixes a force with a stress"):
+        _prop_each(source_type=[["vx", "sxx"], ["vz"]])    # still one load per source
+
+
+_C_EACH = [  # the 2-D kernels whose loops rewrite the source patterns every step
+    (ElasticSEM2DDeformed, _EACH, None, 4 * NO),
+    (ElasticSEM2DDeformed, _EACH, None, 0),                          # bare
+    (AcousticPotentialSEM2D, [["chi"]] * 3, None, 4 * NO),           # element C-PML
+    (AcousticPotentialSEM2D, [["chi"]] * 3, {"cpml_form": "nodal"}, 4 * NO),
+    (AcousticPotentialSEM2D, [["chi"]] * 3, None, 0),                # bare
+]
+
+
+@pytest.mark.skipif(not _c_ready(), reason="needs CUDA + the SEM core")
+@pytest.mark.parametrize("memory", [None, "boundary"])
+@pytest.mark.parametrize("equation, types, opts, abcn", _C_EACH)
+def test_impl_c_takes_a_type_and_a_wavelet_per_source(equation, types, opts, abcn, memory):
+    """impl='c' rewrites each step's source patterns from every source's wavelet
+    (sem2d/src_refresh.h), in the forward, the adjoint and the boundary-saving reverse
+    march: the record and every model's gradient are eager's to float32."""
+    from sweep.propagator import BoundarySaving
+    if memory == "boundary" and abcn == 0:
+        pytest.skip("boundary saving needs the C-PML")
+    w, _, rec, models = _shot()
+    W = _each_wavelets(w.double())
+    r = torch.randn(1, NT, rec.shape[1], 2 if equation is ElasticSEM2DDeformed else 1,
+                    generator=torch.Generator().manual_seed(1), dtype=torch.float64)
+    if equation is AcousticPotentialSEM2D:
+        models = models[:1]                                           # vp
+    out = {}
+    for impl, dtype in (("eager", torch.float64), ("c", torch.float32)):
+        kw = dict(eager_options={"use_compile": False}) if impl == "eager" else {}
+        p = _prop_each(equation, types, abcn, dtype, "cuda", impl, equation_options=opts,
+                       memory=BoundarySaving() if memory else None, **kw)
+        ms = [m.to("cuda", dtype).requires_grad_(True) for m in models]
+        d = p(W.to("cuda", dtype), _PTS, rec, models=ms)
+        g = torch.autograd.grad((d.double() * r.cuda()).sum(), ms)
+        out[impl] = d.detach().double().cpu(), [x.double().cpu() for x in g]
+    (d_e, g_e), (d_c, g_c) = out["eager"], out["c"]
+    scale = float(d_e.detach().abs().max())
+    assert scale > 0 and float((d_c - d_e).detach().abs().max()) <= 1e-4 * scale
+    for a, b in zip(g_c, g_e):
+        assert float((a - b).norm() / b.norm()) < 1e-3
+
+
+@pytest.mark.skipif(not _c_ready(), reason="needs CUDA + the SEM core")
+def test_impl_c_refuses_what_a_wavelet_per_source_does_not_carry():
+    w, _, rec, models = _shot()
+    W = _each_wavelets(w).cuda()
+    ms = [m.cuda() for m in models]
+    p = _prop_each(dtype=torch.float32, dev="cuda", impl="c")
+    with pytest.raises(NotImplementedError, match="gradient of a wavelet per source"):
+        p(W.clone().requires_grad_(True), _PTS, rec, models=ms)
+    # the velocity-stress kernels read one shared wavelet
+    p = _prop_each(ElasticVSSEM2DDeformed, [["vz"]] * 3, dtype=torch.float32, dev="cuda",
+                   impl="c")
+    with pytest.raises(NotImplementedError, match="Use impl='eager'"):
+        p(W, _PTS, rec, models=ms)
+
+
+@pytest.mark.skipif(not _c_ready(), reason="needs CUDA + the SEM core")
+def test_impl_c_builds_the_source_table_once_while_the_sources_stand(monkeypatch):
+    """PropSEM keeps each shot's source rows and table while its geometry stands:
+    a second call with new wavelets builds neither and gives a fresh PropSEM's
+    record (to the noise of the kernels' atomic sums, which differ run to run)."""
+    from sweep.sem import prop_c
+    w, _, rec, models = _shot()
+    W = _each_wavelets(w).cuda()
+    ms = [m.cuda() for m in models]
+    built = []
+    index_table = prop_c.SEMCudaPropagator._source_index_table
+    monkeypatch.setattr(prop_c.SEMCudaPropagator, "_source_index_table",
+                        lambda self: built.append(1) or index_table(self))
+    p = _prop_each(dtype=torch.float32, dev="cuda", impl="c")
+    with torch.no_grad():
+        first = p(W, _PTS, rec, models=ms)
+        second = p(-0.5 * W, _PTS, rec, models=ms)
+        fresh = _prop_each(dtype=torch.float32, dev="cuda", impl="c")(
+            -0.5 * W, _PTS, rec, models=ms)
+    assert len(built) == 2                       # p once, the fresh one once
+    scale = float(fresh.abs().max())
+    assert first.abs().max() > 0 and scale > 0
+    assert float((second - fresh).abs().max()) <= 1e-5 * scale
+
+
+@pytest.mark.skipif(not _c_ready(), reason="needs CUDA + the SEM core")
+def test_impl_c_keeps_the_shared_and_per_source_constants_apart():
+    """One propagator called with a shared wavelet, then one per source, then a
+    shared one again: the per-source call zeroes its source patterns in a dict of
+    its own, so the third record is the first (to the atomics' noise)."""
+    from sweep.sem.prop_c import SEMCudaPropagator
+    w, src, rec, models = _shot()
+    p = _prop_each(dtype=torch.float32, dev="cuda", impl="c", source_type=["vz"])
+    eq = p._build_eq([m.cuda() for m in models])
+    cp = SEMCudaPropagator.build(
+        eq, dt=p.dt, nt=p.nt, source_xz=[p._coords(x) for x in _PTS[0]],
+        receiver_xz=[p._coords(rec[0, j]) for j in range(rec.shape[1])],
+        source_kinds=["force"] * 3, source_payloads=[(0.0, 1.0)] * 3)
+    wc = w.cuda()
+    with torch.no_grad():
+        a = cp.forward(wc)
+        b = cp.forward(wc[None].repeat(3, 1))
+        c = cp.forward(wc)
+    scale = float(a.abs().max())
+    assert scale > 0
+    assert float((c - a).abs().max()) <= 1e-5 * scale
+    assert float((b - a).abs().max()) <= 1e-5 * scale

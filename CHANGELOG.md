@@ -10,6 +10,40 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- `PropSEM(source_type=[[...], [...], ...])`: a source type per source, for sources of
+  different types fired in one run (mode B), each with its row of an `(nsrc, nt)` wavelet; a
+  force at an angle is two sources at one point, a moment tensor a stress source per
+  component. Eager everywhere but the domain-decomposed driver; `impl="c"` on the 2-D
+  displacement kernels (acoustic potential and SH, elastic, fluid-solid; bare or C-PML, any
+  `memory`) and on the 3-D acoustic (bare, or C-PML on one GPU), elastic and
+  velocity-stress kernels, flat or under a topography, which rebuild each step's source
+  pattern from every source's wavelet sample, mostly in the launch that clears the step's
+  scratch (no wavelet gradient there). They read the caller's wavelets, 32 steps at a time
+  in a buffer of nsrc x 32 values, and keep no copy: changed in place between the forward and
+  the backward they are refused. On an A100 a wavelet per source costs what a shared
+  one does at a few sources; at 10 000 it costs 2-10 us a step more in each 2-D march,
+  forward or reverse (101 x 201 to 401 x 801), and 40-90 us in 3-D (33^3 to 81^3), where a
+  point source loads 125 nodes. The shared-wavelet path is unchanged.
+- `AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed`: `equation_options={"cpml_form": ...}`.
+  `"element"`, the new default, keeps the C-PML's inner memories at each layer element's GLL
+  points, updated from that element's own flux, and takes the layer's divergence in the weak
+  form, as SPECFEM2D does; `"nodal"` is the former form. On SPECFEM2D's Tape (2007) SH
+  example (12 km elements, a 3-element layer) it reflects 1.8e-3 against an echo-free box
+  (nodal 5.5e-3, SPECFEM2D 1.9e-3) and lies within 8.9e-5 of SPECFEM2D's records (nodal
+  3.6e-3); on fine elements the two forms absorb alike. Gradient against central differences
+  to 5e-9, boundary saving (full and rim), checkpointing and shot batches against the full
+  tape to 1e-10. On `impl="c"` too, single GPU: the 2-D acoustic C-PML kernels take an
+  element branch, within 5e-6 (records) and 3e-5 / 3e-4 (acoustic / SH gradients) of eager
+  float64 under the full tape, boundary saving (full, rim, bf16, int8) and shot batches, the
+  nodal form's levels; its save-all keeps the w_sum tape. On an A100 a step takes 0.66-0.71
+  of the nodal form's forward and 0.77-0.82 forward+backward from 301x601 nodes with 4 shots
+  up (2401x4801: 1.87 -> 1.32 and 6.12 -> 4.89 ms), as fast on small grids, and in less GPU
+  memory: the nodal form's mesh-wide buffers are not allocated (401x801, forward peak: 117.6
+  -> 107.6 MB, 513 -> 338 MB with 16 shots). The DD strips have no element kernels: SEM DD
+  builds the nodal form when `cpml_form` is not given and refuses `"element"`. The
+  fluid-solid and visco-acoustic forms stay nodal. Core C ABI 7 -> 8: the 2-D acoustic C-PML
+  input structs end with `elem_row`, `elem_ab` and `elem_psi` (forward) / `elem_lpsi`
+  (backward), empty on the nodal form.
 - `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
   3-D forward runs the CPML shell kernel over every cell (a cell outside every
   band takes the interior kernel's arithmetic there) in v0.3.5's 32x4x2 block;
@@ -75,6 +109,29 @@ and this project adheres to
   ones, whose kernels keep four copies of a node (`impl=None` runs them on eager).
   Plane-wave incidence, `return_wavefield`, the multi-GPU decomposition and 3-D refuse them. Notebook 63 and the
   user guide's *Doubling layers*.
+- **SPECFEM2D input.** `sweep.sem.io.read_specfem2d(path)` reads a SPECFEM2D case
+  (`Par_file`, `SOURCE`, `STATIONS`; the internal mesher's `interfaces.dat` or an external
+  mesh with 4 or 9 control nodes and elements turned any way; materials, a tomographic
+  material, or `MODEL = gll`; free surface and C-PML flags), and `case.to_sweep()` sets it up
+  on the new `PropSEM.from_mesh`: fluids, solids and both, eager and CUDA; SH waves, eager and
+  CUDA, and `ATTENUATION_VISCOELASTIC`, eager, in models without fluid. The case is one sweep
+  call, as SPECFEM2D runs it:
+  `run.propagator()(run.wavelet, run.sources, run.receivers, models=run.models)`.
+  `run.seismograms()` gives SPECFEM2D's records as sweep computes them, with the graph to the
+  models, and `run.specfem_seismograms()` reads those SPECFEM2D wrote in `OUTPUT_FILES/`,
+  under the same names and on the same samples. Against SPECFEM2D 8.1.0 in double precision,
+  with no absorbing layer: 4e-14 to 2e-13 on its mesher with topography, a fluid layer and a
+  tomography file, 3e-14 for SH and 6e-14 with attenuation on a distorted external mesh, 5e-6
+  there with a moment tensor (a convention on the source's inverse Jacobian). With the C-PML,
+  after its first echo: 5e-5 to 3e-4, SH 1.2e-3. `stacey="cpml"` runs a case's Stacey edges as
+  a C-PML on the same sides, grown outside the case on SPECFEM2D's mesher. What is not
+  reproduced raises `SpecfemUnsupported` naming it. Notebook 64 and the user guide's
+  *SPECFEM2D input*.
+- The potential form's C-PML step (`AcousticPotentialSEM2D`, and so SH) takes κ at a node as
+  the geometric over the lumped mass, the harmonic mean over its fluid elements, in place of
+  one element's κ: where the material changes across an element edge, as on an imported mesh,
+  it ran another scheme inside the model (2.6e-2 on SH records); elsewhere it changes nothing
+  but rounding.
 - **`PropSEM.check_discretization(models)`** reports the fewest GLL points per shortest
   wavelength in any element and the largest Courant number, with the elements' places, and
   warns below `ppw` points or above 90% of the leapfrog's Courant limit (measured at
@@ -453,6 +510,20 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- SEM: the source patterns of more than eight 2-D or 3-D point sources are built in a few
+  tensor ops over all of them instead of a dozen per source (bitwise the same loads), and
+  all source and receiver indices are turned into metres at once (bitwise the same
+  coordinates). While a shot's sources stand, `PropSEM(impl="c")` keeps their summed loads
+  on the host, on the nodes they load (up to 25 MB at 10 000 3-D elastic sources; nothing at
+  eight or fewer), or, with a wavelet per source, the kernels' table of them on the GPU. On
+  an A100 a 300-step call with a shared wavelet at 10 000 sources takes 110-330 us a step
+  instead of 0.6-4.8 ms, in the GPU memory it took before; with one source it takes what it
+  took.
+- **`AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed`: the C-PML's flux memories are per
+  element by default** (`cpml_form="element"`, see Added). Records and gradients move by the
+  two forms' difference once waves reach the layer (6e-4 of the records on a 10 m, 8-element
+  layer); `equation_options={"cpml_form": "nodal"}` gives the former results. SEM DD keeps
+  the nodal form.
 - **`Acoustic` (2-D) on `impl='c'`: one launch a step for the sources and
   receivers.**  The forward's source injection and receiver sampling, and the
   backward's adjoint-source injection and source-wavelet sampling, each ran as

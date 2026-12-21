@@ -44,6 +44,11 @@ struct Sem3dForwardInput {
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // Per-source wavelets: sem2d's SemForwardInput src_* (sem2d/sem_types.h,
+    // sem2d/src_refresh.h), on the 3-D node numbering (batch = 1): src_dst is
+    // field * n_global + node, the fields the source patterns in field order.
+    // EMPTY src_dst = off. Additive.
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input (save-all adjoint). Returns
@@ -70,6 +75,8 @@ struct Sem3dBackwardInput {
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Forward input for the 3-D acoustic SEM WITH C-PML (P6). Node coefficient
@@ -178,6 +185,8 @@ struct Sem3dCpmlForwardInput {
     // (sweep.sem.boundary_saving.ring_exact_positions). Empty = none; refused
     // next to an fp32 ring and without bs. Additive.
     torch::Tensor band_edge_idx, band_edge;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input (P6). Returns (grad_vp2_node, grad_wavelet) — the mass and
@@ -255,6 +264,8 @@ struct Sem3dCpmlBackwardInput {
     // The exact copy of a bf16 / int8 ring's nodes on the model: see the
     // forward struct. Additive.
     torch::Tensor band_edge_idx, band_edge;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // P7: 3-D elastic (bare, natural free surface). G* are the (2/da)(2/db)
@@ -281,6 +292,8 @@ struct Sem3dElasticForwardInput {
     double Gxx = 0.0, Gyy = 0.0, Gzz = 0.0, Gxy = 0.0, Gxz = 0.0, Gyz = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Returns (grad_lam, grad_mu, grad_lam2mu, grad_inv_M, grad_wavelet).
@@ -305,6 +318,8 @@ struct Sem3dElasticBackwardInput {
     double Gxx = 0.0, Gyy = 0.0, Gzz = 0.0, Gxy = 0.0, Gxz = 0.0, Gyz = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // P8: 3-D velocity-stress elastic WITH simple per-axis CPML (ElasticVSSEM3D).
@@ -354,6 +369,8 @@ struct Sem3dVsForwardInput {
     // history holds t1 - t0 + 1 rows, the first the v the call starts from (the
     // driver copies it in; zero at t0 = 0); the gradient history t1 - t0.
     int t0 = 0, t1 = 0;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Returns (grad_lam, grad_mu, grad_lam2mu, grad_inv_M, grad_wavelet).

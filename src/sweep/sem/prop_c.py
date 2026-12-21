@@ -47,7 +47,7 @@ from .equations.biot_vs_deformed import BiotAnisoPermSEM2DDeformed, BiotVSSEM2DD
 from .equations.visco_biot_vs_deformed import ViscoBiotVSSEM2DDeformed
 from .equations.elastic2d_deformed import ElasticSEM2DDeformed
 from .cdrive import (AC_CPML_FIELDS, EL_CPML_FIELDS, EL_CPML_TRIPLES,
-                     METRIC_NAMES, apply_recorded)
+                     METRIC_NAMES, apply_recorded, source_csr, src_wavelets)
 from .drivers.acoustic2d import _SEMAcousticCpmlC
 from .drivers.elastic2d import _SEMElasticCpmlC
 from .drivers.fluid_solid import _SEMFluidSolidC
@@ -244,10 +244,13 @@ def _memo_consts(fn):
 
     @functools.wraps(fn)
     def wrap(self):
-        c = getattr(self, key, None)
+        # a wavelet per source zeroes the source patterns (_ConstsBase.pattern):
+        # that dict is kept apart from the shared-wavelet one
+        k = key + ("_table" if getattr(self, "_c_src_table", None) is not None else "")
+        c = getattr(self, k, None)
         if c is None:
             c = fn(self)
-            setattr(self, key, c)
+            setattr(self, k, c)
         return dict(c)
 
     return wrap
@@ -485,6 +488,14 @@ _C_ROUTES = (
                              "_forward_acoustic3d_deformed"),
     (AcousticSEM3D,          "_forward_acoustic3d_cpml", "_forward_acoustic3d"),
 )
+# the forward methods whose loops take a wavelet per source (the src_* table of
+# sem2d/sem_types.h and sem3d/sem3d_types.h); the rest (Biot, the 2-D
+# velocity-stress forms) take one shared (nt,) wavelet on impl='c'
+_SRC_TABLE_ROUTES = ("_forward_acoustic", "_forward_acoustic_cpml", "_forward_elastic",
+                     "_forward_elastic_cpml", "_forward_fluid_solid",
+                     "_forward_acoustic3d", "_forward_acoustic3d_deformed",
+                     "_forward_acoustic3d_cpml", "_forward_elastic3d",
+                     "_forward_elastic3d_deformed", "_forward_elastic_vs3d")
 # the forward methods whose drivers accumulate the illumination
 # (sweep.sem.illumination); the rest refuse PropSEM.compute_illumination
 _ILLUM_ROUTES = ("_forward_acoustic_cpml", "_forward_elastic_cpml", "_forward_fluid_solid")
@@ -529,6 +540,22 @@ def _no_c_kernel(equation) -> str:
 def _acoustic_profile(cp, cast=_f32):
     """The six node-shaped acoustic C-PML coefficients, ``cast`` each."""
     return {nm: cast(getattr(cp, nm)) for nm in AC_CPML_FIELDS}
+
+
+def _element_cpml(eq):
+    """``cpml_form="element"`` (AcousticPotentialSEM2D.step_cpml): ``elem_row``
+    (E,) int32, each element's row in the band-element memories or -1, and
+    ``elem_ab`` (4, nbe, ngll^2) f32, a_x, b_x, a_z, b_z at those rows' GLL
+    points. Nothing on the nodal form: the kernels take that branch when
+    ``elem_row`` is empty."""
+    if getattr(eq, "cpml_form", "nodal") != "element":
+        return {}
+    dev = torch.device("cuda")
+    band = eq.band_elements.to(dev)
+    row = torch.full((eq.mesh.n_elements,), -1, dtype=torch.int32, device=dev)
+    row[band] = torch.arange(band.numel(), dtype=torch.int32, device=dev)
+    m = eq.mesh.ngll * eq.mesh.ngll           # an empty band (no absorbing side) too
+    return {"elem_row": row, "elem_ab": _f32(eq._band_ab.reshape(4, band.numel(), m))}
 
 
 def _elastic_profile(cp, cast=_f32):
@@ -721,6 +748,10 @@ class _ConstsBase:
         the MESH device, which may be the host, and cast per field on demand:
         the families read 1, 2 or 3 of them)."""
         t = self._pat.get(k)
+        if t is None and getattr(self._prop, "_c_src_table", None) is not None:
+            # a wavelet per source: the zeroed buffer the loops write every
+            # step's pattern to (sem2d/src_refresh.h); the sum is never read
+            t = self._pat[k] = torch.zeros(self.ng, device=self.dev, dtype=torch.float32)
         if t is None:
             if self._pats is None:
                 self._pats = self._prop._build_source_patterns(
@@ -941,7 +972,7 @@ class SEMCudaPropagator(SEMPropagator):
         seis = apply_recorded(
                               _SEMAcousticC, eq._inv_M.to(device=dev, dtype=torch.float32),
                               eq._inv_rho.to(device=dev, dtype=torch.float32),
-                              wav, self._consts())
+                              wav, self._with_source_table(self._consts()))
         return (seis,)
 
     def _check_forward(self, source_wavelet, memory, bs_store_dtype,
@@ -959,12 +990,77 @@ class SEMCudaPropagator(SEMPropagator):
         self._c_bs_store_elem = (bs_store_dtype if bs_store_dtype_elem is None
                                  else bs_store_dtype_elem)
         _refuse_node_ring_elem_store(self.eq, bs_store_dtype_elem)
-        if source_wavelet.dim() != 1 or source_wavelet.shape[0] != self.nt:
-            raise ValueError(f"needs a shared (nt={self.nt},) wavelet; "
-                             f"got {tuple(source_wavelet.shape)}")
+        self._c_src_table = None
+        nsrc = len(self.sources)
+        per_source = (source_wavelet.dim() == 2
+                      and tuple(source_wavelet.shape) == (nsrc, self.nt))
+        if not per_source and (source_wavelet.dim() != 1
+                               or source_wavelet.shape[0] != self.nt):
+            raise ValueError(f"needs a shared (nt={self.nt},) wavelet or one per "
+                             f"source ({nsrc}, {self.nt}); got "
+                             f"{tuple(source_wavelet.shape)}")
         if not torch.cuda.is_available():
             raise RuntimeError("SEM impl='c' requires CUDA.")
+        if per_source:
+            self._c_src_table = self._source_table(source_wavelet)
+            # the loops rewrite the patterns with each step's superposition
+            # and read them against a ones wavelet (sem_types.h)
+            return torch.ones(self.nt, device=torch.device("cuda"),
+                              dtype=torch.float32)
         return source_wavelet.to(device=torch.device("cuda"), dtype=torch.float32)
+
+    def _source_table(self, wavelet):
+        """The per-source table of ``sem_types.h`` (``src_dst`` ... ``src_wav``)
+        for a ``(nsrc, nt)`` wavelet: every non-zero stamp weight of every
+        source and source field (the same stamps as the eager path's
+        :meth:`_build_per_source_patterns`, which the shared pattern sums),
+        grouped by the node it loads, in source order within a node."""
+        route = self._route_name()
+        if route not in _SRC_TABLE_ROUTES:
+            raise NotImplementedError(
+                f"a wavelet per source ({tuple(wavelet.shape)}) on impl='c' runs "
+                f"on the 2-D acoustic-potential (and SH), elastic and fluid-solid "
+                f"kernels and the 3-D acoustic, elastic and velocity-stress ones; "
+                f"{type(self.eq).__name__} takes one shared (nt,) wavelet there. "
+                f"Use impl='eager'.")
+        if wavelet.requires_grad:
+            raise NotImplementedError(
+                "impl='c' does not return the gradient of a wavelet per source "
+                "(the model gradients it does); detach the wavelet or use "
+                "impl='eager'.")
+        cache = self._src_cache
+        key = self._source_fingerprint() if cache is not None else None
+        ent = cache.get("table") if cache is not None else None
+        if ent is None or ent[0] != key:
+            ent = (key, self._source_index_table())
+            if cache is not None:
+                cache["table"] = ent                  # the latest sources only
+        return {**ent[1], **src_wavelets(wavelet)}
+
+    def _source_index_table(self):
+        """The wavelet-free part of :meth:`_source_table`, on cuda."""
+        G, Ws = self._build_per_source_patterns(torch.device("cpu"), torch.float32)
+        P, m = G.shape
+        nf, ng = len(Ws), self.eq.mesh.n_global
+        node = G.reshape(-1).repeat(nf)
+        field = torch.arange(nf).repeat_interleave(P * m)
+        k = torch.arange(P).repeat_interleave(m).repeat(nf)
+        w = torch.cat([W.reshape(-1) for W in Ws])
+        return source_csr(field * ng + node, w, k, torch.device("cuda"))
+
+    def _route_name(self):
+        """The forward method this propagator's equation runs (``_C_ROUTES``)."""
+        row = _C_ROW.get(type(self.eq))
+        if row is None:
+            return None
+        return row[0] if getattr(self.eq, "cpml", None) is not None else row[1]
+
+    def _with_source_table(self, c):
+        """``c`` itself on a shared wavelet. With a wavelet per source: a copy
+        with the table. Its source patterns are already buffers of their own
+        that the loops rewrite every step (:meth:`_ConstsBase.pattern`)."""
+        t = getattr(self, "_c_src_table", None)
+        return c if t is None else {**c, **t}
 
     def _forward_components(self, source_wavelet: torch.Tensor, memory=None,
                             bs_store_dtype=None, bs_store_dtype_elem=None,
@@ -1022,6 +1118,7 @@ class SEMCudaPropagator(SEMPropagator):
             "src_pattern": b.pattern(0),
             **b.rec(),
             "dirichlet_idx": b.dirichlet(eq),
+            **_element_cpml(eq),
             **b.tail,
         }
 
@@ -1052,6 +1149,7 @@ class SEMCudaPropagator(SEMPropagator):
         CPML-band ring (exact reconstruction; gradient identical)."""
         eq = self.eq
         c = dict(self._stamp_bs(self._cpml_consts()), illum=self.illumination)
+        c = self._with_source_table(c)
         inv_rho = eq._inv_rho.to("cuda", torch.float32)
         inv_M = eq._inv_M.to("cuda", torch.float32)
         kappa = eq.kappa_node.to("cuda", torch.float32)
@@ -1072,7 +1170,7 @@ class SEMCudaPropagator(SEMPropagator):
 
     def _forward_elastic(self, wav):
         eq = self.eq
-        c = self._elastic_consts()
+        c = self._with_source_table(self._elastic_consts())
         lam = eq._lam.to("cuda", torch.float32)
         mu = eq._mu.to("cuda", torch.float32)
         lam2mu = eq._lam2mu.to("cuda", torch.float32)
@@ -1114,6 +1212,7 @@ class SEMCudaPropagator(SEMPropagator):
     def _forward_elastic_cpml(self, wav):
         eq = self.eq
         c = dict(self._stamp_bs(self._elastic_cpml_consts()), illum=self.illumination)
+        c = self._with_source_table(c)
         lam = eq._lam.to("cuda", torch.float32)
         mu = eq._mu.to("cuda", torch.float32)
         lam2mu = eq._lam2mu.to("cuda", torch.float32)
@@ -1140,6 +1239,7 @@ class SEMCudaPropagator(SEMPropagator):
         (consts); c² enters per node."""
         eq = self.eq
         c = self._stamp_bs(self._acoustic3d_consts())
+        c = self._with_source_table(c)
         E, m = c["n_elements"], c["ngll"] ** 3
         f32 = lambda x: x.to("cuda", torch.float32).reshape(E, m).contiguous()
         c.update(w_jx=f32(eq._w_jx_noc2), w_jy=f32(eq._w_jy_noc2),
@@ -1149,6 +1249,7 @@ class SEMCudaPropagator(SEMPropagator):
     def _forward_acoustic3d_deformed(self, wav):
         """Hex27 topography without a C-PML: w_J + the 3x3 inv_J."""
         c = self._stamp_bs(self._acoustic3d_consts())
+        c = self._with_source_table(c)
         c.update(self._base().metric3d(c["n_elements"], c["ngll"] ** 3),
                  deformed=1)
         return (self._acoustic3d_bare(c, wav),)
@@ -1169,11 +1270,15 @@ class SEMCudaPropagator(SEMPropagator):
         dd = getattr(self, "_dd1", None)
         if dd is None:
             dd = self._dd1 = SEMModelParallel.for_equation(eq, self.dt, self.nt)
-        pat = self._build_source_patterns(eq.mesh.n_global, eq.mesh.ibool.device,
-                                          torch.float32)[0]
         rec = _Stamps.of(self.receivers, torch.device("cuda"))
-        out = dd.run(eq, wav, (_f32(pat),), rec, memory=self._c_memory,
-                     bs_store_dtype=self._c_bs_store)          # (nt, nrec)
+        t = getattr(self, "_c_src_table", None)
+        # a wavelet per source: ``dd`` makes the zeroed pattern its loop
+        # rewrites from the table every step, against the ones ``wav``
+        pats = () if t is not None else (_f32(self._build_source_patterns(
+            eq.mesh.n_global, eq.mesh.ibool.device, torch.float32)[0]),)
+        out = dd.run(eq, wav, pats, rec, memory=self._c_memory,
+                     bs_store_dtype=self._c_bs_store,
+                     source_table=t)                           # (nt, nrec)
         return (out.transpose(0, 1).contiguous(),)
 
     # -- 3-D elastic ----------------------------------------------------- #
@@ -1212,6 +1317,7 @@ class SEMCudaPropagator(SEMPropagator):
 
     def _run_elastic3d(self, c, wav):
         eq = self.eq
+        c = self._with_source_table(c)
         E, m = c["n_elements"], c["ngll"] ** 3
         t = lambda x: x.to("cuda", torch.float32).reshape(E, m)
         sx, sy, sz = apply_recorded(
@@ -1256,7 +1362,7 @@ class SEMCudaPropagator(SEMPropagator):
         classes the unrelaxed Lame set plus the GSLS memories (``nsls``) --
         flat or Hex27 alike."""
         eq = self.eq
-        c = self._elastic_vs3d_consts()
+        c = self._with_source_table(self._elastic_vs3d_consts())
         c["ckpt"] = getattr(self, "_c_ckpt", None)
         E, m = c["n_elements"], c["ngll"] ** 3
         t = lambda x: x.to("cuda", torch.float32).reshape(E, m)
@@ -1622,6 +1728,7 @@ class SEMCudaPropagator(SEMPropagator):
         # Pinned by test_the_band_indices_are_built_in_both_memory_modes.
         if eq.cpml is not None:
             c.update(self._fluid_solid_bands())
+        c = self._with_source_table(c)
         ac, el = eq.ac, eq.el
         t = lambda x: x.to("cuda", torch.float32)
         seis_chi, seis_x, seis_z = apply_recorded(

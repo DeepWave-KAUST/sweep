@@ -19,7 +19,7 @@ import torch
 from ..cdrive import (EL_CPML_FLAT, Alloc, check_filled, dd_grads, dims,
                       fill, give, grads_or_none, illum_alloc, illum_receiver,
                       illum_source, memory_mode, need_backward, put,
-                      refuse_c_create_graph, roll, swap, take)
+                      refuse_c_create_graph, roll, src_series, swap, take)
 
 _EL2D_CONSTS = ("ibool", "D", "wJ", "ixx", "ixz", "iex", "iez", "mask_e",
                 "outer_edge_idx", "pat_x", "pat_z", "rec_G", "rec_W",
@@ -48,6 +48,7 @@ def _el2d_forward_input(c, mats, wavelet, mode, B=1):
     A = Alloc(dev, B * ng, nt)
     s = _C.SemElasticCpmlForwardInput()
     fill(s, c, _EL2D_CONSTS)
+    src_series(s, c)
     s.B = B
     s.lam, s.mu, s.lam2mu, s.inv_M, s.w_rho_J = mats
     s.wavelet = wavelet
@@ -105,6 +106,7 @@ def _el2d_backward_input(c, mats, wavelet, carry, grads, B=1, own=None):
     A = Alloc(dev, B * ng, nt)
     b = _C.SemElasticCpmlBackwardInput()
     fill(b, c, _EL2D_CONSTS + ("pin_mask",))
+    src_series(b, c)
     b.B = B
     b.lam, b.mu, b.lam2mu, b.inv_M, b.w_rho_J = mats
     b.wavelet = wavelet

@@ -51,7 +51,7 @@ import torch
 from .drivers.acoustic3d import (_SEMAcoustic3DCpmlDDC, _AC3D_RINGS,  # noqa: F401
                                  _AC3D_TAPES)
 from .backward_scale import apply_scaled, call_scale
-from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run
+from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run, source_csr, src_wavelets
 from .drivers.acoustic2d import _SEMAcousticCpmlDDC
 from .drivers.elastic2d import _SEMElasticCpmlDDC
 from .drivers.fluid_solid import _SEMFluidSolidDDC
@@ -1390,6 +1390,16 @@ class SEMModelParallel:
                 + ", ".join(e.__name__ for e in _FAMILIES)
                 + f" (all C-PML); got {prop.equation.__name__}")
         self.fam = _FAMILIES[prop.equation]
+        if getattr(prop, "_eq_options", {}).get("cpml_form") == "element":
+            raise NotImplementedError(
+                "SEM DD has no strip kernels for cpml_form='element': run it on "
+                "one GPU, or pass equation_options={'cpml_form': 'nodal'}")
+        # the potential forms build cpml_form='element' by default; the strips run
+        # the nodal form, which DD therefore builds when the caller named none
+        import inspect as _inspect
+        self._nodal_default = (
+            "cpml_form" in _inspect.signature(prop.equation.build).parameters
+            and "cpml_form" not in getattr(prop, "_eq_options", {}))
         if prop.abcn_elements <= 0:
             raise NotImplementedError("SEM DD phase 1 expects a C-PML rim "
                                       "(abcn > 0)")
@@ -1675,7 +1685,7 @@ class SEMModelParallel:
         # not grow PML at internal cuts.
         eq_l = AcousticPotentialSEM2D.build(
             s.ml, eq_g.vp_e[s.eids].detach(), eq_g.rho_e[s.eids].detach(),
-            cpml=None, dirichlet=eq_g.dirichlet)
+            cpml=None, dirichlet=eq_g.dirichlet, cpml_form="nodal")
         prof = {nm: s.sl(getattr(cp_g, nm))
                 for nm in ("a_x", "b_x", "dbx_dx", "a_z", "b_z", "dbz_dz")}
         c = {
@@ -1832,6 +1842,12 @@ class SEMModelParallel:
             raise NotImplementedError(
                 "compute_illumination is not wired on domain decomposition; run the "
                 "shot on one GPU (impl='c') or on impl='eager'.")
+        if ((getattr(p, "_src_each", None) is not None
+             or torch.as_tensor(wavelet).dim() != 1) and not self._one_strip()):
+            raise NotImplementedError(
+                "domain decomposition takes one source type and one (nt,) wavelet "
+                "per shot; a source_type or a wavelet per source runs on one GPU "
+                "(impl='c') or on impl='eager'.")
         p._set_nt(wavelet)
         # Flat 3-D acoustic: build the compact source instead of the global
         # equation. Same numbers (the consts contract test pins bit-identity),
@@ -1845,7 +1861,16 @@ class SEMModelParallel:
                 and tuple(m1.shape) == tuple(p.shape)):
             eq_g = _CompactEq3D.build(p, m1)
         else:
-            eq_g, _ = p._resolve_model_batch(models)
+            if self._nodal_default:
+                p._eq_options["cpml_form"] = "nodal"
+            try:
+                eq_g, _ = p._resolve_model_batch(models)
+            finally:
+                if self._nodal_default:
+                    p._eq_options.pop("cpml_form", None)
+            if getattr(eq_g, "cpml_form", "nodal") != "nodal":
+                raise NotImplementedError(
+                    "SEM DD has no strip kernels for cpml_form='element'")
         return self.run(eq_g, wavelet, source, receivers, p._memory,
                         p._bs_store, p._bs_store_elem)
 
@@ -1882,15 +1907,8 @@ class SEMModelParallel:
             # point stamps (PropSEM's route): one summed pattern of Lagrange
             # weights on the global node grid -- 4 B/node, px-invariant, and
             # only the stamps' own elements are ever numbered
-            if self.fam.ndim != 3:
-                raise NotImplementedError("stamped sources: 3-D acoustic only")
-            mesh = eq_g.mesh
-            g = (_hex8_elem_nodes(source.elem, mesh.nex, mesh.ney, mesh.nez,
-                                  self.prop.n_order, dev)
-                 if isinstance(eq_g, _CompactEq3D)
-                 else mesh.ibool[source.elem.to(mesh.ibool.device)]
-                 .reshape(source.n, -1).to(dev, torch.long))
-            v = torch.zeros(mesh.n_global, dtype=torch.float32, device=dev)
+            g = self._stamp_nodes(eq_g, source, dev)
+            v = torch.zeros(eq_g.mesh.n_global, dtype=torch.float32, device=dev)
             v.index_add_(0, g.reshape(-1), source.w.reshape(-1))
             return (v,)
         if isinstance(eq_g, _CompactEq3D):
@@ -1911,6 +1929,53 @@ class SEMModelParallel:
                 for _ in range(self.fam.ncomp)]
         pats[self.fam.src_field][int(source)] = 1.0
         return tuple(pats)
+
+    def _stamp_nodes(self, eq_g, source, dev):
+        """The global node ids ``(n, ngll^3)`` of point :class:`_Stamps`."""
+        if self.fam.ndim != 3:
+            raise NotImplementedError("stamped sources: 3-D acoustic only")
+        mesh = eq_g.mesh
+        if isinstance(eq_g, _CompactEq3D):
+            return _hex8_elem_nodes(source.elem, mesh.nex, mesh.ney, mesh.nez,
+                                    self.prop.n_order, dev)
+        return (mesh.ibool[source.elem.to(mesh.ibool.device)]
+                .reshape(source.n, -1).to(dev, torch.long))
+
+    def _one_strip(self):
+        """One strip in one process: the single-GPU route of PropSEM and
+        SEMCudaPropagator, where the strip numbers the nodes as the global
+        mesh does."""
+        return not self._dist and self.topo.px == 1
+
+    def _per_source(self, eq_g, wav, source, table, dev):
+        """A wavelet per source: ``(table, wavelet, patterns)`` the strip loop
+        takes -- the per-source table of sem3d_types.h (its src_* fields), a
+        ones (nt,) wavelet and a zeroed pattern, which the loop rewrites every
+        step. ``table`` is a full one (SEMCudaPropagator's, kinds and payloads
+        applied) against an (nt,) ones ``wav``; without it ``wav`` is the
+        (nsrc, nt) wavelet of the point :class:`_Stamps` ``source``. On one
+        strip only: across a cut the rows would be split between the strips."""
+        if not self._one_strip() or self.fam.ndim != 3:
+            raise NotImplementedError(
+                "a wavelet per source runs on the 3-D acoustic strip driver with "
+                "one strip (impl='c' on one GPU); domain decomposition takes one "
+                "(nt,) wavelet per shot")
+        if wav.requires_grad:
+            raise NotImplementedError(
+                "impl='c' does not return the gradient of a wavelet per source "
+                "(the model gradients it does); detach the wavelet or use "
+                "impl='eager'.")
+        if table is None:
+            if not isinstance(source, _Stamps) or source.n != wav.shape[0]:
+                raise ValueError(
+                    f"a ({wav.shape[0]}, nt) wavelet takes as many point stamps")
+            g = self._stamp_nodes(eq_g, source, dev)
+            k = torch.arange(source.n, device=dev).repeat_interleave(g.shape[1])
+            table = {**source_csr(g.reshape(-1), source.w.reshape(-1), k, dev),
+                     **src_wavelets(wav)}
+            wav = torch.ones(wav.shape[1], device=dev, dtype=torch.float32)
+        pats = (torch.zeros(eq_g.mesh.n_global, dtype=torch.float32, device=dev),)
+        return table, wav, pats
 
     def _receiver_ids(self, receivers, dev):
         """``(receivers, nrec)``: point :class:`_Stamps` pass through, node ids
@@ -1977,7 +2042,7 @@ class SEMModelParallel:
         return out if ncomp > 1 else out[..., 0]
 
     def run(self, eq_g, wavelet, source, receivers, memory=None,
-            bs_store_dtype=None, bs_store_dtype_elem=None):
+            bs_store_dtype=None, bs_store_dtype_elem=None, source_table=None):
         """One shot on a BUILT equation ``eq_g`` -- what :meth:`forward` does
         after resolving the model, and how the low-level
         :class:`~sweep.sem.prop_c.SEMCudaPropagator` (which holds a built
@@ -1987,6 +2052,10 @@ class SEMModelParallel:
         ``(n_global,)`` patterns in source-field order; ``receivers`` global
         node ids or a :class:`_Stamps`. Returns ``(nt, nrec)``
         (``(nt, nrec, ncomp)`` on the elastic and fluid-solid paths).
+        A ``(nsrc, nt)`` wavelet with as many point stamps, or ``source_table``
+        (the per-source table of sem3d_types.h, with an (nt,) ones wavelet),
+        gives every source its own time function, on one strip of the 3-D
+        acoustic driver.
 
         Refuse -> normalise -> build the strips -> check the cuts -> step ->
         gather, one method each, in that order: the refusals have to precede
@@ -2000,10 +2069,16 @@ class SEMModelParallel:
         self._bs_edge = bool(bs and kind and bsm._EXACT_EDGE)
         dev = torch.device("cuda")
         wav = torch.as_tensor(wavelet, device=dev, dtype=torch.float32)
-        pats = self._source_patterns(eq_g, source, dev)
+        table = None
+        if wav.dim() == 2 or source_table is not None:
+            table, wav, pats = self._per_source(eq_g, wav, source, source_table, dev)
+        else:
+            pats = self._source_patterns(eq_g, source, dev)
         rec, nrec = self._receiver_ids(receivers, dev)
         parts, mats = (self._parts3d(eq_g, pats, rec) if self.fam.ndim == 3
                        else self._parts(eq_g, pats, rec))
+        if table is not None:            # one strip: its numbering is the mesh's
+            parts[0].c.update(table)
         # the strip Function keeps its tapes or rings only when need_bwd is
         # set: decided here, as its forward cannot see an outer no_grad
         need_bwd = backward_will_run(wav, mats)

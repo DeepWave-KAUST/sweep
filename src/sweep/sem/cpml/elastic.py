@@ -275,13 +275,25 @@ def build_elastic_cpml(
         d_z = d_z0 + mpml_ratio * d_x0
 
     has_dx, has_dz = d_x > 0, d_z > 0
-    corner = has_dx & has_dz
-    in_pml = has_dx | has_dz
-
     if pole_gap is None:
         gll_gap = float((mesh.xi[1:] - mesh.xi[:-1]).abs().min()) * 0.5   # ref [-1,1]
         dx_min = gll_gap * min(float(mesh.dx_e), float(mesh.dz_e))
         pole_gap = alpha_max / 8.0 * dx_min / max(float(Lx), float(Lz))
+    return elastic_profile_from_damping(
+        d_x, alpha_x, d_z, alpha_z, corner=has_dx & has_dz, in_pml=has_dx | has_dz,
+        dt=dt, pole_gap=float(pole_gap), sides=sides, pml_thickness=float(max(Lx, Lz)),
+        outer_edge_idx=outer_pml_edge_nodes(mesh, sides), mpml_ratio=mpml_ratio)
+
+
+def elastic_profile_from_damping(d_x, alpha_x, d_z, alpha_z, *, corner, in_pml, dt, pole_gap,
+                                 sides, pml_thickness, outer_edge_idx,
+                                 mpml_ratio=0.0) -> ElasticCPMLProfile:
+    """The :class:`ElasticCPMLProfile` of the damping ``d_x``, ``d_z`` and frequency shifts
+    ``alpha_x``, ``alpha_z`` at every element GLL node (``(E, ngll, ngll)``). ``in_pml``
+    marks the layer's nodes and ``corner`` those both axes damp, whose poles are kept
+    ``pole_gap`` apart (``_separate_poles``): :func:`build_elastic_cpml` takes them from
+    where the damping is non-zero, :func:`~sweep.sem.cpml.specfem.build_elastic_cpml_specfem`
+    from element flags. ``outer_edge_idx`` are the nodes of the rigid outer wall."""
     alpha_x, beta_x, d_x, alpha_z, beta_z, d_z = _separate_poles(
         alpha_x, d_x, alpha_z, d_z, corner, float(pole_gap))
 
@@ -303,19 +315,19 @@ def build_elastic_cpml(
 
     # Mask the recursive-convolution coefficients to zero outside the PML so the
     # (unused) memory branches never accumulate over the large-strain interior.
-    m = in_pml.to(dtype)
+    m = in_pml.to(d_x.dtype)
 
     def _mask(c):
         c0, c1, c2 = c
         return (c0 * m, c1 * m, c2 * m)
 
     return ElasticCPMLProfile(
-        sides=tuple(sides), pml_thickness=float(max(Lx, Lz)),
+        sides=tuple(sides), pml_thickness=float(pml_thickness),
         node_in_pml=in_pml,
         Sx0=one, Sx1=Sx1, Sx2=Sx2, zx1=_mask(zx1), zx2=_mask(zx2),
         Sz0=one, Sz1=Sz1, Sz2=Sz2, xz1=_mask(xz1), xz2=_mask(xz2),
         La1=La1, La2=La2, La3=La3, La4=La4, l1=_mask(l1), l2=_mask(l2),
-        outer_edge_idx=outer_pml_edge_nodes(mesh, sides),
+        outer_edge_idx=outer_edge_idx,
         mpml_ratio=float(mpml_ratio), dt=float(dt),
         d_x=d_x, alpha_x=alpha_x, d_z=d_z, alpha_z=alpha_z,
     )

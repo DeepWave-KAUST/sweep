@@ -201,6 +201,7 @@ nav:
               - Interfaces · a curved sea floor in 3-D: notebooks/sem/61_sem_seafloor3d.ipynb
               - Graded mesh · taller rows where the rock is faster: notebooks/sem/62_sem_graded_mesh.ipynb
               - Doubling layers · wider elements where the rock is faster: notebooks/sem/63_sem_doubling_layers.ipynb
+              - SPECFEM2D input · reading a case and running it as it is: notebooks/sem/64_sem_specfem2d_input.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/imaging/08_rtm_acoustic_marmousi.ipynb
@@ -298,3 +299,4 @@ nav:
           - Meshes, basis and C-PML: api/sem/mesh.md
           - SEMPropagator: api/sem/low_level.md
           - Parallel (DD): api/sem/parallel.md
+          - SPECFEM2D input: api/sem/io.md

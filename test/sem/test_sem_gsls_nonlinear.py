@@ -132,6 +132,7 @@ def _prop(eq, fit="nonlinear", abcn=12, **kw):
         kw.setdefault("receiver_type", ["p"])
         kw.setdefault("source_type", ["chi"])
     if eq is AcousticPotentialSEM2D:
+        opts["cpml_form"] = "nodal"      # the visco-acoustic form's C-PML
         kw.setdefault("density", RHO)
         kw.setdefault("receiver_type", ["p"])
         kw.setdefault("source_type", ["chi"])
