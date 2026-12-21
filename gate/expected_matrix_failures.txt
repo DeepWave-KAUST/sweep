@@ -19,6 +19,7 @@
 # mode as well; the wavelet is not compared.  The compiled wavelet slot still
 # holds the wrong value -- the refusal is what keeps it from being returned.
 acoustic1st2d/ckpt_recursive/c-cuda
+acoustic1st3d/ckpt_recursive/c-cuda
 acoustic_vti_1st_2d/ckpt_recursive/c-cuda
 acoustic_vti_1st_3d/ckpt_recursive/c-cuda
 das3d/bs/c-cuda

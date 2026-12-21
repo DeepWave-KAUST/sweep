@@ -36,6 +36,7 @@ if str(SRC_ROOT) not in sys.path:
 from sweep.equations import (  # noqa: E402
     Acoustic,
     Acoustic1st,
+    Acoustic1st3D,
     AcousticVTI1st,
     AcousticVTI1st3D,
     ElasticTTI2nd,
@@ -162,6 +163,7 @@ CASES = (
     # Variable-density first-order acoustic (p, vx, vz).  Like the VTI pair,
     # run with --scale cuda-suite: the rho gradient needs a resolved wavefield.
     Case("acoustic1st2d", Acoustic1st, (14, 16), "cpmls"),
+    Case("acoustic1st3d", Acoustic1st3D, (8, 8, 8), "cpmls"),
     # ---- source / receiver loading axes -------------------------------------
     # Every case above rides on the equation defaults, which for Elastic means
     # an explosive stress source recorded on velocities.  These add the corners

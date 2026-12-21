@@ -83,6 +83,9 @@ CASES = {
     # in ckpt mode, for the rho term on the in_cpml ring; + the two gradient
     # accumulators and the velocity pre-multiply grids in bs mode)
     "acoustic1st2d": (lambda mode: {"ckpt_chunk": 6, "bs_gpu": 8}.get(mode, 4), 2, ALL),
+    # scratch x/y/z, the zero state, seed p (+ seed vx, vy, vz in ckpt mode;
+    # + the two accumulators and the y / z velocity pre-multiply grids in bs)
+    "acoustic1st3d": (lambda mode: {"ckpt_chunk": 8, "bs_gpu": 10}.get(mode, 5), 3, ALL),
     "acoustic_vti_1st_3d": (lambda mode: 6, 3, ALL),
     "das2d": (lambda mode: 15 if mode == "bs_gpu" else 9, 0, ALL),
     "das3d": (lambda mode: 19, 0, ("full", "ckpt_chunk")),

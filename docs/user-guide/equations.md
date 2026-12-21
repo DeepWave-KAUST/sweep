@@ -24,6 +24,7 @@ the classes' declarations.
 | `Acoustic` | `['vp']` | 2D | Second-order acoustic wave equation with CPML | ✅ |
 | `Acoustic3D` | `['vp']` | 3D | 3D counterpart of `Acoustic` | ✅ |
 | `Acoustic1st` | `['vp', 'rho']` | 2D | First-order velocity-pressure formulation (`impl='c'`: `cpmls` only) | ✅ |
+| `Acoustic1st3D` | `['vp', 'rho']` | 3D | 3D counterpart of `Acoustic1st` (`cpmls` only) | ✅ |
 | `ViscoAcoustic` | `['vp', 'Q', 'omega']` | 2D | Nearly constant-Q attenuation ([Zhu & Harris 2014](https://doi.org/10.1190/geo2013-0245.1)); decoupled dispersion / damping switches | ✅ |
 | `AcousticVRZ` | `['vp', 'z']` | 2D | Variable-density acoustic, impedance-style parameterization (``z`` = impedance) | ✅ |
 | `AcousticVRZ3D` | `['vp', 'z']` | 3D | 3D counterpart of `AcousticVRZ` | ✅ |

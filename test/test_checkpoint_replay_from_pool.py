@@ -26,6 +26,7 @@ SENTINEL = 1e-3
 CASES = {
     "acoustic_vti_1st_2d": ("acoustic_vti_1st_2d", 1, ("ckpt_chunk",)),
     "acoustic1st2d": ("acoustic1st2d", 1, ("ckpt_chunk",)),
+    "acoustic1st3d": ("acoustic1st3d", 1, ("ckpt_chunk",)),
     "acoustic_vti_1st_3d": ("acoustic_vti_1st_3d", 1, ("ckpt_chunk",)),
     "vrz3d": ("acoustic_vrz3d", 1, ("ckpt_chunk", "ckpt_recursive")),
     "born2d": ("acoustic_born2d", 1, ("ckpt_chunk",)),

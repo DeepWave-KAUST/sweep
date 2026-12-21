@@ -55,6 +55,12 @@ and this project adheres to
   gives a value that follows the PML width, for use with `max_vel` = the
   model's maximum velocity; on Acoustic and Elastic from 20 cells on it
   reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- `Acoustic1st3D`: the 3-D variable-density first-order acoustic equation
+  (`p`, `vx`, `vy`, `vz`; `pml_type='cpmls'`), on eager and on `impl='c'`
+  (CUDA core and host core) with the same coverage as `Acoustic1st`: forward,
+  the `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint
+  memory. No free surface, no recursive checkpointing on `impl='c'`, no
+  source-wavelet gradient on `impl='c'`.
 - `Acoustic1st` runs on `impl='c'` (CUDA core and host core): forward, the
   `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint memory,
   `pml_type='cpmls'`. Records and gradients match a float64 restatement of the

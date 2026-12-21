@@ -85,6 +85,7 @@ CASES = {
     "acoustic_vti_1st_2d": (4, 4, _vti, "acoustic_vti_1st_2d"),
     "acoustic_vti_1st_3d": (4, 4, _vti, "acoustic_vti_1st_3d"),
     "acoustic1st2d": (2, 2, _acoustic1st, "acoustic1st2d"),
+    "acoustic1st3d": (2, 2, _acoustic1st, "acoustic1st3d"),
     "vrz2d": (1, 1, _vrz, "acoustic_vrz2d"),
     "vrz3d": (1, 1, _vrz, "acoustic_vrz3d"),
     "visco2d": (3, 3, _visco, "visco_acoustic2d"),

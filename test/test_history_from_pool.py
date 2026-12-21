@@ -36,6 +36,7 @@ CASES = {
     "elastic_tti_2nd2d": "elastic_tti_2nd2d",
     "acoustic_vti_1st_2d": "acoustic_vti_1st_2d",
     "acoustic1st2d": "acoustic1st2d",
+    "acoustic1st3d": "acoustic1st3d",
     "visco2d": "visco_acoustic2d",
     "vrz3d": "acoustic_vrz3d",
 }

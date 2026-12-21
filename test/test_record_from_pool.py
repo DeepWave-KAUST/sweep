@@ -38,6 +38,7 @@ CASES = {
     "das_mu2d": ("das_mu2d", 4),
     "acoustic_vti_1st_2d": ("acoustic_vti_1st_2d", 4),
     "acoustic1st2d": ("acoustic1st2d", 4),
+    "acoustic1st3d": ("acoustic1st3d", 4),
     "elastic_tti_sg2d": ("elastic_tti_sg2d", 4),
     "elastic_tti_2nd2d": ("elastic_tti_2nd2d", 4),
 }

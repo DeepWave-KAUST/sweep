@@ -50,6 +50,7 @@ RESIDUAL = {
     ("elastic_tti_sg3d", "ckpt_chunk"): 0,
     ("acoustic_vti_1st_2d", "ckpt_chunk"): 0,
     ("acoustic1st2d", "ckpt_chunk"): 0,
+    ("acoustic1st3d", "ckpt_chunk"): 0,
     ("acoustic_vti_1st_3d", "ckpt_chunk"): 0,
     ("das2d", "ckpt_chunk"): 0, ("das2d", "ckpt_recursive"): 0,
     ("das3d", "ckpt_chunk"): 0, ("das3d", "ckpt_recursive"): 0,

@@ -48,6 +48,7 @@ if SOURCE_IMPORT and str(SRC_DIR) not in sys.path:
 from sweep.equations import (  # noqa: E402
     Acoustic,
     Acoustic1st,
+    Acoustic1st3D,
     Acoustic3D,
     AcousticBorn,
     AcousticBorn3D,
@@ -191,6 +192,12 @@ SOLVERS = {
     # recursive checkpointing, no boundary compression, no free surface.
     "acoustic1st2d": SolverSpec(
         "acoustic1st2d", Acoustic1st, 2, ("vp", "rho"), ("p",), ("p",), "cpmls",
+        supported_modes=("full", "bs_gpu", "bs_cpu", "bs_cpu_pinned", "bs_disk",
+                         "bs_disk_async", "ckpt_chunk", "ckpt_chunk_cpu"),
+        supported_scenarios=("interior", "fd_edge"),
+    ),
+    "acoustic1st3d": SolverSpec(
+        "acoustic1st3d", Acoustic1st3D, 3, ("vp", "rho"), ("p",), ("p",), "cpmls",
         supported_modes=("full", "bs_gpu", "bs_cpu", "bs_cpu_pinned", "bs_disk",
                          "bs_disk_async", "ckpt_chunk", "ckpt_chunk_cpu"),
         supported_scenarios=("interior", "fd_edge"),
@@ -401,6 +408,7 @@ def require_cuda_bindings(solver_keys: list[str]):
         "acoustic_vti_1st_2d": "acoustic_vti_1st_2d",
         "acoustic_vti_1st_3d": "acoustic_vti_1st_3d",
         "acoustic1st2d": "acoustic1st2d",
+        "acoustic1st3d": "acoustic1st3d",
     }
     for key in solver_keys:
         prefix = prefixes[key]

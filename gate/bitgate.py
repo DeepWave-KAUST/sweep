@@ -165,11 +165,12 @@ ALL_SOLVERS = (
     "visco2d",
     # Added 2026-12-16 with its CUDA backend.
     "acoustic1st2d",
+    "acoustic1st3d",
 )
 
-# das2d / das3d declare supported_scenarios=('interior',), acoustic1st2d has no
-# free surface; everything else takes free_surface too.
-_INTERIOR_ONLY = ("das2d", "das3d", "acoustic1st2d")
+# das2d / das3d declare supported_scenarios=('interior',), acoustic1st2d / 3d
+# have no free surface; everything else takes free_surface too.
+_INTERIOR_ONLY = ("das2d", "das3d", "acoustic1st2d", "acoustic1st3d")
 
 
 def _topography(kind: str, nx: int, ny: int | None = None):
