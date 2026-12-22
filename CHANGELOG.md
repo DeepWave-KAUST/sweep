@@ -10,6 +10,16 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **A SPECFEM3D_GLOBE run directory as it is** (`sweep.sem.globe`):
+  `test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` reads a run's mesh, model,
+  source and stations, switches on what its Par_file switches on (attenuation, transverse
+  isotropy or full anisotropy, gravity, rotation, the ocean load, ellipticity, topography) and
+  writes sweep's records next to SPECFEM's with their differences; `--mode compat` takes
+  SPECFEM's side where the two codes choose differently, `--mode native` sweep's own. It is
+  the script behind the user guide's comparison tables. `read_par_file`,
+  `read_solver_output`, `read_attenuation_bin` and `SpecfemMesh` are now exported from
+  `sweep.sem.globe`, and the user guide's "From a SPECFEM3D_GLOBE run" gives the lines
+  from a run directory to `simulate` and where each Par_file switch goes.
 - **Monochromatic CMT sources and given source elements** (`sweep.sem.globe`):
   `read_cmtsolution(path, monochromatic=True)` reads SPECFEM's `USE_MONOCHROMATIC_CMT_SOURCE`
   (the half duration a period, a sine tapered in over the first 200 s, the run from `t = 0`);

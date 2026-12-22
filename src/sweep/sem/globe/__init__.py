@@ -32,9 +32,10 @@ from .solver import GlobeSEM3D, specfem_grad_ln_rho
 from .sources import (CMTSolution, ForceSolution, Station, cmt_source_array,
                       force_source_array, heaviside_stf, read_cmtsolution, read_forcesolution,
                       read_stations, source_time_function, source_timing)
-from .specfem import (read_seismograms, read_specfem_mesh, specfem_attenuation, specfem_interface_radii,
-                      specfem_interface_rho, specfem_locate, specfem_ocean_load, specfem_one_crust,
-                      specfem_shape, specfem_transverse)
+from .specfem import (SpecfemMesh, read_attenuation_bin, read_par_file, read_seismograms,
+                      read_solver_output, read_specfem_mesh, specfem_attenuation,
+                      specfem_interface_radii, specfem_interface_rho, specfem_locate,
+                      specfem_ocean_load, specfem_one_crust, specfem_shape, specfem_transverse)
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
@@ -48,4 +49,5 @@ __all__ = [
     "EarthShape", "InternalTopography", "MohoStretching", "Topography", "read_topography", "specfem_ocean_load", "specfem_one_crust", "specfem_shape", "specfem_interface_radii",
     "specfem_interface_rho",
     "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
+    "SpecfemMesh", "read_par_file", "read_solver_output", "read_attenuation_bin",
 ]

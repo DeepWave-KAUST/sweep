@@ -118,6 +118,30 @@ is built on it.
 
 ::: sweep.sem.globe.specfem_ocean_load
 
+::: sweep.sem.globe.specfem.SpecfemMesh
+
+::: sweep.sem.globe.specfem_locate
+
+::: sweep.sem.globe.specfem_interface_rho
+
+::: sweep.sem.globe.specfem_interface_radii
+
+::: sweep.sem.globe.specfem_one_crust
+
+::: sweep.sem.globe.read_par_file
+
+::: sweep.sem.globe.read_solver_output
+
+::: sweep.sem.globe.read_seismograms
+
+::: sweep.sem.globe.read_attenuation_bin
+
+::: sweep.sem.globe.read_cmtsolution
+
+::: sweep.sem.globe.read_forcesolution
+
+::: sweep.sem.globe.read_stations
+
 ::: sweep.sem.boundary_element_faces
 
 ## Mass matrix

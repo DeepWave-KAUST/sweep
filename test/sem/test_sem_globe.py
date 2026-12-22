@@ -1,7 +1,7 @@
 """The whole-Earth SEM (sweep.sem.globe) on the CPU: PREM, geography, the
 cubed-sphere mesher, the coupled solver's operators, an end-to-end run and the
 SPECFEM3D_GLOBE readers. The comparison against SPECFEM itself (rounding level on
-its own mesh, 30 min of record) is in _sem_global of the campaign notes, not here."""
+its own mesh, 30 min of record) is ``test/sem/specfem_compare/run_compare_globe.py``, not here."""
 
 import math
 import os

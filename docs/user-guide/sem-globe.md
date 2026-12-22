@@ -359,6 +359,81 @@ one process runs the parts' work from one thread: on two NVLinked cards `impl='c
 fast as two ranks, on four across the CPUs slower (2.1 ms elastic); it is for a model that
 does not fit one card.
 
+## From a SPECFEM3D_GLOBE run
+
+A run directory of SPECFEM3D_GLOBE (`DATA/`, `DATABASES_MPI/`, `OUTPUT_FILES/`) is read as it
+is: the mesh with all its slices merged, the model its mesher stored on the GLL nodes, the
+source, the stations and the seismograms.
+
+```python
+import numpy as np
+import torch
+from sweep.sem.globe import (GlobeSEM3D, read_cmtsolution, read_par_file, read_seismograms,
+                             read_specfem_mesh, read_stations, simulate, specfem_attenuation,
+                             specfem_interface_radii, specfem_ocean_load, specfem_shape,
+                             specfem_transverse)
+
+run = "/path/to/the/run"
+par = read_par_file(f"{run}/DATA/Par_file")
+on = lambda key: par.get(key, ".false.").lower().startswith(".t")
+
+sm = read_specfem_mesh(f"{run}/DATABASES_MPI", device="cuda", shape=specfem_shape(run))
+rho, kappa, mu = (torch.as_tensor(sm.specfem[k], dtype=torch.float64, device="cuda")
+                  for k in ("rho", "kappa", "mu"))          # SPECFEM's values on its GLL nodes, SI
+eq = GlobeSEM3D.build(
+    sm.mesh, sm.fluid, rho, kappa, mu,
+    attenuation=(specfem_attenuation(sm, memory=not on("PARTIAL_PHYS_DISPERSION_ONLY"))
+                 if on("ATTENUATION") else None),
+    transverse=specfem_transverse(sm) if "tiso" in sm.specfem else None,
+    gravity=on("GRAVITY"), rotation=on("ROTATION"),
+    ocean=specfem_ocean_load(sm, device="cuda") if on("OCEANS") else None,
+    interface_radii=specfem_interface_radii(par["MODEL"]))
+
+specfem = read_seismograms(f"{run}/OUTPUT_FILES")     # {"NET.STA": (time (n,), (n, 3) N, E, up)}
+time = next(iter(specfem.values()))[0]
+stations = [s for s in read_stations(f"{run}/DATA/STATIONS") if s.key in specfem]
+rec = simulate(eq, read_cmtsolution(f"{run}/DATA/CMTSOLUTION"), stations,
+               dt=float(np.round(np.median(np.diff(time)), 12)), nt=len(time) - 1, impl="c")
+# rec.data[r, k] is SPECFEM's sample k + 1 of station r
+theirs = np.stack([specfem[s.key][1][1:] for s in stations])
+```
+
+On the `NEX = 32` runs of the next section these lines give SPECFEM's records to 1e-4 in
+median (elastic, and TI with attenuation; 1.6e-4 with gravity and rotation), three of the 387
+traces above 1e-3 and one at 1.5e-2. That distance is not the solver's: it is the few
+places where the two codes choose differently, the station SPECFEM extrapolates first
+among them, and with SPECFEM's choices the same runs agree to rounding (next section).
+
+What a Par_file sets, and where it goes:
+
+| SPECFEM3D_GLOBE | sweep |
+|---|---|
+| the mesh (`NEX_XI`, `NPROC_XI`, six chunks) | `read_specfem_mesh(DATABASES_MPI)`, or `cubed_sphere_mesh(nex)` for sweep's own |
+| `MODEL` | the values the mesher stored, `sm.specfem["rho" / "kappa" / "mu"]`; on sweep's mesh `prem_on_mesh`, `prem_ti_on_mesh`, or any values on the GLL nodes |
+| `ATTENUATION`, `PARTIAL_PHYS_DISPERSION_ONLY` | `attenuation=specfem_attenuation(sm, memory=)`, or `q_attenuation(qmu, band)` |
+| a transversely isotropic or anisotropic `MODEL` | `transverse=specfem_transverse(sm)`; `anisotropy=` with the run's `sm.specfem["aniso"]` and `sm.specfem["cij"]` |
+| `GRAVITY`, `ROTATION` | `gravity=True`, `rotation=True` |
+| `OCEANS` | `ocean=specfem_ocean_load(sm)`, or `ocean_load(mesh, topography)` |
+| `ELLIPTICITY`, `TOPOGRAPHY` | `specfem_shape(run)`, or `EarthShape(ellipticity=, topography=)` |
+| `CMTSOLUTION`, `FORCESOLUTION`, `STATIONS` | `read_cmtsolution`, `read_forcesolution`, `read_stations` |
+| the time step and `RECORD_LENGTH_IN_MINUTES` | `dt=`, `nt=` of `simulate` |
+| `GPU_MODE` | `impl="c"` |
+| the MPI slices | `devices=[...]` or `devices="dist"` ([several GPUs](#several-gpus)) |
+| `MOVIE_VOLUME` | `snapshot_times=` (eager) |
+| `SIMULATION_TYPE = 3` with `SAVE_FORWARD` | `backward()` of a loss of `rec.seis` ([gradients](#gradients-against-specfems-adjoint-kernels)) |
+| `*.sem.ascii`, `output_solver.txt` | `read_seismograms`, `read_solver_output` |
+
+Not read: a run with `EXACT_MASS_MATRIX_FOR_ROTATION`, and a mesh of fewer than six chunks
+(the solver has no absorbing boundary). The readers take the databases of a single- or a
+double-precision build; the comparisons below are with a double-precision one.
+
+`test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` does the above for a run and
+writes both sets of records with their differences. Its `--mode compat` also takes SPECFEM's
+side where the two codes choose differently (the stations' elements, the source's Jacobian,
+the CMB / ICB densities, the outer core's `d ln ρ / dr`: the table at the end of the next
+section), `--mode native` sweep's own everywhere, PREM evaluated by sweep included; the
+numbers of the next section come from it.
+
 ## Against SPECFEM3D_GLOBE
 
 SPECFEM3D_GLOBE v8.1.0, built in double precision: six chunks, `NEX_XI = NEX_ETA = 32`
@@ -371,7 +446,7 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 
 | Run | Median | Max |
 | --- | --- | --- |
-| elastic, eager fp64, SPECFEM's conventions (`compare_globe.py --mode compat`) | 2.4e-13 | 1.4e-12 |
+| elastic, eager fp64, SPECFEM's conventions (`run_compare_globe.py --mode compat`) | 2.4e-13 | 1.4e-12 |
 | elastic, eager fp64, sweep's own (`--mode native`) | 1.3e-4 | 1.5e-2 |
 | elastic, `impl='c'` (fp32), SPECFEM's conventions | 1.0e-5 | 7.0e-5 |
 | elastic, eager fp32, SPECFEM's conventions | 8.8e-6 | 1.0e-4 |
@@ -507,7 +582,7 @@ The four places where the two codes may differ, each taken alone from SPECFEM's 
 | a station taken in the element of the nearest inner GLL point, extrapolated up to `|ξ| = 1.099` (30 of the 129) | the element that holds it | up to 1.5e-2 at six stations |
 | the source's inverse Jacobian interpolated | its exact value | 8e-9, 5e-8 |
 
-`compare_globe.py` and the case live in the campaign notes; the mesh and the PREM values were
+The mesh and the PREM values were
 checked on the way: the Jacobian against SPECFEM's stored `xix .. gammaz` to 4e-12 (the
 copies of a node differ by rounding in the thin crust elements), the masses to 2e-14, PREM
 outside the inner core to 1e-15, the source's `(ξ, η, γ)` to 1e-15.
