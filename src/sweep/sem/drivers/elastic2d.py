@@ -1,5 +1,5 @@
-"""The 2-D elastic C-PML drivers on CUDA (SPECFEM2D-style 2nd-order
-displacement CPML): the fused single-domain Function (``prop_c``'s
+"""The 2-D elastic C-PML drivers on CUDA (the 2nd-order displacement
+C-PML of Xie et al. 2014): the fused single-domain Function (``prop_c``'s
 ``_SEMElasticCpmlC``, shot-batchable over one shared model) and the strip
 Function of ``dd`` (``_SEMElasticCpmlDDC``). Differentiable inputs: lam, mu,
 lam2mu (stress), inv_M (mass), w_rho_J (the rho-weighted quadrature factor

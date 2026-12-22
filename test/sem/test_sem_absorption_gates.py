@@ -4,7 +4,7 @@ Big-domain SUBTRACTION with receivers strictly outside the PML band. This is
 not decay-to-floor: measured on this suite, decay-to-floor passes with two
 orders of magnitude to spare at a boundary reflection coefficient of 0.4-0.5
 and SATURATES below R~0.2 -- a worse PML scores better -- so it certifies
-stability, nothing else. Until this file, the SPECFEM2D-ported displacement
+stability, nothing else. Until this file, the displacement
 C-PML (cpml/elastic.py) had never had its absorption measured at all.
 
 Geometry shared by every case:
@@ -91,7 +91,7 @@ _CASES_2D = {
         make=lambda m, cp: AcousticPotentialSEM2D.build(
             m, _full2(m, VP), _full2(m, RHO), dirichlet=("top",), cpml=cp),
         kind="scalar", payload=(1e6,), cmax=VP),
-    "elastic_displacement": dict(          # the SPECFEM2D port, never gated
+    "elastic_displacement": dict(          # the displacement C-PML, never gated
         builder=build_elastic_cpml,
         make=lambda m, cp: ElasticSEM2DDeformed.build(
             m, _full2(m, VP), _full2(m, VS), _full2(m, RHO), cpml=cp),

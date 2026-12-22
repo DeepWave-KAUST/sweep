@@ -105,7 +105,7 @@ decomposition and illumination on `impl='c'` is in
 | `AcousticSEM3D` | `['vp']` | hex8 | 3D | 3-D acoustic, flat mesh | ✅ | ✅ (fp32/bf16/int8) |
 | `AcousticSEM3DDeformed` | `['vp']` | hex27 | 3D | 3-D acoustic with topography | ✅ | ✅ (fp32/bf16/int8) |
 | `ElasticSEM2D` | `['vp', 'vs', 'rho']` | quad4 | 2D | 2nd-order displacement (Newmark), flat; **no C-PML** — superseded by the Deformed form | ❌ | eager |
-| `ElasticSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | SPECFEM2D-style displacement elastic: topography + C-PML | ✅ | ✅ (C-PML; fp32/bf16/int8) |
+| `ElasticSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | Displacement elastic (SPECFEM2D's scheme): topography + C-PML | ✅ | ✅ (C-PML; fp32/bf16/int8) |
 | `ElasticSEM3D` | `['vp', 'vs', 'rho']` | hex8 | 3D | 3-D displacement elastic; **no C-PML** (3-D displacement C-PML is not modelled) | ✅ | eager |
 | `ElasticSEM3DDeformed` | `['vp', 'vs', 'rho']` | hex27 | 3D | 3-D displacement elastic with topography; **no C-PML** | ✅ | eager |
 | `ElasticVSSEM2DDeformed` | `['vp', 'vs', 'rho']` | quad9 | 2D | 1st-order velocity–stress elastic: topography + C-PML | ✅ | eager |
