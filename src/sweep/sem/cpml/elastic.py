@@ -1,46 +1,37 @@
-"""SPECFEM2D-style CPML for the 2nd-order *displacement* elastic SEM (K_MAX = 1).
+"""C-PML for the 2nd-order *displacement* elastic SEM on Quad9, after Xie, Komatitsch,
+Martin & Matzen (2014): the scheme SPECFEM2D runs, which
+``test/sem/specfem_compare/run_compare_absorb.py`` compares the records against.
 
-Faithful port of SPECFEM2D's elastic C-PML (``pml_compute.f90``,
-``pml_compute_memory_variables.f90``, ``pml_compute_accel_contribution.f90``).
-The 2nd-order displacement form needs **three** ingredients, all of which this
-profile precomputes per element-GLL node:
+Each axis stretches its coordinate by ``s_x(w) = 1 + d_x / (alpha_x + i w)`` (``kappa = 1``:
+no real stretching), the damping ``d_x`` rising into the layer and the frequency shift
+``alpha_x`` falling to zero at its outer edge (Komatitsch & Martin 2007). Written for the
+displacement, the stretched equation needs three things, which this profile precomputes at
+every element GLL node:
 
-1. **Strain stretching** (``lik_parameter_computation``).  The displacement
-   gradients are convolution-stretched *asymmetrically* before the stress:
-   the ``∂/∂x`` derivatives (``dux_dx, duz_dx``) use one coefficient triple
-   ``(Sx0, Sx1, Sx2)`` (SPECFEM ``A5,A6,A7`` from the ``index_ik = 31`` call),
-   the ``∂/∂z`` derivatives (``dux_dz, duz_dz``) use ``(Sz0, Sz1, Sz2)``
-   (``A8,A9,A10`` from the ``index_ik = 13`` call).  Each derivative carries two
-   recursive-convolution memory branches.
+1. **Stretched strains.** In the stress the x-derivatives ``dux/dx, duz/dx`` carry the ratio
+   ``s_z / s_x`` and the z-derivatives ``s_x / s_z``. In partial fractions a ratio is
+   ``1 + R_1 / (i w + p_1) + R_2 / (i w + p_2)``: the derivative plus two memories, each the
+   recursive convolution of the derivative with ``exp(-p t)``. ``(Sx0, Sx1, Sx2) = (1, R_1,
+   R_2)`` with the convolution weights ``zx1, zx2`` for the x-derivatives, ``(Sz0, Sz1, Sz2)``
+   and ``xz1, xz2`` for the z-derivatives (``_ratio_residues``).
+2. **Non-symmetric stress** (in the equation, not here): each normal stress takes its own
+   derivative stretched and the other raw, and of the two shear stresses, ``sigma_zx`` into
+   ``accel_x`` and ``sigma_xz`` into ``accel_z``, each stretches one of its two derivatives, so
+   ``sigma_xz != sigma_zx`` in the layer and the divergence is assembled from four stresses.
+3. **Damping of the acceleration.** The inertia is multiplied by ``s_x s_z``, whose partial
+   fractions and ``(i w)^2 / (i w + p) = i w - p + p^2 / (i w + p)`` give the term
+   ``w rho |J| (La1 v + La2 u + La3 m_1 + La4 m_2)`` with two memories of the displacement
+   (weights ``l1, l2``; ``_inertia_residues``); ``La1 = d_x + d_z``. Without it the
+   displacement form is unstable: it blows up after a few thousand steps even on a flat mesh.
 
-2. **Asymmetric stress** (in the equation, not here).  With κ = 1::
-
-       σ_xx = (λ+2μ)·dux_dx̃ + λ·duz_dz          (dux_dx̃ stretched, duz_dz raw)
-       σ_zz = (λ+2μ)·duz_dz̃ + λ·dux_dx
-       σ_zx = μ·(duz_dx + dux_dz̃)                (goes into accel_x)
-       σ_xz = μ·(dux_dz + duz_dx̃)                (goes into accel_z)
-
-   so σ_xz ≠ σ_zx in the layer — the divergence is assembled non-symmetrically.
-
-3. **Acceleration / mass contribution** (``l_parameter_computation`` +
-   ``pml_compute_accel_contribution_elastic``).  A damping term is subtracted
-   from the acceleration::
-
-       accel_PML = w_α w_β ρ |J| · (La1·v + La2·u + La3·rmem1 + La4·rmem2)
-
-   with its own two memory branches ``rmem1, rmem2`` convolving the
-   displacement.  This LHS term (missing from the earlier opt-in attempt) is
-   what makes the 2nd-order displacement CPML *stable* — without it the layer
-   blows up around nt≈2000 even on a flat mesh.
-
-Because ``K_MAX = 1`` (no real coordinate stretching, ``κ = 1``) the PML mass
-factor ``A0`` is identically 1. The mass the step divides by still takes
-SPECFEM2D's Newmark term ``dt/2 · w ρ |J| · La1`` (``La1 = d_x + d_z``), which
-with the step's ``La1·v`` on the backward-difference velocity centres the
+The mass the step divides by takes the Newmark half of that damping, ``dt/2 * w rho |J| *
+La1``, which with the step's ``La1 * v`` on the backward-difference velocity centres the
 damping in time (the equation's ``build``; the profile keeps ``dt``).
 
-Region constants (implicit in ``d_x>0`` / ``d_z>0``) match SPECFEM2D
-``setup/constants.h.in``: ``CPML_X_ONLY = 1, CPML_Z_ONLY = 2, CPML_XZ = 3``.
+The recursive convolution is the second-order one of Xie et al. (2014, eq. 60 and appendix
+D), ``recursive_convolution_weights``. In the corner elements, where both axes damp, the
+residues divide by differences between the poles of the two axes; ``build_elastic_cpml``
+moves poles that fall within ``pole_gap`` of each other apart first.
 """
 
 from __future__ import annotations
@@ -54,30 +45,28 @@ import torch
 from ..mesh.quad9 import Quad9Mesh
 from ._axis import inner_edge_tol
 
-_TINY = 1.0e-20
 
+def recursive_convolution_weights(rate, dt: float):
+    """Weights of the second-order recursive convolution with ``exp(-rate t)`` (Xie et al.
+    2014, eq. 60 and D6): a memory ``m`` of the field ``f`` advances as ``m' = w0 m + w1 f' +
+    w2 f``. With ``h = rate dt / 2``::
 
-def _compute_coef_convolution(bb: torch.Tensor, dt: float):
-    """Discrete recursive-convolution coefficients (SPECFEM ``compute_coef_convolution``).
+        w0 = exp(-2 h),   w1 = dt/2 * (1 - exp(-h)) / h,   w2 = w1 exp(-h)
 
-    ``coef0 = exp(-bb·dt)``; ``coef1 = (1 − exp(-½ bb dt)) / bb``;
-    ``coef2 = coef1 · exp(-½ bb dt)``.  Limit ``bb → 0``: coef0 → 1, coef1,
-    coef2 → ½ dt.
-    """
-    half = 0.5 * bb * dt
-    e_half = torch.exp(-half)
-    coef0 = e_half * e_half
-    bb_safe = torch.where(bb.abs() > _TINY, bb, torch.ones_like(bb))
-    coef1 = torch.where(bb.abs() > _TINY, (1.0 - e_half) / bb_safe,
-                        torch.full_like(bb, 0.5 * dt))
-    coef2 = coef1 * e_half
-    return coef0, coef1, coef2
+    and ``w1 = w2 = dt/2`` at ``rate = 0``, the integrator."""
+    h = 0.5 * dt * rate
+    nz = h != 0
+    phi = torch.where(nz, -torch.expm1(-h) / torch.where(nz, h, torch.ones_like(h)),
+                      torch.ones_like(h))
+    w1 = 0.5 * dt * phi
+    return torch.exp(-2.0 * h), w1, w1 * torch.exp(-h)
 
 
 def _build_damping_axis(coord, lo, hi, *, side_low, side_high,
                         pml_L, d_max, alpha_max, poly, dtype):
-    """SPECFEM damping/frequency-shift profile along one axis. A node within
-    round-off of the inner edge is outside, on both sides (``inner_edge_tol``)."""
+    """Damping (polynomial) and frequency shift (linear, to zero at the outer edge) along
+    one axis. A node within round-off of the inner edge is outside, on both sides
+    (``inner_edge_tol``)."""
     d = torch.zeros_like(coord)
     alpha = torch.zeros_like(coord)
     tol = inner_edge_tol(lo, hi, coord.dtype)
@@ -96,10 +85,6 @@ def _build_damping_axis(coord, lo, hi, *, side_low, side_high,
     return d, alpha
 
 
-def _safe_div(num, den):
-    return num / torch.where(den.abs() > _TINY, den, torch.ones_like(den))
-
-
 def outer_pml_edge_nodes(mesh, sides) -> torch.Tensor:
     """Global node indices on the OUTER boundary of the PML (the domain edge on
     each absorbing side): the rigid-wall termination.
@@ -110,7 +95,7 @@ def outer_pml_edge_nodes(mesh, sides) -> torch.Tensor:
     while its paired stretch coefficient is ``~d_max`` (largest at the outer
     edge). Left free (Neumann), that integrator accumulates the outer-edge
     field without bound and the layer blows up (worst at a free-surface∩PML
-    corner). Pinning u=0 there — SPECFEM2D's standard PML termination — keeps
+    corner). Pinning u=0 there (the usual C-PML termination; SPECFEM2D does the same) keeps
     the field, hence the integrator input, at zero. Excludes the ``top`` free
     surface even if the profile does not damp it."""
     xg, zg = mesh.x_global, mesh.z_global
@@ -127,97 +112,52 @@ def outer_pml_edge_nodes(mesh, sides) -> torch.Tensor:
     return torch.nonzero(mask, as_tuple=False).reshape(-1)
 
 
-def _lik_parameters(kx, bx, ax, kz, bz, az, mX, mZ, mXZ, index_ik, dt):
-    """Vectorised port of SPECFEM ``lik_parameter_computation`` (strain stretch).
+def _ratio_residues(d_n, a_n, b_n, d_d, a_d, b_d, corner):
+    """Partial fractions of the ratio of two axes' stretches, ``s_n / s_d`` with ``s = 1 + d /
+    (alpha + i w) = (i w + beta) / (i w + alpha)``, ``beta = alpha + d``::
 
-    Arguments are the *first* coordinate triple ``(kx,bx,ax)`` and the *second*
-    triple ``(kz,bz,az)`` exactly as passed at the Fortran call site; ``index_ik``
-    is 13 or 31 and permutes which physical region maps to the X-only / Z-only
-    branch.  ``mX, mZ, mXZ`` are boolean masks of the *actual* element region
-    (X-only / Z-only / corner).  Returns ``(A0, A1, A2, c1, c2)`` where ``c1``
-    and ``c2`` are ``(coef0, coef1, coef2)`` tuples for branch 1 (bb = ax) and
-    branch 2 (bb = bz)."""
-    if index_ik == 13:
-        m_xbranch, m_zbranch = mX, mZ          # X_ONLY_TEMP = X_ONLY
-    elif index_ik == 31:
-        m_xbranch, m_zbranch = mZ, mX          # X_ONLY_TEMP = Z_ONLY
-    else:
-        raise ValueError("index_ik must be 13 or 31")
+        s_n / s_d = 1 + R_n / (i w + alpha_n) + R_d / (i w + beta_d)
 
-    A0 = torch.ones_like(ax)
-    A1 = torch.zeros_like(ax)
-    A2 = torch.zeros_like(ax)
-
-    # corner (XZ)
-    gamma_x = _safe_div(ax * bz + ax ** 2 + 2.0 * bx * az - 2.0 * ax * (bx + az),
-                        bz - ax)
-    gamma_z = _safe_div(ax * bz + bz ** 2 + 2.0 * bx * az - 2.0 * bz * (bx + az),
-                        ax - bz)
-    A0 = torch.where(mXZ, kx / kz, A0)
-    A1 = torch.where(mXZ, 0.5 * (kx / kz) * (gamma_x - ax), A1)
-    A2 = torch.where(mXZ, 0.5 * (kx / kz) * (gamma_z - bz), A2)
-
-    # X-branch content (bar_A_0 = kappa_x, A1 = beta_x - alpha_x, A2 = 0)
-    A0 = torch.where(m_xbranch, kx, A0)
-    A1 = torch.where(m_xbranch, bx - ax, A1)
-    A2 = torch.where(m_xbranch, torch.zeros_like(ax), A2)
-
-    # Z-branch content (bar_A_0 = 1/kappa_z, A1 = 0, A2 = -(beta_z - alpha_z))
-    A0 = torch.where(m_zbranch, 1.0 / kz, A0)
-    A1 = torch.where(m_zbranch, torch.zeros_like(ax), A1)
-    A2 = torch.where(m_zbranch, -(bz - az), A2)
-
-    c1 = _compute_coef_convolution(ax, dt)     # bb_1 = alpha_x_arg
-    c2 = _compute_coef_convolution(bz, dt)     # bb_2 = beta_z_arg
-    return A0, A1, A2, c1, c2
+    Where one axis alone damps the other factor is 1: ``R_n = d_n`` (``d_d = 0``) or ``R_d =
+    -d_d`` (``d_n = 0``). In the ``corner`` both act and the residues couple through ``beta_d -
+    alpha_n``, which the pole separation keeps away from zero."""
+    den = torch.where(corner, b_d - a_n, torch.ones_like(a_n))
+    r_n = torch.where(corner, d_n * (a_d - a_n) / den, d_n)
+    r_d = torch.where(corner, d_d * (b_n - b_d) / den, -d_d)
+    return r_n, r_d
 
 
-def _l_parameters(kx, bx, ax, kz, bz, az, mX, mZ, mXZ, dt):
-    """Vectorised port of SPECFEM ``l_parameter_computation`` (accel / mass term).
+def _inertia_residues(d_x, a_x, b_x, d_z, a_z, b_z, corner):
+    """Partial fractions of the product of the two stretches, ``s_x s_z = 1 + P_x / (i w +
+    alpha_x) + P_z / (i w + alpha_z)``: ``P_x = d_x`` where z does not damp, in the ``corner``
+    ``P_x = d_x (beta_z - alpha_x) / (alpha_z - alpha_x)`` and ``P_z`` by symmetry; ``P_x + P_z
+    = d_x + d_z`` always."""
+    den = torch.where(corner, a_z - a_x, torch.ones_like(a_x))
+    p_x = torch.where(corner, d_x * (b_z - a_x) / den, d_x)
+    p_z = torch.where(corner, -d_z * (b_x - a_z) / den, d_z)
+    return p_x, p_z
 
-    Returns ``(A0, A1, A2, A3, A4, c1, c2)`` with ``c1`` (bb = alpha_x) and
-    ``c2`` (bb = alpha_z) the ``(coef0, coef1, coef2)`` branches."""
-    A0 = torch.ones_like(ax)
-    A1 = torch.zeros_like(ax)
-    A2 = torch.zeros_like(ax)
-    A3 = torch.zeros_like(ax)
-    A4 = torch.zeros_like(ax)
 
-    # corner (XZ)
-    gamma_x = _safe_div(ax * az + ax ** 2 + 2.0 * bx * bz - 2.0 * ax * (bx + bz),
-                        az - ax)
-    gamma_z = _safe_div(ax * az + az ** 2 + 2.0 * bx * bz - 2.0 * az * (bx + bz),
-                        ax - az)
-    barA0 = kx * kz
-    A0 = torch.where(mXZ, barA0, A0)
-    A1 = torch.where(mXZ, 0.5 * barA0 * (gamma_x - ax + gamma_z - az), A1)
-    A2 = torch.where(mXZ, 0.5 * barA0 * (ax ** 2 - gamma_x * ax
-                                         + az ** 2 - gamma_z * az), A2)
-    A3 = torch.where(mXZ, 0.5 * barA0 * ax ** 2 * (gamma_x - ax), A3)
-    A4 = torch.where(mXZ, 0.5 * barA0 * az ** 2 * (gamma_z - az), A4)
+def _separate_poles(alpha_x, d_x, alpha_z, d_z, corner, gap):
+    """The corner residues divide by ``alpha_z - alpha_x``, ``beta_x - alpha_z`` and ``beta_z
+    - alpha_x``. Where two of those poles lie within ``gap`` of each other the second is moved
+    to ``2 gap`` above the first: of the two frequency shifts the larger one, then each
+    ``beta`` against the other axis's ``alpha``, the damping following (``d = beta - alpha``).
+    Only the ``corner`` is touched. Returns ``(alpha_x, beta_x, d_x, alpha_z, beta_z, d_z)``."""
+    def apart(p, q):
+        return torch.where(corner & ((p - q).abs() < gap), q + 2.0 * gap, p)
 
-    # X-only
-    A0 = torch.where(mX, kx, A0)
-    A1 = torch.where(mX, kx * (bx - ax), A1)
-    A2 = torch.where(mX, -kx * ax * (bx - ax), A2)
-    A3 = torch.where(mX, kx * ax ** 2 * (bx - ax), A3)
-    A4 = torch.where(mX, torch.zeros_like(ax), A4)
-
-    # Z-only
-    A0 = torch.where(mZ, kz, A0)
-    A1 = torch.where(mZ, kz * (bz - az), A1)
-    A2 = torch.where(mZ, -kz * az * (bz - az), A2)
-    A3 = torch.where(mZ, torch.zeros_like(ax), A3)
-    A4 = torch.where(mZ, kz * az ** 2 * (bz - az), A4)
-
-    c1 = _compute_coef_convolution(ax, dt)     # bb_1 = alpha_x
-    c2 = _compute_coef_convolution(az, dt)     # bb_2 = alpha_z
-    return A0, A1, A2, A3, A4, c1, c2
+    x_up = alpha_x > alpha_z
+    ax = torch.where(x_up, apart(alpha_x, alpha_z), alpha_x)
+    az = torch.where(x_up, alpha_z, apart(alpha_z, alpha_x))
+    bx, bz = apart(ax + d_x, az), apart(az + d_z, ax)
+    return (ax, bx, torch.where(corner, bx - ax, d_x),
+            az, bz, torch.where(corner, bz - az, d_z))
 
 
 @dataclass
 class ElasticCPMLProfile:
-    """Per-element-GLL SPECFEM-style coefficients for the 2nd-order elastic CPML.
+    """The C-PML coefficients of the 2nd-order displacement elastic SEM at every element GLL node.
 
     Every field has shape ``(E, ngll, ngll)``.  Outside the PML the strain
     coefficients reduce to a no-op (``S?0 = 1``, ``S?1 = S?2 = 0``) and the
@@ -229,27 +169,27 @@ class ElasticCPMLProfile:
     pml_thickness: float
     node_in_pml: torch.Tensor          # (E, ngll, ngll) bool — d_x>0 or d_z>0
 
-    # 1) strain stretch of ∂/∂x derivatives (dux_dx, duz_dx)  [SPECFEM A5,A6,A7]
+    # 1) the x-derivatives (dux_dx, duz_dx) stretched by s_z / s_x: derivative, two residues
     Sx0: torch.Tensor
     Sx1: torch.Tensor
     Sx2: torch.Tensor
-    zx1: tuple                         # (coef0, coef1, coef2) branch 1
+    zx1: tuple                         # the memories' (w0, w1, w2), poles alpha_z, beta_x
     zx2: tuple
 
-    # 1) strain stretch of ∂/∂z derivatives (dux_dz, duz_dz)  [SPECFEM A8,A9,A10]
+    # 1) the z-derivatives (dux_dz, duz_dz) stretched by s_x / s_z
     Sz0: torch.Tensor
     Sz1: torch.Tensor
     Sz2: torch.Tensor
-    xz1: tuple
+    xz1: tuple                         # poles alpha_x, beta_z
     xz2: tuple
 
-    # 3) acceleration / mass contribution                     [SPECFEM A1..A4]
+    # 3) the damping of the acceleration: v, u and two memories of u
     La1: torch.Tensor
     La2: torch.Tensor
     La3: torch.Tensor
     La4: torch.Tensor
-    l1: tuple                         # displ-memory branch 1 (bb = alpha_x)
-    l2: tuple                         # displ-memory branch 2 (bb = alpha_z)
+    l1: tuple                         # pole alpha_x
+    l2: tuple                         # pole alpha_z
 
     # global node indices of the rigid-wall PML termination (see
     # outer_pml_edge_nodes); the equation pins u=0 here every step.
@@ -279,14 +219,21 @@ def build_elastic_cpml(
     reflection_target: float = 1e-3,
     poly: float = 2.0,
     mpml_ratio: float = 0.0,
+    pole_gap: Optional[float] = None,
 ) -> ElasticCPMLProfile:
-    """Compute the full SPECFEM2D elastic-CPML coefficient set at every GLL node.
+    """The C-PML coefficients at every GLL node (see the module).
 
-    SPECFEM recipe (K_MAX = 1, no rotation):
-        d_max  = -ln(R)·(p+1)·c / (2 L);   α_max = π f₀
-        d(s)   = d_max·(s/L)^p   inward;   α(s) = α_max·(1 − s/L)
-        β = α + d   (since κ = 1)
-    then ``lik`` (strain stretch, two calls) and ``l`` (accel term).
+    The profiles (Komatitsch & Martin 2007; Martin, Komatitsch & Gedney 2008), ``s`` the
+    depth into a layer of thickness ``L``::
+
+        d(s) = d_max (s/L)^p,   d_max = -ln(R) (p+1) c_max / (2 L)
+        alpha(s) = alpha_max (1 - s/L),   alpha_max = pi f_dominant
+        beta = alpha + d
+
+    ``pole_gap``: the least distance kept between the poles of the two axes in the corner
+    elements (``_separate_poles``). Default: an eighth of the change of ``alpha`` over the
+    smallest GLL spacing, ``alpha_max / 8 * dx_min / max(Lx, Lz)``, the setting SPECFEM2D
+    uses, so that the records match SPECFEM2D's to round-off.
 
     ``mpml_ratio`` (``p`` in Meza-Fajardo & Papageorgiou 2008): the **Multiaxial
     PML** cross-damping fraction.  Classical (uniaxial) C-PML damps only normal
@@ -297,7 +244,7 @@ def build_elastic_cpml(
     band becomes multiaxial (a "corner" in the region sense).  This stabilises the
     surface-wave absorption at the cost of the layer no longer being perfectly
     matched (a small reflection).  Typical ``p ∈ [0.1, 0.3]``; ``0`` = classical
-    C-PML (default, exact SPECFEM2D behaviour).
+    C-PML (default).
     """
     dtype, device = mesh.x_e.dtype, mesh.x_e.device
 
@@ -320,59 +267,39 @@ def build_elastic_cpml(
     # left/right band (classically X-only) also damps z and vice versa. This turns
     # every band into a multiaxial "corner" (has_dx & has_dz), which the region
     # logic + corner formulas below handle; the α frequency-shift stays per-axis
-    # (0 on the non-normal axis), and the corner min_sep separation guards the
-    # γ-divisions where the augmented β crosses the other axis's α.
+    # (0 on the non-normal axis), and the pole separation guards the corner residues
+    # where the augmented β crosses the other axis's α.
     if mpml_ratio > 0.0:
         d_x0, d_z0 = d_x.clone(), d_z.clone()
         d_x = d_x0 + mpml_ratio * d_z0
         d_z = d_z0 + mpml_ratio * d_x0
 
-    kappa_x = torch.ones_like(d_x)             # K_MAX = 1
-    kappa_z = torch.ones_like(d_z)
-
-    has_dx = d_x > 0
-    has_dz = d_z > 0
-    mX = has_dx & ~has_dz
-    mZ = has_dz & ~has_dx
-    mXZ = has_dx & has_dz
+    has_dx, has_dz = d_x > 0, d_z > 0
+    corner = has_dx & has_dz
     in_pml = has_dx | has_dz
 
-    # ------------------------------------------------------------------ #
-    # XZ-corner parameter separation (SPECFEM2D pml_init.F90 lines ~1290-1347).
-    # The corner γ-coefficients divide by (α_z−α_x), (β_z−α_x), (β_x−α_z); push
-    # those apart by a small `min_sep` so they never blow up.  Only the corner
-    # region is touched (X-only / Z-only use the singularity-free branches).
-    # ------------------------------------------------------------------ #
-    gll_gap = float((mesh.xi[1:] - mesh.xi[:-1]).abs().min()) * 0.5   # ref [-1,1]
-    distance_min = gll_gap * min(float(mesh.dx_e), float(mesh.dz_e))
-    min_sep = alpha_max / 8.0 * distance_min / max(float(Lx), float(Lz))
-    sep2 = 2.0 * min_sep
+    if pole_gap is None:
+        gll_gap = float((mesh.xi[1:] - mesh.xi[:-1]).abs().min()) * 0.5   # ref [-1,1]
+        dx_min = gll_gap * min(float(mesh.dx_e), float(mesh.dz_e))
+        pole_gap = alpha_max / 8.0 * dx_min / max(float(Lx), float(Lz))
+    alpha_x, beta_x, d_x, alpha_z, beta_z, d_z = _separate_poles(
+        alpha_x, d_x, alpha_z, d_z, corner, float(pole_gap))
 
-    ax, az = alpha_x, alpha_z
-    close = (ax - az).abs() < min_sep
-    ax = torch.where(mXZ & close & (ax > az), az + sep2, ax)
-    az = torch.where(mXZ & close & (ax <= az), ax + sep2, az)
-    bx = ax + d_x                                  # κ = 1
-    bz = az + d_z
-    bx = torch.where(mXZ & ((bx - az).abs() < min_sep), az + sep2, bx)
-    bz = torch.where(mXZ & ((bz - ax).abs() < min_sep), ax + sep2, bz)
-    d_x = torch.where(mXZ, bx - ax, d_x)
-    d_z = torch.where(mXZ, bz - az, d_z)
-    alpha_x, alpha_z, beta_x, beta_z = ax, az, bx, bz
+    weights = lambda pole: recursive_convolution_weights(pole, dt)
+    one = torch.ones_like(d_x)
 
-    # --- strain stretch -------------------------------------------------- #
-    # x-derivatives: SPECFEM zx call  lik(kappa_z,beta_z,alpha_z, kappa_x,beta_x,alpha_x, 31)
-    Sx0, Sx1, Sx2, zx1, zx2 = _lik_parameters(
-        kappa_z, beta_z, alpha_z, kappa_x, beta_x, alpha_x, mX, mZ, mXZ, 31, dt)
-    # z-derivatives: SPECFEM xz call  lik(kappa_x,beta_x,alpha_x, kappa_z,beta_z,alpha_z, 13)
-    Sz0, Sz1, Sz2, xz1, xz2 = _lik_parameters(
-        kappa_x, beta_x, alpha_x, kappa_z, beta_z, alpha_z, mX, mZ, mXZ, 13, dt)
+    # 1) the stretched strains: s_z / s_x on the x-derivatives, s_x / s_z on the z-derivatives
+    Sx1, Sx2 = _ratio_residues(d_z, alpha_z, beta_z, d_x, alpha_x, beta_x, corner)
+    zx1, zx2 = weights(alpha_z), weights(beta_x)
+    Sz1, Sz2 = _ratio_residues(d_x, alpha_x, beta_x, d_z, alpha_z, beta_z, corner)
+    xz1, xz2 = weights(alpha_x), weights(beta_z)
 
-    # --- acceleration / mass term --------------------------------------- #
-    La0, La1, La2, La3, La4, l1, l2 = _l_parameters(
-        kappa_x, beta_x, alpha_x, kappa_z, beta_z, alpha_z, mX, mZ, mXZ, dt)
-    # K_MAX = 1  =>  La0 == 1 everywhere; assert so the mass matrix can stay raw.
-    assert torch.allclose(La0, torch.ones_like(La0)), "K_MAX!=1 mass factor unsupported"
+    # 3) the damping of the acceleration, from s_x s_z on the inertia
+    P_x, P_z = _inertia_residues(d_x, alpha_x, beta_x, d_z, alpha_z, beta_z, corner)
+    La1 = d_x + d_z
+    La2 = -(P_x * alpha_x + P_z * alpha_z)
+    La3, La4 = P_x * alpha_x ** 2, P_z * alpha_z ** 2
+    l1, l2 = weights(alpha_x), weights(alpha_z)
 
     # Mask the recursive-convolution coefficients to zero outside the PML so the
     # (unused) memory branches never accumulate over the large-strain interior.
@@ -385,8 +312,8 @@ def build_elastic_cpml(
     return ElasticCPMLProfile(
         sides=tuple(sides), pml_thickness=float(max(Lx, Lz)),
         node_in_pml=in_pml,
-        Sx0=Sx0, Sx1=Sx1, Sx2=Sx2, zx1=_mask(zx1), zx2=_mask(zx2),
-        Sz0=Sz0, Sz1=Sz1, Sz2=Sz2, xz1=_mask(xz1), xz2=_mask(xz2),
+        Sx0=one, Sx1=Sx1, Sx2=Sx2, zx1=_mask(zx1), zx2=_mask(zx2),
+        Sz0=one, Sz1=Sz1, Sz2=Sz2, xz1=_mask(xz1), xz2=_mask(xz2),
         La1=La1, La2=La2, La3=La3, La4=La4, l1=_mask(l1), l2=_mask(l2),
         outer_edge_idx=outer_pml_edge_nodes(mesh, sides),
         mpml_ratio=float(mpml_ratio), dt=float(dt),

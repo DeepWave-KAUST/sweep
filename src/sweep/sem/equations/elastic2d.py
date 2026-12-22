@@ -54,7 +54,7 @@ This flat-Quad4 equation models no absorbing boundary and ``abcn_elements`` is
 refused at construction. Implementing one would duplicate physics that already
 exists: :class:`ElasticSEM2DDeformed` on an axis-aligned Quad9 mesh solves the
 identical equations (agreement to float64 round-off, measured ~1e-15) AND
-carries the SPECFEM2D-ported displacement C-PML. Use that; this class remains
+carries the displacement C-PML. Use that; this class remains
 for the cheap flat-mesh fast path where a reflecting box is acceptable.
 """
 

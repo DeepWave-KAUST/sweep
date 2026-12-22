@@ -2,8 +2,8 @@
 //
 // Drives the full NSTEP Newmark loop on device over Python-allocated buffers,
 // reproducing AcousticPotentialSEM2D's eager `step` (bare, no CPML) in fp32.
-// Ported from SPECFEM2D's device kernels but hosted in sweep.sem's native
-// (E, ngll, ngll) / (a=eta, b=xi) layout; see kernels.cuh.
+// The kernels work on sweep.sem's (E, ngll, ngll) / (a=eta, b=xi) layout; see
+// kernels.cuh.
 #include "../../../core/device.h"
 #include "../../launch/launch.h"   // SWEEP_LAUNCH
 #include "../../../core/sem_input_core.h"
@@ -441,7 +441,7 @@ void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n)
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
 
-// ---- elastic forward WITH SPECFEM2D-style 2nd-order C-PML (P3e) -------------
+// ---- elastic forward WITH the 2nd-order displacement C-PML (P3e) ------------
 void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
     sweep::DeviceGuard guard(in.ux.device_index());
     cudaStream_t stream = sweep::current_stream();

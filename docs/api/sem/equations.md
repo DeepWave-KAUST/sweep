@@ -463,8 +463,8 @@ coordinate scaling). Three schemes are used.
   runs between two free faces of another axis: the solid between them is a
   plate, whose backward-propagating Lamb modes the layer amplifies.
 - `ElasticSEM2DDeformed`, `ViscoElasticSEM2DDeformed` and the solid of
-  `AcousticElasticSEM2D` use a port of
-  SPECFEM2D's C-PML for the second-order displacement form (Xie et al., 2014):
+  `AcousticElasticSEM2D` use the
+  C-PML for the second-order displacement form (Xie et al., 2014), the scheme SPECFEM2D runs:
   the $x$- and $z$-derivatives of $\mathbf{u}$ are convolved with separate
   coefficient sets, each with two memory variables, so that the stress
   divergence is not symmetric in the layer, and a damping term with two

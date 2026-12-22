@@ -63,7 +63,7 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in);
 // (grad_lam, grad_mu, grad_lam2mu, grad_inv_M, grad_wavelet).
 void elastic_backward(const SemElasticBackwardInputCore& in);
 
-// P3e: elastic SEM forward WITH SPECFEM2D-style 2nd-order C-PML. Fills
+// P3e: elastic SEM forward WITH the 2nd-order displacement C-PML. Fills
 // seis_x, seis_z and returns them; the optional save buffers record the
 // displacement history + stretched derivatives + accel paren terms.
 void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in);

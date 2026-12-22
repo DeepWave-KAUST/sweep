@@ -2,12 +2,12 @@
 //
 // These reproduce, on the GPU and in the SAME FLOP order, the eager
 // AcousticPotentialSEM2D arithmetic (see sweep/sem/equations/acoustic_potential2d.py
-// and sweep/sem/_assembly.py). Ported — NOT copied — from SPECFEM2D's
-// Kernel_2_acoustic_impl / update kernels: the arithmetic (GLL contraction via the
-// derivative matrix, the (1/rho) flux, the weak-form D^T contraction, the Newmark
-// update) is faithful to SPECFEM, but the indexing follows sweep.sem's native
-// contiguous (E, ngll, ngll), 0-based, (a=eta, b=xi) layout — copying SPECFEM's
-// (i=xi, j=eta) order would silently transpose the differentiation.
+// and sweep/sem/_assembly.py). One block per element and one thread per GLL node,
+// the organisation of SPECFEM's GPU kernels (Komatitsch, Michea & Erlebacher 2009,
+// J. Parallel Distrib. Comput. 69): the gathered field in shared memory, the GLL contraction
+// with the derivative matrix, the (1/rho) flux, the weak-form D^T contraction and
+// the scatter to the global nodes. The code is written for sweep.sem's contiguous
+// (E, ngll, ngll), 0-based, (a=eta, b=xi) layout.
 //
 // Axis convention (must match _assembly.py exactly):
 //   ibool[e,a,b] laid out row-major -> ibool[e*m + a*ngll + b], a = eta, b = xi.
@@ -598,16 +598,16 @@ __global__ void sem2d_acoustic_cpml_grads_T(
     float* __restrict__ grad_inv_rho, int ngll, int E, int ng, int ms);
 
 // ================== elastic C-PML forward kernels (P3e) =====================
-// SPECFEM2D-style 2nd-order displacement C-PML — the CUDA port of
-// ElasticSEM2DDeformed._step_cpml. All coefficient fields are element-local
+// The second-order displacement C-PML of Xie, Komatitsch, Martin & Matzen (2014),
+// as ElasticSEM2DDeformed._step_cpml runs it. All coefficient fields are element-local
 // (E, ngll, ngll); the 6 memory fields are (E, ngll, ngll, 2) updated in place
 // (each thread owns its node, no races). Passed as one POD struct by value to
 // keep the launch signature sane.
 struct ElCpmlCoefs {
-    // strain stretch of d/dx derivatives [SPECFEM A5-A7] + 2 conv branches (zx)
+    // s_z / s_x on the d/dx derivatives: its 3 coefficients + 2 memories' weights (zx)
     const float *Sx0, *Sx1, *Sx2;
     const float *zx1_0, *zx1_1, *zx1_2, *zx2_0, *zx2_1, *zx2_2;
-    // strain stretch of d/dz derivatives [A8-A10] + 2 conv branches (xz)
+    // s_x / s_z on the d/dz derivatives: its 3 coefficients + 2 memories' weights (xz)
     const float *Sz0, *Sz1, *Sz2;
     const float *xz1_0, *xz1_1, *xz1_2, *xz2_0, *xz2_1, *xz2_2;
     // acceleration / mass contribution [A1-A4] + 2 displ-memory branches
