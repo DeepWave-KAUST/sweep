@@ -1279,6 +1279,39 @@ __global__ void sem2d_acoustic_cpml_combine(
     lzeta_z_n[i] = a_z[i] * (lzeta_z[i] + gw[i]);
 }
 
+// The displacement C-PML on one element node (Xie, Komatitsch, Martin & Matzen
+// 2014). For the derivatives along one axis a (b the other axis): the three
+// coefficients of the stretch ratio s_b / s_a and, for each of its two poles,
+// the three weights of that pole's memory (kept, the derivative now, a step back).
+struct ElCpmlAxis {
+    const float *q_now, *q_first, *q_second;
+    const float *first_keep, *first_now, *first_old;
+    const float *second_keep, *second_now, *second_old;
+};
+
+// (s_b / s_a) d for a derivative d along the axis: d plus its two memories, each a
+// recursive convolution over d now and a step back; the memories (2 floats at the
+// node) are stepped in place and the stepped ones used. Each thread owns its node.
+static __device__ __forceinline__ float el_cpml_ratio_on(
+    const ElCpmlAxis ax, float* __restrict__ mem, int off, float d, float d_old) {
+    const float first  = ax.first_keep[off]  * mem[2 * off]     + ax.first_now[off]  * d + ax.first_old[off]  * d_old;
+    const float second = ax.second_keep[off] * mem[2 * off + 1] + ax.second_now[off] * d + ax.second_old[off] * d_old;
+    mem[2 * off] = first;  mem[2 * off + 1] = second;
+    return ax.q_now[off] * d + ax.q_first[off] * first + ax.q_second[off] * second;
+}
+
+// What s_x s_z leaves on the inertia of one component beside the acceleration: a
+// velocity term, a displacement term and two memories of the displacement (stepped
+// in place, as above).
+static __device__ __forceinline__ float el_cpml_inertia(
+    const ElCpmlCoefs cf, float* __restrict__ mem, int off, float u, float u_old, float inv_dt) {
+    const float first  = cf.l1_0[off] * mem[2 * off]     + cf.l1_1[off] * u + cf.l1_2[off] * u_old;
+    const float second = cf.l2_0[off] * mem[2 * off + 1] + cf.l2_1[off] * u + cf.l2_2[off] * u_old;
+    mem[2 * off] = first;  mem[2 * off + 1] = second;
+    return cf.La1[off] * (u - u_old) * inv_dt + cf.La2[off] * u
+         + cf.La3[off] * first + cf.La4[off] * second;
+}
+
 __global__ void sem2d_elastic_cpml_element(
     const float* __restrict__ ux, const float* __restrict__ uz,
     const float* __restrict__ ux_prev, const float* __restrict__ uz_prev,
@@ -1318,7 +1351,6 @@ __global__ void sem2d_elastic_cpml_element(
                         save_sd_xz += eo1; save_sd_zz += eo1;
                         save_apx += eo1; save_apz += eo1; } }
     const int a = tid / ngll, b = tid % ngll, off = e * m + tid;
-    const int o2 = off * 2;
     // Does this element carry any C-PML node? One block is one element, so the
     // branch below is uniform across the block -- no divergence at all. Off
     // the band every C-PML coefficient is exactly 0 and the stretch exactly 1
@@ -1337,97 +1369,71 @@ __global__ void sem2d_elastic_cpml_element(
     if (pml) { s_uxo[tid] = ux_prev[g];  s_uzo[tid] = uz_prev[g]; }
     __syncthreads();
 
-    // 1) reference-grads of all 4 fields, then physical derivatives.
-    float dux_dxi = 0.f, dux_deta = 0.f, duz_dxi = 0.f, duz_deta = 0.f;
-    float duxo_dxi = 0.f, duxo_deta = 0.f, duzo_dxi = 0.f, duzo_deta = 0.f;
+    // 1) the displacement gradient G_ca = d u_c / d x_a, now and (on the band,
+    //    where the recursions need it) a step back: reference derivatives of
+    //    the gathered fields, then the chain rule.
+    float ux_xi = 0.f, ux_eta = 0.f, uz_xi = 0.f, uz_eta = 0.f;
+    float uxo_xi = 0.f, uxo_eta = 0.f, uzo_xi = 0.f, uzo_eta = 0.f;
     for (int q = 0; q < ngll; ++q) {
         const float db = D[b * ngll + q], da = D[a * ngll + q];
-        dux_dxi   += db * s_ux [a * ngll + q];  dux_deta  += da * s_ux [q * ngll + b];
-        duz_dxi   += db * s_uz [a * ngll + q];  duz_deta  += da * s_uz [q * ngll + b];
-        if (pml) {   // the previous step's derivatives feed the recursion ONLY
-        duxo_dxi  += db * s_uxo[a * ngll + q];  duxo_deta += da * s_uxo[q * ngll + b];
-        duzo_dxi  += db * s_uzo[a * ngll + q];  duzo_deta += da * s_uzo[q * ngll + b];
+        ux_xi += db * s_ux[a * ngll + q];  ux_eta += da * s_ux[q * ngll + b];
+        uz_xi += db * s_uz[a * ngll + q];  uz_eta += da * s_uz[q * ngll + b];
+        if (pml) {
+            uxo_xi += db * s_uxo[a * ngll + q];  uxo_eta += da * s_uxo[q * ngll + b];
+            uzo_xi += db * s_uzo[a * ngll + q];  uzo_eta += da * s_uzo[q * ngll + b];
         }
     }
     const float ex = ixx[off], ez = ixz[off], nx = iex[off], nz = iez[off];
-    const float dux_dx = ex * dux_dxi + nx * dux_deta;
-    const float dux_dz = ez * dux_dxi + nz * dux_deta;
-    const float duz_dx = ex * duz_dxi + nx * duz_deta;
-    const float duz_dz = ez * duz_dxi + nz * duz_deta;
-    const float dux_dx_o = ex * duxo_dxi + nx * duxo_deta;
-    const float dux_dz_o = ez * duxo_dxi + nz * duxo_deta;
-    const float duz_dx_o = ex * duzo_dxi + nx * duzo_deta;
-    const float duz_dz_o = ez * duzo_dxi + nz * duzo_deta;
+    const float G_xx = ex * ux_xi + nx * ux_eta, G_xz = ez * ux_xi + nz * ux_eta;
+    const float G_zx = ex * uz_xi + nx * uz_eta, G_zz = ez * uz_xi + nz * uz_eta;
 
-    // 2) strain-memory recursion (two branches each; updated value is used).
-    //    x-derivatives use the zx coefficient set, z-derivatives the xz set.
-    // Interior: every coefficient here is exactly 0, so r_* would be written
-    // the zeros they already hold and the stretch is the identity. The four
-    // memory buffers are 2 floats PER ELEMENT-NODE each -- 6 arrays x 2, which
-    // at nex=160 is 30.7 MB read and 30.7 MB written per step against 1.6 MB
-    // of field. Not touching them is where the interior path's saving is.
-    float dux_dx_s = dux_dx, duz_dx_s = duz_dx;
-    float dux_dz_s = dux_dz, duz_dz_s = duz_dz;
+    // 2) Q_ca = (s_b / s_a) G_ca, b the other axis (el_cpml_ratio_on).
+    // Interior: every coefficient here is exactly 0 and the ratio exactly 1, so
+    // the memories would be written the zeros they already hold and Q is G. The
+    // four memory buffers are 2 floats PER ELEMENT-NODE each -- 6 arrays x 2,
+    // which at nex=160 is 30.7 MB read and 30.7 MB written per step against
+    // 1.6 MB of field. Not touching them is where the interior path's saving is.
+    float Q_xx = G_xx, Q_xz = G_xz, Q_zx = G_zx, Q_zz = G_zz;
+    // 4) what s_x s_z leaves on the inertia (el_cpml_inertia; element-local, no D).
+    // Interior: La1..La4 are exactly 0, so the term is exactly +0.0 -- checked
+    // on the forward's own tape (16 800 interior entries, not one non-+0.0 bit
+    // pattern).
+    float inertia_x = 0.f, inertia_z = 0.f;
     if (pml) {
-    float rxx1 = cf.zx1_0[off] * r_dux_dx[o2]     + cf.zx1_1[off] * dux_dx + cf.zx1_2[off] * dux_dx_o;
-    float rxx2 = cf.zx2_0[off] * r_dux_dx[o2 + 1] + cf.zx2_1[off] * dux_dx + cf.zx2_2[off] * dux_dx_o;
-    float rzx1 = cf.zx1_0[off] * r_duz_dx[o2]     + cf.zx1_1[off] * duz_dx + cf.zx1_2[off] * duz_dx_o;
-    float rzx2 = cf.zx2_0[off] * r_duz_dx[o2 + 1] + cf.zx2_1[off] * duz_dx + cf.zx2_2[off] * duz_dx_o;
-    float rxz1 = cf.xz1_0[off] * r_dux_dz[o2]     + cf.xz1_1[off] * dux_dz + cf.xz1_2[off] * dux_dz_o;
-    float rxz2 = cf.xz2_0[off] * r_dux_dz[o2 + 1] + cf.xz2_1[off] * dux_dz + cf.xz2_2[off] * dux_dz_o;
-    float rzz1 = cf.xz1_0[off] * r_duz_dz[o2]     + cf.xz1_1[off] * duz_dz + cf.xz1_2[off] * duz_dz_o;
-    float rzz2 = cf.xz2_0[off] * r_duz_dz[o2 + 1] + cf.xz2_1[off] * duz_dz + cf.xz2_2[off] * duz_dz_o;
-    r_dux_dx[o2] = rxx1;  r_dux_dx[o2 + 1] = rxx2;
-    r_duz_dx[o2] = rzx1;  r_duz_dx[o2 + 1] = rzx2;
-    r_dux_dz[o2] = rxz1;  r_dux_dz[o2 + 1] = rxz2;
-    r_duz_dz[o2] = rzz1;  r_duz_dz[o2 + 1] = rzz2;
-
-    // 3) asymmetrically stretched derivatives  d~ = S0 d + S1 r1 + S2 r2.
-    dux_dx_s = cf.Sx0[off] * dux_dx + cf.Sx1[off] * rxx1 + cf.Sx2[off] * rxx2;
-    duz_dx_s = cf.Sx0[off] * duz_dx + cf.Sx1[off] * rzx1 + cf.Sx2[off] * rzx2;
-    dux_dz_s = cf.Sz0[off] * dux_dz + cf.Sz1[off] * rxz1 + cf.Sz2[off] * rxz2;
-    duz_dz_s = cf.Sz0[off] * duz_dz + cf.Sz1[off] * rzz1 + cf.Sz2[off] * rzz2;
+        const ElCpmlAxis along_x = {cf.Sx0, cf.Sx1, cf.Sx2, cf.zx1_0, cf.zx1_1, cf.zx1_2,
+                                    cf.zx2_0, cf.zx2_1, cf.zx2_2};
+        const ElCpmlAxis along_z = {cf.Sz0, cf.Sz1, cf.Sz2, cf.xz1_0, cf.xz1_1, cf.xz1_2,
+                                    cf.xz2_0, cf.xz2_1, cf.xz2_2};
+        Q_xx = el_cpml_ratio_on(along_x, r_dux_dx, off, G_xx, ex * uxo_xi + nx * uxo_eta);
+        Q_zx = el_cpml_ratio_on(along_x, r_duz_dx, off, G_zx, ex * uzo_xi + nx * uzo_eta);
+        Q_xz = el_cpml_ratio_on(along_z, r_dux_dz, off, G_xz, ez * uxo_xi + nz * uxo_eta);
+        Q_zz = el_cpml_ratio_on(along_z, r_duz_dz, off, G_zz, ez * uzo_xi + nz * uzo_eta);
+        inertia_x = el_cpml_inertia(cf, r_displ_x, off, s_ux[tid], s_uxo[tid], inv_dt);
+        inertia_z = el_cpml_inertia(cf, r_displ_z, off, s_uz[tid], s_uzo[tid], inv_dt);
     }
 
-    // 4) non-symmetric PML stress (raw = unstretched gradient).
-    const float sxx = lam2mu[off] * dux_dx_s + lam[off] * duz_dz;
-    const float szz = lam2mu[off] * duz_dz_s + lam[off] * dux_dx;
-    const float szx = mu[off] * (duz_dx + dux_dz_s);      // -> accel_x
-    const float sxz = mu[off] * (dux_dz + duz_dx_s);      // -> accel_z
+    // 3) the flux P_ca = s_b sigma_ca of the equation multiplied by s_x s_z:
+    //    Hooke's law on the stretched strains. Not symmetric: P_xz loads u_x,
+    //    P_zx loads u_z.
+    const float P_xx = lam2mu[off] * Q_xx + lam[off] * G_zz;
+    const float P_zz = lam2mu[off] * Q_zz + lam[off] * G_xx;
+    const float P_xz = mu[off] * (G_zx + Q_xz);
+    const float P_zx = mu[off] * (G_xz + Q_zx);
 
-    // 6) displ-memory recursion + PML acceleration (element-local, no D).
-    // Interior: La1..La4 are exactly 0, so ap_* is exactly +0.0 -- checked on
-    // the forward's own tape (16 800 interior entries, not one non-+0.0 bit
-    // pattern). The four sd_* stores stay: the deviatoric stress is live in
-    // the interior and the backward reads it there.
-    float ap_x = 0.f, ap_z = 0.f;
-    if (pml) {
-    const float ue_x = s_ux[tid], ue_z = s_uz[tid];
-    const float uo_x = s_uxo[tid], uo_z = s_uzo[tid];
-    float rdx1 = cf.l1_0[off] * r_displ_x[o2]     + cf.l1_1[off] * ue_x + cf.l1_2[off] * uo_x;
-    float rdx2 = cf.l2_0[off] * r_displ_x[o2 + 1] + cf.l2_1[off] * ue_x + cf.l2_2[off] * uo_x;
-    float rdz1 = cf.l1_0[off] * r_displ_z[o2]     + cf.l1_1[off] * ue_z + cf.l1_2[off] * uo_z;
-    float rdz2 = cf.l2_0[off] * r_displ_z[o2 + 1] + cf.l2_1[off] * ue_z + cf.l2_2[off] * uo_z;
-    r_displ_x[o2] = rdx1;  r_displ_x[o2 + 1] = rdx2;
-    r_displ_z[o2] = rdz1;  r_displ_z[o2 + 1] = rdz2;
-    ap_x = cf.La1[off] * (ue_x - uo_x) * inv_dt + cf.La2[off] * ue_x
-         + cf.La3[off] * rdx1 + cf.La4[off] * rdx2;
-    ap_z = cf.La1[off] * (ue_z - uo_z) * inv_dt + cf.La2[off] * ue_z
-         + cf.La3[off] * rdz1 + cf.La4[off] * rdz2;
-    }
-
+    // The four stores of Q stay in the interior too: the deviatoric stress is
+    // live there and the backward reads it.
     if (save_sd_xx) {
-        save_sd_xx[save_off + off] = dux_dx_s;  save_sd_zx[save_off + off] = duz_dx_s;
-        save_sd_xz[save_off + off] = dux_dz_s;  save_sd_zz[save_off + off] = duz_dz_s;
-        save_apx[save_off + off] = ap_x;        save_apz[save_off + off] = ap_z;
+        save_sd_xx[save_off + off] = Q_xx;  save_sd_zx[save_off + off] = Q_zx;
+        save_sd_xz[save_off + off] = Q_xz;  save_sd_zz[save_off + off] = Q_zz;
+        save_apx[save_off + off] = inertia_x;  save_apz[save_off + off] = inertia_z;
     }
 
-    // 5) non-symmetric weak-form divergence (matches _assemble_stress).
+    // 5) the weak-form divergence of P (matches _assemble_stress).
     const float w = wJ[off];
-    s_Fxb[tid] = w * (sxx * ex + szx * ez);
-    s_Fxa[tid] = w * (sxx * nx + szx * nz);
-    s_Fzb[tid] = w * (sxz * ex + szz * ez);
-    s_Fza[tid] = w * (sxz * nx + szz * nz);
+    s_Fxb[tid] = w * (P_xx * ex + P_xz * ez);
+    s_Fxa[tid] = w * (P_xx * nx + P_xz * nz);
+    s_Fzb[tid] = w * (P_zx * ex + P_zz * ez);
+    s_Fza[tid] = w * (P_zx * nx + P_zz * nz);
     __syncthreads();
 
     float rx = 0.f, rz = 0.f;
@@ -1436,15 +1442,13 @@ __global__ void sem2d_elastic_cpml_element(
         rx += dgb * s_Fxb[a * ngll + q] + dga * s_Fxa[q * ngll + b];
         rz += dgb * s_Fzb[a * ngll + q] + dga * s_Fza[q * ngll + b];
     }
-    // Newmark consumes -R - aPML; accumulate  mask*R + wrhoJ*ap  (R masked like
-    // the eager _assemble_stress; the aPML assembly is unmasked, matching eager).
+    // The update consumes -R - (inertia term); accumulate  mask*R + wrhoJ*inertia
+    // (R masked like the eager _assemble_stress; the inertia term unmasked, as eager).
     const float mk = mask_e[e];
-    // The band expression is kept textually as it was so its FMA contraction
-    // is too; the interior one drops a term that is exactly +0.0 (and with it
-    // the wrhoJ read).
+    // The interior drops a term that is exactly +0.0 (and with it the wrhoJ read).
     if (pml) {
-    atomicAdd(&Acc_x[g], mk * rx + wrhoJ[off] * ap_x);
-    atomicAdd(&Acc_z[g], mk * rz + wrhoJ[off] * ap_z);
+    atomicAdd(&Acc_x[g], mk * rx + wrhoJ[off] * inertia_x);
+    atomicAdd(&Acc_z[g], mk * rz + wrhoJ[off] * inertia_z);
     } else {
         atomicAdd(&Acc_x[g], mk * rx);
         atomicAdd(&Acc_z[g], mk * rz);

@@ -246,7 +246,7 @@ struct SemAcousticCpmlBackwardInput {
     torch::Tensor band_edge_idx, band_edge;
 };
 
-// Forward input for the 2-D elastic SEM WITH SPECFEM2D-style 2nd-order C-PML
+// Forward input for the 2-D elastic SEM WITH the 2nd-order displacement C-PML
 // (P3e). All CPML coefficient fields are element-local (E, ngll, ngll); the 6
 // memory fields are (E, ngll, ngll, 2) state carried across steps. The
 // optional save buffers additionally record the 4 stretched derivatives and
