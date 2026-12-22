@@ -439,7 +439,9 @@ to one quantity that the two codes evaluate from the same formula in different w
   Clairaut's equation (Dahlen & Tromp 1998, §14.1): `ε(a) = 5q / (2(η(a) + 2))` with
   `q = Ω²a/g(a)` and `η = 25/4 (1 − 3/2 ζ)² − 1`. SPECFEM's `ε(a)` is 8.0e-4 below the
   formula's value, 7.0e-4 through `g(a)` and 1e-4 through `η(a)`, both from the samples above
-  (4e-11 with them corrected). Radau's approximation itself is 7e-5 from Clairaut's equation
+  (4e-11 with them corrected). On SPECFEM's mesh the difference enters through positions:
+  sweep places the stations and the source on its own ellipsoid, up to 11 m in radius from
+  SPECFEM's. Radau's approximation itself is 7e-5 from Clairaut's equation
   at the surface and 6e-4 at depth (panel h).
 - **The modulus' scale factor, with attenuation** (5e-11, 1.8e-10 at most; 9.5e-9 with the
   3-D `Q` of `s362ani_3dq`). With `z = a + ib` the modulus of the absorption band at its centre
