@@ -7,7 +7,8 @@ its stations, and the seismograms of the two compared.
     torchrun --standalone --nproc-per-node=P test/sem/specfem_compare/run_compare_globe.py \\
         RUN_DIR OUT.npz --dist ...         # one part per rank; rank 0 writes OUT.npz
 
-``RUN_DIR`` is the directory SPECFEM3D_GLOBE ran in, with its databases:
+``RUN_DIR`` is the directory SPECFEM3D_GLOBE ran in, with its databases
+(``sweep.sem.globe.read_specfem_run`` reads it):
 ``DATA/{Par_file, CMTSOLUTION or FORCESOLUTION, STATIONS}`` (and ``DATA/topo_bathy/`` with
 topography or oceans), ``DATABASES_MPI/proc*_reg{1,2,3}_solver_data.bin`` (with attenuation
 the ``*_attenuation.bin`` files too, with oceans ``*_reg1_boundary.bin``),
@@ -57,133 +58,34 @@ import numpy as np
 import torch
 
 from sweep.propagator.options import EagerOptions
-from sweep.sem.globe import (GlobeSEM3D, latlon_to_xyz, ocean_load, prem_on_mesh,
-                             prem_ti_on_mesh, q_attenuation, read_cmtsolution,
-                             read_forcesolution, read_par_file, read_seismograms,
-                             read_solver_output, read_specfem_mesh, read_stations, simulate,
-                             specfem_attenuation, specfem_grad_ln_rho, specfem_interface_radii,
-                             specfem_interface_rho, specfem_locate, specfem_ocean_load,
-                             specfem_period_band, specfem_shape, specfem_transverse)
-from sweep.sem.globe.shape import mesh_shape
+from sweep.sem.globe import read_solver_output, read_specfem_run
+from sweep.sem.globe.specfem_run import SPECFEM_CONVENTIONS
 
 SWAPS = ("prem", "att", "src", "gl", "ifc", "rec")
 
 
-def flag(par, key):
-    """A logical of the Par_file (``.true.`` / ``.false.``)."""
-    return par.get(key, ".false.").lower().startswith(".t")
+#: --swap's names and the conventions of read_specfem_run they make native
+SWAPPED = {"src": "source_jacobian", "gl": "grad_ln_rho", "ifc": "interface_rho", "rec": "receivers"}
 
 
 def load_run(run, mode="compat", device="cuda", swap=(), attenuation=True, log=print):
-    """The equation of a SPECFEM3D_GLOBE run directory on its own mesh.
-
-    Returns ``(eq, sm, par, info)``: the :class:`GlobeSEM3D`, the merged
-    :class:`~sweep.sem.globe.specfem.SpecfemMesh`, the Par_file as a dict, and what was
-    switched on. ``mode`` and ``swap`` as in the module docstring."""
+    """``read_specfem_run`` for a mode of this script (the module docstring): compat is
+    SPECFEM's conventions and the stored model, less what ``swap`` names; native sweep's
+    conventions and PREM evaluated by sweep."""
     swap = set(swap)
-    T = lambda x: torch.as_tensor(x, dtype=torch.float64, device=device)
-    par = read_par_file(os.path.join(run, "DATA", "Par_file"))
-    solver = read_solver_output(os.path.join(run, "OUTPUT_FILES", "output_solver.txt"))
-    shape = specfem_shape(run)
-    sm = read_specfem_mesh(os.path.join(run, "DATABASES_MPI"), device=device, shape=shape)
-    mesh, stored = sm.mesh, sm.specfem
-    compat = mode == "compat"
-    info = {"mode": mode, "swap": sorted(swap), "ellipticity": shape.ellipticity,
-            "topography": shape.topography is not None}
-    if not shape.spherical:
-        log(f"shape: ellipticity={shape.ellipticity} topography={shape.topography is not None}")
-
-    # attenuation: SPECFEM's own relaxation times and Q, or PREM's Q fitted over its band
-    att = None
-    info["attenuation"] = None
-    if attenuation and solver["attenuation"]:
-        memory = not solver["partial_phys_dispersion_only"]
-        if compat and "att" not in swap:
-            att = specfem_attenuation(sm, memory=memory)
-            info["attenuation"] = f"SPECFEM's tau and Q arrays, memory={memory}"
-        else:
-            nex = int(par["NEX_XI"])
-            qmu = prem_on_mesh(mesh)["qmu"][torch.as_tensor(sm.solid, device=device)]
-            att = q_attenuation(qmu, specfem_period_band(nex), memory=memory)
-            info["attenuation"] = f"PREM's Q fitted over the NEX={nex} band, memory={memory}"
-        log("attenuation: " + info["attenuation"])
-
-    # what the databases hold decides: TI arrays (kappah, muh, eta) or the 21 c_ij
-    is_ti, is_aniso = "tiso" in stored, "cij" in stored
-    info["gravity"], info["rotation"] = flag(par, "GRAVITY"), flag(par, "ROTATION")
-    info["ocean"] = flag(par, "OCEANS")
-    if info["rotation"] and flag(par, "EXACT_MASS_MATRIX_FOR_ROTATION"):
-        raise SystemExit("EXACT_MASS_MATRIX_FOR_ROTATION = .true. is not reproduced")
-    ocean = None
-    if info["ocean"]:
-        ocean = specfem_ocean_load(sm, device=device) if compat else ocean_load(mesh, shape.topography)
-        log(f"ocean load: {ocean.nodes.numel()} surface nodes")
-
-    transverse, anisotropy = None, None
-    if compat and "prem" not in swap:
-        rho, kappa, mu = T(stored["rho"]), T(stored["kappa"]), T(stored["mu"])
-        if is_ti:
-            transverse = specfem_transverse(sm)
+    if mode == "compat":
+        conventions = [c for c in SPECFEM_CONVENTIONS if c not in {SWAPPED.get(x) for x in swap}]
+        model = "prem" if "prem" in swap else "stored"
+        att = "prem" if "att" in swap else "stored"
     else:
-        p = prem_ti_on_mesh(mesh) if is_ti else prem_on_mesh(mesh)
-        rho, kappa, mu = p["rho"], p["kappa"], p["mu"]
-        if is_ti:
-            transverse = {"elements": p["tiso"], "kappah": p["kappah"], "muh": p["muh"],
-                          "eta": p["eta"]}
-    if compat and is_aniso:
-        anisotropy = {"elements": stored["aniso"], "cij": T(stored["cij"])}
-    info["transverse"] = (f"{int(np.asarray(transverse['elements']).sum())} TI elements"
-                          if transverse is not None else None)
-    info["anisotropy"] = (f"{int(np.asarray(stored['aniso']).sum())} elements with c_ij"
-                          if anisotropy is not None else None)
-    for key in ("transverse", "anisotropy"):
-        if info[key]:
-            log(f"{key}: {info[key]}")
-
-    if compat:
-        grad_ln_rho = "mesh" if "gl" in swap else T(specfem_grad_ln_rho(
-            mesh.xyz_global.cpu().numpy(), ellipticity=shape.ellipticity))
-        interface_rho = "fluid" if "ifc" in swap else specfem_interface_rho(par["MODEL"])
-    else:
-        grad_ln_rho, interface_rho = "mesh", "fluid"
-    eq = GlobeSEM3D.build(mesh, sm.fluid, rho, kappa, mu, grad_ln_rho=grad_ln_rho,
-                          interface_rho=interface_rho, attenuation=att, transverse=transverse,
-                          anisotropy=anisotropy, gravity=info["gravity"],
-                          rotation=info["rotation"], ocean=ocean,
-                          interface_radii=specfem_interface_radii(par["MODEL"]))
-    info["source_jacobian"] = "interpolated" if compat and "src" not in swap else "exact"
-    info["specfem_receivers"] = compat and "rec" not in swap
-    info["solver_output"] = solver
-    return eq, sm, par, info
-
-
-def sources_and_stations(run, par, reference):
-    """The run's sources (``CMTSOLUTION``, or ``FORCESOLUTION`` with
-    ``USE_FORCE_POINT_SOURCE``) and the stations of ``STATIONS`` it wrote a seismogram for."""
-    if flag(par, "USE_FORCE_POINT_SOURCE"):
-        sources = read_forcesolution(os.path.join(run, "DATA", "FORCESOLUTION"))
-    else:
-        sources = read_cmtsolution(os.path.join(run, "DATA", "CMTSOLUTION"))
-    stations = [s for s in read_stations(os.path.join(run, "DATA", "STATIONS")) if s.key in reference]
-    return sources, stations
-
-
-def specfem_receivers(sm, stations, log=print):
-    """The stations in the elements SPECFEM takes them in (``specfem_locate``: the element of
-    the nearest inner GLL point, extrapolated up to its bound), as ``simulate``'s
-    ``receivers_located``."""
-    shape = mesh_shape(sm.mesh)            # the run's, kept on the mesh by read_specfem_mesh
-    lat = np.array([s.latitude for s in stations])
-    lon = np.array([s.longitude for s in stations])
-    burial = np.array([s.burial for s in stations])
-    if shape.spherical:
-        xyz = latlon_to_xyz(lat, lon, burial)
-    else:
-        xyz = shape.point_xyz(lat, lon, burial, source=False)
-    elem, loc = specfem_locate(sm, xyz)
-    solid_index = np.cumsum(sm.solid) - 1          # the element's index in the solid sub-mesh
-    log(f"receivers SPECFEM extrapolates: {int((np.abs(loc) > 1 + 1e-12).any(1).sum())}")
-    return solid_index[elem], loc
+        conventions, model, att = "sweep", "prem", "prem"
+    run = read_specfem_run(run, conventions=conventions, model=model,
+                           attenuation=att if attenuation else False, device=device)
+    for key in ("ellipticity", "topography", "gravity", "rotation", "ocean", "attenuation",
+                "transverse", "anisotropy", "receivers_extrapolated"):
+        if run.info.get(key):
+            log(f"{key}: {run.info[key]}")
+    return run
 
 
 def to_single(eq):
@@ -246,19 +148,14 @@ def main():
     log = (lambda *x: print(*x, flush=True)) if rank == 0 else (lambda *x: None)
 
     t = time.time()
-    eq, sm, par, info = load_run(a.run, a.mode, a.device, swap, not a.no_attenuation, log)
+    run = load_run(a.run, a.mode, a.device, swap, not a.no_attenuation, log)
     if a.eager_fp32:
-        eq = to_single(eq)
+        run.eq = to_single(run.eq)
     t_build = time.time() - t
-
-    reference = read_seismograms(os.path.join(a.run, "OUTPUT_FILES"))
-    t_ref = next(iter(reference.values()))[0]
-    dt = float(np.round(np.median(np.diff(t_ref)), 12))
-    nt = a.nt or len(t_ref) - 1
-    sources, stations = sources_and_stations(a.run, par, reference)
-    located = specfem_receivers(sm, stations, log) if info["specfem_receivers"] else None
-
-    solver = info.pop("solver_output")
+    eq, sm, stations, dt = run.eq, run.specfem_mesh, run.stations, run.dt
+    nt = a.nt or run.nt
+    info = dict(run.info, mode=a.mode, swap=sorted(swap))
+    solver = read_solver_output(os.path.join(a.run, "OUTPUT_FILES", "output_solver.txt"))
     # check_stability at step `it` prints u^{it-2}: the state after sweep's step it - 3
     lines = (sorted((x for x in solver["stability"] if 0 <= x["it"] - 3 < nt), key=lambda x: x["it"])
              if a.stability else [])
@@ -269,8 +166,7 @@ def main():
         kw["snapshot_times"] = [x["it"] - 3 for x in lines]
     t = time.time()
     with torch.no_grad():
-        out = simulate(eq, sources, stations, dt=dt, nt=nt, impl=a.impl,
-                       source_jacobian=info["source_jacobian"], receivers_located=located, **kw)
+        out = run.simulate(nt=nt, impl=a.impl, **kw)
         rec, snaps = out if lines else (out, None)
         rows = stability_rows(eq, sm, snaps, lines, a.device) if lines else []
         del snaps
@@ -282,8 +178,9 @@ def main():
         return
 
     # sweep's record k is SPECFEM's sample k + 1
-    specfem = np.stack([reference[s.key][1][1:nt + 1] for s in stations])     # (nrec, nt, 3)
+    specfem = run.reference(nt)                                               # (nrec, nt, 3)
     sweep = rec.data
+    t_ref = next(iter(run.seismograms.values()))[0]
     assert np.allclose(rec.time, t_ref[1:nt + 1], atol=1e-9 * abs(t_ref).max()), "time axes differ"
     norm = np.sqrt((specfem ** 2).sum(1))
     rel = np.sqrt(((sweep - specfem) ** 2).sum(1)) / np.where(norm > 0, norm, 1.0)   # (nrec, 3)

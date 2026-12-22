@@ -362,8 +362,35 @@ does not fit one card.
 ## From a SPECFEM3D_GLOBE run
 
 A run directory of SPECFEM3D_GLOBE (`DATA/`, `DATABASES_MPI/`, `OUTPUT_FILES/`) is read as it
-is: the mesh with all its slices merged, the model its mesher stored on the GLL nodes, the
-source, the stations and the seismograms.
+is: the mesh with all its slices merged, the model its mesher stored on the GLL nodes, what
+its Par_file switches on, the source, the stations and the seismograms.
+
+```python
+from sweep.sem.globe import read_specfem_run
+
+run = read_specfem_run("/path/to/the/run", device="cuda")
+rec = run.simulate(impl="c")      # the run's source, stations, time step and length
+theirs = run.reference()          # SPECFEM's seismograms (nrec, nt, 3) on rec.data's samples
+```
+
+`run.eq` is the `GlobeSEM3D`, `run.sources` and `run.stations` what `simulate` takes, and
+`run.specfem_mesh` the mesh with SPECFEM's arrays on it. `run.simulate` passes its arguments
+on to `simulate` (`nt=` for a shorter record, `devices=` for several GPUs); without
+seismograms in `OUTPUT_FILES` it needs `dt=` and `nt=`.
+
+The two codes choose differently in four places on one mesh (the element a station is
+recorded in, the source's Jacobian, the density on the CMB and the ICB, the outer core's
+`d ln ρ / dr`: the table at the end of the next section). `conventions="specfem"`, the
+default, takes SPECFEM's side in all four, and the records are its seismograms sample by
+sample: on the elastic `NEX = 32` run of the next section to 1e-5 in median and 8e-5 at most
+with `impl="c"` (fp32), to rounding with `impl="eager"` (fp64). `conventions="sweep"` takes
+sweep's, as on a mesh of its own: 1e-4 in median on that run, three of its 387 traces above
+1e-3 and one at 1.5e-2. That distance is the conventions', the station SPECFEM extrapolates
+first among them, not the solver's.
+`model="prem"` evaluates PREM at the nodes instead of reading the stored values, for the
+two 1-D PREM models.
+
+Step by step, with sweep's conventions, the same run is
 
 ```python
 import numpy as np
@@ -398,16 +425,11 @@ rec = simulate(eq, read_cmtsolution(f"{run}/DATA/CMTSOLUTION"), stations,
 theirs = np.stack([specfem[s.key][1][1:] for s in stations])
 ```
 
-On the `NEX = 32` runs of the next section these lines give SPECFEM's records to 1e-4 in
-median (elastic, and TI with attenuation; 1.6e-4 with gravity and rotation), three of the 387
-traces above 1e-3 and one at 1.5e-2. That distance is not the solver's: it is the few
-places where the two codes choose differently, the station SPECFEM extrapolates first
-among them, and with SPECFEM's choices the same runs agree to rounding (next section).
-
 What a Par_file sets, and where it goes:
 
 | SPECFEM3D_GLOBE | sweep |
 |---|---|
+| the whole run directory | `read_specfem_run(run_dir)` |
 | the mesh (`NEX_XI`, `NPROC_XI`, six chunks) | `read_specfem_mesh(DATABASES_MPI)`, or `cubed_sphere_mesh(nex)` for sweep's own |
 | `MODEL` | the values the mesher stored, `sm.specfem["rho" / "kappa" / "mu"]`; on sweep's mesh `prem_on_mesh`, `prem_ti_on_mesh`, or any values on the GLL nodes |
 | `ATTENUATION`, `PARTIAL_PHYS_DISPERSION_ONLY` | `attenuation=specfem_attenuation(sm, memory=)`, or `q_attenuation(qmu, band)` |
@@ -427,12 +449,10 @@ Not read: a run with `EXACT_MASS_MATRIX_FOR_ROTATION`, and a mesh of fewer than 
 (the solver has no absorbing boundary). The readers take the databases of a single- or a
 double-precision build; the comparisons below are with a double-precision one.
 
-`test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` does the above for a run and
-writes both sets of records with their differences. Its `--mode compat` also takes SPECFEM's
-side where the two codes choose differently (the stations' elements, the source's Jacobian,
-the CMB / ICB densities, the outer core's `d ln ρ / dr`: the table at the end of the next
-section), `--mode native` sweep's own everywhere, PREM evaluated by sweep included; the
-numbers of the next section come from it.
+`test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` runs `read_specfem_run` on a
+directory and writes both sets of records with their differences: `--mode compat` with
+SPECFEM's conventions and the stored model, `--mode native` with sweep's and PREM evaluated
+by sweep. The numbers of the next section come from it.
 
 ## Against SPECFEM3D_GLOBE
 

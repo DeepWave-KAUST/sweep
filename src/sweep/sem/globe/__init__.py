@@ -36,6 +36,7 @@ from .specfem import (SpecfemMesh, read_attenuation_bin, read_par_file, read_sei
                       read_solver_output, read_specfem_mesh, specfem_attenuation,
                       specfem_interface_radii, specfem_interface_rho, specfem_locate,
                       specfem_ocean_load, specfem_one_crust, specfem_shape, specfem_transverse)
+from .specfem_run import SpecfemRun, read_specfem_run
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
@@ -50,4 +51,5 @@ __all__ = [
     "specfem_interface_rho",
     "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
     "SpecfemMesh", "read_par_file", "read_solver_output", "read_attenuation_bin",
+    "SpecfemRun", "read_specfem_run",
 ]

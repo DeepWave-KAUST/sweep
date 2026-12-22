@@ -1412,3 +1412,70 @@ def test_specfem_reader_merges_slices(tmp_path):
     assert sm.mesh.n_elements == 4 and sm.mesh.n_global == m27.n_global
     assert sorted(np.bincount(sm.region)[1:].tolist()) == [2, 2]
     assert float(sm.mesh.z_global.max()) == pytest.approx((0.2 + 0.3) * EARTH_R)
+
+
+def test_read_specfem_run(tmp_path):
+    """read_specfem_run on a run directory written from a coarse Earth of sweep's own (one
+    slice per region, PREM on its nodes): with sweep's conventions the records are those of
+    the mesh it was written from; with SPECFEM's the stations come located its way; with
+    seismograms in OUTPUT_FILES the time step, the length and reference() follow them."""
+    from sweep.sem.globe import read_specfem_run
+    from sweep.sem.globe.constants import RHOAV
+    from sweep.sem.globe.specfem import SCALE_MODULUS
+    mesh, region = cubed_sphere_mesh(4)
+    p = prem_on_mesh(mesh)
+    xyz, ib = mesh.xyz_global.numpy() / EARTH_R, mesh.ibool.numpy()
+    (tmp_path / "DATA").mkdir(); (tmp_path / "DATABASES_MPI").mkdir(); (tmp_path / "OUTPUT_FILES").mkdir()
+    for reg in (1, 2, 3):
+        e = np.flatnonzero(region == reg)
+        used, local = np.unique(ib[e], return_inverse=True)
+        with open(tmp_path / "DATABASES_MPI" / f"proc000000_reg{reg}_solver_data.bin", "wb") as f:
+            _record(f, np.int32([len(e)])); _record(f, np.int32([len(used)]))
+            for c in range(3):
+                _record(f, xyz[used, c])
+            _record(f, (local.reshape(ib[e].shape) + 1).astype(np.int32))
+            _record(f, np.zeros(len(e), np.int32)); _record(f, np.zeros(len(e), np.int32))
+            for _ in range(9):                                   # xix .. gammaz: not used
+                _record(f, np.zeros(ib[e].shape))
+            _record(f, p["rho"][e].numpy() / RHOAV)
+            for key in ("kappa", "mu")[:1 if reg == 2 else 2]:
+                _record(f, p[key][e].numpy() / SCALE_MODULUS)
+            _record(f, np.ones(len(used)))
+    (tmp_path / "DATA" / "Par_file").write_text(
+        "NCHUNKS = 6\nNEX_XI = 4\nMODEL = 1D_isotropic_prem\nATTENUATION = .false.\n"
+        "GRAVITY = .false.\nROTATION = .true.  # on\nOCEANS = .false.\nELLIPTICITY = .false.\n"
+        "TOPOGRAPHY = .false.\n")
+    (tmp_path / "DATA" / "CMTSOLUTION").write_text(
+        "PDE 1994 6 9 0 33 16.4 -13.82 -67.25 647.1 6.9 6.8 BOLIVIA\nevent name: bolivia\n"
+        "time shift: 0\nhalf duration: 60\nlatitude: -13.82\nlongitude: -67.25\ndepth: 647.1\n"
+        "Mrr: -7.59e27\nMtt: 7.75e27\nMpp: -1.6e26\nMrt: -2.503e28\nMrp: 4.2e26\nMtp: -2.48e27\n")
+    (tmp_path / "DATA" / "STATIONS").write_text("A XX -30.0 -60.0 0.0 0.0\nB XX 20.0 30.0 0.0 0.0\n")
+
+    dt, nt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])), 20
+    run = read_specfem_run(str(tmp_path), conventions="sweep")
+    assert run.dt is None and run.info["rotation"] and not run.info["gravity"]
+    assert run.receivers_located is None and run.source_jacobian == "exact"
+    with pytest.raises(ValueError, match="dt= and nt="):
+        run.simulate()
+    rec = run.simulate(dt=dt, nt=nt)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"], rotation=True,
+                          interface_radii=(RCMB, RICB))
+    want = simulate(eq, run.sources, run.stations, dt=dt, nt=nt).data
+    assert np.abs(rec.data - want).max() < 1e-9 * np.abs(want).max()
+
+    # SPECFEM's seismograms: sample k + 1 is sweep's record k
+    t = np.concatenate([[rec.time[0] - dt], rec.time])
+    for r, s in enumerate(run.stations[:1]):                     # station A only has files
+        for c, comp in enumerate("NEZ"):
+            np.savetxt(tmp_path / "OUTPUT_FILES" / f"{s.network}.{s.name}.MX{comp}.sem.ascii",
+                       np.stack([t, np.concatenate([[0.0], rec.data[r, :, c]])], -1))
+    run = read_specfem_run(str(tmp_path))
+    assert [s.key for s in run.stations] == ["XX.A"] and run.nt == nt
+    assert run.dt == pytest.approx(dt, rel=1e-9)
+    assert run.source_jacobian == "interpolated" and len(run.receivers_located[0]) == 1
+    assert np.allclose(run.reference(), rec.data[:1], rtol=1e-12, atol=0)
+    theirs = run.simulate(nt=5).data
+    assert theirs.shape == (1, 5, 3) and np.isfinite(theirs).all()
+    with pytest.raises(ValueError, match="MODEL"):
+        (tmp_path / "DATA" / "Par_file").write_text("MODEL = s362ani\n")
+        read_specfem_run(str(tmp_path), model="prem")
