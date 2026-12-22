@@ -10,11 +10,14 @@ PropTorch's pair, and SPECFEM2D's first approximate Hessian for the source one.
   one the wavelet gradient gives (``dL/dw[n] = dt^2 lambda^{n+1}`` there) and
   the source term the one a receiver on that node records; a grid model takes
   the transpose of its interpolation, which keeps the sum; refusals;
-* CUDA: the three 2-D C-PML paths against eager, in a shot batch and under
-  boundary saving, the gradient unmoved beyond the run-to-run floor of the
-  atomic assembly; the paths without the accumulation refuse.
+* CUDA: the three 2-D C-PML paths (and the SH form on the potential's) against
+  eager, in a shot batch and under boundary saving, the gradient unmoved beyond
+  the run-to-run floor of the atomic assembly; the paths without the
+  accumulation refuse.
 """
 from __future__ import annotations
+
+import itertools
 
 import numpy as np
 import pytest
@@ -22,7 +25,8 @@ import torch
 
 from sweep.propagator.options import BoundarySaving, Full
 from sweep.sem import (AcousticElasticSEM2D, AcousticPotentialSEM2D, BiotVSSEM2DDeformed,
-                       ElasticSEM2DDeformed, ElasticVSSEM2DDeformed, PropSEM)
+                       ElasticSEM2DDeformed, ElasticSHSEM2DDeformed, ElasticVSSEM2DDeformed,
+                       PropSEM)
 from sweep.sem.illumination import element_weights
 from sweep.sem.prop_c import sem_c_available
 
@@ -47,6 +51,8 @@ def _models(kind, dtype, prop=None):
     vp[20:] = 2500.0
     if kind == "potential":
         return [vp]
+    if kind == "sh":
+        return [vp * 0.6, np.full(SHAPE, 2000.0)]
     if kind == "fluid_solid":
         # GLL-native, each element wholly water or rock (the coupled form's rule)
         m = prop.mesh
@@ -67,7 +73,8 @@ def _shape(kind, prop):
 EQ = {"potential": (AcousticPotentialSEM2D, ["chi"]),
       "elastic": (ElasticSEM2DDeformed, ["vz"]),
       "fluid_solid": (AcousticElasticSEM2D, ["chi"]),
-      "vs": (ElasticVSSEM2DDeformed, ["vz"])}
+      "vs": (ElasticVSSEM2DDeformed, ["vz"]),
+      "sh": (ElasticSHSEM2DDeformed, ["u_y"])}
 
 
 def _run(kind, *, illum=True, impl="eager", dev="cpu", dtype=torch.float64, memory=None,
@@ -188,7 +195,7 @@ def test_refusals():
 # CUDA against eager
 # --------------------------------------------------------------------------- #
 @needs_c
-@pytest.mark.parametrize("kind", ["potential", "elastic", "fluid_solid"])
+@pytest.mark.parametrize("kind", ["potential", "elastic", "fluid_solid", "sh"])
 @pytest.mark.parametrize("memory,shots", [(None, 1), (None, 2), ("bs", 1)],
                          ids=["tape", "batch", "bs"])
 def test_c_matches_eager(kind, memory, shots):
@@ -200,14 +207,21 @@ def test_c_matches_eager(kind, memory, shots):
         assert c is not None and tuple(c.shape) == _shape(kind, pc), name
         assert _rel(c, e) < 2e-4, (kind, name, _rel(c, e))
     # and on impl='c' the switch does not move the gradient beyond the run-to-run
-    # floor of its atomic assembly (two runs with it off)
+    # floor of its atomic assembly.  The floor is the largest difference among six
+    # runs with the switch off, and the run with it on is measured to the nearest of
+    # them.  With one run on against one off and the floor from a single pair, the
+    # ratio itself jittered (k = 4 failed about one full run of this test in 20 on an
+    # A100), and two off runs of the SH wavelet gradient can agree bit for bit (a
+    # floor of 0).  k = 12 is about three times the largest ratio the six-run form
+    # reached, 3.8, in 2e5 checks per case and card resampled from the 800-2350 runs
+    # of each case on an RTX 6000 Ada and an A100 (2026-12-12).
     off = [_run(kind, impl="c", dev="cuda", dtype=torch.float32, shots=shots, memory=mem,
-                illum=False) for _ in range(2)]
+                illum=False) for _ in range(6)]
     for j, on in enumerate([gw_c] + g_c):
-        a, b = (o[1] if j == 0 else o[2][j - 1] for o in off)
-        floor = float((a - b).abs().max())
-        moved = float((on - a).abs().max())
-        assert moved <= 4.0 * floor + 1e-7 * float(a.abs().max()), (j, moved, floor)
+        runs = [o[1] if j == 0 else o[2][j - 1] for o in off]
+        floor = max(float((a - b).abs().max()) for a, b in itertools.combinations(runs, 2))
+        moved = min(float((on - a).abs().max()) for a in runs)
+        assert moved <= 12.0 * floor + 1e-7 * float(runs[0].abs().max()), (j, moved, floor)
 
 
 @needs_c

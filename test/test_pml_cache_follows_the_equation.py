@@ -10,7 +10,7 @@ whichever ran last owned ``equation.b`` while the other's key still matched, so
 its rebuild was skipped and it handed the kernel profiles built for a different
 padded shape. Nothing validates the length on the way in.
 
-Shipped example that hits it: ``docs/notebooks/02_fwi_elastic_marmousi.ipynb``
+Shipped example that hits it: ``docs/notebooks/fwi/02_fwi_elastic_marmousi.ipynb``
 builds ``solver``, then ``solver_fs``, then runs ``solver`` again.
 
 CPU + eager: the defect is in the cache bookkeeping, not in any kernel.

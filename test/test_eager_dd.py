@@ -39,6 +39,7 @@ from sweep.parallel.eager_dd import (EagerModelParallel, decomposed_forward,  # 
                                      exchange_plan, step_reach, tile_grid)
 from sweep.propagator.options import BoundarySaving  # noqa: E402
 from sweep.propagator.torch import PropTorch  # noqa: E402
+from sweep.propagator.options import Full
 
 from conftest import ricker  # noqa: E402
 
@@ -145,7 +146,7 @@ def make_prop3d(name, dev=DEV):
     else:
         eq, st, rt = Elastic3D(spatial_order=4, device=dev, backend="torch"), ["sxx", "syy", "szz"], ["vz"]
     return PropTorch(eq, backend="torch", impl="eager", shape=(NZ3, NY3, NX3), dev=dev, dh=DH, dt=DT, nt=40,
-                     abcn=4, source_type=st, receiver_type=rt, B=1, use_ckpt=False, use_compile=False,
+                     abcn=4, source_type=st, receiver_type=rt, B=1, memory=Full(), use_compile=False,
                      cpml_strips=False)
 
 

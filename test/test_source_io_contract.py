@@ -21,6 +21,7 @@ def prop():
     import torch
     from sweep.equations import Acoustic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     eq = Acoustic(spatial_order=4, backend="torch")
     return PropTorch(
@@ -33,7 +34,7 @@ def prop():
         receiver_type=["h1"],
         abcn=5,
         impl="eager",
-        use_ckpt=False,
+        memory=Full(),
     )._backend_impl
 
 

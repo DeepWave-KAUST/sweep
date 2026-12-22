@@ -58,7 +58,7 @@ from sweep.parallel.dd_spec import ACOUSTIC_DD, ELASTIC_DD, BORN_DD, VRZ_DD, VRZ
 from sweep.propagator._c import (_BufferLease, _canonical_to_cuda_record,
                                  _cuda_record_to_canonical)
 from sweep.parallel._topology import MeshTopology
-from sweep.parallel.mesh import ModelParallelMesh
+from sweep.parallel.mesh import shared_mesh
 from sweep.parallel.routing import (
     gather_tile_records,
     partition_global_coords,
@@ -443,8 +443,10 @@ class ModelParallel:
             self.lo_y = ppad[2] + self.M
             self.hi_y = self.lo_y + self.nyp
 
-        # process group + halo exchangers (one per direction-set, reused)
-        self.mesh = (ModelParallelMesh(grid=(self.topo.py, self.topo.px))
+        # process groups (one set per grid and process, shared by every
+        # ModelParallel: see mesh.shared_mesh) + halo exchangers (one per
+        # direction-set, reused)
+        self.mesh = (shared_mesh((self.topo.py, self.topo.px))
                      if self.world > 1 else None)
         self._fwd_halo = None
         self._bwd_halo = None

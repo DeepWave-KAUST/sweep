@@ -51,12 +51,17 @@ class PseudoelasticP(Elastic):
     equation*, Geophysics 86(6), T469-T485,
     [10.1190/geo2021-0084.1](https://doi.org/10.1190/geo2021-0084.1).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="pseudoelastic")
     C_NAME = None                                 # eager only
     supports_per_edge_free_surface = False        # top-only mirror in the projection
     supports_image_topography = False
     supports_boundary_saving_eager = False        # the projection reads the whole grid
     supports_boundary_saving_c = False
     supports_batched_models = False
+    HALO_WALL_IN_STEP = False   # eager-only: no compiled kernel whose halo the step has to match
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch'):
         """Build the pure P-mode operator.
@@ -90,8 +95,10 @@ class PseudoelasticP(Elastic):
             delta = torch.zeros(1, 1, nz, nx, device=device)
             cz, cx = nz // 2, nx // 2
             delta[0, 0, cz, cx] = 1.0
-            Dx = torch.fft.fft2(torch.roll(self.pd.x_forward(delta)[0, 0], (-cz, -cx), (0, 1)).double())
-            Dz = torch.fft.fft2(torch.roll(self.pd.z_forward(delta)[0, 0], (-cz, -cx), (0, 1)).double())
+            # The symbols in complex128 on the host (MPS has no float64), cached on
+            # ``device`` in complex64 below.
+            Dx = torch.fft.fft2(torch.roll(self.pd.x_forward(delta)[0, 0], (-cz, -cx), (0, 1)).cpu().double())
+            Dz = torch.fft.fft2(torch.roll(self.pd.z_forward(delta)[0, 0], (-cz, -cx), (0, 1)).cpu().double())
             D2 = (Dx.abs() ** 2 + Dz.abs() ** 2)
             D2[0, 0] = 1.0
             Pxx = Dx * Dx.conj() / D2
@@ -100,7 +107,7 @@ class PseudoelasticP(Elastic):
             Pzz = Dz * Dz.conj() / D2
             for a in (Pxx, Pxz, Pzx, Pzz):
                 a[0, 0] = 0.0                                # no mean velocity
-            out = tuple(a.to(torch.complex64) for a in (Pxx, Pxz, Pzx, Pzz))
+            out = tuple(a.to(torch.complex64).to(device) for a in (Pxx, Pxz, Pzx, Pzz))
         self._proj_cache[key] = out
         return out
 

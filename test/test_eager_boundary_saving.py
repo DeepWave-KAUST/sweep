@@ -44,7 +44,7 @@ DT, DH, NT, SO, ABCN = 0.0015, 10.0, 64, 4, 20
 BOUNDARY = MemoryOptions(strategy="boundary", boundary=BoundaryOptions(storage="gpu"))
 
 
-from conftest import ricker
+from conftest import requires_compile, ricker
 
 def _ramp(shape, top, bot):
     nz = shape[0]
@@ -269,6 +269,7 @@ K_STEP_CASES = ["acoustic2d", "acoustic3d", "acoustic1st", "elastic2d", "elastic
                 "elastic_vrr"]
 
 
+@requires_compile
 @pytest.mark.usefixtures("traced_everywhere")
 @pytest.mark.parametrize("name", K_STEP_CASES)
 def test_k_steps_a_call_give_the_one_step_gradient(name):
@@ -295,6 +296,7 @@ def test_k_steps_a_call_give_the_one_step_gradient(name):
         assert float((a - b).abs().max()) <= 2e-6 * scale, (name, i, float((a - b).abs().max()) / scale)
 
 
+@requires_compile
 @pytest.mark.parametrize("name", K_STEP_CASES)
 def test_k_steps_a_call_through_inductor(name):
     """Through Inductor, 4 steps a call fuse differently from 1, and the
@@ -323,6 +325,7 @@ def test_k_steps_a_call_through_inductor(name):
     assert abs(rel4 - rel1) < 3e-5, f"{name}: vs the full tape {rel4:.3e} (4 a call) / {rel1:.3e} (1)"
 
 
+@requires_compile
 def test_boundary_saving_composes_with_compile():
     """torch.compile composes with boundary saving: with use_compile=True the
     inner per-step physics is compiled and called inside the (eager) custom

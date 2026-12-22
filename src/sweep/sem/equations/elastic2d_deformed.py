@@ -15,9 +15,10 @@ chain rule gains cross terms
 Boundaries
 ----------
 - Traction-free top surface is a *natural* BC (the boundary integral drops).
-- Outgoing waves: **SPECFEM2D-style C-PML** (``cpml`` set) — the full 2nd-order
-  displacement form with (a) asymmetric strain stretching, (b) a non-symmetric
-  stress divergence, and (c) the acceleration/mass damping contribution.  This
+- Outgoing waves: **C-PML** (``cpml`` set) — the 2nd-order displacement form of
+  Xie, Komatitsch, Martin & Matzen (2014), the scheme SPECFEM2D runs, with
+  (a) asymmetric strain stretching, (b) a non-symmetric stress divergence, and
+  (c) the acceleration/mass damping contribution.  This
   last LHS term is what makes the 2nd-order displacement CPML stable; see
   :mod:`sweep.sem.cpml.elastic`.  With ``cpml=None`` the domain is a bare
   reflecting box.
@@ -47,6 +48,28 @@ _S_NAMES = ("Sx0", "Sx1", "Sx2", "Sz0", "Sz1", "Sz2", "La1", "La2", "La3", "La4"
 _TRIPLES = ("zx1", "zx2", "xz1", "xz2", "l1", "l2")
 
 
+def layer_coefficients(get):
+    """The C-PML coefficients of a profile grouped for the step (``get(name)`` returns the
+    field ``name`` on the elements the step runs on):
+
+    * ``along_x``, ``along_z``: for the derivatives along that axis, the three coefficients
+      of the stretch ratio ``s_b / s_a`` (``b`` the other axis) and the three
+      recursive-convolution weights of its two memories, each weight ``(..., 2)`` over the
+      poles of the ratio -- ``(ratio, weights)``;
+    * ``displ``: the weights of the two displacement memories, each ``(..., 2)``;
+    * ``inertia``: the four coefficients of ``s_x s_z`` on the inertia.
+    """
+    poles = lambda *names: tuple(torch.stack([get(n)[j] for n in names], dim=-1)
+                                 for j in range(3))
+    ratio = lambda axis: tuple(get(f"S{axis}{j}") for j in range(3))
+    return {
+        "along_x": (ratio("x"), poles("zx1", "zx2")),
+        "along_z": (ratio("z"), poles("xz1", "xz2")),
+        "displ": poles("l1", "l2"),
+        "inertia": tuple(get(f"La{j}") for j in (1, 2, 3, 4)),
+    }
+
+
 def _band_split(mesh, cp, mask_e, split):
     """The C-PML band split of ``cp`` (see :mod:`sweep.sem.cpml.band`): the
     dataclass fields ``band_elements``, ``interior_elements``, ``_band`` (the
@@ -65,6 +88,7 @@ def _band_split(mesh, cp, mask_e, split):
     on_band = take(band)
     on_band.update({n: pick(getattr(cp, n)) for n in _S_NAMES})
     on_band.update({n: tuple(pick(t) for t in getattr(cp, n)) for n in _TRIPLES})
+    on_band.update(layer_coefficients(on_band.__getitem__))
     return dict(band_elements=band, interior_elements=inner, _band=on_band,
                 _inner=None if every else {k: (None if v is None else v[inner])
                                            for k, v in geom.items()})
@@ -74,9 +98,13 @@ def _band_split(mesh, cp, mask_e, split):
 class ElasticSEM2DDeformed(DerivedInitState):
     """Elastic SEM on a deformed Quad9 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="displacement")
+
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     # Memory layout: 4 displacement levels + 4 strain-memory + 2 displ-memory.
-    # The 6 memory fields each carry the two SPECFEM convolution branches in a
+    # The 6 memory fields each carry their two recursive convolutions in a
     # trailing length-2 axis, on the C-PML band elements only (``band2``: they
     # are identically zero everywhere else); none without a ``cpml``.
     field_specs: ClassVar[list] = [
@@ -106,7 +134,7 @@ class ElasticSEM2DDeformed(DerivedInitState):
 
     mass: torch.Tensor                # (n_global,) — Σ_e ρ · w_α w_β · |J(ξ, η)|
     _inv_M: torch.Tensor              # (n_global,) — 1 / (mass + the C-PML's dt/2 term)
-    cpml: Optional[ElasticCPMLProfile]  # SPECFEM-style elastic CPML, opt-in
+    cpml: Optional[ElasticCPMLProfile]  # displacement C-PML, opt-in
 
     # Element-local Lamé and Jacobian-weight bundles precomputed once.
     _D: torch.Tensor                  # (ngll, ngll)
@@ -180,9 +208,9 @@ class ElasticSEM2DDeformed(DerivedInitState):
         m_e = mesh.w_jac * rho_e * mask_e
         mass = torch.zeros(mesh.n_global, dtype=dtype, device=device)
         mass.index_add_(0, mesh.ibool.reshape(-1), m_e.reshape(-1))
-        # SPECFEM2D's Newmark C-PML also puts dt/2 times the acceleration term's
-        # velocity coefficient (La1 = d_x + d_z) into the mass the step divides
-        # by: with the step's La1·v on the backward-difference velocity, the
+        # dt/2 times the velocity coefficient of the layer's inertia term
+        # (La1 = d_x + d_z) goes into the mass the step divides by, as SPECFEM2D's
+        # Newmark scheme has it: with the step's La1·v on the backward-difference velocity, the
         # damping is centred in time -- second order, no CFL lost to the layer.
         step_mass = mass
         if cpml is not None:
@@ -229,8 +257,8 @@ class ElasticSEM2DDeformed(DerivedInitState):
         """Weak-form flux ∫ ∇v : σ + assembly (possibly non-symmetric stress).
 
         ``accel_x`` is the divergence of the row ``[σ_xx (x-flux), σ_zx (z-flux)]``
-        and ``accel_z`` of ``[σ_xz (x-flux), σ_zz (z-flux)]`` — matching the
-        SPECFEM2D PML convention; for symmetric σ pass ``σ_zx = σ_xz``.
+        and ``accel_z`` of ``[σ_xz (x-flux), σ_zz (z-flux)]`` (the C-PML's flux is
+        not symmetric); for symmetric σ pass ``σ_zx = σ_xz``.
         """
         g = {"w_J": self._w_J, "ixx": self._ixx, "ixz": self._ixz,
              "iex": self._iex, "iez": self._iez, "mask": self._mask_e}
@@ -263,26 +291,69 @@ class ElasticSEM2DDeformed(DerivedInitState):
         return ixx * dU_dxi + iex * dU_deta, ixz * dU_dxi + iez * dU_deta
 
     # ================================================================== #
-    # SPECFEM2D-style 2nd-order elastic CPML step.
+    # The displacement C-PML step (Xie, Komatitsch, Martin & Matzen 2014).
     # ================================================================== #
     @staticmethod
-    def _conv_update(r, c1, c2, d_now, d_old):
-        """Two-branch recursive-convolution memory update.
+    def _convolve(mem, weights, f, f_old):
+        """One step of the two memories ``mem (..., 2)`` of ``f``: each a recursive
+        convolution over ``f`` now and a step back."""
+        keep, now, old = weights
+        return keep * mem + now * f.unsqueeze(-1) + old * f_old.unsqueeze(-1)
 
-        ``r`` is ``(E, ngll, ngll, 2)``; ``c1, c2`` are ``(coef0, coef1, coef2)``
-        for the two branches.  Returns the updated ``(E, ngll, ngll, 2)`` stack.
-        """
-        z0, z1, z2 = c1
-        y0, y1, y2 = c2
-        r1 = z0 * r[..., 0] + z1 * d_now + z2 * d_old
-        r2 = y0 * r[..., 1] + y1 * d_now + y2 * d_old
-        return torch.stack([r1, r2], dim=-1)
+    def _ratio_on(self, d, d_old, mem, along):
+        """``(s_b / s_a) d`` for a derivative ``d`` along axis ``a`` (``b`` the other
+        axis): ``d`` plus its two memories, one per pole of the ratio. Returns it with
+        the memories stepped (the stepped ones are the ones used)."""
+        (q_now, q_first, q_second), weights = along
+        mem = self._convolve(mem, weights, d, d_old)
+        return q_now * d + q_first * mem[..., 0] + q_second * mem[..., 1], mem
+
+    def _layer_terms(self, d_x, d_z, U, mem, cp, lam, mu, lam2mu, w_rho_J, dt):
+        """The stretched equation on the layer's elements. With ``s_a(w) = 1 + d_a /
+        (alpha_a + i w)`` the stretch of axis ``a`` and ``b`` the other axis, multiplying
+        ``rho (i w)^2 u_c = sum_a (1 / s_a) d_a sigma_ca`` by ``s_x s_z`` gives
+
+            rho s_x s_z (i w)^2 u_c = sum_a d_a P_ca,     P_ca = s_b sigma_ca,
+
+        and Hooke's law on the stretched strains ``(1 / s_a) d_a u_c`` makes the flux
+
+            P_cc = (lam + 2 mu) Q_cc + lam G_bb,          P_cb = mu (G_bc + Q_cb),
+
+        ``G_ca = d_a u_c`` the gradient and ``Q_ca = (s_b / s_a) G_ca`` the gradient with
+        the stretch ratio on it (:meth:`_ratio_on`). ``P`` is not symmetric: ``P_xz``
+        loads ``u_x`` and ``P_zx`` loads ``u_z``. The inertia's ``s_x s_z`` leaves, beside
+        the acceleration the step takes, a velocity term, a displacement term and two
+        memories of the displacement.
+
+        ``d_x, d_z, U (..., 4)``: the derivatives and values of ``(u_x, u_z)`` now, then a
+        step back; ``mem`` the six memory fields in the state's order; ``cp`` the groups
+        of :func:`layer_coefficients`. Returns ``((P_xx, P_xz, P_zx, P_zz), inertia,
+        memories)``, the inertia term ``(..., 2)`` weighted by ``w_rho_J``."""
+        m_xx, m_xz, m_zx, m_zz, m_x, m_z = mem
+        G_xx, G_zx, G_xz, G_zz = d_x[..., 0], d_x[..., 1], d_z[..., 0], d_z[..., 1]
+        Q_xx, m_xx = self._ratio_on(G_xx, d_x[..., 2], m_xx, cp["along_x"])
+        Q_zx, m_zx = self._ratio_on(G_zx, d_x[..., 3], m_zx, cp["along_x"])
+        Q_xz, m_xz = self._ratio_on(G_xz, d_z[..., 2], m_xz, cp["along_z"])
+        Q_zz, m_zz = self._ratio_on(G_zz, d_z[..., 3], m_zz, cp["along_z"])
+        P = (lam2mu * Q_xx + lam * G_zz, mu * (G_zx + Q_xz),
+             mu * (G_xz + Q_zx), lam2mu * Q_zz + lam * G_xx)
+
+        c_vel, c_displ, c_first, c_second = cp["inertia"]
+        terms = []
+        for c, m in ((0, m_x), (1, m_z)):
+            u, u_old = U[..., c], U[..., 2 + c]
+            m = self._convolve(m, cp["displ"], u, u_old)
+            terms.append((w_rho_J * (c_vel * ((u - u_old) / dt) + c_displ * u
+                                     + c_first * m[..., 0] + c_second * m[..., 1]), m))
+        (a_x, m_x), (a_z, m_z) = terms
+        return P, torch.stack([a_x, a_z], dim=-1), (m_xx, m_xz, m_zx, m_zz, m_x, m_z)
 
     def _step_cpml(self, u_x_now, u_z_now, u_x_prev, u_z_prev,
                    r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz,
                    r_displ_x, r_displ_z, b_x, b_z, dt):
         """One C-PML step, split by element (see :mod:`sweep.sem.cpml.band`): the
-        bare stiffness on the interior, SPECFEM2D's C-PML formulation on the band.
+        bare stiffness on the interior, the stretched equation (:meth:`_layer_terms`)
+        on the band.
 
         The six memories are this equation's ``band2`` fields, on the band rows.
         A caller that keeps them on every element (``AcousticElasticSEM2D``)
@@ -299,7 +370,7 @@ class ElasticSEM2DDeformed(DerivedInitState):
         acc = acc.index_add(0, self._band["ibool"].reshape(-1), R_b.reshape(-1, 2))
         R_x, R_z = acc.unbind(-1)
 
-        # leap-frog update (κ = 1 ⇒ raw mass; R carries the PML accel term too).
+        # leap-frog update (kappa = 1: the raw mass; R carries the layer's inertia term)
         dt2, inv_M = dt * dt, self._inv_M
         u_x_next = 2.0 * u_x_now - u_x_prev + dt2 * inv_M * (-R_x + b_x)
         u_z_next = 2.0 * u_z_now - u_z_prev + dt2 * inv_M * (-R_z + b_z)
@@ -322,62 +393,17 @@ class ElasticSEM2DDeformed(DerivedInitState):
 
     def _band_residual(self, u_x_now, u_z_now, u_x_prev, u_z_prev, mem, dt):
         """The C-PML step on the band elements: ``(R, memories)``, ``R`` element-local
-        ``(E_b, ngll, ngll, 2)`` with the PML acceleration term included."""
+        ``(E_b, ngll, ngll, 2)`` with the layer's inertia term included."""
         cp, eb = self._band, self.band_elements
         pick = (lambda t: t) if self._inner is None else (lambda t: t[eb])
-        r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz, r_displ_x, r_displ_z = mem
-
-        # 1) strains now & at the previous step (element-local, physical).
-        #    Gather all four displacement fields once and take their ξ/η
-        #    reference derivatives in two batched contractions; the raw gathered
-        #    values are reused for the acceleration term in step 6.
-        U_e = torch.stack([u_x_now, u_z_now, u_x_prev, u_z_prev], dim=-1)[cp["ibool"]]
-        dU_dx, dU_dz = self._grads(U_e, cp)
-        dux_dx,   duz_dx   = dU_dx[..., 0], dU_dx[..., 1]
-        dux_dz,   duz_dz   = dU_dz[..., 0], dU_dz[..., 1]
-        dux_dx_o, duz_dx_o = dU_dx[..., 2], dU_dx[..., 3]
-        dux_dz_o, duz_dz_o = dU_dz[..., 2], dU_dz[..., 3]
-        ux_e, uz_e, ux_e_o, uz_e_o = (U_e[..., 0], U_e[..., 1],
-                                      U_e[..., 2], U_e[..., 3])
-
-        # 2) strain-memory recursion. x-derivatives use the zx coefficient set,
-        #    z-derivatives use the xz set (SPECFEM pml_compute_memory_variables).
-        r_dux_dx = self._conv_update(r_dux_dx, cp["zx1"], cp["zx2"], dux_dx, dux_dx_o)
-        r_duz_dx = self._conv_update(r_duz_dx, cp["zx1"], cp["zx2"], duz_dx, duz_dx_o)
-        r_dux_dz = self._conv_update(r_dux_dz, cp["xz1"], cp["xz2"], dux_dz, dux_dz_o)
-        r_duz_dz = self._conv_update(r_duz_dz, cp["xz1"], cp["xz2"], duz_dz, duz_dz_o)
-
-        # 3) asymmetrically stretched derivatives  d̃ = S0·d + S1·r1 + S2·r2.
-        Sx0, Sx1, Sx2, Sz0, Sz1, Sz2 = (cp[k] for k in ("Sx0", "Sx1", "Sx2",
-                                                        "Sz0", "Sz1", "Sz2"))
-        dux_dx_s = Sx0 * dux_dx + Sx1 * r_dux_dx[..., 0] + Sx2 * r_dux_dx[..., 1]
-        duz_dx_s = Sx0 * duz_dx + Sx1 * r_duz_dx[..., 0] + Sx2 * r_duz_dx[..., 1]
-        dux_dz_s = Sz0 * dux_dz + Sz1 * r_dux_dz[..., 0] + Sz2 * r_dux_dz[..., 1]
-        duz_dz_s = Sz0 * duz_dz + Sz1 * r_duz_dz[..., 0] + Sz2 * r_duz_dz[..., 1]
-
-        # 4) non-symmetric PML stress (raw = unstretched gradient).
-        lam, mu, lam2mu = pick(self._lam), pick(self._mu), pick(self._lam2mu)
-        sig_xx = lam2mu * dux_dx_s + lam * duz_dz
-        sig_zz = lam2mu * duz_dz_s + lam * dux_dx
-        sig_zx = mu * (duz_dx   + dux_dz_s)     # -> accel_x
-        sig_xz = mu * (dux_dz   + duz_dx_s)     # -> accel_z
-
-        # 5) non-symmetric weak-form divergence.
-        R = self._divergence_e(sig_xx, sig_zz, sig_xz, sig_zx, cp)
-
-        # 6) acceleration / mass contribution (element-local).
-        r_displ_x = self._conv_update(r_displ_x, cp["l1"], cp["l2"], ux_e, ux_e_o)
-        r_displ_z = self._conv_update(r_displ_z, cp["l1"], cp["l2"], uz_e, uz_e_o)
-        v_x_e = (ux_e - ux_e_o) / dt
-        v_z_e = (uz_e - uz_e_o) / dt
-        wrhoJ = pick(self._w_rho_J)
-        La1, La2, La3, La4 = (cp[k] for k in ("La1", "La2", "La3", "La4"))
-        aPML_x_e = wrhoJ * (La1 * v_x_e + La2 * ux_e
-                            + La3 * r_displ_x[..., 0] + La4 * r_displ_x[..., 1])
-        aPML_z_e = wrhoJ * (La1 * v_z_e + La2 * uz_e
-                            + La3 * r_displ_z[..., 0] + La4 * r_displ_z[..., 1])
-        R = R + torch.stack([aPML_x_e, aPML_z_e], dim=-1)
-        return R, (r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz, r_displ_x, r_displ_z)
+        # the displacement now and a step back, gathered once: (E_b, ngll, ngll, 4)
+        U = torch.stack([u_x_now, u_z_now, u_x_prev, u_z_prev], dim=-1)[cp["ibool"]]
+        d_x, d_z = self._grads(U, cp)
+        (P_xx, P_xz, P_zx, P_zz), inertia, mem = self._layer_terms(
+            d_x, d_z, U, mem, cp,
+            pick(self._lam), pick(self._mu), pick(self._lam2mu), pick(self._w_rho_J), dt)
+        R = self._divergence_e(P_xx, P_zz, P_zx, P_xz, cp)
+        return R + inertia, mem
 
     # ================================================================== #
     # SEMPropagator interface: positional init_state + step.

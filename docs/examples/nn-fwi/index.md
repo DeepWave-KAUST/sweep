@@ -15,6 +15,6 @@ backpropagating through the propagator.
     grid of free parameters; its weights are inverted by backprop through the
     propagator on Marmousi.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/13_ifwi_siren.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/nn-fwi/13_ifwi_siren.ipynb)
 
 </div>

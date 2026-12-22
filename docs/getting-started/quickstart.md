@@ -26,8 +26,9 @@
   </div>
 
   <p>
-    PyTorch is always installed — it is a required dependency. The
-    <code>[jax]</code> extra adds JAX on top, for the JAX backend.
+    PyTorch is always installed — it is a required dependency. For the JAX
+    backend, add the <code>[jax]</code> extra of <code>sweep-solver</code>,
+    the solver package that <code>sweepx</code> installs.
   </p>
 
   <div class="sweep-qs__pair">
@@ -42,7 +43,7 @@
       <div class="sweep-qs__pill-hd">
         <span class="sweep-qs__pill-name">JAX backend</span>
       </div>
-      <code>$ pip install "sweep-solver[jax]"</code>
+      <code>$ pip install sweepx "sweep-solver[jax]"</code>
     </div>
   </div>
 
@@ -87,6 +88,8 @@ vp[50:, :] = 2000
 
   <p>
     Construct the equation, wrap it in a propagator, and call <code>forward()</code>.
+    Every argument is listed on the
+    <a href="../../user-guide/proptorch-arguments/">PropTorch arguments</a> page.
   </p>
 </section>
 
@@ -139,7 +142,7 @@ obs.pow(2).sum().backward()
 
   <div class="sweep-qs__cards">
 
-    <a class="sweep-qs__card" href="../../notebooks/01_fwi_acoustic_marmousi/">
+    <a class="sweep-qs__card" href="../../notebooks/fwi/01_fwi_acoustic_marmousi/">
       <img src="../../figures/gallery/01_fwi_acoustic_marmousi.png" alt="Marmousi FWI">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">NOTEBOOK</div>
@@ -148,7 +151,7 @@ obs.pow(2).sum().backward()
       </div>
     </a>
 
-    <a class="sweep-qs__card" href="../../notebooks/12_multi_gpu/">
+    <a class="sweep-qs__card" href="../../notebooks/hpc/12_multi_gpu/">
       <img src="../../assets/logo/sweep-icon-256.png" alt="Multi-GPU DDP">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">NOTEBOOK</div>
@@ -157,8 +160,8 @@ obs.pow(2).sum().backward()
       </div>
     </a>
 
-    <a class="sweep-qs__card" href="../../notebooks/10_wavefield_elastic_tti/">
-      <img src="../../figures/gallery/10_wavefield_elastic_tti.png" alt="Anisotropic TTI">
+    <a class="sweep-qs__card" href="../../notebooks/fd-equations/76_fd_elastic_tti/">
+      <img src="../../figures/gallery/76_fd_elastic_tti.png" alt="Anisotropic TTI">
       <div class="sweep-qs__card-body">
         <div class="sweep-qs__card-tag">DOCS</div>
         <div class="sweep-qs__card-name">Anisotropic TTI</div>

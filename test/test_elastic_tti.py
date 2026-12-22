@@ -8,6 +8,7 @@ from sweep.equations.elastic_tti import STIFFNESS_KEYS
 from sweep.operators.rsg import RSGDerivative, _build_Lx_kernels, _build_Lz_kernels
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 
 def _torch_rsg(spatial_order=4, spacing=(10.0, 15.0)):
@@ -203,7 +204,7 @@ def _elastic_tti_problem(equation_cls=ElasticTTI, *, free_surface=False):
         backend="torch",
         impl="eager",
         eager_options=EagerOptions(use_compile=False),
-        use_ckpt=False,
+        memory=Full(),
     )
 
     t = np.arange(nt, dtype=np.float32) * dt - 0.003
@@ -351,7 +352,7 @@ def test_rsg_traces_match_sg_with_smoothing():
         solver = PropTorch(
             eq, shape, dh=dh, dt=dt, nt=nt, abcn=abcn, device="cpu",
             impl="eager", eager_options=EagerOptions(use_compile=False),
-            use_ckpt=False, pml_type=eq.default_pml_type,
+            memory=Full(), pml_type=eq.default_pml_type,
             source_type=["vz"], receiver_type=["vz"], backend="torch",
         )
         with torch.no_grad():

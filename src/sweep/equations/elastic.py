@@ -33,6 +33,11 @@ class Elastic(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
     C_NAME = "elastic2d"
 
     MODEL_SPECS = (
@@ -157,6 +162,8 @@ class Elastic(FirstOrderEquation):
     def prepare_models(self, models):
         return list(self._lame(models))
 
+    HALO_WALL_IN_STEP = True
+
     def func(self, wavefields, models, dt, h, b, invariants=None, **kwargs):
         vp, vs, rho, lame_lambda, lame_mu, lame_lambda_2mu = self._lame(models)
 
@@ -176,6 +183,7 @@ class Elastic(FirstOrderEquation):
             fs_faces=getattr(self, "fs_faces", None),
             lame_lambda_2mu=lame_lambda_2mu,
             invariants=invariants,
+            halo_keep=getattr(self, "halo_keep", None),
         )
         (vx, vz, sxx, szz, sxz,
          m_vxx, m_vxz, m_vzx, m_vzz,

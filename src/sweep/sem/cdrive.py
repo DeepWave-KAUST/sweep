@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import torch
 
+from .backward_scale import apply_scaled, call_scale
+
 
 class Alloc:
     """Zero-filled fp32 buffers for one part of a driver.
@@ -122,10 +124,17 @@ def apply_recorded(fn, *args):
     here: ``c``, the one dict among ``args``, gets ``need_bwd`` from
     :func:`backward_will_run` over the tensor arguments. The forward keeps
     its backward state (the save-all tapes, the C-PML band ring, the saved
-    inputs) only when it is set."""
+    inputs) only when it is set.
+
+    The backward runs at a power of two (:mod:`sweep.sem.backward_scale`): the
+    kernels flush float32 below FLT_MIN to zero, where the moduli gradients of a
+    unit wavelet live. Not inside PropSEM.forward, which scales its whole call
+    already. ``c["bwd_scale"]`` hands the call's own scale (or ``None``) to its
+    forward, whose illumination part takes it back out of the receiver term."""
     (c,) = [a for a in args if isinstance(a, dict)]
     c["need_bwd"] = backward_will_run(*[a for a in args if torch.is_tensor(a)])
-    return fn.apply(*args)
+    box = c["bwd_scale"] = call_scale(c["need_bwd"])
+    return apply_scaled(box, fn, args)
 
 
 def need_backward(c):
@@ -139,6 +148,19 @@ def need_backward(c):
             "c['need_bwd'] is unset: call the driver Function through "
             "sweep.sem.cdrive.apply_recorded, which decides it at the call site "
             "(the forward cannot see an outer torch.no_grad())") from None
+
+
+def refuse_c_create_graph():
+    """The first statement of every driver Function's backward: refuse
+    ``create_graph=True``. The compiled adjoint returns its gradients off the
+    autograd tape, so a second derivative saw only the curvature of the
+    build chain (vp -> moduli) and came back wrong without an error. Raised
+    in the driver itself, as the FD ``impl='c'`` does: a driver is one node
+    for the whole time loop, not one per step."""
+    from sweep.propagator._second_order import SEM_HESSIAN_ALTERNATIVES, refuse_create_graph
+    refuse_create_graph("PropSEM impl='c'", "its backward is the compiled adjoint, which "
+                        "autograd cannot differentiate again",
+                        instead=SEM_HESSIAN_ALTERNATIVES)
 
 
 # The nine inv_J streams of a deformed 3-D mesh, under the names every deformed
@@ -175,17 +197,22 @@ def illum_alloc(c, A):
 
 def illum_source(c, acc, B, ng):
     """Give the forward's accumulator, summed over the shots, to the call's
-    holder; returns the part its backward fills (``None`` when off)."""
+    holder; returns the part its backward fills (``None`` when off), which
+    keeps the call's own backward scale (:func:`apply_recorded`)."""
     holder = c.get("illum")
     if holder is None:
         return None
-    return holder.add_nodes(src=acc.reshape(B, ng).sum(0))
+    return holder.add_nodes(src=acc.reshape(B, ng).sum(0), scale=c.get("bwd_scale"))
 
 
 def illum_receiver(part, acc, B, ng):
-    """The backward's accumulator into the part its forward left."""
+    """The backward's accumulator into the part its forward left, with the
+    square of the backward's scale -- PropSEM's, or the call's own -- taken out
+    of the adjoint's squares."""
     if part is not None:
-        part.rec = acc.reshape(B, ng).sum(0)
+        rec = acc.reshape(B, ng).sum(0)
+        s = part.adjoint_scale()
+        part.rec = rec if s is None else rec / s.to(rec) ** 2
         part.rec_seen = True
 
 

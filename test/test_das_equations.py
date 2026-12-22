@@ -16,6 +16,7 @@ from sweep.equations import (
 )
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 # Uncompiled: torch.compile rebuilds the step for every new propagator (5-40 s
 # each on a CPU runner) and these grids are a few cells wide; the CPU tests
@@ -136,7 +137,7 @@ def test_das_modeler_mu_outputs_physical_strain_rate_and_das_fields():
     _assert_nonzero_finite_gradient(vp, vs, rho)
 
 
-def test_das_mu_supports_all_physical_fields_as_source_receiver_with_free_surface():
+def test_das_mu_takes_velocity_and_stress_sources_and_records_every_field_with_free_surface():
     device = torch.device("cpu")
     nt = 18
     dt = 0.001
@@ -153,7 +154,7 @@ def test_das_mu_supports_all_physical_fields_as_source_receiver_with_free_surfac
     solver = PropTorch(
         DASMu(spatial_order=2, device=device, backend="torch"),
         shape=shape,
-        source_type=fields,
+        source_type=fields[:5],
         receiver_type=fields,
         abcn=4,
         dh=10.0,
@@ -161,7 +162,7 @@ def test_das_mu_supports_all_physical_fields_as_source_receiver_with_free_surfac
         dev=device,
         pml_type="cpmls",
         free_surface=True,
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -222,7 +223,7 @@ def test_das_modeler_mu_3d_outputs_physical_strain_rate_and_das_fields():
     _assert_nonzero_finite_gradient(vp, vs, rho)
 
 
-def test_das_mu3d_supports_all_physical_fields_as_source_receiver_with_free_surface():
+def test_das_mu3d_takes_velocity_and_stress_sources_and_records_every_field_with_free_surface():
     device = torch.device("cpu")
     nt = 8
     dt = 0.001
@@ -239,7 +240,7 @@ def test_das_mu3d_supports_all_physical_fields_as_source_receiver_with_free_surf
     solver = PropTorch(
         DASMu3D(spatial_order=2, device=device, backend="torch"),
         shape=shape,
-        source_type=fields,
+        source_type=fields[:9],
         receiver_type=fields,
         abcn=2,
         dh=10.0,
@@ -247,7 +248,7 @@ def test_das_mu3d_supports_all_physical_fields_as_source_receiver_with_free_surf
         dev=device,
         pml_type="cpmls",
         free_surface=True,
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -258,6 +259,18 @@ def test_das_mu3d_supports_all_physical_fields_as_source_receiver_with_free_surf
 
     out[..., fields.index("exz")].pow(2).mean().backward()
     _assert_nonzero_finite_gradient(vp, vs, rho)
+
+
+@pytest.mark.parametrize("cls, strains", [(DASMu, ("exx", "ezz", "exz")),
+                                          (DASMu3D, ("exx", "eyy", "ezz", "exy", "exz", "eyz"))])
+def test_das_mu_refuses_a_strain_source(cls, strains):
+    """The strains are integrated from the velocity gradients and nothing reads
+    them back, so a source there excites no wave: it recorded zeros, silently."""
+    eq = cls(spatial_order=2, device="cpu", backend="torch")
+    for name in strains:
+        with pytest.raises(ValueError, match=rf"(?s)`{name}` is not valid for source_type.*sxx"):
+            PropTorch(eq, shape=(8,) * eq.ndim, dh=10.0, dt=1.0e-3, abcn=2, dev="cpu",
+                      source_type=[name], receiver_type=["vx"], eager_options=UNCOMPILED)
 
 
 def test_das_modeler_mu_variant():
@@ -325,7 +338,7 @@ def test_das_elastic_2d_eager_forward_and_gradient():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -373,7 +386,7 @@ def test_das_elastic_3d_eager_forward_smoke():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -413,7 +426,7 @@ def test_das_final_channels_backward_2d():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 
@@ -458,7 +471,7 @@ def test_das_elastic_2d_cuda_backward_matches_eager_with_random_adjoint(name, bo
             dt=dt,
             dev=device,
             pml_type="cpmls",
-            use_ckpt=False,
+            memory=Full(),
             backend=backend,
         )
         out = solver(
@@ -557,7 +570,7 @@ def test_das_elastic_3d_cuda_backward_matches_eager_with_encoded_wavelet(name, b
             dt=dt,
             dev=device,
             pml_type="cpmls",
-            use_ckpt=False,
+            memory=Full(),
             backend=backend,
         )
         out = solver(
@@ -610,7 +623,7 @@ def test_das_final_channels_backward_3d():
         dt=dt,
         dev=device,
         pml_type="cpmls",
-        use_ckpt=False,
+        memory=Full(),
         eager_options=UNCOMPILED,
     )
 

@@ -95,6 +95,11 @@ class Acoustic1st(FirstOrderEquation):
         - ``receiver_type``: ``['p']``
         - ``pml_type``: ``'cpmls'``
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="velocity-pressure",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Acoustic P-wave velocity model.", unit="m/s"),
         ModelSpec("rho", aliases=("density",), description="Density model.", unit="kg/m^3"),
@@ -111,7 +116,7 @@ class Acoustic1st(FirstOrderEquation):
         "its time step has no free-surface implementation (the top would stay the "
         "edge of the padded array, not a pressure-release surface)")
 
-    def __init__(self, spatial_order=4, device='cpu', backend='jax', **kwargs):
+    def __init__(self, spatial_order=4, device='cpu', backend='torch', **kwargs):
         """Build the first-order acoustic equation operator.
 
         Args:
@@ -128,10 +133,8 @@ class Acoustic1st(FirstOrderEquation):
             device: Device for the operator's static gradient kernels.
                 Use ``'cuda'`` / a ``torch.device`` for GPU runs.
                 Defaults to ``'cpu'``.
-            backend: Array / programming backend, ``'torch'`` or ``'jax'``.
-                Defaults to ``'jax'`` for this class (the original
-                research implementation); pass ``backend='torch'`` to
-                stay on PyTorch.
+            backend: Array / programming backend, ``'torch'`` (default) or
+                ``'jax'`` (for ``PropJax``; needs jax installed).
             **kwargs: forwarded to :class:`FirstOrderEquation` for
                 forward-compatibility (currently unused).
         """

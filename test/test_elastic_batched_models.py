@@ -22,6 +22,7 @@ import torch
 
 from sweep.equations import Elastic
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 pytestmark = pytest.mark.skipif(
@@ -96,7 +97,7 @@ def _prop(impl):
     eq = Elastic(spatial_order=SO, device=DEVICE, backend="torch")
     return PropTorch(
         eq, shape=(NZ, NX), free_surface=False, topography=None,
-        abcn=ABCN, dh=DH, dt=DT, use_ckpt=False, impl=impl,
+        abcn=ABCN, dh=DH, dt=DT, memory=Full(), impl=impl,
     )
 
 

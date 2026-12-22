@@ -54,7 +54,7 @@ This flat-Quad4 equation models no absorbing boundary and ``abcn_elements`` is
 refused at construction. Implementing one would duplicate physics that already
 exists: :class:`ElasticSEM2DDeformed` on an axis-aligned Quad9 mesh solves the
 identical equations (agreement to float64 round-off, measured ~1e-15) AND
-carries the SPECFEM2D-ported displacement C-PML. Use that; this class remains
+carries the displacement C-PML. Use that; this class remains
 for the cheap flat-mesh fast path where a reflecting box is acceptable.
 """
 
@@ -74,6 +74,10 @@ from ..receivers import solid_receivers
 @dataclass
 class ElasticSEM2D(DerivedInitState):
     """Cached SEM operators for 2-D isotropic elastic on a :class:`Quad4Mesh`."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="displacement")
 
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     field_specs: ClassVar[list] = [

@@ -26,9 +26,9 @@ per-node map to store:
 
 with ``tab_d[i] = -1`` off the slab (the kernels read the literal 0.0f there
 and drop the +0.0 they would have written). ``planes_d`` is the inverse
-table, ``ring_slot_d`` re-expresses the boundary-saving ring index
-``band_idx_d`` in slot coordinates, ``dir_slot_d`` the Dirichlet nodes that
-lie on the slab. The CUDA side mirrors these formulas in
+table, ``dir_slot_d`` the Dirichlet nodes that lie on the slab. (Boundary
+saving rings u alone, never a memory field, so it needs no slot index.) The
+CUDA side mirrors these formulas in
 ``sem3d/kernels.cu`` (``sem3d_slot_*`` on ``SemSlabs``); ``slab_slot`` here is
 the reference the tests hold it to.
 """
@@ -150,8 +150,8 @@ def band_node_mask(c: dict):
 def cpml_slab_tables(c: dict, planes: dict | None = None) -> dict:
     """The slab bookkeeping for one propagator or strip, from its consts:
     ``ibool`` (int32 (E, m)), ``n_global``, ``ngll``, the coefficient arrays
-    ``b_x/b_y/b_z`` (n_global), the ring indices ``band_idx_{x,y,z}`` and
-    ``dirichlet_idx``. Returns the keys the C drivers read.
+    ``b_x/b_y/b_z`` (n_global) and ``dirichlet_idx``. Returns the keys the C
+    drivers read.
 
     ``planes`` overrides which planes of an axis count as in-band, per axis.
     A strip derives its own from ITS slice of the profile, and on a deformed
@@ -185,10 +185,6 @@ def cpml_slab_tables(c: dict, planes: dict | None = None) -> dict:
         out[f"planes_{ax}"] = torch.nonzero(on).reshape(-1).to(torch.int32)
         out[f"ns{ax}"] = ns
         out[f"slab_n_{ax}"] = slab_length(ax, (nx, ny, nz), ns)
-        ring = slab_slot(ax, c[f"band_idx_{ax}"], (nx, ny, nz), tab)
-        if ring.numel() and bool((ring < 0).any()):
-            raise AssertionError(f"band_idx_{ax} has nodes off the {ax} slab")
-        out[f"ring_slot_{ax}"] = ring.contiguous()
         d = c["dirichlet_idx"]
         ds = slab_slot(ax, d, (nx, ny, nz), tab) if d.numel() else d.to(torch.int64)
         out[f"dir_slot_{ax}"] = ds[ds >= 0].contiguous()
@@ -225,7 +221,7 @@ def _elem_slab(cols, dev):
 
 SLAB_KEYS = tuple(["nx", "ny", "nz", "elem_slab"]
                   + [f"{k}_{ax}" for ax in AXES for k in
-                     ("tab", "planes", "slab_n", "ring_slot", "dir_slot")]
+                     ("tab", "planes", "slab_n", "dir_slot")]
                   + [f"ns{ax}" for ax in AXES])
 
 FIELD_AXIS = {"psi_x": "x", "psi_y": "y", "psi_z": "z",
@@ -257,13 +253,16 @@ FIELD_AXIS = {"psi_x": "x", "psi_y": "y", "psi_z": "z",
 
 def set_slab_fields(inp, c: dict, on: bool) -> None:
     """Copy the slab bookkeeping onto a pybind input struct (either layout;
-    the tables are cheap and the kernels only read them when psi_slab=1)."""
+    the tables are cheap and the kernels only read them when psi_slab=1).
+    ``ring_slot_d`` is retired with the memory rings and goes over empty."""
     inp.psi_slab = int(on)
     for k in ("nx", "ny", "nz", "nsx", "nsy", "nsz"):
         setattr(inp, k, int(c[k]))
     for ax in AXES:
-        for k in ("tab", "planes", "ring_slot", "dir_slot"):
+        for k in ("tab", "planes", "dir_slot"):
             setattr(inp, f"{k}_{ax}", c[f"{k}_{ax}"])
+        setattr(inp, f"ring_slot_{ax}",
+                torch.zeros(0, dtype=torch.int64, device=c[f"tab_{ax}"].device))
 
 
 def field_len(name: str, c: dict, on: bool) -> int:

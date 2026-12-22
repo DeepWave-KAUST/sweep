@@ -105,6 +105,11 @@ PROP_DEFAULTS = PropagatorDefaults()
 class EagerOptions:
     """Options of ``impl='eager'``, passed as ``PropTorch(eager_options=...)``.
 
+    ``use_compile`` (the default) compiles the step with ``torch.compile``:
+    PropTorch's from torch 2.6 on (an older torch runs it uncompiled, says so
+    once, and accepts ``steps_per_call`` and the ``compile_*`` options to no
+    effect), PropSEM's from torch 2.0.
+
     ``cpml_strips`` keeps the CPML memory fields (those whose spec names a
     ``cpml_axis``) on the absorbing strips only; see ``sweep.equations._cpml``.
     ``None``, the default, decides by grid: strips on a 3-D grid, the full grid
@@ -167,14 +172,15 @@ class EagerOptions:
     steps_per_call: int | None = EAGER_DEFAULTS.steps_per_call
     # Two Inductor options of the compiled step.  cpp_wrapper generates the host
     # code of each compiled call (allocations, kernel launches) as C++ instead
-    # of Python: the same kernels, results bit for bit.  combo_kernels launches
-    # independent small kernels of one graph as one: results the same up to
-    # float32 round-off.  None = on with Inductor for a 2-D grid on a CUDA
-    # device from torch 2.9 (cpp_wrapper only in a compile_mode without CUDA
-    # graphs and where torch finds the CUDA toolkit), off elsewhere, 3-D
-    # included; True / False force them.
+    # of Python: the same kernels, results bit for bit at the same launch
+    # configs (Inductor picks them by timing, for each compile apart).
+    # combo_kernels launches independent small kernels of one graph as one:
+    # results the same up to float32 round-off.  None = on with Inductor for a
+    # 2-D grid on a CUDA device from torch 2.9 (cpp_wrapper only in a
+    # compile_mode without CUDA graphs and where torch finds the CUDA toolkit),
+    # off elsewhere, 3-D included; True / False force them.
     # A step whose C++ wrapper does not build compiles without it.  See
-    # docs/user-guide/propagators.md.
+    # docs/user-guide/eager-tuning.md.
     compile_cpp_wrapper: bool | None = EAGER_DEFAULTS.compile_cpp_wrapper
     compile_combo_kernels: bool | None = EAGER_DEFAULTS.compile_combo_kernels
 
@@ -410,6 +416,9 @@ class MemoryOptions:
 @dataclass
 class CUDAOptions:
     memory: MemoryOptions | None = None
+    # Acoustic (2-D and 3-D) only: 'split' (default; interior + CPML band launches) or
+    # 'fused' (one launch per step). See sweep.propagator._c._resolve_step_launch.
+    step_launch: str | None = None
 
 
 EAGER_OPTION_KEYS = {field.name for field in fields(EagerOptions)}
@@ -506,7 +515,7 @@ def resolve_memory_strategy(impl, memory=None, use_ckpt=None, boundary_saving_co
         raise ValueError(
             "Conflicting gradient-memory mode requests: " + detail +
             ". The mode is a three-way choice (full/boundary/ckpt); pass "
-            "exactly one via memory=MemoryOptions(strategy=...).")
+            "exactly one via memory=Full() / BoundarySaving(...) / Ckpt(...).")
 
     if requests:
         strategy = next(iter(requests.values()))
@@ -516,7 +525,7 @@ def resolve_memory_strategy(impl, memory=None, use_ckpt=None, boundary_saving_co
             raise ValueError(
                 f"Gradient-memory mode {strategy!r} was requested by {src} but "
                 f"excluded by another knob; pass exactly one mode via "
-                "memory=MemoryOptions(strategy=...).")
+                "memory=Full() / BoundarySaving(...) / Ckpt(...).")
         return strategy
 
     if exclude:
@@ -565,7 +574,7 @@ class BoundarySaving(BoundaryOptions):
     and PropJax it does too, except on the outermost ``M`` to ``M + 1`` cells
     next to an absorbing face (``M = spatial_order // 2``); pass
     ``boundary_buffer=M + 1`` to the propagator to remove that error.  See
-    "Boundary saving next to the PML" in the propagators guide.
+    "Boundary saving next to the PML" in docs/user-guide/memory.md.
     """
     strategy: ClassVar[str] = "boundary"
 

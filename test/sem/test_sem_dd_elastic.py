@@ -297,7 +297,7 @@ def test_dd_elastic_low_precision_ring(store):
     families puts the whole int8 cost in the two u NODE rings (2.0e-3) with
     all six ELEMENT rings together at 2.3e-4 -- and the element rings are
     82% of the ring memory, so a per-family dtype would be the fix if this
-    ever needs to be cheap. See docs/user-guide/sem.md, "Ring precision".
+    ever needs to be cheap. See docs/user-guide/sem-memory.md, "Ring precision".
 
     The tight bar is the DD-specific one: whatever the store costs, the
     decomposition must not add to it."""

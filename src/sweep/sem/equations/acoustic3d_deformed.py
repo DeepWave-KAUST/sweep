@@ -56,6 +56,10 @@ def _DTgam(D, F): return contract("Zz,eZyx->ezyx", D, F, unroll=False)
 class AcousticSEM3DDeformed(DerivedInitState, DirichletNodes):
     """Cached factors + ops for 3-D acoustic SEM on a :class:`Hex27Mesh`."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="scalar")
+
     field_specs: ClassVar[list] = [
         FieldSpec("u", supports_source=True, supports_receiver=True,
                   seis_key="seismograms", snap_key="snapshots"),
@@ -220,13 +224,13 @@ class AcousticSEM3DDeformed(DerivedInitState, DirichletNodes):
             u_next = pin_to_ring(u_next, self.vp_squared_node, *target[0])
         return (u_next, u_now, psi_x, psi_y, psi_z, zeta_x, zeta_y, zeta_z)
 
-    # Boundary-saving hooks (swap2nd; AcousticSEM3D's layout without its
-    # memory rings).
+    # Boundary-saving hooks (swap2nd; AcousticSEM3D's layout).
     bs_ring_save: ClassVar[list] = [0]
     bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1)]
     # The ring holds u only (the band's C-PML memories come back zeroed): the
     # per-step VJP pins u's update to it, as in AcousticSEM2D (see there).
     bs_pin_fields: ClassVar[tuple] = (0,)
+    bs_exact_edge: ClassVar[bool] = True     # as in AcousticSEM3D
 
     def reverse_step(self, fields, src, dt):
         u_ip1, u_i = fields[0], fields[1]

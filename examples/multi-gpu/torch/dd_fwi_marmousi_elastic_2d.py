@@ -37,6 +37,7 @@ if str(REPO / "src") not in sys.path:
 from sweep.datasets import load                          # noqa: E402
 from sweep.equations import Elastic                      # noqa: E402
 from sweep.parallel import MeshTopology, ModelParallel, pad_to_mesh  # noqa: E402
+from sweep.propagator.options import BoundarySaving     # noqa: E402
 from sweep.propagator.torch import PropTorch             # noqa: E402
 
 
@@ -143,11 +144,7 @@ def main():
                          source_type=[a.source_type],
                          receiver_type=["vx", "vz"],
                          free_surface=False, B=1,
-                         use_ckpt=False,
-                         boundary_saving_config={"enabled": True,
-                                                 "storage": "gpu",
-                                                 "transfer_interval": 1,
-                                                 "pinned_memory": False})
+                         memory=BoundarySaving(storage="gpu"))
 
     if a.px > 1:
         mesh = MeshTopology(py=1, px=a.px, shot_groups=1, world_size=world,

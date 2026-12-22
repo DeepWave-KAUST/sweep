@@ -131,9 +131,21 @@ def _has_torch_compile():
     return hasattr(torch, "compile")
 
 
-# torch < 2.0 has no torch.compile: the eager step runs uncompiled there, and a
-# test of the compiled step has nothing to test.
-requires_compile = pytest.mark.skipif(not _has_torch_compile(), reason="this torch has no torch.compile")
+def _eager_step_compiles():
+    try:
+        from sweep.propagator._torch_eager import DYNAMO_TOO_OLD
+    except ImportError:
+        return False
+    return _has_torch_compile() and not DYNAMO_TOO_OLD
+
+
+# PropTorch's eager step compiles from torch 2.6 (DYNAMO_TOO_OLD): before, it
+# runs uncompiled, and a test of the compiled step has nothing to test.
+requires_compile = pytest.mark.skipif(not _eager_step_compiles(),
+                                      reason="PropTorch's eager step compiles from torch 2.6")
+# torch < 2.0 has no torch.compile at all (PropSEM's eager step compiles from
+# torch 2.0).
+requires_torch_compile = pytest.mark.skipif(not _has_torch_compile(), reason="this torch has no torch.compile")
 
 
 # ``@pytest.mark.slow``: long-run stability gates and the long validations

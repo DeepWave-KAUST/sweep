@@ -23,7 +23,7 @@ except `equation` and `shape`; unknown keywords raise `TypeError`.
 | `free_surface` | `False` | `True`/`"top"`, face list, dict, or per-face tuple; see `boundaries.md` |
 | `topography` | `None` | per-column surface row (int) for the staircase image method; implies a free surface |
 | `memory` | backend default | `Full()`, `BoundarySaving(...)`, `Ckpt(...)`; see `gradients.md` |
-| `use_ckpt` | `None` | legacy switch: `False` = full storage, `True` = checkpointing |
+| `use_ckpt` | `None` | deprecated (warns): `False` = `memory=Full()`, `True` = `memory=Ckpt()` |
 | `B` | `1` | initial batch capacity of `impl='c'` buffers (see section 4) |
 | `allow_growth` | `True` | let `impl='c'` buffers grow with the batch |
 | `nt` | `-1` | taken from the wavelet length |
@@ -43,9 +43,8 @@ except `equation` and `shape`; unknown keywords raise `TypeError`.
 On a CPU device `None` takes the host core unless you pass eager options or host staging
 (`storage="cpu"`/`"disk"`). The wheel ships the host core; a git clone builds it once with g++
 (1-3 min, on the first CPU construction, then cached). A failed build warns once and the
-process runs eager; with no compiler `None` is `'eager'` quietly. The host core lacks
-`ViscoAcoustic`, `ElasticBorn` and the pure-qP `AcousticVTI`/`AcousticTTI` (+ Born): those
-run eager on the CPU.
+process runs eager; with no compiler `None` is `'eager'` quietly. Every `PropTorch`
+equation is in the host core.
 
 The first eager call compiles the time step (seconds to minutes, cached on disk per grid size).
 For tiny or one-off runs pass `impl="eager", eager_options=EagerOptions(use_compile=False)`.
@@ -62,7 +61,8 @@ the rank of `sources`:
 | B (encoded) | `(1, nsrc, ndim)` | `(nt,)` or `(nsrc, nt)` | `(1, nrec, ndim)` | 1 super-shot, all sources fire together |
 
 Every shot needs the same `nrec` (pad or split otherwise). Coordinates are grid indices,
-horizontal first: `(x, z)` / `(x, y, z)`.
+horizontal first: `(x, z)` / `(x, y, z)`, and must lie inside the model (`0 <= x <= nx - 1`, ...):
+a point in the absorbing pad raises `ValueError` on every impl.
 
 ```python
 import numpy as np, torch
@@ -87,6 +87,50 @@ with torch.no_grad():
 print(tuple(a1.shape), tuple(a2.shape), tuple(b.shape))  # (3,200,12,1) (3,200,12,1) (1,200,12,1)
 # the encoded super-shot equals the sum of the three single shots (linearity)
 assert torch.allclose(b[0], a1.sum(0), atol=1e-4 * a1.abs().max().item())
+```
+
+### Points between grid nodes (`location_interp`)
+
+Coordinates are whole grid indices by default: a fractional one raises `ValueError` (older
+versions truncated it silently), and a float within `1e-6` of an index is taken as that index.
+`PropTorch(..., location_interp='linear' | 'hicks')` takes fractional indices, so metres go in
+as `x / dh`. Each off-grid point is spread over its neighbours (2 per axis for `'linear'`,
+`2 * hicks_halfwidth` for `'hicks'`, default 4 -> 8); the call, the output shape (one trace per
+receiver you passed) and the gradients are as before. `'hicks'` (Kaiser-windowed sinc, Hicks
+2002) is the accurate one, about as close to the analytic solution as on-grid points.
+
+- Works on `impl='c'` and `'eager'`, every memory strategy, every non-curvilinear FD equation
+  and every source/receiver field; whole-index points run exactly as without it.
+- Raises when a point's weights would leave the grid: near a free surface or `topography` a
+  `'hicks'` point needs `hicks_halfwidth - 1` rows above it to the surface; use `'linear'` or a
+  smaller `hicks_halfwidth` there. Also refused: `PropJax`, curvilinear equations,
+  `model_parallel` / `EagerModelParallel`, calling the backend directly.
+- A coordinate is the node of the field it injects or reads; no staggered half-cell shift.
+
+```python
+import numpy as np, torch
+from sweep.equations import Acoustic
+from sweep.propagator.torch import PropTorch
+from sweep.signal import ricker
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+shape, dh, dt, nt = (40, 48), 10.0, 1e-3, 200
+vp = torch.full(shape, 2000.0, device=device)
+w = ricker(np.arange(nt) * dt - 0.05, f=15.0).astype(np.float32)
+src = np.array([[123.0 / dh, 3.4]])                             # x = 123 m, z = 34 m
+rec = np.array([[[ix + 0.5, 6.25] for ix in range(4, 44, 4)]])  # 10 receivers between nodes
+
+solver = PropTorch(Acoustic(device=device), shape=shape, dh=dh, dt=dt, abcn=15, device=device,
+                   location_interp="hicks")
+with torch.no_grad():
+    d = solver(w, src, rec, models=[vp])
+print(tuple(d.shape))                                           # (1, 200, 10, 1)
+
+plain = PropTorch(Acoustic(device=device), shape=shape, dh=dh, dt=dt, abcn=15, device=device)
+try:
+    plain(w, src, rec, models=[vp])
+except ValueError as e:
+    print("without location_interp:", str(e).split(".")[0])
 ```
 
 ## 4. Batching and per-shot models
@@ -153,7 +197,7 @@ assert p.shape == (2, *shape)
 | `Full()` | `memory=` | none |
 | `BoundarySaving(...)` | `memory=` | `storage` `"gpu"`/`"cpu"`/`"disk"`, `storage_dtype` `"fp32"`/`"fp16"`/`"bf16"`/`"int8"`, `transfer_interval`, `pinned_memory`, `ring_buffers`, `disk_dir`, `disk_async_read`, `tail_steps` (c, Acoustic only) |
 | `Ckpt(...)` | `memory=` | `mode` `"chunk"`/`"recursive"` (recursive: c only), `chunks` (steps per chunk, 100), `count`, `storage` `"gpu"`/`"cpu"` |
-| `EagerOptions(...)` | `eager_options=` with `impl="eager"` | `use_compile` (True), `compile_mode`, `compile_dynamic`, `compile_backend`, `compile_fullgraph`, `store_last_wavefield`, `cpml_strips` (`None`: CPML memories on the absorbing strips in 3-D, full grid in 2-D or with topography), `steps_per_call` (None: 4 for 2-D gradient rollouts on a GPU, else 1), `compile_cpp_wrapper` / `compile_combo_kernels` (None = on with Inductor for 2-D grids on CUDA, torch >= 2.9; the C++ wrapper needs the CUDA toolkit, `CUDA_HOME`) |
+| `EagerOptions(...)` | `eager_options=` with `impl="eager"` | `use_compile` (True; PropTorch compiles from torch 2.6, uncompiled on older torch), `compile_mode`, `compile_dynamic`, `compile_backend`, `compile_fullgraph`, `store_last_wavefield`, `cpml_strips` (`None`: CPML memories on the absorbing strips in 3-D, full grid in 2-D or with topography), `steps_per_call` (None: 4 for 2-D gradient rollouts on a GPU, else 1), `compile_cpp_wrapper` / `compile_combo_kernels` (None = on with Inductor for 2-D grids on CUDA, torch >= 2.9; the C++ wrapper needs the CUDA toolkit, `CUDA_HOME`) |
 | `CUDAOptions(memory=...)` | `cuda_options=` with `impl="c"` | only a memory strategy; prefer `memory=` |
 
 Invalid combinations raise at construction (e.g. `disk_async_read=True` with `storage="cpu"`,

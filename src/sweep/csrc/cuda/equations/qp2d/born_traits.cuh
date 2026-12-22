@@ -202,7 +202,7 @@ struct BornDriver {
         sctx.x_limit = xe;
         auto L = fdtd::Wave2D::make(xe - xb, s.nz, s.B);
         float* rhs0 = u_thist ? u_thist + 5L * s.B * s.nx * s.nz : nullptr;   // history row it, slot 5
-        SWEEP_LAUNCH((Tables<TILT>::born_forward()[sweep_order_slot(s.order)]), L.grid, L.block,
+        SWEEP_LAUNCH_ENTRY((Tables<TILT>::born_forward()[sweep_order_slot(s.order)]), L.grid, L.block,
             view.bg, view.sc, s.models, s.mp, cpml, sctx, rhs0);
     }
 
@@ -307,19 +307,19 @@ struct BornDriver {
             sc = qp2d::State{state_row, state_row + n, state_row + 2 * n, state_row + 3 * n, state_row + 4 * n};
             if (grad_out != nullptr) {
                 const float* rhs0 = state_row + HISTORY_FIELDS * n + 5 * n;   // row k, slot 5
-                SWEEP_LAUNCH((Tables<TILT>::born_image()[slot]), s.launch_config.grid, s.launch_config.block,
+                SWEEP_LAUNCH_ENTRY((Tables<TILT>::born_image()[slot]), s.launch_config.grid, s.launch_config.block,
                     adj_view.sc, qp2d::State{nullptr, nullptr, nullptr, nullptr, nullptr}, rhs0,
                     s.models, cpml, ctx, ws.grad_mp);
             }
         } else if (ws.have_bs_state) {
             sc = ws.bs_sc;
-            SWEEP_LAUNCH((Tables<TILT>::born_image()[slot]), s.launch_config.grid, s.launch_config.block,
+            SWEEP_LAUNCH_ENTRY((Tables<TILT>::born_image()[slot]), s.launch_config.grid, s.launch_config.block,
                 adj_view.sc, ws.bs_bg, nullptr, s.models, cpml, ctx, ws.grad_mp);
         }
-        SWEEP_LAUNCH((Tables<TILT>::prep()[slot]), s.launch_config.grid, s.launch_config.block,
+        SWEEP_LAUNCH_ENTRY((Tables<TILT>::prep()[slot]), s.launch_config.grid, s.launch_config.block,
             adj_view.sc, sc, s.models, cpml, ctx, ws.scr, Grads{nullptr, nullptr, nullptr, nullptr},
             s.exact_s);
-        SWEEP_LAUNCH(qp_adjoint_apply_by_order[slot], s.launch_config.grid, s.launch_config.block,
+        SWEEP_LAUNCH_ENTRY(qp_adjoint_apply_by_order[slot], s.launch_config.grid, s.launch_config.block,
             adj_view.sc, ws.scr, cpml, ctx);
     }
 
@@ -373,7 +373,7 @@ struct BornDriver {
                               int it, int bs_it0)
     {
         auto v = forward.view();
-        SWEEP_LAUNCH((Tables<TILT>::born_reverse()[sweep_order_slot(s.order)]), s.launch_config.grid, s.launch_config.block,
+        SWEEP_LAUNCH_ENTRY((Tables<TILT>::born_reverse()[sweep_order_slot(s.order)]), s.launch_config.grid, s.launch_config.block,
             v.bg, v.sc, s.models, s.mp, cpml, ctx, save_width);
         SWEEP_LAUNCH(add_source, s.source_config.grid, s.source_config.block,
             v.bg.u_next, p.forward_source.data_ptr<float>(), p.forward_sources_loc.data_ptr<int>(), it,

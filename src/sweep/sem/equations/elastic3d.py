@@ -68,6 +68,10 @@ from ..receivers import solid_receivers
 class ElasticSEM3D(DerivedInitState):
     """Cached SEM operators for 3-D isotropic elastic on a :class:`Hex8Mesh`."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="displacement")
+
     field_specs: ClassVar[list] = [
         FieldSpec("u_x", supports_source=True, supports_receiver=True,
                   seis_key="seis_x", snap_key="snapshots_x"),

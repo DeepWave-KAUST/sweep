@@ -35,7 +35,7 @@ import torch
 import sweep.sem as S
 from sweep.propagator import BoundarySaving
 from sweep.sem import prop_c
-from sweep.sem.equations import AcousticPotentialSEM2D
+from sweep.sem.equations import AcousticPotentialSEM2D, ElasticSHSEM2DDeformed
 from sweep.sem.prop_c import sem_c_available
 
 pytestmark = pytest.mark.skipif(
@@ -91,11 +91,11 @@ def _vp_pershot(grad=False):
     return v.requires_grad_(True) if grad else v
 
 
-def _prop(impl, memory=None):
-    return S.PropSEM(AcousticPotentialSEM2D, shape=(NZ, NX), dh=DH, dt=DT,
+def _prop(impl, memory=None, equation=AcousticPotentialSEM2D, **kw):
+    return S.PropSEM(equation, shape=(NZ, NX), dh=DH, dt=DT,
                      nt=NT, n_order=NO, free_surface=("top",),
                      abcn=3 * NO, f_dominant=F0, memory=memory,
-                     dev="cuda", impl=impl)
+                     dev="cuda", impl=impl, **kw)
 
 
 def _spy(monkeypatch):
@@ -424,6 +424,29 @@ def test_batched_bs_low_precision_rings_stay_close(store):
     cos = float((a @ b) / (a.norm() * b.norm()).clamp_min(1e-30))
     assert cos >= (0.9999 if store == "bf16" else 0.999), f"{store}: cos={cos}"
     assert _rel(g32, gq) > 0, f"{store} ring is bit-identical to fp32 -- fell back?"
+
+
+@pytest.mark.parametrize("equation", [AcousticPotentialSEM2D,
+                                      ElasticSHSEM2DDeformed],
+                         ids=lambda e: e.__name__)
+def test_batched_bs_refuses_an_element_store_on_node_rings(monkeypatch,
+                                                          equation):
+    """These rings hold nodes only and their driver reads the node store
+    kind alone, so ``bs_store_dtype_elem`` cannot do anything here. A single
+    shot refused it, but the batch ran on as if it were unset. The batch and
+    the per-shot loop now both refuse it before running anything."""
+    calls = _spy(monkeypatch)
+    p = _prop("c", BoundarySaving(storage_dtype="bf16"), equation,
+              bs_store_dtype_elem="int8")
+    value = {"vp": VP, "vs": 1400.0, "rho": 2000.0}
+    ms = [torch.full((NZ, NX), value[n], device="cuda") for n in p.model_names]
+    with pytest.raises(ValueError, match="node rings only"):
+        p(_wav(), SRC, REC, models=ms)
+    assert calls["n"] == 1, "the batched fast path was not taken"
+    monkeypatch.setattr(prop_c, "sem_c_shot_batchable", lambda eq: False)
+    with pytest.raises(ValueError, match="node rings only"):
+        p(_wav(), SRC, REC, models=ms)
+    assert calls["n"] == 1
 
 
 def test_pershot_model_gradients_match_independent_runs(monkeypatch):

@@ -409,7 +409,7 @@ def _build_with_topo(S, spec, scenario, shape, device, args, cfg, topo,
     passed -- the propagator resolves it from ``topo_method``.
     """
     from sweep.propagator.torch import PropTorch
-    from sweep.propagator.options import EagerOptions
+    from sweep.propagator.options import Ckpt, EagerOptions, Full
 
     equation = spec.equation_cls(spatial_order=args.spatial_order,
                                  device=device, backend="torch")
@@ -422,11 +422,10 @@ def _build_with_topo(S, spec, scenario, shape, device, args, cfg, topo,
     if cfg.impl == "eager":
         return PropTorch(equation, backend="torch", impl="eager",
                          eager_options=EagerOptions(use_compile=False),
-                         use_ckpt=(cfg.mode == "ckpt"), **common)
+                         memory=Ckpt() if cfg.mode == "ckpt" else Full(), **common)
     cuda_options = S.build_cuda_options(cfg.mode, args, run_dir, case_key)
     if cfg.mode == "full":
-        return PropTorch(equation, backend="torch", impl="c", use_ckpt=False,
-                         boundary_saving_config={"enabled": False}, **common)
+        return PropTorch(equation, backend="torch", impl="c", memory=Full(), **common)
     return PropTorch(equation, backend="torch", impl="c",
                      cuda_options=cuda_options, **common)
 
@@ -439,7 +438,7 @@ def _build_eager(S, spec, scenario, shape, device, args, mode):
     both are on the refactor's blast radius, so they get their own configs.
     """
     from sweep.propagator.torch import PropTorch
-    from sweep.propagator.options import EagerOptions, MemoryOptions, BoundaryOptions
+    from sweep.propagator.options import BoundarySaving, Ckpt, EagerOptions, Full
 
     equation = spec.equation_cls(spatial_order=args.spatial_order,
                                  device=device, backend="torch")
@@ -452,14 +451,13 @@ def _build_eager(S, spec, scenario, shape, device, args, mode):
     kw = dict(backend="torch", impl="eager",
               eager_options=EagerOptions(use_compile=False))
     if mode == "full":
-        return PropTorch(equation, use_ckpt=False, **kw, **common)
+        return PropTorch(equation, memory=Full(), **kw, **common)
     if mode == "ckpt":
-        return PropTorch(equation, use_ckpt=True, **kw, **common)
+        return PropTorch(equation, memory=Ckpt(), **kw, **common)
     if mode == "bs":
         return PropTorch(
             equation,
-            memory=MemoryOptions(strategy="boundary",
-                                 boundary=BoundaryOptions(storage="gpu")),
+            memory=BoundarySaving(storage="gpu"),
             **kw, **common)
     raise ValueError(f"unknown eager mode {mode!r}")
 

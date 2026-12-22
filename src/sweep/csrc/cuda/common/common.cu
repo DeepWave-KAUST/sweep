@@ -143,6 +143,75 @@ __global__ void record_kernel(
     record[rec_idx] = u[u_idx];
 }
 
+// The cell of a 2-D point list entry, or -1 off the grid.
+__device__ __forceinline__ long long point_cell_2d(const int* __restrict__ loc, long long i,
+                                                   const SolverContext& solver)
+{
+    const int ix = loc[i * 2 + 0];
+    const int iz = loc[i * 2 + 1];
+    if (ix < 0 || ix >= solver.nx || iz < 0 || iz >= solver.nz)
+        return -1;
+    return (long long)iz * solver.nx + ix;
+}
+
+__global__ void add_source_record(
+    float* u, const float* __restrict__ source, const int* __restrict__ sources_loc, int nsrc,
+    float* __restrict__ record, const int* __restrict__ receivers_loc, int nrec,
+    int it, SolverContext solver)
+{
+    const int b = blockIdx.x;
+    if (b >= solver.B) return;
+    float* ub = u + (long long)b * solver.nx * solver.nz;
+#if defined(SWEEP_HOST_CORE)
+    for (int s = 0; s < nsrc; ++s) {
+#else
+    for (int s = threadIdx.x; s < nsrc; s += blockDim.x) {
+#endif
+        const long long i = (long long)b * nsrc + s;
+        const long long c = point_cell_2d(sources_loc, i, solver);
+        if (c >= 0) atomicAdd(&ub[c], source[i * solver.nt + it]);
+    }
+#if defined(SWEEP_HOST_CORE)
+    for (int r = 0; r < nrec; ++r) {
+#else
+    __syncthreads();   // the block's sources are in before any receiver reads
+    for (int r = threadIdx.x; r < nrec; r += blockDim.x) {
+#endif
+        const long long i = (long long)b * nrec + r;
+        const long long c = point_cell_2d(receivers_loc, i, solver);
+        if (c >= 0) record[i * solver.nt + it] = ub[c];
+    }
+}
+
+__global__ void add_source_sample_grad(
+    float* u, const float* __restrict__ source, const int* __restrict__ sources_loc, int nsrc,
+    float* __restrict__ grad_source, const int* __restrict__ sample_loc, int nsamp,
+    int it, SolverContext solver)
+{
+    const int b = blockIdx.x;
+    if (b >= solver.B) return;
+    float* ub = u + (long long)b * solver.nx * solver.nz;
+#if defined(SWEEP_HOST_CORE)
+    for (int s = 0; s < nsrc; ++s) {
+#else
+    for (int s = threadIdx.x; s < nsrc; s += blockDim.x) {
+#endif
+        const long long i = (long long)b * nsrc + s;
+        const long long c = point_cell_2d(sources_loc, i, solver);
+        if (c >= 0) atomicAdd(&ub[c], source[i * solver.nt + it]);
+    }
+#if defined(SWEEP_HOST_CORE)
+    for (int s = 0; s < nsamp; ++s) {
+#else
+    __syncthreads();   // the adjoint source is in before the sampling reads
+    for (int s = threadIdx.x; s < nsamp; s += blockDim.x) {
+#endif
+        const long long i = (long long)b * nsamp + s;
+        const long long c = point_cell_2d(sample_loc, i, solver);
+        if (c >= 0) grad_source[i * solver.nt + it] += ub[c];
+    }
+}
+
 __global__ void add_source_3d(
     float* __restrict__ u,                 // (B, nz, ny, nx)
     const float* __restrict__ source,      // (B, nsrc, nt)

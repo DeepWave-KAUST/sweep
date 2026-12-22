@@ -1,7 +1,7 @@
 """Born (LSRTM) equations of the pure-qP VTI / TTI operators of ``qP_vti`` /
 ``qP_tti`` (Liang et al. 2023, doi:10.1190/geo2022-0292.1, eqs 14/20, A-7).
 
-Derivation (docs/user-guide/qp_born.md).  The operator of eq. 14 is linear in
+Derivation (docs/api/equations/acoustic_vti.md).  The operator of eq. 14 is linear in
 P, with the anisotropy carried by S_k, a function of the wavenumber direction
 only.  Write it as  P_tt = v^2 F[P]  and perturb v -> v + dv, P -> P0 + dP:
 
@@ -202,6 +202,11 @@ class AcousticVTIBorn(_QPBorn):
     approximation of the wavenumber-domain eq. 14, see the module docstring).
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="pure-qp",
+                  grid="node", purpose="born", parameterization=None, ndim=2)
+
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Background VTI reference velocity.", unit="m/s"),
         ModelSpec("epsilon", description="Thomsen epsilon parameter."),
@@ -227,6 +232,11 @@ class AcousticTTIBorn(_QPBorn):
 
     As :class:`AcousticVTIBorn`, with the tilt ``theta`` (radians).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="tti", attenuation=None, formulation="pure-qp",
+                  grid="node", purpose="born", parameterization=None, ndim=2)
 
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("velocity",), description="Background TTI reference velocity.", unit="m/s"),

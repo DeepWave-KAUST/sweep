@@ -1,6 +1,7 @@
 from .base import FirstOrderEquation
 from ._cpml import cpml_update
 from ._invariants import once
+from ._halo_wall import halo_wall
 from .cuda_layout import CUDALayoutSpec, history_fields, record_multi
 
 from . import slot_table
@@ -212,9 +213,12 @@ def step(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
          free_surface=False,
          return_gradients=False,
          invariants=None,
+         halo_keep=None,
          ):
     """One leapfrog step: :func:`velocity_substep`, then :func:`stress_substep`
-    (``Elastic.interior_substeps`` reuses the two halves)."""
+    (``Elastic.interior_substeps`` reuses the two halves).  ``halo_keep``
+    (``FirstOrderEquation.HALO_WALL_IN_STEP``): the velocities are zeroed
+    outside it after the velocity half, the stresses after the stress half."""
     fields = velocity_substep(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
                               m_vxx, m_vxy, m_vxz,
                               m_vyx, m_vyy, m_vyz,
@@ -226,9 +230,13 @@ def step(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
                               m_syzy, m_syzz,
                               rho=rho, dt=dt, pd=pd, pml=pml,
                               free_surface=free_surface, invariants=invariants)
-    return stress_substep(*fields, lame_lambda=lame_lambda, lame_mu=lame_mu, dt=dt, pd=pd, pml=pml,
-                          free_surface=free_surface,
-                          return_gradients=return_gradients, invariants=invariants)
+    fields = list(fields)
+    fields[0:3] = halo_wall(halo_keep, *fields[0:3])
+    out = list(stress_substep(*fields, lame_lambda=lame_lambda, lame_mu=lame_mu, dt=dt, pd=pd, pml=pml,
+                              free_surface=free_surface,
+                              return_gradients=return_gradients, invariants=invariants))
+    out[3:9] = halo_wall(halo_keep, *out[3:9])
+    return tuple(out)
 
 
 @register_equation('Elastic3D')
@@ -248,6 +256,11 @@ class Elastic(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=3)
     C_NAME = "elastic3d"
 
     MODEL_SPECS = (
@@ -286,6 +299,7 @@ class Elastic(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"  # staggered-grid CPML: step() unpacks 12 profiles
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
     # The eager boundary-saving sub-steps carry the free-surface BC (the image
     # derivatives and the surface rows of stress_substep).
@@ -363,6 +377,7 @@ class Elastic(FirstOrderEquation):
             pd=self.pd,
             pml=self.b,
             free_surface=getattr(self, "free_surface", False),
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 

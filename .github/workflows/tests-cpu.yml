@@ -37,6 +37,13 @@ jobs:
     # four shards of about 6 min each (per-file times measured 2026-11-05):
     # sem-1..3 take the slowest files by name, `sem` everything else.
     #
+    # The rest of test/ took 20 min of tests, plus ~6 min building the host
+    # core when its cache misses (any change under csrc): 27 min, near the
+    # timeout. rest-1 takes its slowest eager-only files by name (~11 min,
+    # runner times of 2026-11-29), `rest` everything else; rest-1 runs no
+    # impl='c' on the CPU, so it builds no host core -- a file that does must
+    # not move there.
+    #
     # `host_core: true` builds the host (CPU) core before the tests (the steps
     # below); a shard whose tests run impl='c' on the CPU sets it.
     strategy:
@@ -79,8 +86,26 @@ jobs:
               --ignore=test/sem/test_sem_visco_elastic_displacement.py
               --ignore=test/sem/test_sem_vs_bs_exact.py
             floor: 300
+          - name: rest-1
+            args: >-
+              test/test_eager_steps_per_call.py
+              test/test_compiled_stencil_slices.py
+              test/test_eager_bs_staggered_ring.py
+              test/test_biot.py
+              test/test_eager_bs_ring_placement.py
+              test/test_apply_taps_transpose.py
+              test/test_eager_dd.py
+            floor: 150
           - name: rest
-            args: test --ignore=test/sem --ignore=test/test_skill_snippets.py
+            args: >-
+              test --ignore=test/sem --ignore=test/test_skill_snippets.py
+              --ignore=test/test_eager_steps_per_call.py
+              --ignore=test/test_compiled_stencil_slices.py
+              --ignore=test/test_eager_bs_staggered_ring.py
+              --ignore=test/test_biot.py
+              --ignore=test/test_eager_bs_ring_placement.py
+              --ignore=test/test_apply_taps_transpose.py
+              --ignore=test/test_eager_dd.py
             floor: 300
             host_core: true
           - name: skill

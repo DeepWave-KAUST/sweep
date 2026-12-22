@@ -173,6 +173,20 @@ def quad9_from_control_nodes(
     )
 
 
+def _control_from_grid(x_grid: torch.Tensor, z_grid: torch.Tensor) -> torch.Tensor:
+    """Per-element Q2 control nodes cut from the global control-node grid.
+
+    ``x_grid`` and ``z_grid`` are ``(2 nez + 1, 2 nex + 1)``; control node
+    ``(i, j)`` of element ``(ez, ex)`` is grid node ``(2 ez + i, 2 ex + j)``,
+    so neighbouring elements share the grid row or column on their common
+    edge. Returns ``(nez, nex, 3, 3, 2)``.
+    """
+    grid = torch.stack([x_grid, z_grid], -1)                  # (2nez+1, 2nex+1, 2)
+    # windows of 3 control rows / columns, stepping 2: (nez, nex, 2, 3, 3)
+    blocks = grid.unfold(0, 3, 2).unfold(1, 3, 2)
+    return blocks.permute(0, 1, 3, 4, 2).contiguous()
+
+
 def build_axis_aligned_quad9(
     nex: int, nez: int, x_max: float, z_max: float,
     *,
@@ -183,16 +197,18 @@ def build_axis_aligned_quad9(
     """Affine Quad9 mesh = Quad4 with Q2 control nodes; used for degeneracy tests."""
     dx_e = x_max / nex
     dz_e = z_max / nez
-    control = torch.zeros(nez, nex, 3, 3, 2, dtype=dtype, device=device)
-    for ez in range(nez):
-        for ex in range(nex):
-            x0 = ex * dx_e
-            z0 = ez * dz_e
-            for i in range(3):     # η direction
-                for j in range(3): # ξ direction
-                    control[ez, ex, i, j, 0] = x0 + 0.5 * j * dx_e
-                    control[ez, ex, i, j, 1] = z0 + 0.5 * i * dz_e
-    return quad9_from_control_nodes(control, n_order=n_order,
+    # Control node (i, j) of element (ez, ex) sits at
+    # (ex dx_e + 0.5 j dx_e, ez dz_e + 0.5 i dz_e), evaluated per element in
+    # float64 and then rounded to ``dtype``. Per element, not from one global
+    # grid: the two copies of a shared node can differ in the last float64
+    # bit, and this keeps every coordinate exactly as before.
+    f64 = torch.float64
+    half = 0.5 * torch.arange(3, dtype=f64)                   # 0, 0.5, 1
+    x = torch.arange(nex, dtype=f64)[:, None] * dx_e + half * dx_e   # (nex, 3)  [ex, j]
+    z = torch.arange(nez, dtype=f64)[:, None] * dz_e + half * dz_e   # (nez, 3)  [ez, i]
+    control = torch.stack(torch.broadcast_tensors(x[None, :, None, :],
+                                                  z[:, None, :, None]), -1)
+    return quad9_from_control_nodes(control.to(dtype), n_order=n_order,
                                     dtype=dtype, device=device)
 
 
@@ -231,16 +247,9 @@ def build_topography_quad9(
     # node grid. x is uniform so x_grid[i_z, i_x] = x_axis[i_x].
     x_grid = x_axis[None, :].expand_as(z_grid)
 
-    # Re-pack into per-element (ez, ex, i, j, 2)
-    control = torch.zeros(nez, nex, 3, 3, 2, dtype=dtype, device=device)
-    for ez in range(nez):
-        for ex in range(nex):
-            for i in range(3):     # η: 0 = top of element (i_z = 2*ez)
-                for j in range(3): # ξ: 0 = left   (i_x = 2*ex)
-                    i_z = 2 * ez + i
-                    i_x = 2 * ex + j
-                    control[ez, ex, i, j, 0] = x_grid[i_z, i_x]
-                    control[ez, ex, i, j, 1] = z_grid[i_z, i_x]
+    # Re-pack into per-element (ez, ex, i, j, 2); i (η) = 0 is the top of
+    # the element, j (ξ) = 0 its left side
+    control = _control_from_grid(x_grid.to(dtype), z_grid.to(dtype))
     return quad9_from_control_nodes(control, n_order=n_order,
                                     dtype=dtype, device=device)
 
@@ -282,13 +291,8 @@ def build_layered_quad9(
         z = tops[k][None, :] + frac[:, None] * (tops[k + 1] - tops[k])[None, :]
         z_rows.append(z if k == 0 else z[1:])          # the shared interface row once
     z_grid = torch.cat(z_rows, 0)                     # (2 nez + 1, 2 nex + 1)
-    nez = sum(int(n) for n in rows)
     x_grid = x_axis[None, :].expand_as(z_grid)
-    # control node (i, j) of element (ez, ex) is grid node (2 ez + i, 2 ex + j)
-    iz = 2 * torch.arange(nez, device=device)[:, None] + torch.arange(3, device=device)[None, :]
-    ix = 2 * torch.arange(nex, device=device)[:, None] + torch.arange(3, device=device)[None, :]
-    take = lambda g: g[iz[:, None, :, None], ix[None, :, None, :]]   # (nez, nex, 3, 3)
-    control = torch.stack([take(x_grid), take(z_grid)], -1)
+    control = _control_from_grid(x_grid, z_grid)
     return quad9_from_control_nodes(control, n_order=n_order, dtype=dtype, device=device)
 
 

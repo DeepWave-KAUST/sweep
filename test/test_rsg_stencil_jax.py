@@ -58,6 +58,7 @@ def test_rsg_traces_match_sg_with_smoothing_jax():
     """End-to-end on the jax propagator: smoothed RSG must track the
     axis-aligned SG reference; raw sampling must not."""
     from sweep.propagator.jax import PropJax
+    from sweep.propagator.options import Full
 
     shape = (100, 100)
     dh, dt, nt, abcn = 5.0, 5e-4, 200, 16
@@ -71,7 +72,7 @@ def test_rsg_traces_match_sg_with_smoothing_jax():
     vals = [2500.0, 1300.0, 2000.0, 0.20, 0.08, 0.0, 0.5236, 0.0]
 
     def _run(eq):
-        prop = PropJax(eq, shape, dh=dh, dt=dt, nt=nt, abcn=abcn, use_ckpt=False,
+        prop = PropJax(eq, shape, dh=dh, dt=dt, nt=nt, abcn=abcn, memory=Full(),
                        pml_type=eq.default_pml_type, backend="jax",
                        source_type=["vz"], receiver_type=["vz"])
         models = [jnp.asarray(np.full(shape, v, np.float32)) for v in vals]

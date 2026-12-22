@@ -86,6 +86,8 @@ LEGACY_SPELLINGS = [
     ("MemoryOptions full", dict(memory=MemoryOptions(strategy="full")), "full"),
     ("nested dict",
      dict(memory={"strategy": "boundary", "boundary": {"storage": "gpu"}}), "boundary"),
+    ("use_ckpt=True", dict(use_ckpt=True), "ckpt"),
+    ("use_ckpt=False", dict(use_ckpt=False), "full"),
 ]
 
 

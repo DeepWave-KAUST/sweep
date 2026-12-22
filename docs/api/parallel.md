@@ -2,8 +2,8 @@
 
 Model-parallel / domain-decomposition entry points. Usage guide:
 [Domain decomposition](../user-guide/parallel.md); hands-on notebooks
-[25](../notebooks/25_domain_decomposition.ipynb) and
-[26](../notebooks/26_dd_overthrust_3d.ipynb).
+[25](../notebooks/hpc/25_domain_decomposition.ipynb) and
+[26](../notebooks/hpc/26_dd_overthrust_3d.ipynb).
 
 ## Rank grid
 
@@ -42,6 +42,8 @@ by hand (a custom halo pattern, a static partition computed ahead of time)
 without reimplementing the arithmetic.
 
 ::: sweep.parallel.mesh.ModelParallelMesh
+
+::: sweep.parallel.mesh.shared_mesh
 
 ::: sweep.parallel._topology.balanced_grid
 

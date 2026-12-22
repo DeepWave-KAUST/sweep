@@ -63,7 +63,7 @@ grad_vp = vp.grad + beta * last_grad_split_iii()
 Without the switch `vp.grad` holds II+III+IV. The checkpointing modes return
 no vp gradient, split or not. `last_grad_split_iii()` returns `None` until a
 split backward has run, and afterwards the III of the most recent one.
-[Notebook 32](../../notebooks/32_rwi_acoustic_vs_lsrtm_gradient.ipynb) shows
+[Notebook 32](../../notebooks/imaging/32_rwi_acoustic_vs_lsrtm_gradient.ipynb) shows
 the split on the paper's Figure 1 setup.
 
 ::: sweep.propagator.last_grad_split_iii

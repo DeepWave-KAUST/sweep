@@ -98,18 +98,17 @@ def combos_for(eq):
 def run_one(cls, shape, nt, src_t, rec_t, free_surface, colocate=False):
     import numpy as np
     import torch
-    from sweep.propagator.options import BoundaryOptions, CUDAOptions, MemoryOptions
+    from sweep.propagator.options import BoundarySaving
     from sweep.propagator.torch import PropTorch
 
     dev = "cuda"
     ndim = len(shape)
     eq = cls(spatial_order=4, device=dev, backend="torch")
-    co = CUDAOptions(memory=MemoryOptions(strategy="boundary",
-                                          boundary=BoundaryOptions(storage="gpu")))
     prop = PropTorch(eq, backend="torch", impl="c", shape=shape, dev=dev,
                      dh=10.0, dt=6e-4, abcn=8, free_surface=free_surface,
                      nt=nt, B=1, source_type=list(src_t),
-                     receiver_type=list(rec_t), cuda_options=co)
+                     receiver_type=list(rec_t),
+                     memory=BoundarySaving(storage="gpu"))
 
     nz, nx = shape[0], shape[-1]
     # non-uniform in EVERY axis: a z-only ramp leaves lateral derivative terms

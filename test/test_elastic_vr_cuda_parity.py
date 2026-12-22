@@ -16,6 +16,7 @@ from sweep.equations import (
     compute_vector_reflectivity,
 )
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 DEVICE = "cuda"
@@ -49,7 +50,7 @@ def _make_prop(impl):
     return PropTorch(
         eq, shape=(NZ, NX),
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl=impl,
+        memory=Full(), impl=impl,
         eager_options={"use_compile": False} if impl == "eager" else None,
     )
 

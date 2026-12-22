@@ -1,5 +1,5 @@
-"""The 2-D elastic C-PML drivers on CUDA (SPECFEM2D-style 2nd-order
-displacement CPML): the fused single-domain Function (``prop_c``'s
+"""The 2-D elastic C-PML drivers on CUDA (the 2nd-order displacement
+C-PML of Xie et al. 2014): the fused single-domain Function (``prop_c``'s
 ``_SEMElasticCpmlC``, shot-batchable over one shared model) and the strip
 Function of ``dd`` (``_SEMElasticCpmlDDC``). Differentiable inputs: lam, mu,
 lam2mu (stress), inv_M (mass), w_rho_J (the rho-weighted quadrature factor
@@ -18,8 +18,8 @@ import torch
 
 from ..cdrive import (EL_CPML_FLAT, Alloc, check_filled, dd_grads, dims,
                       fill, give, grads_or_none, illum_alloc, illum_receiver,
-                      illum_source, memory_mode, need_backward, put, roll,
-                      swap, take)
+                      illum_source, memory_mode, need_backward, put,
+                      refuse_c_create_graph, roll, swap, take)
 
 _EL2D_CONSTS = ("ibool", "D", "wJ", "ixx", "ixz", "iex", "iez", "mask_e",
                 "outer_edge_idx", "pat_x", "pat_z", "rec_G", "rec_W",
@@ -175,6 +175,7 @@ class _SEMElasticCpmlC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_sx, grad_sz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         B, ng = ctx.B, ctx.c["n_global"]
@@ -229,6 +230,7 @@ class _SEMElasticCpmlDDC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         from ..dd import _patch_dup_grad_syn
         wavelet, *mats = ctx.saved_tensors

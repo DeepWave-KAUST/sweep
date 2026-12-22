@@ -76,6 +76,7 @@ from sweep.scalars import fd_coefficients
 from ._registry import register_equation
 from ._cpml import cpml_update
 from ._invariants import once
+from ._halo_wall import halo_wall
 
 # Python floats, built here: inside the compiled step Dynamo traces numpy as
 # tensors, so a numpy table read there turned every ``float(coef)`` into a
@@ -335,6 +336,7 @@ def elastic_vr_step_core(
     dt, h, b, pd, pml,
     free_surface=False,
     invariants=None,
+    halo_keep=None,
 ):
     """One leapfrog step of the Soares & Sacchi 2025 elastic vector
     reflectivity equation on a Virieux SSG.
@@ -364,19 +366,26 @@ def elastic_vr_step_core(
     # differ at O(dt) -- so eager and the CUDA adjoint only agree when both
     # use this same order.
 
-    fields = vr_momentum_substep(
+    #
+    # ``halo_keep`` (FirstOrderEquation.HALO_WALL_IN_STEP): the momenta are
+    # zeroed outside it after the momentum half, the stresses after the stress
+    # half, as the compiled kernels leave the grid-edge halo.
+    fields = list(vr_momentum_substep(
         px, pz, sxx, szz, sxz,
         m_pxx, m_pxz, m_pzx, m_pzz,
         m_sxxx, m_sxxz, m_szzx, m_szzz, m_sxzx, m_sxzz,
         dt=dt, pd=pd, pml=pml, free_surface=free_surface,
-    )
-    return vr_stress_substep(
+    ))
+    fields[0:2] = halo_wall(halo_keep, *fields[0:2])
+    out = list(vr_stress_substep(
         *fields,
         vp=vp, vs=vs,
         Rp_x=Rp_x, Rp_z=Rp_z, Rs_x=Rs_x, Rs_z=Rs_z,
         vp_x=vp_x, vp_z=vp_z, vs_x=vs_x, vs_z=vs_z,
         dt=dt, pd=pd, pml=pml, free_surface=free_surface, invariants=invariants,
-    )
+    ))
+    out[2:5] = halo_wall(halo_keep, *out[2:5])
+    return tuple(out)
 
 
 @register_equation()
@@ -395,6 +404,11 @@ class ElasticVRR(FirstOrderEquation):
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="momentum-stress",
+                  grid="sg", purpose="forward", parameterization="reflectivity", ndim=2)
     # Read in the step with getattr(..., None) and attached only sometimes.
     # The class default keeps the read safe for Dynamo before torch 2.5,
     # whose guard on it is a plain attribute access: on an instance without
@@ -461,6 +475,7 @@ class ElasticVRR(FirstOrderEquation):
     default_pml_type = "cpmls"
     takes_invariants = True
     supports_bs_free_surface = True  # interior_substeps keep the free-surface rows
+    HALO_WALL_IN_STEP = True
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch'):
         """Build the elastic vector-reflectivity operator.
@@ -547,6 +562,7 @@ class ElasticVRR(FirstOrderEquation):
             vp_x=vp_x, vp_z=vp_z, vs_x=vs_x, vs_z=vs_z,
             dt=dt, h=h, b=b, pd=self.pd, pml=self.b,
             free_surface=free_surface, invariants=invariants,
+            halo_keep=getattr(self, "halo_keep", None),
         )
         return out
 

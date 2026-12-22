@@ -27,6 +27,7 @@ from matplotlib.colors import TwoSlopeNorm
 
 from sweep.equations import Acoustic
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 
@@ -227,7 +228,7 @@ def main():
         abcn=ABCN,
         dh=DH,
         dt=DT,
-        use_ckpt=False,
+        memory=Full(),
         impl="eager",   # topo currently eager-only
     )
 

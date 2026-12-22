@@ -64,10 +64,10 @@ def _reference(boundary_saving, hoist=True):
 
 @pytest.fixture
 def compiles_on_cpu(monkeypatch):
-    """These tests stand in their own torch.compile; on torch 2.3 the CPU step
-    would skip compiling before reaching it (INDUCTOR_23)."""
+    """These tests stand in their own torch.compile; on a torch older than 2.6
+    the step would not compile at all (DYNAMO_TOO_OLD)."""
     import sweep.propagator._torch_eager as TE
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
 
 
 @pytest.mark.usefixtures("compiles_on_cpu")
@@ -102,27 +102,6 @@ def test_an_error_in_the_step_itself_is_not_swallowed(monkeypatch):
         _run(True)
 
 
-@pytest.mark.parametrize("memory", [None, BoundarySaving()], ids=["full", "boundary_saving"])
-def test_a_torch_without_compile_runs_uncompiled_and_says_so_once(monkeypatch, memory):
-    """torch < 2.0 has no torch.compile at all.  The propagator used to skip
-    compiling there in silence, leaving users on the slow path unawares."""
-    import sweep.propagator._torch_eager as TE
-    ref_out, ref_grad = _reference(memory is not None)
-
-    monkeypatch.delattr(torch, "compile")
-    monkeypatch.setattr(TE, "_NO_COMPILE_WARNED", False)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        solver, out, grad = _run(True, memory)
-        _run(True, memory)
-    notices = [w for w in caught if "has no torch.compile" in str(w.message)]
-    assert len(notices) == 1, "once per process, not per propagator or rollout"
-    assert issubclass(notices[0].category, RuntimeWarning)
-    assert solver.use_compile is False
-    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
-    torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
-
-
 def _compile_never_called(calls):
     def fake_compile(fn, **kwargs):
         calls.append(kwargs)
@@ -131,44 +110,51 @@ def _compile_never_called(calls):
 
 
 @pytest.mark.parametrize("memory", [None, BoundarySaving()], ids=["full", "boundary_saving"])
-def test_torch_23_runs_uncompiled_on_cpu_and_says_so_once(monkeypatch, memory):
-    """torch 2.3's Inductor miscompiles the step on CPU (an assertion, mostly
-    while compiling the backward, where no fallback catches it), and nothing
-    turns the faulty fusion off."""
+def test_a_torch_older_than_2_6_runs_uncompiled_and_says_so_once(monkeypatch, memory):
+    """Dynamo before torch 2.6 breaks the step's graph at every stencil
+    (DYNAMO_TOO_OLD); torch < 2.0 has no torch.compile at all.  There the
+    step is uncompiled from construction --
+    one step a call whatever steps_per_call asks, hoisted coefficients, the
+    records and gradients of use_compile=False -- and says so once, on a flag
+    of its own: a PropSEM notice given before does not hide it."""
     import sweep.propagator._torch_eager as TE
     ref_out, ref_grad = _reference(memory is not None)
 
     calls = []
-    monkeypatch.setattr(TE, "INDUCTOR_23", True)
-    monkeypatch.setattr(TE, "_NO_COMPILE_WARNED", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", True)
+    monkeypatch.setattr(TE, "_TOO_OLD_WARNED", False)
+    monkeypatch.setattr(TE, "_NO_COMPILE_WARNED", True)        # PropSEM's notice was given
     monkeypatch.setattr(torch, "compile", _compile_never_called(calls))
+    kw = {} if memory is None else {"memory": memory}
+
+    def build():
+        return PropTorch(Acoustic(device=DEV), shape=SHAPE, dh=10.0, dt=1e-3, dev=DEV, impl="eager",
+                         abcn=ABCN, eager_options=EagerOptions(use_compile=True, steps_per_call=4), **kw)
+
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        solver, out, grad = _run(True, memory)
-        _run(True, memory)
+        solver = build()
+        notices = [w for w in caught if "predates 2.6.0" in str(w.message)]
+        assert len(notices) == 1 and issubclass(notices[0].category, RuntimeWarning)
+        impl = solver._backend_impl
+        assert impl.use_compile is False
+        assert impl._resolved_steps_per_call() == 1
+        assert impl._hoists_invariants()
+        vp = torch.full(SHAPE, 2000.0, requires_grad=True)
+        out = solver(WAVELET, SRC, REC, models=[vp])
+        out.square().sum().backward()
+        build()
     assert calls == []
-    notices = [w for w in caught if "fixed in torch 2.4" in str(w.message)]
-    assert len(notices) == 1 and issubclass(notices[0].category, RuntimeWarning)
-    assert solver.use_compile is False
-    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
-    torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("memory", [None, BoundarySaving()], ids=["full", "boundary_saving"])
-def test_torch_23_on_cpu_still_compiles_for_other_backends(monkeypatch, memory):
-    import sweep.propagator._torch_eager as TE
-    calls = []
-    monkeypatch.setattr(TE, "INDUCTOR_23", True)
-    monkeypatch.setattr(torch, "compile", _compile_never_called(calls))
-    solver = PropTorch(Acoustic(device=DEV), shape=SHAPE, dh=10.0, dt=1e-3, dev=DEV, impl="eager", abcn=ABCN,
-                       eager_options=EagerOptions(compile_backend="aot_eager"),
-                       **({} if memory is None else {"memory": memory}))
-    solver(WAVELET, SRC, REC, models=[torch.full(SHAPE, 2000.0, requires_grad=True)]).sum().backward()
-    assert calls and all(c["backend"] == "aot_eager" and "options" not in c for c in calls)
+    assert len([w for w in caught if "predates 2.6.0" in str(w.message)]) == 1, \
+        "once per process, not per propagator or rollout"
+    torch.testing.assert_close(out.detach(), ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(vp.grad, ref_grad, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("mode", ["default", None, "max-autotune"])
 def test_torch_23_options_keep_the_mode_and_turn_reuse_off(mode):
+    """``_no_buffer_reuse``: the Inductor options PropSEM's compile takes on
+    torch 2.3 (sweep._compile, INDUCTOR_23), the mode spelled out."""
     from sweep.propagator._torch_eager import _no_buffer_reuse
     options = _no_buffer_reuse(mode, None)
     assert options.pop("allow_buffer_reuse") is False
@@ -176,19 +162,3 @@ def test_torch_23_options_keep_the_mode_and_turn_reuse_off(mode):
         assert options.get("max_autotune") is True
     else:
         assert options == {}
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_torch_23_compiles_on_gpu_with_buffer_reuse_off(monkeypatch):
-    """Buffer reuse hands a complex result still read through ``.real`` to the
-    next FFT (ViscoAcoustic's forward turned NaN); with reuse off the GPU step
-    still compiles."""
-    import sweep.propagator._torch_eager as TE
-    calls = []
-    monkeypatch.setattr(TE, "INDUCTOR_23", True)
-    monkeypatch.setattr(TE, "INDUCTOR_EXTRAS_DEFAULT", False)      # torch 2.3 < 2.9
-    monkeypatch.setattr(torch, "compile", _compile_never_called(calls))
-    dev = torch.device("cuda")
-    solver = PropTorch(Acoustic(device=dev), shape=SHAPE, dh=10.0, dt=1e-3, dev=dev, impl="eager")
-    solver(WAVELET, SRC, REC, models=[torch.full(SHAPE, 2000.0, device=dev)])
-    assert calls and all(c["options"] == {"allow_buffer_reuse": False} and "mode" not in c for c in calls)

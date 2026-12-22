@@ -25,6 +25,7 @@ from sweep.equations._edges import (
 )
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 DH, DT, SO = 10.0, 1.0e-3, 4
@@ -78,7 +79,7 @@ def test_invalid_specs_raise():
 def _ac_prop(fs, abcn=30, shape=(48, 56)):
     eq = Acoustic(spatial_order=SO, device=DEV, backend="torch")
     return PropTorch(eq, shape=shape, free_surface=fs, abcn=abcn, dh=DH, dt=DT,
-                     use_ckpt=False, impl="eager")
+                     memory=Full(), impl="eager")
 
 
 def test_default_layout_bit_exact():
@@ -117,7 +118,7 @@ def test_per_edge_guard_on_unmigrated_and_3d():
     with pytest.raises(NotImplementedError):
         eq = Acoustic(spatial_order=SO, device=DEV, backend="torch", dim=3)
         PropTorch(eq, shape=(20, 20, 20), free_surface=["top", "left"],
-                  abcn=10, dh=DH, dt=DT, use_ckpt=False, impl="eager")
+                  abcn=10, dh=DH, dt=DT, memory=Full(), impl="eager")
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +127,7 @@ def test_per_edge_guard_on_unmigrated_and_3d():
 def _ac_run(fs, N, src, rec, nt, abcn=20, vp=2000.0):
     eq = Acoustic(spatial_order=SO, device=DEV, backend="torch")
     prop = PropTorch(eq, shape=(N, N), free_surface=fs, abcn=abcn, dh=DH, dt=DT,
-                     use_ckpt=False, impl="eager", eager_options=UNCOMPILED)
+                     memory=Full(), impl="eager", eager_options=UNCOMPILED)
     return prop(_wav(nt), src, rec, models=[torch.full((N, N), vp)])
 
 
@@ -166,7 +167,7 @@ def test_acoustic_single_edge_grad_finite():
         eq = Acoustic(spatial_order=SO, device=DEV, backend="torch")
         vp = torch.full((N, N), 2000.0, requires_grad=True)
         prop = PropTorch(eq, shape=(N, N), free_surface=fs, abcn=15, dh=DH, dt=DT,
-                         use_ckpt=False, impl="eager", eager_options=UNCOMPILED)
+                         memory=Full(), impl="eager", eager_options=UNCOMPILED)
         r = prop(_wav(120), src, rec, models=[vp])
         (r ** 2).sum().backward()
         assert torch.isfinite(vp.grad).all() and vp.grad.abs().max() > 0
@@ -182,7 +183,7 @@ def _el_run(fs, N, src, rec, nt, abcn=18, vp_np=None, need_grad=False, rectype=(
     vs = torch.full((N, N), 1400.0)
     rho = torch.full((N, N), 1000.0)
     prop = PropTorch(eq, shape=(N, N), free_surface=fs, abcn=abcn, dh=DH, dt=DT,
-                     use_ckpt=False, impl="eager", eager_options=UNCOMPILED,
+                     memory=Full(), impl="eager", eager_options=UNCOMPILED,
                      source_type=["sxx", "szz"], receiver_type=list(rectype))
     return prop(_wav(nt, f=14.0, delay=0.04), src, rec, models=[vp, vs, rho]), vp
 
@@ -296,7 +297,7 @@ def _plate_record(fs, nt, dt):
     eq = Elastic(spatial_order=SO, device=DEV, backend="torch")
     eq.free_plate_unstable = False
     prop = PropTorch(eq, shape=(N, N), free_surface=fs, abcn=6, dh=20.0, dt=dt,
-                     use_ckpt=False, impl="eager", eager_options=UNCOMPILED,
+                     memory=Full(), impl="eager", eager_options=UNCOMPILED,
                      source_type=["sxx", "szz"], receiver_type=["vz"])
     t = np.arange(nt, dtype=np.float32) * dt - 0.1
     wav = torch.tensor((1e3 * ricker(t, f=8.0)).astype(np.float32))

@@ -44,7 +44,7 @@ import gradient_cases as gc  # noqa: E402
 import backend_gradient_matrix as bgm  # noqa: E402
 
 from sweep.backend.c import hostcore, loader  # noqa: E402
-from sweep.propagator.options import BoundarySaving, Ckpt, CUDAOptions, CkptOptions, EagerOptions, MemoryOptions  # noqa: E402
+from sweep.propagator.options import BoundarySaving, Ckpt, CUDAOptions, CkptOptions, EagerOptions, Full, MemoryOptions  # noqa: E402
 from sweep.propagator.torch import PropTorch  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -134,7 +134,7 @@ class TestIdentity:
         names = [lib.sweep_entry_name(i).decode() for i in range(lib.sweep_entry_count())]
         avail = {n: lib.sweep_entry_available(i) for i, n in enumerate(names)}
         unported = {n for n in names if any(n.startswith(c + "_") for c in hostcore.HOST_UNPORTED_NAMES)}
-        assert unported, "the unported list names at least visco_acoustic2d"
+        assert unported, "the unported list names at least the SEM kernels"
         assert {n for n, a in avail.items() if a == 0} == unported
         assert all(a == 1 for n, a in avail.items() if n not in unported)
         assert lib.sweep_entry_available(len(names)) == -1 and lib.sweep_entry_available(-1) == -1
@@ -156,13 +156,16 @@ class TestIdentity:
         import ctypes
         lib = loader.core_lib("cpu")
         names = [lib.sweep_entry_name(i).decode() for i in range(lib.sweep_entry_count())]
-        entry = names.index("visco_acoustic2d_forward")
-        from sweep.backend.c import abi
-        core, out = abi.ForwardInputCore(), abi.ForwardOutputCore()
+        entry = names.index("sem2d_acoustic_forward")
+        blank = ctypes.create_string_buffer(1 << 16)   # never read: the stub throws first
         err = ctypes.create_string_buffer(loader._ERR_CAP)
-        rc = lib.sweep_call(entry, ctypes.addressof(core), ctypes.addressof(out), err, loader._ERR_CAP)
-        assert rc != 0 and b"visco_acoustic2d is not built into the host (CPU) core" in err.value
-        assert lib.sweep_visco_fft_workspace_bytes(1, 16, 16) == 0
+        rc = lib.sweep_sem_call(entry, ctypes.addressof(blank), 0, err, loader._ERR_CAP)
+        assert rc != 0 and b"sem2d is not built into the host (CPU) core" in err.value, err.value
+
+    def test_visco_fft_needs_no_work_area_on_the_host(self):
+        """The host core's visco-acoustic spectral step (pocketfft) takes no
+        cuFFT work area: the pool's slot is sized from this answer."""
+        assert loader.core_lib("cpu").sweep_visco_fft_workspace_bytes(1, 16, 16) == 0
 
     def test_stub_generator_reads_every_equation_header(self):
         from sweep.backend.c import jit
@@ -324,12 +327,15 @@ def _tiny_forward(device, impl):
 
 
 class TestDenormals:
-    """The host core flushes denormals to zero, as the CUDA core does
-    (--use_fast_math), and leaves the caller's floating-point mode as it found
-    it.  Denormal operands cost x86 a microcode assist each; a decaying
-    wavefield is full of them (measured 2.3-2.5x on 1500-step runs)."""
+    """The host core flushes denormals to zero and leaves the caller's
+    floating-point mode as it found it.  Denormal operands cost x86 a
+    microcode assist each; a decaying wavefield is full of them (measured
+    2.3-2.5x on 1500-step runs).  The CUDA core keeps them in its arithmetic
+    (built --ftz=false; a GPU pays nothing for one), but injects sources with
+    float32 atomics, which flush in hardware: a wavefield that starts denormal
+    is zero on both cores."""
 
-    def test_the_host_core_flushes_like_the_device(self):
+    def test_the_host_core_flushes(self):
         host = _tiny_forward(CPU, "c")
         assert torch.count_nonzero(host) == 0, "a denormal wavefield survived the host core"
         eager = _tiny_forward(CPU, "eager")
@@ -350,12 +356,13 @@ class TestLossyBoundaryStorage:
     """Boundary saving with fp16 / bf16 / int8 storage on the host core.
 
     The int8 and fp16 payloads are normalised per block by the block's max|v|
-    (boundarysaver.cu).  The device kernels run flush-to-zero (--use_fast_math),
-    so a block whose max is denormal reads as an all-zero block; the host keeps
-    IEEE denormals, and its first port let such a max through the ``> 0`` guard,
-    overflowed 1/max to inf and wrote 0 * inf = NaN into the payload.  elastic2d
-    hits it (its velocity faces hold values that small): every gradient came
-    back NaN with fp16 storage.  Now the host reads that block as zeros too.
+    (boundarysaver.cu).  A denormal max passes a ``> 0`` guard, overflows 1/max
+    to inf and writes 0 * inf = NaN into the payload: the host's first port
+    did, and so did the CUDA core once it kept denormals (--ftz=false).
+    elastic2d hits it (its velocity faces hold values that small): every
+    gradient came back NaN with fp16 storage.  Both cores now store a block
+    whose reciprocal overflows as zeros (host_block_reciprocal,
+    device_block_reciprocal).
     """
 
     @pytest.mark.parametrize("mode", ["bs_gpu_fp16", "bs_gpu_bf16", "bs_gpu_int8"])
@@ -445,12 +452,14 @@ class TestCpuDevicePolicy:
         assert "building the host (CPU) core" in err and "host core built and cached" in err
         assert "ninja" not in err
 
-    def test_unported_equation_falls_back_with_a_warning(self):
+    def test_unported_equation_falls_back_with_a_warning(self, monkeypatch):
+        # Every PropTorch equation is built into the host core (only the SEM
+        # kernels, outside PropTorch, are not): mark one unported here.
         from sweep.equations import ViscoAcoustic
+        monkeypatch.setattr(hostcore, "HOST_UNPORTED_NAMES", hostcore.HOST_UNPORTED_NAMES + ("visco_acoustic2d",))
         eq = ViscoAcoustic(spatial_order=CFG.spatial_order, device=CPU, backend="torch")
         with pytest.warns(UserWarning, match="not built into the host \\(CPU\\) core"):
-            solver = PropTorch(eq, backend="torch", impl="c", use_ckpt=False,
-                               boundary_saving_config={"enabled": False},
+            solver = PropTorch(eq, backend="torch", impl="c", memory=Full(),
                                shape=ACOUSTIC.shape, abcn=CFG.abcn, dh=10.0, dt=CFG.dt, dev=CPU,
                                pml_type="cpmlr", nt=CFG.nt, B=1)
         assert solver.impl == "eager"
@@ -658,3 +667,64 @@ class TestLossyBoundary3DRestore:
                 assert torch.count_nonzero(g_ref[name]) > 0, f"{case} {name}"
                 for tag, g in runs.items():
                     assert torch.equal(g[case][name], g_ref[name]), f"{case} {name}: {tag} vs 1 thread"
+
+
+# --------------------------------------------------------------------------- #
+# the kernels' 32-bit batch offsets: a call past INT32_MAX cells is refused
+# --------------------------------------------------------------------------- #
+def _extent_devices():
+    return [CPU, pytest.param(torch.device("cuda"), marks=pytest.mark.skipif(
+        not _cuda_core_ready(), reason="no CUDA core at hand (shipped or cached)"))]
+
+
+@pytest.mark.parametrize("device", _extent_devices(), ids=str)
+class TestInt32Extent:
+    """The FD kernels offset a field to its shot with 32-bit ints, so shots x
+    padded cells past INT32_MAX would wrap silently.  The core refuses such a
+    call at its entry -- one-shot entries and stepped runners alike -- and says
+    how many shots fit.  The models are stride-0 ``expand`` views of one cell
+    block: the extent the core sees is real, the memory is not.  Only
+    ``models`` is bound: the refusal comes before the core reads anything else
+    (so there is no "largest extent that fits" case here -- an input that gets
+    past the check has to be a complete one; the suites above are those)."""
+
+    CELLS = 8 * 8 * 8
+    FITS = (2 ** 31 - 1) // CELLS          # 4194303 shots: 2**31 - 512 cells
+
+    @staticmethod
+    def _entry(device, name):
+        from sweep.backend.c import entries
+        lib = loader.core_lib(loader.kind_for_device(device))
+        table = entries._entry_table(lib)
+        index = [n for n, _ in table].index(name)
+        return index, entries._make_entry(lib, index, name, table[index][1])
+
+    def _input(self, device, side, shots, spatial=(8, 8, 8)):
+        from sweep.backend.c import abi
+        p = abi.ForwardInput() if side == "forward" else abi.BackwardInput()
+        block = torch.zeros((1, 1) + (1,) * len(spatial), device=device)
+        p.models = [block.expand(shots, 1, *spatial), block.expand(shots, 1, *spatial)]
+        return p
+
+    @pytest.mark.parametrize("name", ["acoustic3d_forward", "acoustic3d_backward_bs", "acoustic3d_backward_ckpt"])
+    def test_a_call_past_int32_is_refused_with_the_shot_count_that_fits(self, device, name):
+        side = "forward" if name.endswith("forward") else "backward"
+        _, fn = self._entry(device, name)
+        with pytest.raises(RuntimeError, match=rf"{name}: {self.FITS + 1} shots x {self.CELLS} grid cells .* "
+                                               rf"32-bit offsets .* at most {self.FITS} shots per call"):
+            fn(self._input(device, side, self.FITS + 1))
+
+    def test_one_shot_past_int32_points_at_model_parallel(self, device):
+        _, fn = self._entry(device, "acoustic3d_forward")
+        spatial = (1290, 1290, 1291)           # 2148353100 cells, 869453 past INT32_MAX
+        with pytest.raises(RuntimeError, match=rf"one shot spans {1290 * 1290 * 1291} grid cells .* 32-bit offsets .* "
+                                               r"sweep\.parallel\.ModelParallel"):
+            fn(self._input(device, "forward", 1, spatial=spatial))
+
+    @pytest.mark.parametrize("side,name", [("forward", "acoustic3d_forward"), ("backward", "acoustic3d_backward_bs")])
+    def test_a_stepped_runner_is_refused_at_create(self, device, side, name):
+        from sweep.backend.c import runners
+        index, _ = self._entry(device, name)
+        cls = runners.ForwardRunner if side == "forward" else runners.BackwardRunner
+        with pytest.raises(RuntimeError, match=rf"32-bit offsets .* at most {self.FITS} shots per call"):
+            cls(index, self._input(device, side, self.FITS + 1))

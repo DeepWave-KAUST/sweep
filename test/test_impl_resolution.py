@@ -115,7 +115,7 @@ def host_core(build, monkeypatch):
     """A host core is at hand and builds every equation but the named ones;
     ``comes_up=False``: it is at hand but did not come up for 'auto' (its
     build or load failed, which the probe reports once)."""
-    def _set(kind, unported=("visco_acoustic2d",), comes_up=True):
+    def _set(kind, unported=("sem2d",), comes_up=True):
         build(kind)
 
         def serves(equation):
@@ -183,7 +183,7 @@ def test_auto_on_cpu_stays_eager_for_what_the_host_core_does_not_run(host_core):
     """An equation the host core does not build, one with no compiled kernels,
     and a caller who passed eager's options (``eager_only``): quietly eager."""
     host_core("default")
-    assert _resolve(None, "cpu", equation=_Eq("visco_acoustic2d")) == ("eager", [])
+    assert _resolve(None, "cpu", equation=_Eq("sem2d")) == ("eager", [])
     assert _resolve(None, "cpu", equation=_Eq(None)) == ("eager", [])
     assert _resolve(None, "cpu", eager_only=True) == ("eager", [])
     assert _resolve(None, "cuda", eager_only=True) == ("c", []), "eager_only is the CPU's"
@@ -262,7 +262,7 @@ def test_unported_equation_on_cpu_falls_back_with_the_reason(host_core):
     """...and with a remedy that helps: building a host core cannot add an
     equation the host core does not build."""
     host_core("default")
-    got, msgs = _resolve("c", "cpu", equation=_Eq("visco_acoustic2d"))
+    got, msgs = _resolve("c", "cpu", equation=_Eq("sem2d"))
     assert got == "eager"
     (msg,) = msgs
     assert "not built into the host (CPU) core" in msg
@@ -278,7 +278,7 @@ def test_host_core_probe_asks_hostcore(monkeypatch):
     assert not ok and "no host (CPU) core" in why and "sweep.build --cpu" in remedy
     monkeypatch.setattr(hostcore, "available", lambda: True)
     assert ptorch._host_core_serves(EQ) == (True, "", "")
-    ok, why, remedy = ptorch._host_core_serves(_Eq("visco_acoustic2d"))
+    ok, why, remedy = ptorch._host_core_serves(_Eq("sem2d"))
     assert not ok and "not built into the host (CPU) core" in why
     assert "sweep.build --cpu" not in remedy and "dev='cuda'" in remedy
 
@@ -307,7 +307,7 @@ def test_host_core_ready_probe_brings_the_core_up_once(monkeypatch):
 
     monkeypatch.setattr(ptorch, "_HOST_CORE", None)
     monkeypatch.setattr(hostcore, "available", lambda: True)
-    assert not ptorch._host_core_ready(_Eq("visco_acoustic2d"))
+    assert not ptorch._host_core_ready(_Eq("sem2d"))
     assert ptorch._host_core_ready(EQ) and ptorch._host_core_ready(EQ)
     assert (resolved, loads) == ([False], ["cpu"]), "resolved quietly and loaded, once"
 

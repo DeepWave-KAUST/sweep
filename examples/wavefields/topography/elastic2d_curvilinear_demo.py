@@ -27,6 +27,7 @@ from matplotlib.colors import TwoSlopeNorm
 
 from sweep.equations import ElasticCurvilinear
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 
@@ -236,7 +237,7 @@ def main():
         free_surface=True,
         topography=topo,
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl="eager",
+        memory=Full(), impl="eager",
         eager_options={"use_compile": False},
     )
 

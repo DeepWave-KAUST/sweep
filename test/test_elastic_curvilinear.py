@@ -18,6 +18,7 @@ import torch
 
 from sweep.equations import ElasticCurvilinear
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 NZ, NX = 80, 120
@@ -63,7 +64,7 @@ def _make_prop(topography, *, free_surface=True, so=SO, **eq_kwargs):
         free_surface=free_surface,
         topography=topography,
         abcn=ABCN, dh=DH, dt=DT,
-        use_ckpt=False, impl="eager",
+        memory=Full(), impl="eager",
         eager_options={"use_compile": False},
     )
     return eq, prop
@@ -289,6 +290,7 @@ def test_gradient_matches_finite_difference():
     import torch
     from sweep.equations import ElasticCurvilinear
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
     from sweep.signal import ricker
 
     dty = torch.float64
@@ -305,7 +307,7 @@ def test_gradient_matches_finite_difference():
     def run(vp, vs, rho):
         eq = ElasticCurvilinear(spatial_order=4, device="cpu", backend="torch")
         prop = PropTorch(eq, shape=(nz, nx), topography=topo, abcn=abcn,
-                         dh=dh, dt=dt, use_ckpt=False, impl="eager",
+                         dh=dh, dt=dt, memory=Full(), impl="eager",
                          eager_options={"use_compile": False})
         return prop(wav, src, rec, models=[vp, vs, rho])
 
@@ -578,7 +580,7 @@ def test_gradient_on_a_layered_model_matches_finite_difference():
     rec = torch.from_numpy(np.stack([rx, topo[rx] + 1.0], -1)[None])
     eq = ElasticCurvilinear(spatial_order=4, device="cpu", backend="torch")
     prop = PropTorch(eq, shape=(nz, nx), topography=topo, abcn=abcn, dh=dh,
-                     dt=dt, use_ckpt=False, impl="eager",
+                     dt=dt, memory=Full(), impl="eager",
                      eager_options={"use_compile": False})
     deep = np.broadcast_to(np.arange(nz)[:, None] >= 22, (nz, nx))
 

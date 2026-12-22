@@ -14,6 +14,7 @@ tests
 *.egg-info
 *.csv
 *.json
+!.zenodo.json
 test/3drtm
 examples/test_figures
 examples/multi-gpu/torch/multi_gpu_acoustic_fwi_*/
@@ -50,3 +51,4 @@ site/
 # written next to the notebooks when nb12 / nb15 run
 docs/notebooks/fwi_ddp.py
 docs/notebooks/15_wavefield_topography.gif
+docs/notebooks/symbolic/103_symbolic_devices.png

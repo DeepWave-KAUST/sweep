@@ -21,6 +21,7 @@ from sweep.equations import (Acoustic, Acoustic1st, Acoustic3D, AcousticTariq, A
 from sweep.equations.elastic3d import Elastic as Elastic3D
 from sweep.propagator.options import EagerOptions, Full
 from sweep.propagator.torch import PropTorch
+from conftest import requires_compile
 
 VALUES = {"vp": 2500.0, "vs": 1400.0, "rho": 2000.0, "z": 5.0e6, "Qp": 80.0, "Qs": 60.0, "Q": 80.0,
           "omega": 2 * np.pi * 15.0, "epsilon": 0.1, "delta": 0.05, "eta": 0.05, "vv": 2500.0, "v": 2700.0,
@@ -129,6 +130,7 @@ def test_fewer_fields_per_step(cls, names, once, each, monkeypatch):
     assert _fields_per_step(cls, names, shape) == each
 
 
+@requires_compile
 def test_compiled_steps_get_no_dict():
     eq = Acoustic(spatial_order=4, device="cpu", backend="torch")
     prop = PropTorch(eq, shape=(20, 24), dh=10.0, dt=1e-3, nt=8, dev="cpu", impl="eager", abcn=4,
@@ -174,7 +176,7 @@ def test_a_failed_compile_midway_keeps_the_rollouts_choice(monkeypatch):
         return compiled
 
     monkeypatch.setattr(TE, "_compiler_failures", lambda: (RuntimeError,))
-    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(TE, "DYNAMO_TOO_OLD", False)
     monkeypatch.setattr(torch, "compile", cannot_build)
     eq = Acoustic(spatial_order=4, device="cpu", backend="torch")
     prop = PropTorch(eq, shape=(20, 24), dh=10.0, dt=1e-3, nt=24, dev="cpu", impl="eager", abcn=4,

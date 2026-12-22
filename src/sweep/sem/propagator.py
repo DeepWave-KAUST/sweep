@@ -280,19 +280,75 @@ def _newton_tol(coords):
 def _locate_geometry(mesh):
     """The locators' view of a deformed mesh, built once per mesh: float64
     control nodes, element-centre depths in the mesh dtype (the candidate
-    order), the element column width."""
+    order), the element column width, and ``round_off``: how far, in local
+    units, the mesh dtype can move a node -- half an ulp of the largest
+    coordinate over half the smallest element, 8 times over."""
     geo = mesh.__dict__.get("_locate_geometry")
     if geo is None:
         control = mesh.control_xy if isinstance(mesh, Quad9Mesh) else mesh.control_xyz
         cz = mesh.z_e.mean(dim=tuple(range(1, mesh.z_e.dim())))
+        c = control.detach().cpu().double().numpy()
+        d = c.shape[-1]
+        # element sizes along each local axis: the chord from its -1 to its +1 control node
+        size = min(float(np.linalg.norm(np.take(c, 2, axis=a) - np.take(c, 0, axis=a),
+                                        axis=-1).min()) for a in range(1, d + 1))
         geo = {
-            "control": control.detach().cpu().double().numpy(),
+            "control": c,
             "cz": cz.detach().cpu().numpy(),
             "dx_e": (float(mesh.x_e[:, 0, :].max().item()) / mesh.nex
                      if isinstance(mesh, Quad9Mesh) else None),
+            "round_off": 8.0 * torch.finfo(control.dtype).eps * float(np.abs(c).max()) / size,
         }
         mesh.__dict__["_locate_geometry"] = geo
     return geo
+
+
+def _grid_axes(mesh):
+    """``(counts, strides)`` of a Quad9 / Hex27 mesh along its local axes
+    ``(ξ, η[, γ])``: the elements along each, and the step in element id to
+    the next one. A local coordinate's +1 face is the one it shares with that
+    next element (``ibool`` numbers the shared nodes so)."""
+    if isinstance(mesh, Quad9Mesh):
+        return (mesh.nex, mesh.nez), (1, mesh.nex)
+    return (mesh.nex, mesh.ney, mesh.nez), (1, mesh.nex, mesh.nex * mesh.ney)
+
+
+def _take_high_side(mesh, coords, elem, loc):
+    """A point on a face two elements share belongs to the one with the higher
+    index along the face's axis -- right in x, deeper in z (the axis-aligned
+    meshes' rule, :func:`_axis_cell`). Without a rule the side was whichever
+    element the search tried first, and that order follows the element
+    centres' round-off in the mesh dtype: float32 and float64 took opposite
+    sides, and a field the elements hold apart (a Biot stress or flux) came
+    out of different elements.
+
+    "On the face" is within :func:`_on_edge_tol` of ±1 (``loc`` unclamped).
+    Axis by axis, a point within it of +1 moves to the next element, one past
+    -1 by more than it to the previous (the search accepts up to 1e-6 out),
+    each time solved again there; the coordinates within it of ±1 are then
+    set to ±1, so both dtypes stamp the point alike."""
+    tol = _on_edge_tol(mesh)
+    counts, strides = _grid_axes(mesh)
+    control = _locate_geometry(mesh)["control"]
+
+    def over(t):                     # how far outside its reference cube
+        return np.maximum((np.abs(t) - 1.0).max(-1), 0.0)
+
+    elem, loc = elem.copy(), loc.copy()
+    for m in range(coords.shape[1]):
+        k = np.where(elem >= 0, elem // strides[m] % counts[m], -1)
+        step = np.where((elem >= 0) & (loc[:, m] >= 1.0 - tol) & (k < counts[m] - 1), 1,
+                        np.where((elem >= 0) & (loc[:, m] < -1.0 - tol) & (k > 0), -1, 0))
+        p = np.flatnonzero(step)
+        if p.size == 0:
+            continue
+        e = elem[p] + step[p] * strides[m]
+        start = loc[p].copy()
+        start[:, m] -= 2.0 * step[p]
+        got, ok = _newton_q2(control[e], coords[p], _newton_tol(coords[p]), start)
+        move = ok & (over(got) <= over(loc[p]) + tol)
+        elem[p[move]], loc[p[move]] = e[move], got[move]
+    return elem, np.where(np.abs(loc) >= 1.0 - tol, np.sign(loc), loc)
 
 
 def _locate_many(mesh, coords, cols, n_rows, elem_of_row):
@@ -300,7 +356,9 @@ def _locate_many(mesh, coords, cols, n_rows, elem_of_row):
     :func:`_locate_in_hex27_many`: every point tries the rows of its element
     column nearest in depth first (at most 8), takes the first element whose
     reference cube holds it (overshoot <= 1e-6), else the least overshoot
-    below 0.05; local coordinates come back clamped to [-1, 1]."""
+    below 0.05; a point on a face goes to the higher element there
+    (:func:`_take_high_side`); local coordinates come back clamped to
+    [-1, 1]."""
     geo = _locate_geometry(mesh)
     P, d = coords.shape
     cz = geo["cz"][elem_of_row(np.arange(n_rows)[None, :], cols[:, None])]       # (P, n_rows)
@@ -328,6 +386,7 @@ def _locate_many(mesh, coords, cols, n_rows, elem_of_row):
         pending = pending[~inside]
     near = pending[best[pending] < 0.05]
     elem[near], loc[near] = best_elem[near], best_loc[near]
+    elem, loc = _take_high_side(mesh, coords, elem, loc)
     return elem, np.clip(loc, -1.0, 1.0), pending[best[pending] >= 0.05], best
 
 
@@ -335,11 +394,11 @@ def _locate_in_quad9_many(mesh: Quad9Mesh, xz):
     """``(elem_id (P,), ξ (P,), η (P,))`` of ``P`` points ``(x, z)`` in a
     deformed Quad9 mesh, all located together (one batched Newton).
 
-    The mesh has uniform x columns, so the column ``ex`` is exact; only the
-    row ``ez`` is ambiguous near curved inter-element edges, which is why
-    the rows are tried nearest-first until one reference square holds the
-    point. A point exactly on a shared edge is accepted on whichever side
-    converges first.
+    The mesh has uniform x columns, so the column ``ex`` is exact up to
+    round-off; only the row ``ez`` is ambiguous near curved inter-element
+    edges, which is why the rows are tried nearest-first until one reference
+    square holds the point. A point on a shared edge goes to the element to
+    its right or below it, whatever the mesh dtype (:func:`_take_high_side`).
     """
     xz = np.asarray(xz, dtype=np.float64).reshape(-1, 2)
     nex, nez = mesh.nex, mesh.nez
@@ -654,19 +713,38 @@ def _build_point_stamp(mesh, *coords):
     return _build_point_stamps(mesh, [coords])[0]
 
 
+#: How close to ±1 the closed-form locators of the axis-aligned meshes count a
+#: local coordinate as on a face: their arithmetic is float64 (the element sizes
+#: are Python floats) whatever the mesh dtype.
+_CLOSED_FORM_TOL = 1e-8
+
+
+def _axis_cell(c, d, n):
+    """``(cell, local)`` of coordinate ``c`` on an axis of ``n`` cells of width
+    ``d`` (closed form): a point on the face two cells share goes to the higher
+    one, at local -1, also when ``c / d`` rounds to just below the integer (a
+    grid spacing float64 does not hold, 0.1 or 7.3) -- the rule of the
+    deformed meshes' locator (:func:`_take_high_side`)."""
+    k = min(int(c / d), n - 1)
+    t = 2.0 * (c - k * d) / d - 1.0
+    if t >= 1.0 - _CLOSED_FORM_TOL and k < n - 1:
+        k += 1
+        t = 2.0 * (c - k * d) / d - 1.0
+    if abs(t) >= 1.0 - _CLOSED_FORM_TOL:
+        t = 1.0 if t > 0 else -1.0
+    return k, t
+
+
 def _hex8_local(mesh, x, y, z):
     """``(elem_id, ξ, η, γ)`` of a point in the axis-aligned :class:`Hex8Mesh`
-    (closed form)."""
+    (closed form; on a face, the higher element: :func:`_axis_cell`)."""
     if not (0.0 <= x <= mesh.x_max and 0.0 <= y <= mesh.y_max
             and 0.0 <= z <= mesh.z_max):
         raise ValueError(f"point ({x}, {y}, {z}) outside domain")
-    ex = min(int(x / mesh.dx_e), mesh.nex - 1)
-    ey = min(int(y / mesh.dy_e), mesh.ney - 1)
-    ez = min(int(z / mesh.dz_e), mesh.nez - 1)
-    return ((ez * mesh.ney + ey) * mesh.nex + ex,
-            2.0 * (x - ex * mesh.dx_e) / mesh.dx_e - 1.0,
-            2.0 * (y - ey * mesh.dy_e) / mesh.dy_e - 1.0,
-            2.0 * (z - ez * mesh.dz_e) / mesh.dz_e - 1.0)
+    ex, xi = _axis_cell(x, mesh.dx_e, mesh.nex)
+    ey, eta = _axis_cell(y, mesh.dy_e, mesh.ney)
+    ez, gam = _axis_cell(z, mesh.dz_e, mesh.nez)
+    return (ez * mesh.ney + ey) * mesh.nex + ex, xi, eta, gam
 
 
 def _hex_jacobian(mesh, elem, xi, eta, gam):
@@ -707,14 +785,12 @@ def _hex_stamps(mesh, elem, xi, eta, gam):
 def _locate_quad(mesh, x, z):
     """``(elem_id, ξ, η)`` of a point in a 2-D mesh: closed form on the
     axis-aligned :class:`Quad4Mesh`, Newton on the Q2 map of a
-    :class:`Quad9Mesh`."""
+    :class:`Quad9Mesh`; on an edge, the element to its right or below it."""
     if isinstance(mesh, Quad4Mesh):
         if not (0.0 <= x <= mesh.x_max and 0.0 <= z <= mesh.z_max):
             raise ValueError(f"point ({x}, {z}) outside domain")
-        ex = min(int(x / mesh.dx_e), mesh.nex - 1)
-        ez = min(int(z / mesh.dz_e), mesh.nez - 1)
-        xi_s  = 2.0 * (x - ex * mesh.dx_e) / mesh.dx_e - 1.0
-        eta_s = 2.0 * (z - ez * mesh.dz_e) / mesh.dz_e - 1.0
+        ex, xi_s = _axis_cell(x, mesh.dx_e, mesh.nex)
+        ez, eta_s = _axis_cell(z, mesh.dz_e, mesh.nez)
         return ez * mesh.nex + ex, xi_s, eta_s
     if isinstance(mesh, Quad9Mesh):
         return _located(mesh, (x, z))
@@ -786,10 +862,17 @@ class EdgeStamp:
 
 
 def _on_edge_tol(mesh):
-    """How close to ±1 a local coordinate counts as on the edge. float32
-    geometry rounds node positions by ~1e-5 of an element; float64 is exact
-    for the grid points PropSEM hands down."""
-    return 1e-8 if mesh.xi.dtype == torch.float64 else 1e-4
+    """How close to ±1 a local coordinate counts as on the edge. float64 is
+    exact for the grid points PropSEM hands down (1e-8); float32 rounds node
+    positions by ~1e-6 of an element on a small model (1e-4). A deformed
+    mesh's nodes round in proportion to the largest coordinate over the
+    element size, so its band is at least that round-off
+    (:func:`_locate_geometry`): a 58 km float32 line of 29 m elements puts
+    its grid points 1.1e-4 off the edges."""
+    tol = 1e-8 if mesh.xi.dtype == torch.float64 else 1e-4
+    if isinstance(mesh, (Quad9Mesh, Hex27Mesh)):
+        tol = max(tol, _locate_geometry(mesh)["round_off"])
+    return tol
 
 
 def _local_in(mesh, e, x, z, xi0, eta0):
@@ -800,7 +883,7 @@ def _local_in(mesh, e, x, z, xi0, eta0):
         ex, ez = e % mesh.nex, e // mesh.nex
         return (2.0 * (x - ex * mesh.dx_e) / mesh.dx_e - 1.0,
                 2.0 * (z - ez * mesh.dz_e) / mesh.dz_e - 1.0)
-    xi, eta, ok = _newton_xi_eta(mesh.control_xy[e].double(), x, z,
+    xi, eta, ok = _newton_xi_eta(mesh.control_xy[e].cpu().double(), x, z,  # host float64 (MPS)
                                  xi0=xi0, eta0=eta0)
     return (xi, eta) if ok else None
 

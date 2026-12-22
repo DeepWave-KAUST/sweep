@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define SWEEP_CORE_ABI_VERSION 5
+#define SWEEP_CORE_ABI_VERSION 8
 SWEEP_CAPI int sweep_core_abi_version(void);
 
 // Layout probe for the ctypes mirror (sweep/_core_abi.py): sizeof / offsetof

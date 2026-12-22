@@ -188,6 +188,12 @@ struct SolverContext {
     int x_base = 0;
     int x_limit = -1;
 
+    // Acoustic 2-D: one launch over the tile per step instead of the interior
+    // box plus the CPML ring (ForwardInput / BackwardInput single_step_launch,
+    // CUDAOptions(step_launch='fused')).  Read by launch_acoustic2d_forward /
+    // launch_acoustic2d_adjoint only.
+    bool single_launch = false;
+
     __host__ __device__ inline int x_end() const {
         return x_limit < 0 ? nx : x_limit;
     }
@@ -293,6 +299,40 @@ struct SolverContext {
     inline bool in_pml_3d(int ix, int iy, int iz, int halo) const {
         return in_pml_x(ix, halo) || in_pml_y(iy, halo) || in_pml_z(iz, halo);
     }
+    // ---- The same band for staggered-grid (half-node) kernels -------------
+    // A field on the half node i + 1/2 takes the half-node profile there, and
+    // on a high face that profile is already nonzero one cell before the band
+    // (at phys_*1(M) - 1, whose half node lies inside it).  A staggered kernel
+    // must run its CPML branch on that cell too, or it drops the memory
+    // variable there.  sg_hi(axis) is that extra cell: 1 on a high face with a
+    // pad, 0 on a free-surface face (pad 0), a zero-width face or a DD cut.
+    // The low faces need nothing: there the half node of the band's last cell
+    // is still inside the band.
+    __host__ __device__
+    inline int sg_hi(int axis) const {
+        const bool cut = axis == 0 ? cut_z_hi() : (axis == 1 ? cut_y_hi() : cut_x_hi());
+        return (!cut && padHi(axis) > 0) ? 1 : 0;
+    }
+    __host__ __device__
+    inline bool in_sg_pml_x(int ix, int halo) const {
+        return ix < phys_x0(halo) || ix >= phys_x1(halo) - sg_hi(2);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_y(int iy, int halo) const {
+        return iy < phys_y0(halo) || iy >= phys_y1(halo) - sg_hi(1);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_z(int iz, int halo) const {
+        return iz < phys_z0(halo) || iz >= phys_z1(halo) - sg_hi(0);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_2d(int ix, int iz, int halo) const {
+        return in_sg_pml_x(ix, halo) || in_sg_pml_z(iz, halo);
+    }
+    __host__ __device__
+    inline bool in_sg_pml_3d(int ix, int iy, int iz, int halo) const {
+        return in_sg_pml_x(ix, halo) || in_sg_pml_y(iy, halo) || in_sg_pml_z(iz, halo);
+    }
     // ---- Cells a CPML update must run on: the band plus the db leak cell ----
     // db = np.gradient(b) (equations/pml.py) is nonzero on the first cell past
     // a band, so a kernel whose CPML branch carries db * du must run it there
@@ -319,6 +359,31 @@ struct SolverContext {
     __host__ __device__
     inline bool in_cpml_3d(int ix, int iy, int iz, int halo) const {
         return in_cpml_x(ix, halo) || in_cpml_y(iy, halo) || in_cpml_z(iz, halo);
+    }
+    // ---- Cells the fused CPML term d(a psi)/dx reaches: the band plus halo ----
+    // A d(a psi) taken as one stencil (operators/gradient.cuh fused_d_aPsi, as
+    // the eager reference takes it) is nonzero up to halo cells past a band
+    // (which also covers the db leak cell, halo >= 1).  A kernel running that
+    // term must run its CPML branch there.  A DD cut face has no band.
+    __host__ __device__
+    inline bool in_cpml_fused_x(int ix, int halo) const {
+        return ix < phys_x0(halo) + (cut_x_lo() ? 0 : halo) || ix >= phys_x1(halo) - (cut_x_hi() ? 0 : halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_y(int iy, int halo) const {
+        return iy < phys_y0(halo) + (cut_y_lo() ? 0 : halo) || iy >= phys_y1(halo) - (cut_y_hi() ? 0 : halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_z(int iz, int halo) const {
+        return iz < phys_z0(halo) + (cut_z_lo() ? 0 : halo) || iz >= phys_z1(halo) - (cut_z_hi() ? 0 : halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_2d(int ix, int iz, int halo) const {
+        return in_cpml_fused_x(ix, halo) || in_cpml_fused_z(iz, halo);
+    }
+    __host__ __device__
+    inline bool in_cpml_fused_3d(int ix, int iy, int iz, int halo) const {
+        return in_cpml_fused_x(ix, halo) || in_cpml_fused_y(iy, halo) || in_cpml_fused_z(iz, halo);
     }
     // A stencil reaching `reach` cells either side of a cell meets the in_cpml
     // cells of a band face.  Cut faces are skipped: their halo is the

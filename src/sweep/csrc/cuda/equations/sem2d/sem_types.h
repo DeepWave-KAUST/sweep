@@ -133,18 +133,21 @@ struct SemAcousticCpmlForwardInput {
     // this tape the drivers take save_wavefield + save_w_sum and leave the
     // four psi/zeta tapes empty. The entries key off numel(). Additive.
     torch::Tensor save_w_sum;
-    // boundary-saving mode (bs=1): per-step CPML-band histories instead of the
-    // full save-all fields, + the final two chi levels for the reverse march.
+    // boundary-saving mode (bs=1): per-step history of chi on the CPML band
+    // instead of the full save-all fields, + the final two chi levels for the
+    // reverse march. The C-PML memories are not ringed: the backward pins
+    // w_sum to the three chi levels the ring holds (see
+    // sem2d_acoustic_cpml_pin_wsum).
     torch::Tensor band_idx;                              // (nband,) int64
-    torch::Tensor band_chi, band_psi_x, band_psi_z;      // (nt, nband)
-    torch::Tensor band_zeta_x, band_zeta_z;              // (nt, nband)
-    // band_split=1: psi_d / zeta_d ring on band_idx_d (band nodes with
-    // b_d != 0) instead of band_idx; chi stays on band_idx. Additive.
+    torch::Tensor band_chi, band_psi_x, band_psi_z;      // (nt, nband); band_psi_* retired: must be empty
+    torch::Tensor band_zeta_x, band_zeta_z;              // retired: must be empty
+    // retired with the memory rings (they ringed psi_d / zeta_d on
+    // band_idx_d): must be 0 / empty. Kept so the layout does not move.
     int band_split = 0;
     torch::Tensor band_idx_x, band_idx_z;
     torch::Tensor fin_chi, fin_chi_prev;                 // (n_global,) chi^nt, chi^{nt-1}
     // ring storage precision: 0 fp32, 1 bf16, 2 int8. int8 also needs
-    // band_scale (5, nt) fp32 -- one amax per (field, step).
+    // band_scale (1, nt[, B]) fp32 -- one amax per (step, shot).
     int band_kind = 0;
     torch::Tensor band_scale;
     int bs = 0;
@@ -163,6 +166,15 @@ struct SemAcousticCpmlForwardInput {
     // time derivative every step, the backward the squared adjoint wavefield
     // M^-1 lambda. EMPTY = off.
     torch::Tensor illum;
+    // The exact copy of a bf16 / int8 ring's nodes on the model -- the
+    // model's edge line in rim mode, its outermost element layer in full
+    // mode: band_edge (nt, B, n_edge) fp32, and band_edge_idx (nband,) int64,
+    // the order the ring is stored in: band_idx with those n_edge nodes first
+    // (sem2d SemBandEdge). Saved and loaded by the ring's own kernels,
+    // so the reverse march and the w_sum pin read those nodes unrounded
+    // (sweep.sem.boundary_saving.ring_exact_positions). Empty = none; refused
+    // next to an fp32 ring and without bs. Additive.
+    torch::Tensor band_edge_idx, band_edge;
 };
 
 // Backward input for the 2-D acoustic-potential SEM adjoint WITH C-PML (P3b).
@@ -184,18 +196,20 @@ struct SemAcousticCpmlBackwardInput {
     // discard it. Under bs the field is ignored: the reverse march needs
     // w_sum^k rebuilt on the fly. Additive.
     torch::Tensor save_w_sum;
-    // boundary-saving inputs (bs=1): band histories + final chi levels; the
-    // full chi/psi/zeta states are reconstructed on the fly (reverse leapfrog
-    // in the reversible interior + exact band restore).
+    // boundary-saving inputs (bs=1): the chi band history + final chi levels;
+    // chi is reconstructed on the fly (reverse leapfrog in the reversible
+    // interior + exact band restore), the C-PML memories are read as zero and
+    // w_sum is pinned on the band (see the forward struct).
     torch::Tensor band_idx;
-    torch::Tensor band_chi, band_psi_x, band_psi_z, band_zeta_x, band_zeta_z;
+    torch::Tensor band_chi, band_psi_x, band_psi_z, band_zeta_x, band_zeta_z;   // band_psi_* / band_zeta_* retired: empty
     torch::Tensor fin_chi, fin_chi_prev;
-    int band_split = 0;                                  // see the forward struct
+    int band_split = 0;                                  // retired: see the forward struct
     torch::Tensor band_idx_x, band_idx_z;
     int band_kind = 0;                                   // 0 fp32, 1 bf16, 2 int8
-    torch::Tensor band_scale;                            // (5, nt) fp32, int8 only
+    torch::Tensor band_scale;                            // (1, nt[, B]) fp32, int8 only
     torch::Tensor chi_hi, chi_lo, chi_km1;               // rolling chi levels
-    torch::Tensor r_psi_x, r_psi_z, r_zeta_x, r_zeta_z;  // rebuilt memory fields
+    // the memory fields the reverse step reads: zero (zeroed once per call)
+    torch::Tensor r_psi_x, r_psi_z, r_zeta_x, r_zeta_z;
     int bs = 0;
     torch::Tensor grad_syn;                              // (n_rec, nt)
     // adjoint state buffers (Python-allocated, zeroed)
@@ -227,9 +241,12 @@ struct SemAcousticCpmlBackwardInput {
     // time derivative every step, the backward the squared adjoint wavefield
     // M^-1 lambda. EMPTY = off.
     torch::Tensor illum;
+    // The exact copy of a bf16 / int8 ring's nodes on the model: see the
+    // forward struct. Additive.
+    torch::Tensor band_edge_idx, band_edge;
 };
 
-// Forward input for the 2-D elastic SEM WITH SPECFEM2D-style 2nd-order C-PML
+// Forward input for the 2-D elastic SEM WITH the 2nd-order displacement C-PML
 // (P3e). All CPML coefficient fields are element-local (E, ngll, ngll); the 6
 // memory fields are (E, ngll, ngll, 2) state carried across steps. The
 // optional save buffers additionally record the 4 stretched derivatives and
@@ -341,18 +358,19 @@ struct SemFluidSolidForwardInput {
     torch::Tensor save_ux, save_uz;
     torch::Tensor save_sd_xx, save_sd_zx, save_sd_xz, save_sd_zz, save_apx, save_apz;
     // OPTIONAL boundary saving (bs=1, requires has_cpml): BOTH domains'
-    // C-PML rings -- the acoustic (chi, psi, zeta) on band NODES like the
-    // standalone potential path, the elastic u on band nodes + the six
+    // C-PML rings -- the acoustic chi on band NODES like the standalone
+    // potential path (its C-PML memories are not ringed: the backward pins
+    // w_sum to the chi ring), the elastic u on band nodes + the six
     // element-local histories on band ELEMENTS like the standalone elastic
     // path -- plus the final two leapfrog levels of each field to seed the
     // reverse march, plus FULL-STATE re-anchor checkpoints every ckpt_every
     // steps: the coupled reverse march accumulates error the acoustic and
     // elastic ones do not (measured; see the numbers on
-    // acoustic_elastic2d.bs_frame_checkpoint_every). fp32 rings only.
+    // acoustic_elastic2d.bs_frame_checkpoint_every).
     int bs = 0;
     torch::Tensor band_idx;                                  // acoustic nodes
-    torch::Tensor band_chi, band_psi_x, band_psi_z;          // (nt, nband)
-    torch::Tensor band_zeta_x, band_zeta_z;
+    torch::Tensor band_chi, band_psi_x, band_psi_z;          // (nt, nband); band_psi_* retired: empty
+    torch::Tensor band_zeta_x, band_zeta_z;                  // retired: must be empty
     torch::Tensor fin_chi, fin_chi_prev;
     torch::Tensor band_node_idx, band_elem_idx;              // elastic
     // (E,) int32, 1 where the element touches the C-PML band. Outside it
@@ -384,8 +402,10 @@ struct SemFluidSolidForwardInput {
     int B = 1;
     // ring storage precision (additive): 0 fp32, 1 bf16, 2 int8.
     // band_scale is (7, nt, B) -- one amax per (field, step) for the
-    // five fluid node rings (slots 0..4) and the two solid ones
-    // (5,6). band_scale_e is (6, nt, B, nbe): the ELEMENT rings get
+    // fluid chi ring (slot 0) and the two solid node rings (5,6); slots
+    // 1..4 belonged to the retired fluid memory rings and stay unused,
+    // so the solid slots keep their place. band_scale_e is
+    // (6, nt, B, nbe): the ELEMENT rings get
     // one amax per BAND ELEMENT, their range being far wider.
     // The fin_*/ck_* full-state buffers stay fp32 -- they are the
     // march's seeds and re-anchors, not ring rows.
@@ -414,6 +434,15 @@ struct SemFluidSolidForwardInput {
     // time derivative every step, the backward the squared adjoint wavefield
     // M^-1 lambda. EMPTY = off.
     torch::Tensor illum;
+    // The exact copy of a bf16 / int8 fluid ring's nodes on the model -- the
+    // model's edge line in rim mode, its outermost element layer in full
+    // mode: band_edge (nt, B, n_edge) fp32, and band_edge_idx (nband,) int64,
+    // the order the ring is stored in: band_idx with those n_edge nodes first
+    // (sem2d SemBandEdge). Saved and loaded by the ring's own kernels,
+    // so the reverse march and the w_sum pin read those nodes unrounded
+    // (sweep.sem.boundary_saving.ring_exact_positions). Empty = none; refused
+    // next to an fp32 ring and without bs. Additive.
+    torch::Tensor band_edge_idx, band_edge;
 };
 
 // Backward input for the coupled fluid-solid adjoint (P4). Interleaves the
@@ -456,10 +485,11 @@ struct SemFluidSolidBackwardInput {
     // OPTIONAL boundary saving (bs=1): ring inputs (as written by the
     // forward) + reverse-march state. See the forward struct's note.
     int bs = 0;
-    torch::Tensor band_idx, band_chi, band_psi_x, band_psi_z;
-    torch::Tensor band_zeta_x, band_zeta_z, fin_chi, fin_chi_prev;
+    torch::Tensor band_idx, band_chi, band_psi_x, band_psi_z;   // band_psi_* retired: empty
+    torch::Tensor band_zeta_x, band_zeta_z, fin_chi, fin_chi_prev;   // band_zeta_* retired: empty
     torch::Tensor chi_hi, chi_lo, chi_km1, rec_chi_dd;       // fluid march
-    torch::Tensor r_psi_x, r_psi_z, r_zeta_x, r_zeta_z;      // rebuilt memories
+    // the fluid memories the reverse step reads: zero (zeroed once per call)
+    torch::Tensor r_psi_x, r_psi_z, r_zeta_x, r_zeta_z;
     torch::Tensor band_node_idx, band_elem_idx, band_ux, band_uz;
     // (E,) int32, 1 where the element touches the C-PML band. Outside it
     // every C-PML coefficient is exactly 0 and the stretch exactly 1
@@ -491,8 +521,10 @@ struct SemFluidSolidBackwardInput {
     torch::Tensor pat_chi_own, pat_x_own, pat_z_own;
     // ring storage precision (additive): 0 fp32, 1 bf16, 2 int8.
     // band_scale is (7, nt, B) -- one amax per (field, step) for the
-    // five fluid node rings (slots 0..4) and the two solid ones
-    // (5,6). band_scale_e is (6, nt, B, nbe): the ELEMENT rings get
+    // fluid chi ring (slot 0) and the two solid node rings (5,6); slots
+    // 1..4 belonged to the retired fluid memory rings and stay unused,
+    // so the solid slots keep their place. band_scale_e is
+    // (6, nt, B, nbe): the ELEMENT rings get
     // one amax per BAND ELEMENT, their range being far wider.
     // The fin_*/ck_* full-state buffers stay fp32 -- they are the
     // march's seeds and re-anchors, not ring rows.
@@ -517,6 +549,9 @@ struct SemFluidSolidBackwardInput {
     // time derivative every step, the backward the squared adjoint wavefield
     // M^-1 lambda. EMPTY = off.
     torch::Tensor illum;
+    // The exact copy of a bf16 / int8 ring's nodes on the model: see the
+    // forward struct. Additive.
+    torch::Tensor band_edge_idx, band_edge;
 };
 
 // Backward input for the 2-D elastic SEM adjoint WITH C-PML (P3e). The mu_*

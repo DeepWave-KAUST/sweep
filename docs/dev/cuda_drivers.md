@@ -604,7 +604,8 @@ steps 1–4 run once more at `it = 0`, followed under `compute_illumination` by
    work (no `__shared__` / `__syncthreads`; a kernel that needs them gets a host
    body under `#if defined(SWEEP_HOST_CORE)`, as `boundarysaver.cu` does), test
    residency with `sweep::on_compute_device(buf)` rather than `buf.is_cuda()`,
-   and name an equation that needs a CUDA library in
+   and give a CUDA library call a host body under `SWEEP_HOST_CORE` (the
+   visco-acoustic FFT is the pattern), or name the equation in
    `sweep.backend.c.hostcore.HOST_UNPORTED`.
 3. **driver_traits.cuh**: copy the reference (acoustic2d or elastic2d), keep the five
    sections [1]–[5] and the call order inside each; fill in the constants; put only

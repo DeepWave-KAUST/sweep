@@ -201,7 +201,10 @@ def qp_stability_ratio(vp, epsilon, delta, dt, spacing, spatial_order, tilted=Fa
     nyquist = sum(float(cm) * (1 - (-1) ** m) for m, cm in enumerate(c, 1))
     dz, dx = float(spacing[-2]), float(spacing[-1])
     ix2, iz2 = 1.0 / dx ** 2, 1.0 / dz ** 2
-    vp, eps, dl = (torch.as_tensor(m).detach().double() for m in (vp, epsilon, delta))
+    from sweep._float64 import float64_device
+    # float64 where the device has it, else on the host (MPS): move, then cast.
+    vp, eps, dl = (torch.as_tensor(m).detach() for m in (vp, epsilon, delta))
+    vp, eps, dl = (m.to(float64_device(m.device)).double() for m in (vp, eps, dl))
     if tilted:
         s_max = torch.clamp((dl - eps) / (torch.sqrt(1 + 2 * eps) + 1 + dl), min=0.0)
         k2 = (1 + 2 * eps + s_max) * (ix2 + iz2)
@@ -439,10 +442,15 @@ class AcousticVTI(SecondOrderEquation):
       shrink with the amplitude, so it moves by percents with the forward's
       rounding (fp32 against fp64 eager ~2%); full storage only.
 
-    See docs/user-guide/qp_born.md.
+    See docs/api/equations/acoustic_vti.md.
 
     
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="pure-qp",
+                  grid="node", purpose="forward", parameterization=None, ndim=2)
 
     # The isotropic image-method free surface is WRONG for an anisotropic
     # medium (see EquationBase.supports_free_surface); fail loud instead.

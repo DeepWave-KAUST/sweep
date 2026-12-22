@@ -4,10 +4,16 @@
   2. gradient mode + raw uf*ub → a different gradient (the customization works)
   3. imaging mode → prop.imaging() returns an image, param.grad untouched
 """
+import os
+import subprocess
+import sys
+import textwrap
+
 import numpy as np
 import pytest
 import torch
 
+import sweep
 from sweep.equations import Acoustic, Acoustic1st, Elastic
 from sweep.propagator import BoundarySaving, Ckpt, Full, PropTorch
 
@@ -250,6 +256,53 @@ def test_imaging_under_no_grad():
         again = prop.imaging(wavelet, sources, receivers, models=[vp])["vp"]
     assert image.abs().max() > 0
     assert torch.equal(again, image)
+
+
+_RAISE_THEN_EXIT = textwrap.dedent("""
+    import sys
+    import torch
+    from sweep.equations import Acoustic
+    from sweep.propagator import Full, PropTorch
+
+    mode = sys.argv[1]
+    eq = Acoustic(spatial_order=4, device="cpu", backend="torch")
+    prop = PropTorch(eq, shape=(24, 32), abcn=10, dh=10.0, dt=0.001, nt=64, dev="cpu",
+                     impl="eager", use_compile=False, memory=Full())
+
+    def fn(forward, adjoint, models, dt, h):
+        raise KeyError("raised by the registered condition")
+
+    prop.register_gradient("vp", fn, mode=mode)
+    vp = torch.full((24, 32), 2000.0, requires_grad=mode == "gradient")
+    wavelet = torch.sin(0.3 * torch.arange(64.0))
+    sources = torch.tensor([[[12, 2]]])
+    receivers = torch.tensor([[[x, 2] for x in range(0, 32, 4)]])
+    try:
+        if mode == "imaging":
+            prop.imaging(wavelet, sources, receivers, models=[vp])
+        else:
+            prop(wavelet, sources, receivers, models=[vp]).square().sum().backward()
+    except KeyError:
+        print("caught")
+""")
+
+
+def test_an_exception_in_the_registered_condition_exits_cleanly():
+    """The exception reached the caller, but the backward steps it left queued
+    on the CPU kept a NumPy-backed receiver index until the interpreter had
+    finalized, and the process aborted at exit (Fatal Python error:
+    gilstate_tss_set, exit code 134). One process per mode, run side by side
+    on one thread each: a second backward in the same process would release
+    the first one's."""
+    src = os.path.dirname(os.path.dirname(os.path.abspath(sweep.__file__)))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1",
+               PYTHONPATH=os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")])))
+    procs = {mode: subprocess.Popen([sys.executable, "-c", _RAISE_THEN_EXIT, mode], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for mode in ("gradient", "imaging")}
+    for mode, proc in procs.items():
+        out, err = proc.communicate(timeout=300)
+        assert (proc.returncode, out.strip()) == (0, "caught"), (mode, err[-2000:])
 
 
 if __name__ == "__main__":

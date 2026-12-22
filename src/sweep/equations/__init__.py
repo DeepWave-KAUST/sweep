@@ -37,6 +37,16 @@ from ._registry import (  # noqa: E402
     list_equations,
     register_equation,
 )
+from ._find import (
+    TRAIT_VALUES,
+    AmbiguousEquation,
+    NoEquation,
+    describe,
+    find,
+    select,
+    summary,
+    traits,
+)
 from .base import WaveEquation
 from .cuda_layout import CUDALayoutSpec
 from .fields import FieldSpec, ModelSpec

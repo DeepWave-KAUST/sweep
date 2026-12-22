@@ -368,7 +368,7 @@ nor an absorbing layer is traction-free and closed to flow
 ($\mathbf{q} \cdot \mathbf{n} = 0$). The receivers default to `vx`, `vz`; `p`,
 `qx`, `qz`, `sxx`, `szz` and `sxz` are also available. Sources, interfaces
 and validation are in the
-[user guide](../../user-guide/sem.md#poroelastic-waves-biot).
+[user guide](../../user-guide/sem-physics.md#poroelastic-waves-biot).
 
 ### Attenuation
 
@@ -418,7 +418,7 @@ fits the relaxation times together with the strengths for each $Q$
 frame of `BiotVSSEM2DDeformed`: `Qp` attenuates $\pi_d = H - C^2/M$ and `Qs`
 attenuates $\mu$, while the fluid's share $C^2/M$ of $H$ does not relax.
 Validation against SPECFEM2D is in the
-[user guide](../../user-guide/sem.md#visco-elastic-attenuation).
+[user guide](../../user-guide/sem-physics.md#visco-elastic-attenuation).
 
 ### Absorbing boundary
 
@@ -463,8 +463,8 @@ coordinate scaling). Three schemes are used.
   runs between two free faces of another axis: the solid between them is a
   plate, whose backward-propagating Lamb modes the layer amplifies.
 - `ElasticSEM2DDeformed`, `ViscoElasticSEM2DDeformed` and the solid of
-  `AcousticElasticSEM2D` use a port of
-  SPECFEM2D's C-PML for the second-order displacement form (Xie et al., 2014):
+  `AcousticElasticSEM2D` use the
+  C-PML for the second-order displacement form (Xie et al., 2014), the scheme SPECFEM2D runs:
   the $x$- and $z$-derivatives of $\mathbf{u}$ are convolved with separate
   coefficient sets, each with two memory variables, so that the stress
   divergence is not symmetric in the layer, and a damping term with two
@@ -525,6 +525,18 @@ module of `sweep.sem.equations` is one.
       heading_level: 3
 
 ::: sweep.sem.equations.describe
+    options:
+      heading_level: 3
+
+::: sweep.sem.equations.find
+    options:
+      heading_level: 3
+
+::: sweep.sem.equations.select
+    options:
+      heading_level: 3
+
+::: sweep.sem.equations.traits
     options:
       heading_level: 3
 
@@ -717,7 +729,7 @@ The FD `sweep.equations.Biot` on the spectral-element mesh: solid velocity
 and pore pressure on the continuous nodes, Darcy flux and total stress in the
 elements, with the same eight coefficients `[H, mu, C, M, rho, rho_f, m, b]`
 and the same source and receiver names. See
-[Poroelastic waves (Biot)](../../user-guide/sem.md#poroelastic-waves-biot).
+[Poroelastic waves (Biot)](../../user-guide/sem-physics.md#poroelastic-waves-biot).
 
 ::: sweep.sem.BiotVSSEM2DDeformed
     options:

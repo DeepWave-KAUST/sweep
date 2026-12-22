@@ -25,6 +25,7 @@ from sweep.equations import ElasticTTISG3D, Elastic3D, supports_torch_binding
 from sweep.equations.elastic_tti_sg3d import STIFFNESS_KEYS_3D
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 MODEL_NAMES = ["vp0", "vs0", "rho", "epsilon", "delta", "gamma", "theta", "phi"]
 
@@ -54,7 +55,7 @@ def test_free_surface_raises():
         PropTorch(
             eq, (16, 12, 16), dh=10.0, dt=1e-3, nt=8, abcn=4,
             free_surface=True, device="cpu", impl="eager",
-            eager_options=EagerOptions(use_compile=False), use_ckpt=False,
+            eager_options=EagerOptions(use_compile=False), memory=Full(),
         )
 
 
@@ -63,7 +64,7 @@ def _cpu_prop(eq_cls, shape, nt, dt):
     return PropTorch(
         eq, shape, dh=10.0, dt=dt, nt=nt, abcn=10, device="cpu",
         impl="eager", eager_options=EagerOptions(use_compile=False),
-        use_ckpt=False,
+        memory=Full(),
         source_type=["sxx", "syy", "szz"],
         receiver_type=["vx", "vy", "vz"],
     )
@@ -460,7 +461,7 @@ def _qp_snapshot(theta_deg, phi_deg, medium=None):
     solver = PropTorch(eq, shape=shape, dh=g["dh"], dt=g["dt"], dev=dev,
                        nt=g["it_snap"] + 1, abcn=g["abcn"],
                        source_type=["sxx", "syy", "szz"], receiver_type=["vz"],
-                       impl="eager", use_ckpt=False,
+                       impl="eager", memory=Full(),
                        eager_options=EagerOptions(use_compile=False))
     c = n // 2
     src = np.array([[[c, c, c]]], dtype=np.int64)          # (x, y, z)

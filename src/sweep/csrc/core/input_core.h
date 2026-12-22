@@ -48,6 +48,7 @@ struct ForwardInputCore {
     bool has_topo = false;
     Buf topo_category;
     bool use_apm = false;
+    bool single_step_launch = false;
     unsigned int nt{};
     float dt{};
     FloatSpan spacing;
@@ -105,6 +106,7 @@ struct BackwardInputCore {
     bool has_topo = false;
     Buf topo_category;
     bool use_apm = false;
+    bool single_step_launch = false;
     bool checkpoint_on_cpu = false;
     bool boundary_on_cpu = false;
     bool boundary_on_disk = false;

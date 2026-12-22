@@ -2,16 +2,22 @@
 # Keyed on the CELL, not the reason, so a reworded error is not a false alarm.
 # A cell that stops failing also fails the run -- remove it here deliberately.
 #
-# What these are, as of 2026-09-06 (all reproduce identically on origin/dev);
-# the VRZ cells left with the exact CPML adjoint (2-D and 3-D, 2026-09-30 --
-# 3-D had kept failing only against an eager reference with cuDNN TF32 on):
-#   * born3d wavelet   -- returns a gradient and it is wrong (cos -0.005);
-#                          deliberately NOT declared as a missing gradient
+# What these are, as of 2026-09-06, re-checked 2026-12-07 (all reproduce
+# identically on origin/dev); the VRZ cells left with the exact CPML adjoint
+# (2-D and 3-D, 2026-09-30 -- 3-D had kept failing only against an eager
+# reference with cuDNN TF32 on), and the two acoustic_born3d cells when impl='c'
+# began refusing the Born wavelet gradient (2026-10-22, see below):
 #   * */ckpt_recursive  -- the equation has no recursive-checkpoint binding and
 #                          says so; the harness counts a refusal as a failure
 #   * das3d/bs          -- 3-D DAS declares it has no boundary saving
-acoustic_born3d/ckpt_chunk/c-cuda
-acoustic_born3d/full/c-cuda
+#
+# acoustic_born3d/{full,ckpt_chunk} were listed because the wavelet gradient
+# impl='c' returned was wrong (cos -0.005 against eager).  impl='c' now refuses
+# the Born wavelet gradient in every memory mode (NotImplementedError) and the
+# matrix declares it (KNOWN_REFUSED_GRADIENTS in test/gradient_cases.py), so
+# both cells are PASS*: the record and mp are compared against eager, vp in full
+# mode as well; the wavelet is not compared.  The compiled wavelet slot still
+# holds the wrong value -- the refusal is what keeps it from being returned.
 acoustic_vti_1st_2d/ckpt_recursive/c-cuda
 acoustic_vti_1st_3d/ckpt_recursive/c-cuda
 das3d/bs/c-cuda

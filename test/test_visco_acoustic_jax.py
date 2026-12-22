@@ -58,10 +58,11 @@ def _om():
 def _run_visco(phase_shift=True, amplitude_damping=True, n=1):
     from sweep.equations import ViscoAcoustic
     from sweep.propagator.jax import PropJax
+    from sweep.propagator.options import Full
 
     eq = ViscoAcoustic(4, "cpu", "jax",
                        phase_shift=phase_shift, amplitude_damping=amplitude_damping)
-    prop = PropJax(eq, (NZ, NX), dh=DH, dt=DT, abcn=ABCN, use_ckpt=False)
+    prop = PropJax(eq, (NZ, NX), dh=DH, dt=DT, abcn=ABCN, memory=Full())
     prop.set_parameters([_vp(), _q(), _om()])
     w, src, rec = _geom()
     models = [jnp.asarray(_vp()), jnp.asarray(_q()), jnp.asarray(_om())]
@@ -96,11 +97,12 @@ def test_repeated_forward_on_one_instance():
 def test_both_toggles_off_matches_acoustic():
     from sweep.equations import Acoustic
     from sweep.propagator.jax import PropJax
+    from sweep.propagator.options import Full
 
     d_visco, _ = _run_visco(phase_shift=False, amplitude_damping=False)
 
     ea = Acoustic(4, "cpu", "jax")
-    pa = PropJax(ea, (NZ, NX), dh=DH, dt=DT, abcn=ABCN, use_ckpt=False)
+    pa = PropJax(ea, (NZ, NX), dh=DH, dt=DT, abcn=ABCN, memory=Full())
     pa.set_parameters([_vp()])
     w, src, rec = _geom()
     o = pa.__call_forward__(w, src, rec, models=[jnp.asarray(_vp())])

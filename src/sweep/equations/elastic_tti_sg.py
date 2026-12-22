@@ -11,6 +11,7 @@ from .elastic_tti import STIFFNESS_KEYS, ElasticTTI
 from ._registry import register_equation
 from ._cpml import cpml_update
 from ._invariants import once
+from ._halo_wall import halo_wall
 from .utils import is_torch_tensor
 
 
@@ -84,6 +85,7 @@ def step(
     pml=None,
     free_surface=False,
     invariants=None,
+    halo_keep=None,
 ):
     """One axis-aligned staggered-grid elastic-TTI step.
 
@@ -124,6 +126,8 @@ def step(
     vx = vx + once(invariants, "dt/rho", lambda: dt / rho) * (dsxx_dx + dsxz_dz)
     vy = vy + once(invariants, "dt/rho", lambda: dt / rho) * (dsxy_dx + dsyz_dz)
     vz = vz + once(invariants, "dt/rho", lambda: dt / rho) * (dsxz_dx + dszz_dz)
+    # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP)
+    vx, vy, vz = halo_wall(halo_keep, vx, vy, vz)
 
     dvx_dx = pd.x_backward(vx)
     dvy_dx = pd.x_forward(vy)
@@ -147,6 +151,7 @@ def step(
     syz = syz + dt * (C14 * dvx_dx + C46 * dvy_dx + C45 * shear_xz + C44 * dvy_dz + C34 * dvz_dz)
     sxz = sxz + dt * (C15 * dvx_dx + C56 * dvy_dx + C55 * shear_xz + C45 * dvy_dz + C35 * dvz_dz)
     sxy = sxy + dt * (C16 * dvx_dx + C66 * dvy_dx + C56 * shear_xz + C46 * dvy_dz + C36 * dvz_dz)
+    sxx, szz, syz, sxz, sxy = halo_wall(halo_keep, sxx, szz, syz, sxz, sxy)
 
     return (
         vx,
@@ -187,11 +192,16 @@ class ElasticTTISG(ElasticTTI):
     
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(grid="sg")
+
     C_NAME = "elastic_tti_sg2d"
     C_HAS_RECURSIVE_CKPT = False
 
     prepare_models_for_c = True
     default_pml_type = "cpmls"  # SG variant uses 8 staggered CPML profiles, not 6.
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
     # The parent's fields, the CPML memories marked with their axis: this step
     # updates them through cpml_update, so they may live in strips (the rotated-
@@ -245,6 +255,7 @@ class ElasticTTISG(ElasticTTI):
             pd=self.pd,
             pml=self.b,
             free_surface=getattr(self, "free_surface", False),
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 

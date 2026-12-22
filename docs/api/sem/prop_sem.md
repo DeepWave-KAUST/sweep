@@ -15,7 +15,7 @@ The options, the source types and the receiver components are explained in the
 
 `sources` takes a `PlaneWave` instead of coordinates: a plane P or SV wave, or a Rayleigh
 wave, injected through a band of elements around a box (see
-[Plane-wave incidence](../../user-guide/sem.md#plane-wave-incidence)).
+[Plane-wave incidence](../../user-guide/sem-physics.md#plane-wave-incidence)).
 `PropSEM.free_field` gives the plane wave alone.
 
 ::: sweep.sem.PlaneWave

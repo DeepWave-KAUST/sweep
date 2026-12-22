@@ -27,6 +27,7 @@ from .equations.acoustic3d import AcousticSEM3D
 from .equations.acoustic3d_deformed import AcousticSEM3DDeformed
 from .equations.elastic3d import ElasticSEM3D
 from .equations.elastic3d_deformed import ElasticSEM3DDeformed
+from .equations.elastic_sh2d import ElasticSHSEM2DDeformed
 from .equations.elastic_vs3d import ElasticVSSEM3D
 from .equations.elastic_vs3d_deformed import ElasticVSSEM3DDeformed
 from .equations.elastic_tti_vs3d import (_CIJ, _VTI, ElasticTTISEM3D,
@@ -76,17 +77,28 @@ def sem_c_available() -> bool:
         return False
 
 
+# The classes the 2-D acoustic-potential kernels run: the potential form and the
+# SH form, which is that equation built with vp = vs and the density
+# 1 / (rho vs^2) -- the same operators, C-PML and boundary hooks on other
+# numbers (sweep.sem.equations.elastic_sh2d). The dispatch, the shot batch,
+# the per-shot models, boundary saving and the graphed gradient take both;
+# any other subclass of the potential form is refused there.
+_POTENTIAL_2D = (AcousticPotentialSEM2D, ElasticSHSEM2DDeformed)
+
+
 def sem_c_shot_batchable(eq) -> bool:
     """Equations whose impl='c' kernels take the shot-batch axis (B > 1).
 
     Today: the three 2-D C-PML paths -- acoustic-potential (the FWI
-    workhorse), the coupled fluid-solid (the OBN workhorse -- ~15-20 launches
-    per step made its per-shot loop the most launch-bound of all) and the
-    standalone elastic. The other paths keep the per-shot loop, which is
-    correct, just unamortised.
+    workhorse, and the SH form on its kernels), the coupled fluid-solid (the
+    OBN workhorse -- ~15-20 launches per step made its per-shot loop the most
+    launch-bound of all) and the standalone elastic. The other paths keep the
+    per-shot loop, which is correct, just unamortised. The exact classes
+    only, as in the dispatch: the kernels are checked against these, not
+    against their subclasses (the visco-acoustic potential, the visco-elastic
+    class).
     """
-    return (isinstance(eq, (AcousticPotentialSEM2D, AcousticElasticSEM2D,
-                            ElasticSEM2DDeformed))
+    return (type(eq) in (*_POTENTIAL_2D, AcousticElasticSEM2D, ElasticSEM2DDeformed)
             and getattr(eq, "cpml", None) is not None)
 
 
@@ -97,23 +109,25 @@ def sem_c_model_batchable(eq) -> bool:
     so it is shot-batchable but not model-batchable -- per-shot models there
     fall back to the per-shot loop.
     """
-    return (isinstance(eq, AcousticPotentialSEM2D)
+    return (type(eq) in _POTENTIAL_2D
             and getattr(eq, "cpml", None) is not None)
 
 
-def _fs_batch_consts(props, memory):
+def _fs_batch_consts(props, memory, store=None, store_elem=None):
     """Batched fluid-solid consts: shared geometry/receivers from ``props[0]``,
-    the three source patterns stacked ``(B, ng)``, ``B``/``bs``/band keys set.
-    Shared by :func:`sem_c_forward_shot_batch` and the CUDA-graph runner so the
-    two batched entry points cannot drift. ``B == 1`` (a single prop) keeps the
+    the three source patterns stacked ``(B, ng)``, ``B``, the three
+    boundary-saving flags of :func:`_bs_flags` and the band keys set. Shared
+    by :func:`sem_c_forward_shot_batch` and the CUDA-graph runner so the two
+    batched entry points cannot drift. ``B == 1`` (a single prop) keeps the
     historical single-shot layout up to a leading length-1 pattern axis, which
-    the C driver reads identically. Sets ``bs`` only (no store kinds): the
-    batched coupled path has always run fp32 rings -- see _stamp_bs."""
+    the C driver reads identically. ``store`` / ``store_elem`` are the node
+    and the (already resolved) element ring dtypes, as for ``_bs_flags``; the
+    graph runner takes no store dtype and leaves both None, i.e. fp32 rings."""
     p0 = props[0]
     c = _stack_patterns(p0._fluid_solid_consts(), props,
                         ("pat_chi", "pat_x", "pat_z"))
     c["B"] = len(props)
-    c["bs"] = memory == "boundary"
+    c.update(_bs_flags(memory, store, store_elem))
     if p0.eq.cpml is not None:             # see _forward_fluid_solid
         c.update(p0._fluid_solid_bands())
     return c
@@ -133,6 +147,10 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
     backward on the batched C-PML band ring -- (nt, B, nband) histories
     instead of the (nt, B, ng) save-all fields, which is what makes LARGE
     batches affordable in fwd+bwd. Returns ``(B, n_rec, nt)``.
+    ``bs_store_dtype`` / ``bs_store_dtype_elem`` store the batched rings as
+    the per-shot ``forward`` stores each shot's (the int8 scale is per field,
+    step and shot), and ``bs_store_dtype_elem`` is refused on the paths that
+    ring nodes only, as there.
 
     The coupled fluid-solid and standalone elastic C-PML paths batch too
     (same conditions), except the model is ALWAYS shared (``materials`` must
@@ -143,12 +161,18 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
     """
     p0 = props[0]
     eq = p0.eq
+    if not sem_c_shot_batchable(eq):
+        raise NotImplementedError(
+            f"{type(eq).__name__} has no shot-batched impl='c' kernel (only "
+            "AcousticPotentialSEM2D, ElasticSHSEM2DDeformed, AcousticElasticSEM2D and "
+            "ElasticSEM2DDeformed with a C-PML do); use impl='eager'.")
+    _refuse_node_ring_elem_store(eq, bs_store_dtype_elem)
     B = len(props)
     t = lambda x: x.to("cuda", torch.float32)
     wav = wavelet.to("cuda", torch.float32)
-    flags = lambda: _bs_flags(memory, bs_store_dtype,
-                              bs_store_dtype if bs_store_dtype_elem is None
-                              else bs_store_dtype_elem)
+    store_elem = (bs_store_dtype if bs_store_dtype_elem is None
+                  else bs_store_dtype_elem)
+    flags = lambda: _bs_flags(memory, bs_store_dtype, store_elem)
     if isinstance(eq, ElasticSEM2DDeformed):
         if materials is not None:
             raise NotImplementedError(
@@ -165,7 +189,8 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
             raise NotImplementedError(
                 "per-shot materials are not wired for the fluid-solid batch "
                 "(the coupled path always shares one model across the batch)")
-        c = dict(_fs_batch_consts(props, memory), illum=p0.illumination)
+        c = dict(_fs_batch_consts(props, memory, bs_store_dtype, store_elem),
+                 illum=p0.illumination)
         ac, el = eq.ac, eq.el
         comps = apply_recorded(
             _SEMFluidSolidC, t(ac._inv_rho), t(ac._inv_M), t(ac.kappa_node),
@@ -246,7 +271,19 @@ def _has_element_rings(eq):
     and is refused instead.
     """
     from .equations import AcousticElasticSEM2D, ElasticSEM2DDeformed
-    return isinstance(eq, (ElasticSEM2DDeformed, AcousticElasticSEM2D))
+    return type(eq) in (ElasticSEM2DDeformed, AcousticElasticSEM2D)
+
+
+def _refuse_node_ring_elem_store(eq, bs_store_dtype_elem):
+    """Refuse ``bs_store_dtype_elem`` on an equation whose rings hold nodes
+    only (:func:`_has_element_rings`). The single shot and the shot batch
+    both call it before anything runs; the acoustic drivers read the node
+    ring dtype alone, so the knob would otherwise do nothing."""
+    if bs_store_dtype_elem is not None and not _has_element_rings(eq):
+        raise ValueError(
+            "bs_store_dtype_elem only applies to rings with ELEMENT "
+            "histories (the elastic and coupled fluid-solid paths); "
+            f"{type(eq).__name__} has node rings only")
 
 
 def _band_store(store):
@@ -258,19 +295,13 @@ def _band_store(store):
     return k, _BAND_DTYPE[k]
 
 
-# Ring layout of the acoustic C-PML memory fields: True stores psi_d / zeta_d
-# on their own axis's support (band_idx_d), False on the union band the way
-# every driver did before. A module switch rather than a user knob: it exists
-# so a test can build both layouts in one process and compare the stored
-# bytes -- production has no reason to ask for the larger one.
-_BS_RING_SPLIT = True
-
 # Storage of the 3-D acoustic C-PML memory fields: True keeps psi_d / zeta_d /
-# a_d*psi_d (and the backward's restores) on their axis's index SLAB -- see
-# sweep/sem/slab.py -- False on every node, the way the drivers did before.
-# Same test-facing role as _BS_RING_SPLIT: both layouts in one process. The
-# drivers fall back to the full layout by themselves wherever a save-all tape
-# is taken (the tape copies full arrays) or the rings are not split.
+# a_d*psi_d (and the backward's zeroed reads) on their axis's index SLAB --
+# see sweep/sem/slab.py -- False on every node, the way the drivers did
+# before. A module switch rather than a user knob: it exists so a test can
+# build both layouts in one process. The drivers fall back to the full
+# layout by themselves wherever a save-all state tape is taken (the tape
+# copies full arrays).
 _PSI_SLAB = True
 
 # The 3-D save-all backward: True saves w_sum^n each forward step and reads
@@ -306,8 +337,7 @@ def _band_alloc(kind, n_fields, nt, nband, dev, B=1):
     quantisation step. ``B == 1`` keeps the historical shapes exactly.
     """
     dt = _BAND_DTYPE[kind]
-    # mk(nb) sizes ONE field's ring: with the per-field split, psi_d / zeta_d
-    # ring on their own axis's support and only u / chi on the union band
+    # mk(nb) sizes ONE field's ring (nb defaults to the band)
     def mk(nb=nband):
         shape = (nt, B, nb) if B > 1 else (nt, nb)
         return torch.zeros(*shape, dtype=dt, device=dev)
@@ -315,6 +345,41 @@ def _band_alloc(kind, n_fields, nt, nband, dev, B=1):
     sc = (torch.zeros(*scs, dtype=torch.float32, device=dev)
           if kind == 2 else torch.empty(0, dtype=torch.float32, device=dev))
     return mk, sc
+
+
+def _band_edge(c, kind, nt, dev, B=1):
+    """``(band_edge_idx, band_edge)`` for a node ring stored as ``kind``: the
+    order the ring is stored in when it keeps its nodes on the model exact,
+    ``c["band_edge_idx"]`` (:func:`_ring_model_first`), and their copy next
+    to a bf16 / int8 ring, ``band_edge`` ``(nt[, B], c["band_edge_n"])``
+    fp32 (see :func:`~sweep.sem.boundary_saving.ring_exact_positions`),
+    which the ring's kernels save and load with it. Two empty tensors for an
+    fp32 ring or a ring with no node on the model."""
+    from . import boundary_saving as bsm        # the module switch, read per call
+    idx, n = c.get("band_edge_idx"), int(c.get("band_edge_n", 0))
+    if kind == 0 or not bsm._EXACT_EDGE or idx is None or not n:
+        return (torch.empty(0, dtype=torch.int64, device=dev),
+                torch.empty(0, dtype=torch.float32, device=dev))
+    shape = (nt, B, n) if B > 1 else (nt, n)
+    return idx, torch.zeros(*shape, dtype=torch.float32, device=dev)
+
+
+def _ring_model_first(band_idx, model):
+    """``(band_edge_idx, n_edge)`` for the node ring ``band_idx`` and the
+    ``(n_global,)`` bool model mask ``model``: the order the ring is stored
+    in when it keeps the exact copy -- its ``n_edge`` entries on the model
+    first, then the rest, each part in band_idx's order -- and their count,
+    the nodes :func:`_band_edge` keeps exact. The ring's kernels tell the
+    copied entries apart by position; band_idx keeps its own order for every
+    other kernel. Empty for a ring with none. torch.nonzero is a host sync:
+    memoised consts only."""
+    on = model.to(band_idx.device)[band_idx]
+    first = torch.nonzero(on).reshape(-1)
+    n = int(first.numel())
+    if not n:
+        return torch.zeros(0, dtype=torch.int64, device=band_idx.device), 0
+    rest = torch.nonzero(~on).reshape(-1)
+    return band_idx[torch.cat((first, rest))].contiguous(), n
 
 
 _I32_MAX = 2 ** 31 - 1
@@ -381,13 +446,20 @@ def _elem_thread_slice(t, name, m):
     return head.contiguous()
 
 
-# Which forward method runs an equation, with and without a C-PML. MOST
-# DERIVED FIRST -- the deformed classes subclass their flat twins, so the row
-# order is what keeps a Hex27 mesh off the Hex8 path. ``None`` means the pair
-# does not exist yet and the lookup raises.
+# Which forward method runs an equation, with and without a C-PML, looked up
+# by the equation's EXACT class (_C_ROW). Many classes subclass a row -- the
+# deformed twins their flat ones, the SH and visco classes the potential and
+# elastic ones -- and a subclass's physics is not its parent's in general:
+# isinstance sent the ones without a row of their own through their parent's
+# kernels without a word (the 2-D visco-acoustic and visco-elastic records
+# lost their attenuation). So a class runs on impl='c' only through its own
+# row. ``None`` means the pair does not exist yet and the lookup raises. The
+# SH form's row is its parent's pair: it is that equation on other numbers
+# (_POTENTIAL_2D).
 _C_ROUTES = (
     #  equation                with C-PML                      bare
     (AcousticPotentialSEM2D, "_forward_acoustic_cpml",   "_forward_acoustic"),
+    (ElasticSHSEM2DDeformed, "_forward_acoustic_cpml",   "_forward_acoustic"),
     (ElasticSEM2DDeformed,   "_forward_elastic_cpml",    "_forward_elastic"),
     (AcousticElasticSEM2D,   "_forward_fluid_solid",     "_forward_fluid_solid"),
     (BiotVSSEM3DDeformed,    "_forward_biot3d",          "_forward_biot3d"),
@@ -423,15 +495,26 @@ _ILLUM_ROUTES = ("_forward_acoustic_cpml", "_forward_elastic_cpml", "_forward_fl
 # for `isinstance(eq, X)`; there is only one list now, so drift is not a thing
 # that can happen rather than a thing that is checked.
 C_SUPPORTED = tuple(kind for kind, _, _ in _C_ROUTES)
+_C_ROW = {kind: (with_cpml, bare) for kind, with_cpml, bare in _C_ROUTES}
 
 
 def c_route(equation, cpml: bool):
-    """The forward method ``equation`` takes with / without a C-PML, or None
-    when that pair has no kernel (the first matching row, as in dispatch)."""
-    for kind, with_cpml, bare in _C_ROUTES:
-        if issubclass(equation, kind):
-            return with_cpml if cpml else bare
-    return None
+    """The forward method ``equation`` (a class) takes with / without a C-PML,
+    or None when that pair has no kernel or the class has no row of its own
+    (a subclass of a row is not run on its parent's kernels)."""
+    row = _C_ROW.get(equation)
+    if row is None:
+        return None
+    return row[0] if cpml else row[1]
+
+
+def _no_c_kernel(equation) -> str:
+    """The refusal for a class without a row: names the parent whose kernels
+    an isinstance dispatch would have run."""
+    parent = next((k for k, _, _ in _C_ROUTES if issubclass(equation, k)), None)
+    via = (f" It subclasses {parent.__name__}, but only the exact classes in "
+           f"sweep.sem.prop_c.C_SUPPORTED run on impl='c'." if parent is not None else "")
+    return f"{equation.__name__} has no impl='c' kernel.{via} Use impl='eager'."
 
 
 # --------------------------------------------------------------------------- #
@@ -725,7 +808,7 @@ class _ConstsBase:
 # The impl='c' forward paths that consume memory='boundary' (see
 # _SEMCudaPropagator._assert_memory_supported); the 2-D ones only with their C-PML.
 _BS_ANY_CPML = (AcousticSEM3D, AcousticSEM3DDeformed)
-_BS_NEEDS_CPML = (AcousticPotentialSEM2D, ElasticSEM2DDeformed, AcousticElasticSEM2D)
+_BS_NEEDS_CPML = (*_POTENTIAL_2D, ElasticSEM2DDeformed, AcousticElasticSEM2D)
 
 
 # The forward methods whose drivers checkpoint in chunks (sweep.sem.drivers.vs_chunks),
@@ -743,9 +826,10 @@ def c_checkpoint_supported(equation) -> bool:
 
 
 def c_boundary_saving_supported(equation, has_cpml) -> bool:
-    """Do the CUDA kernels run boundary saving for ``equation`` (a class)?"""
-    return (issubclass(equation, _BS_ANY_CPML)
-            or (issubclass(equation, _BS_NEEDS_CPML) and has_cpml))
+    """Do the CUDA kernels run boundary saving for ``equation`` (a class)?
+    The exact classes only, as in the dispatch."""
+    return (equation in _BS_ANY_CPML
+            or (equation in _BS_NEEDS_CPML and has_cpml))
 
 class SEMCudaPropagator(SEMPropagator):
     """``impl='c'`` propagator (acoustic-potential + elastic; forward + adjoint)."""
@@ -832,7 +916,7 @@ class SEMCudaPropagator(SEMPropagator):
         if c_boundary_saving_supported(type(eq), has_cpml):
             return
         why = ("without a C-PML (the bare path never wires the flag)"
-               if issubclass(type(eq), self._BS_NEEDS_CPML) else "at all")
+               if type(eq) in self._BS_NEEDS_CPML else "at all")
         raise NotImplementedError(
             f"memory='boundary' is not implemented for {type(eq).__name__} on "
             f"impl='c' {why}. It used to be accepted and ignored, which looked "
@@ -857,15 +941,12 @@ class SEMCudaPropagator(SEMPropagator):
         self._c_memory = memory
         self._c_bs_store = bs_store_dtype
         # element rings may be stored coarser than the node rings: see
-        # "Ring precision" in docs/user-guide/sem.md for why that is the
-        # useful split. None -> follow bs_store_dtype.
+        # "Ring precision" in docs/user-guide/sem-memory.md (measurements in
+        # sem-validation.md) for why that is the useful split. None -> follow
+        # bs_store_dtype.
         self._c_bs_store_elem = (bs_store_dtype if bs_store_dtype_elem is None
                                  else bs_store_dtype_elem)
-        if bs_store_dtype_elem is not None and not _has_element_rings(self.eq):
-            raise ValueError(
-                "bs_store_dtype_elem only applies to rings with ELEMENT "
-                "histories (the elastic and coupled fluid-solid paths); "
-                f"{type(self.eq).__name__} has node rings only")
+        _refuse_node_ring_elem_store(self.eq, bs_store_dtype_elem)
         if source_wavelet.dim() != 1 or source_wavelet.shape[0] != self.nt:
             raise ValueError(f"needs a shared (nt={self.nt},) wavelet; "
                              f"got {tuple(source_wavelet.shape)}")
@@ -877,54 +958,51 @@ class SEMCudaPropagator(SEMPropagator):
                             bs_store_dtype=None, bs_store_dtype_elem=None,
                             ckpt_chunk=None, **kwargs):
         """One shot through the family's forward method -- the (C-PML, bare)
-        pair of the FIRST row of ``_C_ROUTES`` the equation is an instance of.
-        The rows are ordered most-derived first, so a deformed equation never
-        reaches its flat twin's row."""
+        pair of the ``_C_ROUTES`` row of the equation's EXACT class. A class
+        without a row of its own is refused before anything runs, even when it
+        subclasses a row: its physics is not its parent's in general (the
+        visco classes would lose their attenuation there)."""
+        row = _C_ROW.get(type(self.eq))
+        if row is None:
+            raise NotImplementedError(_no_c_kernel(type(self.eq)))
         wav = self._check_forward(source_wavelet, memory, bs_store_dtype,
                                   bs_store_dtype_elem)
         cpml = getattr(self.eq, "cpml", None)
-        for kind, with_cpml, bare in _C_ROUTES:
-            if isinstance(self.eq, kind):
-                name = with_cpml if cpml is not None else bare
-                if name is None:
-                    raise NotImplementedError(
-                        f"{type(self.eq).__name__} "
-                        f"{'with' if cpml is not None else 'without'} a C-PML "
-                        f"has no impl='c' kernel; use impl='eager'.")
-                if ckpt_chunk is not None and name not in _CKPT_ROUTES:
-                    raise NotImplementedError(
-                        f"ckpt_chunk: {type(self.eq).__name__} keeps the whole history "
-                        "on impl='c' (only the velocity-stress classes checkpoint).")
-                # the chunk the velocity-stress drivers checkpoint in (None: save-all)
-                self._c_ckpt = None if ckpt_chunk is None else int(ckpt_chunk)
-                if self.illumination is not None and name not in _ILLUM_ROUTES:
-                    raise NotImplementedError(
-                        f"compute_illumination is not wired on impl='c' for "
-                        f"{type(self.eq).__name__} "
-                        f"{'with' if cpml is not None else 'without'} a C-PML; "
-                        "use impl='eager'.")
-                return getattr(self, name)(wav)
-        raise NotImplementedError(
-            f"SEM impl='c' supports acoustic-potential, elastic, coupled "
-            f"fluid-solid and 3-D acoustic (got {type(self.eq).__name__}).")
+        name = row[0] if cpml is not None else row[1]
+        if name is None:
+            raise NotImplementedError(
+                f"{type(self.eq).__name__} "
+                f"{'with' if cpml is not None else 'without'} a C-PML "
+                f"has no impl='c' kernel; use impl='eager'.")
+        if ckpt_chunk is not None and name not in _CKPT_ROUTES:
+            raise NotImplementedError(
+                f"ckpt_chunk: {type(self.eq).__name__} keeps the whole history "
+                "on impl='c' (only the velocity-stress classes checkpoint).")
+        # the chunk the velocity-stress drivers checkpoint in (None: save-all)
+        self._c_ckpt = None if ckpt_chunk is None else int(ckpt_chunk)
+        if self.illumination is not None and name not in _ILLUM_ROUTES:
+            raise NotImplementedError(
+                f"compute_illumination is not wired on impl='c' for "
+                f"{type(self.eq).__name__} "
+                f"{'with' if cpml is not None else 'without'} a C-PML; "
+                "use impl='eager'.")
+        return getattr(self, name)(wav)
 
     @_memo_consts
     def _cpml_consts(self):
         """Acoustic-potential C-PML: the bare consts + the geometric inverse
-        mass, the node profile and the boundary-saving band indices."""
+        mass, the node profile and the boundary-saving band index (the chi
+        ring's: the C-PML memories are not ringed)."""
         b, eq = self._base(), self.eq
         cp = eq.cpml
-        from .boundary_saving import cpml_node_masks, band_support_idx
+        from .boundary_saving import cpml_node_masks, model_nodes
         # torch.nonzero -> host sync; memoised so a graph capture never sees it
         band_idx = _i64(cpml_node_masks(eq)[1])
+        band_edge_idx, band_edge_n = _ring_model_first(band_idx, model_nodes(eq))
         return {
             "band_idx": band_idx,
-            # each memory field's ring index: the band nodes where ITS
-            # coefficient is non-zero (it is exactly zero elsewhere). Filtered
-            # on the RAW profile, not the fp32 cast: test_sem_bs_ring_split's
-            # sorted-subset contract rests on that.
-            "band_idx_x": band_support_idx(band_idx, cp.b_x),
-            "band_idx_z": band_support_idx(band_idx, cp.b_z),
+            "band_edge_idx": band_edge_idx,
+            "band_edge_n": band_edge_n,
             "ibool": b.ibool, **b.geom2d(eq),
             "mask_e": _f32(eq._mask_e.reshape(-1)),
             "inv_Mg": _f32(eq._inv_M_geo),
@@ -1004,14 +1082,15 @@ class SEMCudaPropagator(SEMPropagator):
         pin = torch.ones(eq.mesh.n_global, dtype=torch.float32, device=dev)
         if outer_edge_idx.numel():
             pin[outer_edge_idx] = 0.0
-        from .boundary_saving import (cpml_band_element_mask, cpml_band_elements,
+        from .boundary_saving import (cpml_band_element_mask, cpml_ring_elements,
                                       cpml_node_masks)
         return {
             **self._elastic_consts(),
             **_elastic_profile(cp),
             "outer_edge_idx": outer_edge_idx, "pin_mask": pin,
             "band_node_idx": _i64(cpml_node_masks(eq)[1]),   # host sync: memoised
-            "band_elem_idx": _i64(cpml_band_elements(eq)),
+            # the element ring: the band, or under 'rim' its first layer
+            "band_elem_idx": _i64(cpml_ring_elements(eq)),
             # (E,) int32: does this element touch the C-PML band? The element
             # kernels launch one block per element, so an interior block can
             # take a fast path with no divergence at all -- outside the band
@@ -1458,11 +1537,13 @@ class SEMCudaPropagator(SEMPropagator):
         widened by its one-element rim -- or, under ``bs_band_mode='rim'``,
         each band's first element layer, for both domains' node rings.
 
-        The solid's ELEMENT ring is exempt from ``'rim'`` and always covers the
-        whole band: its six memory fields live only inside the C-PML, and
-        zeroing them corrupts the adjoint entering the INTERIOR once the band
-        is strongly excited -- not just the band gradient (see
-        ``SEMReconState``). So rim buys the node rings only.
+        The solid's ELEMENT ring follows the node ring: the whole band, or
+        under ``'rim'`` the band's first element layer, the elements all of
+        whose nodes the solid's node ring holds (``ring_held_elements``, as
+        ``cpml_ring_elements`` on the elastic path). The memories enter the
+        model gradient through the force on those elements' nodes, and the
+        adjoint never reads them; a deeper element holds no model node.
+        ``elem_band`` (the kernels' fast-path flag) stays the whole band.
         """
         eq, mesh = self.eq, self.eq.mesh
         mode = getattr(eq, "bs_band_mode", "full")
@@ -1478,17 +1559,26 @@ class SEMCudaPropagator(SEMPropagator):
                                           profile_node_mask)
             active = profile_node_mask(coefs, mesh.ibool, ngm)
             model = model_node_mask(strict_coefs, mesh.ibool, ngm)
-            # 'rim' thins the NODE ring only: the solid's ELEMENT ring
-            # stays full-band, for the reason the docstring gives
             b, has = band_from_active(active, elem_nodes, mode, model)
             return (torch.nonzero(b).reshape(-1),
-                    torch.nonzero(has).reshape(-1), has)
+                    torch.nonzero(has).reshape(-1), has, model)
 
-        ac_nodes, _, _ = band([cp_ac.b_x, cp_ac.b_z, cp_ac.dbx_dx, cp_ac.dbz_dz],
-                              [cp_ac.b_x, cp_ac.b_z])
-        el_nodes, el_elems, el_has = band([cp_el.node_in_pml], [cp_el.node_in_pml])
+        ac_nodes, _, _, ac_model = band(
+            [cp_ac.b_x, cp_ac.b_z, cp_ac.dbx_dx, cp_ac.dbz_dz],
+            [cp_ac.b_x, cp_ac.b_z])
+        el_nodes, el_elems, el_has, _ = band([cp_el.node_in_pml],
+                                             [cp_el.node_in_pml])
+        if mode == "rim":
+            from .boundary_saving import ring_held_elements
+            el_elems = ring_held_elements(el_elems, el_nodes, elem_nodes, ngm)
+        # the fluid ring's order with its nodes on the model first
+        # (prop_c._band_edge)
+        ac_ring = _i64(ac_nodes)
+        ac_order, ac_n = _ring_model_first(ac_ring, ac_model)
         return {
-            "band_idx": _i64(ac_nodes),
+            "band_idx": ac_ring,
+            "band_edge_idx": ac_order,
+            "band_edge_n": ac_n,
             "band_node_idx": _i64(el_nodes),
             "band_elem_idx": _i64(el_elems),
             # the shared elastic element kernels' interior fast-path flag: the
@@ -1522,22 +1612,3 @@ class SEMCudaPropagator(SEMPropagator):
             t(el._lam), t(el._mu), t(el._lam2mu), t(el._inv_M), t(el._w_rho_J),
             wav, c)
         return (seis_chi, seis_x, seis_z)
-
-
-def make_sem_propagator(eq, *, impl: str = "eager", **build_kwargs) -> SEMPropagator:
-    """Minimal ``impl`` switch. ``'eager'`` → :class:`SEMPropagator`; ``'c'`` →
-    :class:`SEMCudaPropagator` (compiled binding); ``'auto'`` → ``'c'`` when available
-    and the equation is supported (acoustic-potential, no CPML), else ``'eager'``.
-    Full :class:`PropSEM`-level wiring is a later step."""
-    cls = SEMPropagator
-    if impl == "c":
-        if not sem_c_available():
-            raise RuntimeError("impl='c' needs the compiled sweep._C SEM binding.")
-        cls = SEMCudaPropagator
-    elif impl == "auto":
-        supported = isinstance(eq, (AcousticPotentialSEM2D, ElasticSEM2DDeformed))
-        if sem_c_available() and supported:      # bare + CPML both implemented
-            cls = SEMCudaPropagator
-    elif impl != "eager":
-        raise ValueError(f"impl must be 'eager', 'c', or 'auto'; got {impl!r}")
-    return cls.build(eq, **build_kwargs)

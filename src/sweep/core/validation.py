@@ -32,7 +32,7 @@ def shape_tuple(value):
         shape = np.shape(value)
     return tuple(int(dim) for dim in shape)
 
-def normalize_io(wavelet, sources, receivers, ndim):
+def normalize_io(wavelet, sources, receivers, ndim, multipoint_shots=False):
     """Validate user-facing shapes for ``wavelet`` / ``sources`` / ``receivers``.
 
     The propagator accepts three input modes:
@@ -47,6 +47,12 @@ def normalize_io(wavelet, sources, receivers, ndim):
 
     ``receivers`` must always be 3-D; shared receiver arrays should be
     pre-broadcast/repeated to ``(B, nrec, ndim)`` by the user.
+
+    ``multipoint_shots=True`` (internal: the whole-index points that
+    ``location_interp`` spreads off-grid sources over) also takes
+
+    - **A3**: ``wavelet=(nshots, nsrc, nt)``, ``sources=(nshots, nsrc, ndim)``
+      -- several point sources in each of several shots, one wavelet each.
 
     Returns
     -------
@@ -93,6 +99,13 @@ def normalize_io(wavelet, sources, receivers, ndim):
             "wavelet must have shape (nt,) [shared] or (nshots, nt) "
             f"[per-shot] in naive multi-shot mode; got {ws}."
         )
+
+    if len(ss) == 3 and multipoint_shots and ss[0] > 1:
+        if ss[-1] != ndim or rs[0] != ss[0] or ws != (ss[0], ss[1], ws[-1]):
+            raise ValueError(
+                f"multi-point shots take sources (nshots, nsrc, {ndim}), receivers "
+                f"(nshots, nrec, {ndim}) and wavelet (nshots, nsrc, nt); got {ss}, {rs}, {ws}.")
+        return 'A3', ss[0], ss[1], nrec, False
 
     if len(ss) == 3:
         if ss[0] != 1 or ss[-1] != ndim:

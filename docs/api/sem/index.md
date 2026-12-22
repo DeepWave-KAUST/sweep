@@ -7,7 +7,7 @@ Gauss-Lobatto-Legendre quadrature, next to the finite-difference
 not `WaveEquation` subclasses and run with `PropSEM`, not `PropTorch`. Usage
 is in the [SEM propagator](../../user-guide/sem.md) guide; one forward and one
 gradient end to end is
-[Hello · SEM](../../notebooks/43_sem_forward_backward.ipynb).
+[Hello · SEM](../../notebooks/sem/43_sem_forward_backward.ipynb).
 
 | Page | What is on it |
 | --- | --- |

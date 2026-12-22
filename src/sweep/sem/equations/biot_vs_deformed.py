@@ -116,6 +116,7 @@ from typing import ClassVar, Optional
 import torch
 
 from .._assembly import assemble, contract, first_copies, phys_grads
+from ..backward_scale import matrix_exp
 from ..coupling import FluidSolidInterface, assert_no_corner_pml_on_interface
 from ..cpml.band import active_elements
 from ..cpml.elastic_vs import (SimpleElasticCPMLProfile, build_simple_elastic_cpml,
@@ -207,6 +208,11 @@ def viscous_relaxation_times(q0: float, f0: float):
 @dataclass
 class BiotVSSEM2DDeformed:
     """1st-order velocity-stress Biot poroelastic SEM on a deformed Quad9 mesh."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="poroelastic", symmetry="iso", attenuation=None,
+                  formulation="velocity-stress", permeability="isotropic")
 
     # ---- Field specification: the positional state layout (see fields.py) ---- #
     field_specs: ClassVar[list] = [
@@ -434,7 +440,7 @@ class BiotVSSEM2DDeformed:
         ``sqrt(M / m)`` in a fluid."""
         from ...equations.biot import biot_wave_velocities
         h, mu, c, bm, rho, rho_f, m = torch.broadcast_tensors(
-            *(torch.as_tensor(x).detach().double() for x in models[:7]))
+            *(torch.as_tensor(x).detach().cpu().double() for x in models[:7]))  # host float64 (MPS)
         solid, fluid = rho > 0, bm > 0
         speeds = []
         if bool((solid & fluid).any()):
@@ -463,10 +469,12 @@ class BiotVSSEM2DDeformed:
         ``(n_global, kmax, kmax)`` (both components alike), or ``(n_global, 2 kmax,
         2 kmax)`` over ``(q_x copies, q_z copies)`` with a drag tensor. ``chunk`` nodes at a
         time: the exponential's work arrays are ~10 times its input."""
-        wm, wr = self._wm.double(), self._wr.double()
-        wb = [t.double() for t in self._wb]
-        inv_rho = masked_inv_mass(self.mass_rho.double(), self._inv_M != 0)
-        dtype = self.mass_rho.dtype
+        from sweep._float64 import float64_device
+        device, dtype = self.mass_rho.device, self.mass_rho.dtype
+        work = float64_device(device)               # the CPU on MPS (no float64 there)
+        wm, wr = self._wm.to(work).double(), self._wr.to(work).double()
+        wb = [t.to(work).double() for t in self._wb]
+        inv_rho = masked_inv_mass(self.mass_rho.to(work).double(), (self._inv_M != 0).to(work))
         Es, Psis = [], []
         for i in range(0, wm.shape[0], chunk):
             n = slice(i, i + chunk)
@@ -481,9 +489,9 @@ class BiotVSSEM2DDeformed:
             k = A.shape[-1]
             A_inv = torch.linalg.inv(A)
             top = torch.cat([-A_inv @ WB, A_inv], 2)
-            X = torch.linalg.matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
-            Es.append(X[:, :k, :k].to(dtype))
-            Psis.append(X[:, :k, k:].to(dtype))
+            X = matrix_exp(torch.cat([top, torch.zeros_like(top)], 1) * dt)
+            Es.append(X[:, :k, :k].to(dtype).to(device))   # cast, then move: the backward moves, then casts
+            Psis.append(X[:, :k, k:].to(dtype).to(device))   # cast, then move: the backward moves, then casts
         return torch.cat(Es), torch.cat(Psis)
 
     def init_state(self, dt: float, device, dtype) -> tuple:
@@ -699,6 +707,10 @@ class BiotAnisoPermSEM2DDeformed(BiotVSSEM2DDeformed):
     down), SPECFEM2D's ``kxx, kxz, kzz``; build it with
     :func:`sweep.equations.biot_params.biot_drag_tensor`. The flux copies at a node then
     advance with both components coupled through the drag."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(permeability="anisotropic")
 
     tensor_drag: ClassVar[bool] = True
 

@@ -235,8 +235,10 @@ __global__ void tti2nd_rho_grad_source_correction(
     SolverContext solver
 )
 {
-    int isrc = blockIdx.x * blockDim.x + threadIdx.x;
-    int b = blockIdx.y;
+    // fdtd::Geom layout (launched on fwd_source_config): shot in blockIdx.x,
+    // source in blockIdx.y * blockDim.x + threadIdx.x -- as add_source.
+    int b = blockIdx.x;
+    int isrc = blockIdx.y * blockDim.x + threadIdx.x;
     if (isrc >= nsrc || b >= solver.B) return;
 
     const int spatial_size = solver.nx * solver.nz;

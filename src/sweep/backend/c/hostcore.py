@@ -10,10 +10,9 @@ kernel over its virtual grid with OpenMP (``csrc/host/launch.h``).  There is
 no second implementation of anything: an equation the CUDA core runs is an
 equation the host core runs, bit-for-bit the same source.
 
-What the host core leaves out is :data:`HOST_UNPORTED` -- ``visco_acoustic2d``
-(cuFFT), and the equations the CUDA core gained after the host port
-(``elastic_born2d``, the qP pair in ``qp2d``, the SEM kernels).  Their core
-entries still exist (the dispatcher names them), as a generated stub TU whose
+What the host core leaves out is :data:`HOST_UNPORTED` -- the SEM kernels
+(``sem2d``, ``sem3d``; ``sweep.sem``'s compiled path is CUDA-only).  Every
+PropTorch equation is built.  Their core entries still exist (the dispatcher names them), as a generated stub TU whose
 every entry throws a message naming the equation, and
 ``sweep_entry_available()`` reports them as absent so the Python resolver can
 fall back to eager before any call.
@@ -47,14 +46,11 @@ from . import jit as _jit
 # are the entry-name prefixes and the equations' ``C_NAME``.  One table drives
 # the TU selection, the generated stub TU and equation_available(), so "built"
 # and "available" cannot disagree; the stub generator checks the names against
-# the header.  visco_acoustic2d: its spectral step is cuFFT (fft.cu /
-# spectral_ops.cu), which has no host twin yet.  elastic_born2d, qp2d and the
-# SEM kernels came to the CUDA core after the host port and are not ported yet
-# (sweep.sem's compiled path is CUDA-only anyway).
+# the header.  The SEM kernels came to the CUDA core after the host port and
+# are not ported (sweep.sem's compiled path is CUDA-only anyway).  The
+# visco-acoustic spectral step runs on pocketfft in the host core
+# (visco_acoustic2d/fft.cu, csrc/host/third_party/pocketfft).
 HOST_UNPORTED = {
-    "visco_acoustic2d": ("visco_acoustic2d",),
-    "elastic_born2d": ("elastic_born2d",),
-    "qp2d": ("qp_vti2d", "qp_tti2d", "qp_vti_born2d", "qp_tti_born2d"),
     "sem2d": ("sem2d",),
     "sem3d": ("sem3d",),
 }

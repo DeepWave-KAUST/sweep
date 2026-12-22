@@ -3,8 +3,10 @@
 #include "../../launch/launch.h"   // SWEEP_LAUNCH
 #include <cuda.h>
 #include <cuda_runtime.h>
+#if !defined(SWEEP_HOST_CORE)
 #include <cufft.h>
 #include <cufftXt.h>
+#endif
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -186,8 +188,8 @@ inline void visco_acoustic2d_check_grid(
                 "visco eq_aux grid ", name,
                 " must be (nz_runtime, nx_runtime) = (", nz, ", ", nx,
                 ") or (B, nz_runtime, nx_runtime) with B = ", batch, ", got ", g.sizes());
-    SWEEP_CHECK(g.is_cuda() && g.scalar_type() == BoundaryDtype::FP32,
-                "visco eq_aux grid ", name, " must be a float32 CUDA tensor");
+    SWEEP_CHECK(sweep::on_compute_device(g) && g.scalar_type() == BoundaryDtype::FP32,
+                "visco eq_aux grid ", name, " must be a float32 ", sweep::kComputeDeviceName, " tensor");
 }
 
 // The term switches and filter grids from the eq_aux composition (no tables).
@@ -367,7 +369,12 @@ private:
     int device_;
     int64_t B_, nz_, nx_;
     double inverse_scale_;
+#if defined(SWEEP_HOST_CORE)
+    struct HostPlans;           // the two 1-D pocketfft plans (fft.cu)
+    std::unique_ptr<HostPlans> host_;
+#else
     cufftHandle plan_ = 0;      // owned; destroyed in ~ViscoFFT
+#endif
     int64_t ws_bytes_ = 0;      // cufftXtMakePlanMany's workSize out-param
     std::mutex mutex_;   // SetStream / SetWorkArea / Exec are plan state: one exec at a time
 };
@@ -433,8 +440,8 @@ inline Buf visco_acoustic2d_complex_slot(const BufList& pool, int idx,
     SWEEP_CHECK(raw.sizes().vec() == want,
                 what, "[", idx, "] has shape ", raw.sizes(),
                 " but the complex slot layout is ", want, " (float32 pairs)");
-    SWEEP_CHECK(raw.scalar_type() == BoundaryDtype::FP32 && raw.is_cuda() && raw.is_contiguous(),
-                what, "[", idx, "] must be a contiguous float32 CUDA tensor");
+    SWEEP_CHECK(raw.scalar_type() == BoundaryDtype::FP32 && sweep::on_compute_device(raw) && raw.is_contiguous(),
+                what, "[", idx, "] must be a contiguous float32 ", sweep::kComputeDeviceName, " tensor");
     return (raw);   // (..., 2) float pairs: the complex64 grid, as cuFFT reads it
 }
 
@@ -452,8 +459,9 @@ inline Buf visco_acoustic2d_work_area_slot(const BufList& pool, int idx,
                 what, "[", idx, "] (cuFFT work area) must be bound by the propagator "
                 "(cuda_layout forward_workspace_shapes / backward_workspace_shapes)");
     const auto& raw = pool[idx];
-    SWEEP_CHECK(raw.scalar_type() == BoundaryDtype::FP32 && raw.is_cuda() && raw.is_contiguous(),
-                what, "[", idx, "] (cuFFT work area) must be a contiguous float32 CUDA tensor");
+    SWEEP_CHECK(raw.scalar_type() == BoundaryDtype::FP32 && sweep::on_compute_device(raw) && raw.is_contiguous(),
+                what, "[", idx, "] (cuFFT work area) must be a contiguous float32 ", sweep::kComputeDeviceName,
+                " tensor");
     SWEEP_CHECK(raw.numel() >= floats,
                 what, "[", idx, "] (cuFFT work area) holds ", raw.numel(),
                 " floats but the plan needs ", floats,
@@ -527,8 +535,9 @@ inline ViscoScratch visco_acoustic2d_bind_scratch(
         ws.CARRIER = (pool_required(pool, ws.slots.carrier, like, what));
     if (!(damping || dispersion))
         return ws;
-    SWEEP_CHECK(like.dim() >= 2 && like.is_cuda() && like.element_size() == 4,
-                what, ": the wavefield geometry must be a float32 CUDA grid, got ", like.sizes());
+    SWEEP_CHECK(like.dim() >= 2 && sweep::on_compute_device(like) && like.element_size() == 4,
+                what, ": the wavefield geometry must be a float32 ", sweep::kComputeDeviceName, " grid, got ",
+                like.sizes());
     const int64_t nz = like.size(-2);
     const int64_t nx = like.size(-1);
     ws.fft = ViscoFFT::get(like.device_index(), like.numel() / (nz * nx), nz, nx);

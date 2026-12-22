@@ -68,6 +68,7 @@ checkpointing supported.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import math
@@ -81,6 +82,7 @@ from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
+from .backward_scale import BackwardScale, scaled_above
 from .cdrive import backward_will_run
 from .cpml.elastic_vs import refuse_free_waveguide
 from .equations.acoustic2d import AcousticSEM2D
@@ -268,16 +270,19 @@ class _SurfaceRows:
         return i0, (i0 + 1).clamp(max=n - 1), c - i0
 
     def __call__(self, x, y=None):
-        z = self.z.to(x.device)
-        x0, x1, fx = self._axis(x, self.origin[-1], z.shape[-1])
+        # float64 on the host (MPS has no float64): the coordinates move to the
+        # CPU, the surface comes back in x's device and dtype.
+        device, dtype = x.device, x.dtype
+        z = self.z.cpu()
+        x0, x1, fx = self._axis(x.cpu(), self.origin[-1], z.shape[-1])
         if y is None:
             out = z[x0] + fx * (z[x1] - z[x0])
         else:
-            y0, y1, fy = self._axis(y, self.origin[0], z.shape[0])
+            y0, y1, fy = self._axis(y.cpu(), self.origin[0], z.shape[0])
             lo = z[y0, x0] + fx * (z[y0, x1] - z[y0, x0])
             hi = z[y1, x0] + fx * (z[y1, x1] - z[y1, x0])
             out = lo + fy * (hi - lo)
-        return out.to(x.dtype)
+        return out.to(device=device, dtype=dtype)
 
 
 class _FlatTop:
@@ -944,6 +949,34 @@ class PropSEM:
             return Full()
         return Ckpt(chunks=_DEFAULT_CKPT_CHUNK)
 
+    @staticmethod
+    def _absorbing_alternatives(equation):
+        """For the refusal of an ``abcn``: the classes of the same medium that
+        take an absorbing layer. They are not ``equation`` with a C-PML -- the
+        3-D ones are the velocity-stress form -- and the message says so."""
+        from .equations import alternatives, named
+        other = alternatives(equation, cpml=True)
+        if not other:
+            return ""
+        return (f" The classes of this medium that take an absorbing layer: "
+                f"{named(other)}. A class of another formulation or mesh is "
+                f"another discretisation and does not give the same numbers.")
+
+    @staticmethod
+    def _topography_alternatives(equation):
+        """For the refusal of a ``topography``: the curved-mesh classes of the
+        same medium and formulation, else of the same medium."""
+        from .equations import alternatives, named, summary
+        same = alternatives(equation, topography=True,
+                            formulation=summary(equation)["formulation"])
+        if same:
+            return f" That is: {named(same)}."
+        other = alternatives(equation, topography=True)
+        if other:
+            return (f" There is none of this formulation; the classes of this "
+                    f"medium that take a topography: {named(other)}.")
+        return ""
+
     def _resolve_equation(self, equation, shape, abcn_elements, source_type, receiver_type,
                           equation_options=None):
         """Derive and validate everything PropSEM needs from the equation:
@@ -960,9 +993,13 @@ class PropSEM:
         # them: which mesh family build() takes, and which models it wants.
         kind = mesh_kind(equation)
         if MESH_NDIM[kind] != self.ndim:
+            from .equations import alternatives, named
+            other = alternatives(equation, ndim=self.ndim)
             raise ValueError(
                 f"{equation.__name__} builds on a {kind} mesh "
-                f"({MESH_NDIM[kind]}-D); shape {shape} is {self.ndim}-D.")
+                f"({MESH_NDIM[kind]}-D); shape {shape} is {self.ndim}-D."
+                + (f" Its {self.ndim}-D counterparts: {named(other)}."
+                   if other else ""))
         # Positional models of build(), MINUS the ones PropSEM supplies
         # itself (see propsem_models). Deriving the raw signature here would
         # be more faithful to build() and would break the density= contract.
@@ -999,7 +1036,8 @@ class PropSEM:
                 f"{equation.__name__}.build takes no `cpml` argument, so it "
                 f"cannot carry PropSEM's absorbing layer. Pass "
                 f"abcn=0 for a bare reflecting box, or use "
-                f"SEMPropagator directly.")
+                f"SEMPropagator directly."
+                + self._absorbing_alternatives(equation))
 
         # "acoustic" here means the FD-facing calling convention: ONE source
         # field, so a scalar source and a single receiver component. Read off
@@ -1144,6 +1182,44 @@ class PropSEM:
             return None
         return self.eager_options
 
+    def _guard_compiled_create_graph(self, tensors):
+        """Route those of ``tensors`` (the call's wavelet, source vector and
+        models) that require grad through a ``CreateGraphGuard`` when the eager
+        step is compiled through AOTAutograd, whose backward has no double
+        backward. Returns the list with them replaced, or ``None`` when there is
+        nothing to guard.
+
+        Under ``create_graph=True`` the first backward then refuses, naming the
+        uncompiled step, as the FD eager step does. Without it the first backward
+        ran and the second raised torch's own "torch.compile with aot_autograd
+        does not currently support double backward", which does not say that
+        ``use_compile=False`` is twice-differentiable. The guard is on the input
+        side, so a backward reaches it last (see ``sweep.propagator._second_order``).
+        Every named backend but 'eager' goes through AOTAutograd; a backend
+        callable is left to torch's own error."""
+        options = self._compile_options()
+        if options is None or not torch.is_grad_enabled():
+            return None
+        backend = options.compile_backend
+        if not (backend is None or (isinstance(backend, str) and backend != "eager")):
+            return None
+        idx = [i for i, t in enumerate(tensors) if torch.is_tensor(t) and t.requires_grad]
+        if not idx:
+            return None
+        from sweep.propagator._second_order import (SEM_HESSIAN_ALTERNATIVES, CreateGraphGuard,
+                                                    refuse_create_graph)
+
+        def check(ctx):
+            refuse_create_graph(
+                "PropSEM impl='eager' with torch.compile",
+                "AOTAutograd builds the compiled step's backward without a double backward",
+                instead=SEM_HESSIAN_ALTERNATIVES)
+
+        out = list(tensors)
+        for i, t in zip(idx, CreateGraphGuard.apply(check, *[tensors[i] for i in idx])):
+            out[i] = t
+        return out
+
     def _select_backend(self, equation, impl, dev, density, memory=None):
         """impl=None / 'auto' / 'eager' / 'c', as on PropTorch: the CUDA
         backend serves exactly the equations its dispatch implements, read
@@ -1187,7 +1263,7 @@ class PropSEM:
                         # first call
                         if impl == "c":
                             where = (" without a C-PML"
-                                     if issubclass(equation, _BS_NEEDS_CPML) else "")
+                                     if equation in _BS_NEEDS_CPML else "")
                             raise NotImplementedError(
                                 getattr(equation, "bs_refusal", None)
                                 or f"memory=BoundarySaving() has no impl='c' kernels for "
@@ -1239,7 +1315,8 @@ class PropSEM:
             raise ValueError(
                 f"topography needs a curved-element mesh; "
                 f"{equation.__name__} builds on a {kind} mesh. Use the "
-                f"'Deformed' variant of this equation.")
+                f"'Deformed' variant of this equation."
+                + self._topography_alternatives(equation))
         # Both dimensions build the same call; 3-D only has a y axis to add.
         # ``shape`` and ``elems_pad`` are (z, [y,] x), so index 0 is z and -1
         # is x in either.
@@ -1886,14 +1963,30 @@ class PropSEM:
         not made: the system is linear and time-invariant, so the run driven
         by the wavelet itself records ``p`` sample for sample, and ``chi`` /
         ``u`` / ``v`` are its running integrals -- no difference of a float32
-        double integral, and no one-sided end sample."""
-        out = self._forward_fields(wavelet, sources, receivers,
-                                   models=models, **kw)
+        double integral, and no one-sided end sample.
+
+        The backward runs on the incoming gradient times a power of two, and the
+        gradients it returns are divided by it again (:mod:`.backward_scale`):
+        exact, and it keeps the float32 sums of the moduli gradients -- per
+        pascal, ~1e-34 under a unit wavelet -- above the flush to zero."""
+        scale = BackwardScale() if torch.is_grad_enabled() else None
+        if scale is not None:
+            wavelet, sources, receivers, models = (
+                scale.input(x) for x in (wavelet, sources, receivers, models))
+            kw = {k: scale.input(v) for k, v in kw.items()}
+        # the CUDA driver calls inside run at this call's scale, not at their own
+        with (scaled_above() if scale is not None else contextlib.nullcontext()):
+            out = self._forward_fields(wavelet, sources, receivers,
+                                       models=models, **kw)
+        if scale is not None and self._illumination is not None:
+            self._illumination.backward_scale = scale    # R adds the unscaled adjoint
         if isinstance(out, tuple):                       # return_wavefield
             seis, snaps = out
-            return self._apply_derived_receivers(seis), snaps
-        return self._apply_derived_receivers(
+            seis = self._apply_derived_receivers(seis)
+            return (seis if scale is None else scale.watch(seis)), snaps
+        seis = self._apply_derived_receivers(
             out, pressure_run=self._pressure_wavelet)
+        return seis if scale is None else scale.watch(seis)
 
     def _set_nt(self, wavelet):
         """This call's ``nt``: the wavelet's length, which a ``nt`` given to
@@ -1983,6 +2076,11 @@ class PropSEM:
                 instead="Take J h from the finite-difference PropTorch(impl='eager') with "
                         "memory=Full() and EagerOptions(use_compile=False), or as a central "
                         "difference of two forwards.")
+        # create_graph=True through the compiled step: refused in the first
+        # backward, naming use_compile=False (_guard_compiled_create_graph)
+        guarded = self._guard_compiled_create_graph([wavelet, source_vector, *models])
+        if guarded is not None:
+            wavelet, source_vector, *models = guarded
         self._set_nt(wavelet)
         snap_steps = _resolve_snapshot_steps(self.nt, return_wavefield,
                                              snapshot_times, snapshot_interval)
@@ -2716,7 +2814,7 @@ class PropSEM:
 
     def _c_batchable(self, eq, nsh, same_rec, wav_per_shot, memory, pershot_eqs):
         """Does this call take the shot batch? The five conditions of the
-        "Shot batching on impl='c'" section of docs/user-guide/sem.md, in one
+        "Shot batching on impl='c'" section of docs/user-guide/sem-memory.md, in one
         place. ``nsh`` and ``same_rec`` are derived from the stamp cache, so
         this runs AFTER it, never before.
 

@@ -335,6 +335,7 @@ def build_ext_kwargs(build_cuda=None):
                 "nvcc": [
                     "-O3",
                     "--use_fast_math",
+                    "--ftz=false",          # keep float32 denormals: see jit._CORE_FLAGS
                     "--threads=16",
                     "-Xcompiler=-Wno-deprecated-declarations",
                     *extra_nvcc,

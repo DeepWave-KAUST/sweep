@@ -1,4 +1,5 @@
 import inspect
+import warnings
 
 import numpy as np
 from sweep.parallel.pml import dd_cut_face_mask, dd_cut_pad
@@ -21,6 +22,7 @@ from sweep.equations._edges import (
     fs_faces_to_c_bitmask,
 )
 from sweep.propagator.options import BOUNDARY_DEFAULTS, CKPT_DEFAULTS, PROP_DEFAULTS, check_boundary_compress
+from sweep.propagator import offgrid
 
 class PropBase:
 
@@ -53,6 +55,8 @@ class PropBase:
                  allow_growth=PROP_DEFAULTS.allow_growth,
                  boundary_saving_config=None,
                  boundary_buffer=None,
+                 location_interp=None,
+                 hicks_halfwidth=None,
                  **kwargs):
         """Base class for the Propagator
 
@@ -84,6 +88,18 @@ class PropBase:
                 ``free_surface=True + topography`` (without
                 ``topo_method``) still selects image method, with a
                 ``DeprecationWarning``.
+            location_interp (str, optional): How a source or receiver at
+                fractional grid indices is put on the grid. ``None``
+                (default): coordinates must be whole grid indices, and a
+                fractional one raises. ``'linear'``: bilinear / trilinear
+                weights on the 2 points per axis around it. ``'hicks'``: the
+                Kaiser-windowed sinc of Hicks (2002) on ``2 * hicks_halfwidth``
+                points per axis. A point on the grid stays one point either
+                way. Applied by ``PropTorch.forward``
+                (see :mod:`sweep.propagator.offgrid`).
+            hicks_halfwidth (int, optional): Half-width of the ``'hicks'``
+                weights, 1 to 10; default 4 (8 points per axis). Only read
+                with ``location_interp='hicks'``.
             dh (float or sequence, optional): Grid spacing in model-axis order.
                 For 2D use ``(dz, dx)`` and for 3D use ``(dz, dy, dx)``.
                 Defaults to 10..
@@ -91,10 +107,11 @@ class PropBase:
             dev (str, optional): Deprecated alias for ``device``. Defaults to None.
             device (str | torch.device, optional): The device to run the simulation on.
                 When None, the equation's device is used. Preferred over ``dev``.
-            use_ckpt (bool | None, optional): Legacy request for / exclusion of
-                the checkpointing mode.  The gradient-memory mode is a
+            use_ckpt (bool | None, optional): Deprecated request for /
+                exclusion of the checkpointing mode (``PropTorch`` and
+                ``PropJax`` warn on it).  The gradient-memory mode is a
                 three-way choice (full / boundary / ckpt) resolved by
-                ``options.resolve_memory_strategy``; prefer
+                ``options.resolve_memory_strategy``; pass
                 ``memory=Full()`` / ``BoundarySaving(...)`` / ``Ckpt(...)``.
                 None (default) picks
                 the backend default: 'boundary' for impl='c', 'ckpt' for
@@ -146,7 +163,7 @@ class PropBase:
                 ``boundary_buffer=M + 1`` moves it onto buffer cells, whose
                 gradient is cropped, at the cost of moving the PML ramp out
                 by ``M + 1`` cells.  See "Boundary saving next to the PML" in
-                the propagators guide.
+                docs/user-guide/memory.md.
         """
         
         self.equation = equation
@@ -277,6 +294,17 @@ class PropBase:
         # through rank-local PML widths and source/receiver / model tile work
         # is performed in subclasses. None = single-rank behaviour (unchanged).
         self.model_parallel = kwargs.pop('model_parallel', None)
+        self.location_interp, self.hicks_halfwidth = offgrid.validate_location_interp(
+            location_interp, hicks_halfwidth)
+        if self.location_interp is not None:
+            if getattr(equation, "is_curvilinear", False):
+                raise NotImplementedError(
+                    "location_interp is not supported on a curvilinear grid: its source and "
+                    "receiver rows are already fractional and go on the nearest grid row.")
+            if self.model_parallel is not None:
+                raise NotImplementedError(
+                    "location_interp is not supported with model_parallel: a receiver's "
+                    "grid points can fall on different tiles.")
         if kwargs:
             # Every named option and every legacy spelling has been consumed by
             # now, so anything left is a typo -- swallowing it silently turns
@@ -769,20 +797,17 @@ class PropBase:
         output = []
         for name in resolved:
             spec = self._wavefield_spec_index.get(name)
+            role_name = f"{role}_type"
+            available = [s for s in self.wavefield_specs if getattr(s, attr, False)]
             if spec is None:
-                available = [
-                    spec for spec in self.wavefield_specs
-                    if getattr(spec, attr, False)
-                ]
-                role_name = f"{role}_type"
                 raise ValueError(
                     f"Unknown {role_name} entry '{name}'. Available {role_name} values:\n"
                     f"{format_field_specs(available)}"
                 )
             if not getattr(spec, attr, False):
-                role_name = f"{role}_type"
                 raise ValueError(
-                    f"Field '{name}' resolves to '{spec.name}', but `{spec.name}` is not valid for {role_name}."
+                    f"Field '{name}' resolves to '{spec.name}', but `{spec.name}` is not valid for {role_name}. "
+                    f"Available {role_name} values:\n{format_field_specs(available)}"
                 )
             output.append(spec.name)
         return output
@@ -851,7 +876,85 @@ class PropBase:
         return validation.shape_tuple(value)
 
     def _normalize_io(self, wavelet, sources, receivers):
-        return validation.normalize_io(wavelet, sources, receivers, self.ndim)
+        out = validation.normalize_io(wavelet, sources, receivers, self.ndim,
+                                      multipoint_shots=getattr(self, "_multipoint_shots", False))
+        if self.curvilinear_grid is None:
+            where = offgrid.describe_off_grid(sources, receivers)
+            if where is not None:
+                if self.location_interp is None:
+                    raise ValueError(
+                        f"{where} is not on a grid point. Source and receiver coordinates "
+                        "are whole grid indices unless the propagator is built with "
+                        "location_interp='linear' or 'hicks'.")
+                raise ValueError(
+                    f"{where} is not on a grid point, and this entry point does not apply "
+                    f"location_interp={self.location_interp!r}: only PropTorch.forward does "
+                    "(not imaging, domain decomposition or the backends called directly).")
+            if not getattr(self, "_multipoint_shots", False):
+                # the whole-index points location_interp spreads a point over
+                # may reach into the pad; the plan checked them and the point
+                self._refuse_points_outside_model(sources, receivers)
+        return out
+
+    def _refuse_points_outside_model(self, sources, receivers):
+        """Raise for a source or receiver outside the model, ``0 <= c <= n - 1``
+        on every axis (fractional points too, within ``offgrid.EPS``).
+
+        Checked before any backend shifts the coordinates, so every impl
+        refuses the same points. They used to run: a point in the absorbing pad
+        is damped (ten cells in, a 2-D acoustic record had lost a quarter of its
+        amplitude) and near the pad's outer edge and in the stencil halo
+        impl='c' and impl='eager' disagree (by 30% to 100%); beyond the runtime
+        grid impl='eager' refused a source while impl='c' skipped the cell and
+        returned zeros, without a word. A curvilinear grid places its points
+        itself (``_place_on_curvilinear`` refuses those outside the model), and
+        a domain-decomposed run hands each tile its own points.
+        """
+        if self.model_parallel is not None:
+            return
+        names = "xyz" if self.ndim == 3 else "xz"
+        hi = [self._shape_phys[self.ndim - 1 - a] - 1 for a in range(self.ndim)]
+        for role, coords in (("source", sources), ("receiver", receivers)):
+            c = np.asarray(offgrid._as_numpy(coords))
+            bad = (c < -offgrid.EPS) | (c > np.asarray(hi) + offgrid.EPS)
+            if not bad.any():
+                continue
+            where = tuple(int(i) for i in np.argwhere(bad.any(axis=-1))[0])
+            shot, i = (where[0], 0) if len(where) == 1 else where
+            a = int(np.argmax(bad[where]))
+            point = ", ".join(f"{v:g}" for v in c[where].tolist())
+            raise ValueError(
+                f"{role} {i} of shot {shot} at ({', '.join(names)}) = ({point}) lies "
+                f"outside the model along {names[a]}, which spans {names[a]} = 0..{hi[a]}. "
+                "Coordinates are physical grid indices; a point in the absorbing pad "
+                "is refused, as its record would be damped and differ between impls.")
+
+    def _location_plan(self, sources, receivers):
+        """``(plan, sources, receivers)`` for a call: ``plan`` a
+        :class:`~sweep.propagator.offgrid.LocationPlan` when ``location_interp``
+        is set and some point is off the grid, else None, with the coordinates
+        within :data:`~sweep.propagator.offgrid.EPS` of a grid index rounded to
+        it (a float ``9.9999999`` used to be truncated to ``9``)."""
+        if self.curvilinear_grid is not None:
+            return None, sources, receivers
+        off = offgrid.off_grid_mask(sources).any() or offgrid.off_grid_mask(receivers).any()
+        if not off or self.location_interp is None:
+            # off grid without location_interp raises in _normalize_io
+            return (None,
+                    sources if off else offgrid.round_to_grid(sources),
+                    receivers if off else offgrid.round_to_grid(receivers))
+        validation.normalize_io(np.zeros(1), sources, receivers, self.ndim)  # shapes only
+        self._refuse_points_outside_model(sources, receivers)   # the points, not their taps
+        lo, hi, fs = [], [], []
+        for c in range(self.ndim):                 # (x, [y,] z) -> axis-major
+            ax = self.ndim - 1 - c
+            lo.append(-self.pad[2 * ax])
+            hi.append(self._shape_phys[ax] - 1 + self.pad[2 * ax + 1])
+            fs.append((bool(self.fs_faces[2 * ax]), bool(self.fs_faces[2 * ax + 1])))
+        plan = offgrid.LocationPlan(
+            sources, receivers, self.location_interp, self.hicks_halfwidth, lo, hi,
+            free_surface=fs, topography=self.topography)
+        return plan, sources, receivers
 
     def _normalize_boundary_saving_config(self, config):
         default = {
@@ -966,7 +1069,50 @@ class PropBase:
             config["enabled"] = bool(use_boundary_saving)
         return config
 
-    _INIT_ABC_KEYS = frozenset({"fd_pad", "shape", "max_vel", "pml_freq"})
+    _INIT_ABC_KEYS = frozenset({"fd_pad", "shape", "max_vel", "pml_freq", "pml_r_val"})
+
+    # Call-time defaults of the absorbing-boundary profiles.  They are fixed
+    # numbers, not derived from the model: the damping amplitude scales with
+    # ``max_vel``, so a model faster than the default is absorbed less than the
+    # profile was designed for.
+    _PML_DEFAULT_MAX_VEL = 4500.0   # m/s
+    _PML_DEFAULT_FREQ = 25.0        # Hz
+    # ``pml_r_val`` (target reflection coefficient of the C-PML profiles)
+    # defaults to ``sweep.equations.pml.PML_R_VAL_DEFAULT`` (1e-3); see
+    # ``suggested_r_val`` for wide layers with max_vel = the model maximum.
+    # Warn when the fastest velocity model exceeds the default ``max_vel`` by
+    # this factor (5625 m/s) and the caller did not pass ``max_vel``.
+    _PML_MAX_VEL_WARN_RATIO = 1.25
+
+    def _warn_pml_reference_velocity(self, models, kwargs):
+        """Warn, once per propagator, when the default PML ``max_vel`` is too low.
+
+        ``init_abc`` never sees the models (and its cache lives on the
+        equation), so every impl's ``forward`` calls this with the models it
+        resolved.  Only the first call without an explicit ``max_vel`` reads
+        the models; a model that is slower than the default is not reported
+        (a larger ``max_vel`` only damps more).
+        """
+        if "max_vel" in kwargs or getattr(self, "_pml_reference_checked", False):
+            return
+        self._pml_reference_checked = True
+        if models is None:
+            return
+        fastest = None
+        for spec, model in zip(self.equation.model_specs, models):
+            if spec.unit != "m/s" or model is None:
+                continue
+            value = float(model.detach().max())
+            fastest = value if fastest is None else max(fastest, value)
+        limit = self._PML_MAX_VEL_WARN_RATIO * self._PML_DEFAULT_MAX_VEL
+        if fastest is not None and fastest > limit:
+            warnings.warn(
+                f"The fastest velocity in the model is {fastest:.0f} m/s, more than "
+                f"{self._PML_MAX_VEL_WARN_RATIO:g}x the default PML reference velocity "
+                f"max_vel={self._PML_DEFAULT_MAX_VEL:g} m/s (warning threshold {limit:g} m/s). "
+                "The PML damping scales with max_vel, so the boundary absorbs less than "
+                f"designed; pass max_vel=<model maximum> to forward(), e.g. max_vel={fastest:.0f}.",
+                UserWarning, stacklevel=3)
 
     def _resolve_boundary_buffer(self, requested, topography):
         """Cells of sigma=0 buffer on every PML face; see ``BOUNDARY_BUFFER_REACH``.
@@ -1012,6 +1158,10 @@ class PropBase:
             raise TypeError(
                 f"forward() got unexpected keyword arguments: {sorted(unknown)}; "
                 f"recognised extras are {sorted(self._INIT_ABC_KEYS)}")
+        if kwargs.get('pml_r_val') is not None and self.pml_type == 'spml':
+            raise ValueError(
+                "pml_r_val sets the target reflection of the C-PML profiles; the "
+                "'spml' layer has its own fixed coefficient and would ignore it.")
         _padding = [self.equation.so // 2, self.equation.so // 2] * self.ndim
         fd_pad = tuple(kwargs.get('fd_pad', _padding))
         shape = tuple(kwargs.get('shape', self.shape))
@@ -1036,8 +1186,9 @@ class PropBase:
             fd_pad,
             self._dt,
             tuple(self._grid_spacing),
-            kwargs.get('max_vel', 4500.0),
-            kwargs.get('pml_freq', 25.0),
+            kwargs.get('max_vel', self._PML_DEFAULT_MAX_VEL),
+            kwargs.get('pml_freq', self._PML_DEFAULT_FREQ),
+            kwargs.get('pml_r_val'),
             shape,
             rank_coord,
         )
@@ -1053,6 +1204,8 @@ class PropBase:
         # a second propagator over the wrapped one's equation), and a free
         # surface changes the pad, so this fires in ordinary use: notebook 02
         # builds ``solver``, then ``solver_fs``, then runs ``solver`` again.
+        pml_r_val = ({'r_val': kwargs['pml_r_val']}
+                     if kwargs.get('pml_r_val') is not None else {})
         if abc_key != getattr(self.equation, "_abc_cache_key", None):
             self.equation.init_abc(
                     type=self.pml_type,
@@ -1061,10 +1214,11 @@ class PropBase:
                     fd_pad=list(fd_pad),
                     dt=self._dt,
                     grid_spacing=list(self._grid_spacing),
-                    max_vel=kwargs.get('max_vel', 4500.0),
+                    max_vel=kwargs.get('max_vel', self._PML_DEFAULT_MAX_VEL),
                     dtype=np.float32,
-                    pml_freq=kwargs.get('pml_freq', 25.0),
-                    shape=shape
+                    pml_freq=kwargs.get('pml_freq', self._PML_DEFAULT_FREQ),
+                    shape=shape,
+                    **pml_r_val,
             )
             self.equation._abc_cache_key = abc_key
         

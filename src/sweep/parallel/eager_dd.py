@@ -865,20 +865,9 @@ def _rollout(t, nt, K, exchange):
         _, blocks = run(t.state, 0, nt, advance)
         return p._cat_blocks(blocks)[:, :, : len(t.rec_idx)]
 
-    from sweep.propagator._torch_eager import CKPT_PLAIN_WARMUP
     chunk = -(-int(max(1, p.ckpt_chunks)) // k) * k
     settled = SettledSteps()
     state, blocks, start = t.state, [], 0
-    if p.use_compile and CKPT_PLAIN_WARMUP:
-        advance = p._stepper(t.models, wsteps, t.src, t.rec, nt, False, settled, k, records=records)
-        compiled = False
-        while start < min(nt, 8 + 2 * k) and not compiled:
-            state, blk, n = advance(state, start, nt)
-            compiled = n == k and settled.first is not None
-            blocks.append(blk)
-            start += n
-            if start % K == 0 and start < nt:
-                state = exchange(t, state)
     if p.use_compile:
         init_cuda_before_checkpoint()
     nw, nm = len(state), len(t.models)

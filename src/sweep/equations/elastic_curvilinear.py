@@ -375,6 +375,11 @@ class ElasticCurvilinear(FirstOrderEquation):
         mirror together were measurably worse than either alone.
     """
 
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
+                  grid="curvilinear", purpose="forward", parameterization=None, ndim=2)
+
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("p_velocity",),
                   description="Elastic P-wave velocity model.", unit="m/s"),

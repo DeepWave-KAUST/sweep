@@ -32,6 +32,7 @@ def _run(name, grad_on=0):
     import sweep.equations as E
     from sweep.propagator.options import EagerOptions
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     dev = torch.device("cuda")
     eq = getattr(E, name)(spatial_order=4, device=dev, backend="torch")
@@ -40,7 +41,7 @@ def _run(name, grad_on=0):
                      shape=(NZ, NX), dev=dev, dh=DH, dt=DT,
                      source_type=["h1"], receiver_type=["h1"],
                      abcn=30, pml_type="cpmlr", nt=NT, B=1,
-                     allow_growth=True, use_ckpt=False)
+                     allow_growth=True, memory=Full())
 
     z = np.arange(NZ)[:, None] * np.ones((1, NX))
     vp = (1800.0 + 600.0 * z / (NZ - 1)).astype(np.float32)

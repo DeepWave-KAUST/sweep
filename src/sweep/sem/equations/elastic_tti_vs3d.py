@@ -57,6 +57,10 @@ class ElasticTTISEM3D(ElasticVSSEM3D):
     """TTI velocity-stress elastic SEM on Hex8: the 21 Voigt stiffnesses of a tilted
     transversely isotropic medium. See the module docstring."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(symmetry="tti")
+
     # the elastic class whose build gives the geometry, the mass and the C-PML
     _elastic: ClassVar[type] = ElasticVSSEM3D
     # boundary saving: the model leaves are the stiffnesses, not the Lame parameters
@@ -118,6 +122,10 @@ class ElasticTTISEM3D(ElasticVSSEM3D):
 class ElasticVTISEM3D(ElasticTTISEM3D):
     """VTI velocity-stress elastic SEM on Hex8: nine Voigt stiffnesses of a vertical
     symmetry axis. See the module docstring."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(symmetry="vti")
 
     bs_model_attrs: ClassVar[tuple] = _VTI
 

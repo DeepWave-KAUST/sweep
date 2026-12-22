@@ -17,7 +17,7 @@ across GPUs.
     boundary-saving on `{gpu, cpu, disk}` × dtype / chunk-ckpt /
     recursive-ckpt) with side-by-side peak-memory and wallclock charts.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/07_memory_strategies.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/07_memory_strategies.ipynb)
 
 -   ![FWI boundary compression](../../figures/gallery/19_fwi_boundary_dtype.png){ loading=lazy }
 
@@ -30,7 +30,7 @@ across GPUs.
     matrix on the compiled path, plus gpu × dtype on eager — identical
     convergence, plus a runtime GPU-memory breakdown.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/19_fwi_boundary_dtype.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/19_fwi_boundary_dtype.ipynb)
 
 -   ![Boundary ring compression](../../figures/gallery/35_boundary_ring_compression.png){ loading=lazy }
 
@@ -43,7 +43,7 @@ across GPUs.
     the packed bytes per `storage_dtype`, what `compress_budget` buys on
     device storage, and when the per-step cost hides.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/35_boundary_ring_compression.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/35_boundary_ring_compression.ipynb)
 
 -   ![eager vs c](../../figures/gallery/33_eager_vs_c.png){ loading=lazy }
 
@@ -57,7 +57,7 @@ across GPUs.
     and peak GPU memory side by side. Eager with CPML strips wins forward
     modelling on the large grids; `c` wins every gradient.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/33_eager_vs_c.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/33_eager_vs_c.ipynb)
 
 -   ![Multi-GPU DDP](../../figures/gallery/01_fwi_acoustic_marmousi.png){ loading=lazy }
 
@@ -69,7 +69,7 @@ across GPUs.
     syncs gradients via `torch.distributed`, timed against a single-GPU
     baseline on a two-layer toy model (the saved run: 3.53× on 4 GPUs).
 
-    [:material-notebook-outline: Open notebook](../../notebooks/12_multi_gpu.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/12_multi_gpu.ipynb)
 
 -   ![Domain decomposition](../../figures/gallery/25_domain_decomposition.png){ loading=lazy }
 
@@ -82,7 +82,7 @@ across GPUs.
     replicated. Gradients are bit-identical to the single-domain run — the
     notebook checks that, tile by tile.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/25_domain_decomposition.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/25_domain_decomposition.ipynb)
 
 -   ![DD on Overthrust 3-D](../../figures/gallery/26_dd_overthrust_3d.png){ loading=lazy }
 
@@ -94,6 +94,6 @@ across GPUs.
     gradient is sliced three ways straight across the cut planes, where a halo
     bug would show as a stripe — and compared against the single-GPU answer.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/26_dd_overthrust_3d.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/hpc/26_dd_overthrust_3d.ipynb)
 
 </div>

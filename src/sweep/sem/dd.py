@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 import torch
 from .drivers.acoustic3d import (_SEMAcoustic3DCpmlDDC, _AC3D_RINGS,  # noqa: F401
                                  _AC3D_TAPES)
+from .backward_scale import apply_scaled, call_scale
 from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run
 from .drivers.acoustic2d import _SEMAcousticCpmlDDC
 from .drivers.elastic2d import _SEMElasticCpmlDDC
@@ -153,6 +154,15 @@ def _sendrecv_sum(x, peer):
              dist.P2POp(dist.irecv, buf, peer)]):
         req.wait()
     return x + buf
+
+
+def _all_reduce_max(m):
+    """``m`` (a 1-element tensor) replaced by its largest value over the ranks:
+    the peak of the incoming gradient a backward's power-of-two scale is chosen
+    from (:mod:`sweep.sem.backward_scale`), the same on every rank."""
+    import torch.distributed as dist
+    dist.all_reduce(m, op=dist.ReduceOp.MAX)
+    return m
 
 
 @dataclass
@@ -854,14 +864,35 @@ def _axis_model_nodes(b, no):
     return model
 
 
-def _strip_model_nodes(ctx, s, coefs):
+def _strip_ring_order(ctx, s, band, coefs):
+    """``(band_edge_idx, n_edge)`` for the strip's node ring ``band``: the
+    order a bf16 / int8 ring is stored in to keep its nodes on the model
+    exact, those nodes first (``prop_c._band_edge``,
+    ``prop_c._ring_model_first``). Sliced from the global model mask, as the
+    rim is, so the two strips at a cut agree about a shared node. Kept
+    across calls for the same strip, ring size and profile (the profile
+    objects are held, so their ids cannot be reused): it costs host syncs."""
+    from .prop_c import _ring_model_first
+    src = (ctx.axes,) if ctx.axes is not None else tuple(coefs)
+    key = (s.r, s.ex0, s.ex1, s.x0, s.x1c, ctx.bmode, int(band.numel()))
+    hit = ctx.edge_cache.get(key)
+    if hit is not None and len(hit[0]) == len(src) and all(
+            a is b for a, b in zip(hit[0], src)):
+        return hit[1]
+    out = _ring_model_first(band, _strip_model_nodes(ctx, s, coefs, always=True))
+    ctx.edge_cache[key] = (src, out)
+    return out
+
+
+def _strip_model_nodes(ctx, s, coefs, always=False):
     """This strip's slice of the model node mask, for ``bs_band_mode='rim'``
-    (``None`` otherwise: the full band needs none). A separable 3-D profile
+    and for the exact copy beside a bf16 / int8 ring (``always``; ``None``
+    otherwise: the full band needs none). A separable 3-D profile
     (``ctx.axes``) builds it from the 1-D tables -- a node belongs to the
     model when it does on every axis, since an element outside the band is
     outside it on every axis -- so the global mesh never has to exist; every
     other path computes it on the global mesh once per call and slices."""
-    if ctx.bmode != "rim":
+    if ctx.bmode != "rim" and not always:
         return None
     if ctx.axes is not None:
         no, nyg = ctx.no, ctx.nyg
@@ -1035,15 +1066,24 @@ def _elastic_band_mask(ml, eq_g, eids, node_in_pml=None):
     return active[elem_nodes].any(1)[eids]            # global -> strip order
 
 
-def _elastic_band_elems(ml, eq_g, eids, node_in_pml=None):
+def _elastic_band_elems(ml, eq_g, eids, node_in_pml=None, ring=None):
     """This strip's band ELEMENTS (local indices) of the elastic ring.
 
-    No ``mode``: element rings are exempt from ``bs_band_mode='rim'`` and always
-    cover the whole band. The six C-PML memory fields live only inside it, and
-    zeroing them corrupts the adjoint entering the INTERIOR once the band is
-    strongly excited, not just the band gradient (see ``SEMReconState``)."""
-    return torch.nonzero(_elastic_band_mask(ml, eq_g, eids, node_in_pml)
-                         ).reshape(-1).to(device="cuda", dtype=torch.int64).contiguous()
+    ``ring=None`` (``bs_band_mode='full'``): every band element. Under
+    ``'rim'`` pass the strip's node ring (local indices, ``band_node_idx``):
+    the element ring is then the band's first element layer, the elements
+    all of whose nodes that ring holds -- the single-domain rule
+    (``boundary_saving.cpml_ring_elements``) applied per strip. The strip's
+    node ring is a slice of the global one and an element's nodes all lie
+    in its strip, so the two rules pick the same elements."""
+    elems = torch.nonzero(_elastic_band_mask(ml, eq_g, eids, node_in_pml)
+                          ).reshape(-1)
+    if ring is not None:
+        from .boundary_saving import ring_held_elements
+        elems = ring_held_elements(elems, ring,
+                                   ml.ibool.reshape(ml.n_elements, -1),
+                                   ml.n_global)
+    return elems.to(device="cuda", dtype=torch.int64).contiguous()
 
 
 def _local_subset(global_idx, gidx, dev):
@@ -1076,8 +1116,8 @@ class _StripCtx:
     in particular: both sides of a cut must give the shared nodes the SAME
     band membership (see ``_band_nodes``)."""
 
-    __slots__ = ("dd", "eq", "p", "mesh", "d3", "compact", "no", "bmode", "model_g",
-                 "nex", "ney", "nez", "nxg", "nyg", "nzg", "dev", "mdev",
+    __slots__ = ("dd", "eq", "p", "mesh", "d3", "compact", "no", "bmode", "model_g", "edge",
+                 "edge_cache", "nex", "ney", "nez", "nxg", "nyg", "nzg", "dev", "mdev",
                  "pattern", "src_node", "slots", "rows", "ranks", "axes", "vp2")
 
     def __init__(self, dd, eq_g, pattern_g):
@@ -1088,7 +1128,11 @@ class _StripCtx:
         self.compact = isinstance(eq_g, _CompactEq3D)
         no = self.no = self.p.n_order
         self.bmode = getattr(self.p, "bs_band_mode", "full")
-        self.model_g = {}             # the global model node mask (rim)
+        self.model_g = {}             # the global model node mask (rim, edge)
+        # whether the node rings are bf16 / int8 and keep their model nodes
+        # exact (prop_c._band_edge): set by run() before the strips are built
+        self.edge = bool(getattr(dd, "_bs_edge", False))
+        self.edge_cache = dd._cache("_edge_cache")    # _strip_ring_order
         mesh = self.mesh
         self.nex, self.nez = mesh.nex, mesh.nez
         # 2-D is the 3-D numbering with a single y node -- e = ez*nex + ex,
@@ -1303,14 +1347,6 @@ def _strip_receivers(ctx, t, ml, ex0, ex1, receivers):
         rec_W[:, 0] = 1.0             # a one-node stamp
     return reg, own_rows, dup_hi_rows, own_lo_rows, rec_G, rec_W, \
         int(lrec.numel())
-
-
-def _band_support(c, axes):
-    """Each memory field rings on its own axis's support (it is exactly zero
-    elsewhere); under rim every one of these is empty, correctly."""
-    from .boundary_saving import band_support_idx
-    for ax in axes:
-        c[f"band_idx_{ax}"] = band_support_idx(c["band_idx"], c[f"b_{ax}"])
 
 
 
@@ -1612,7 +1648,10 @@ class SEMModelParallel:
             _strip_model_nodes(ctx, s, None if ctx.axes is not None else
                                [eq_g.cpml.b_x, eq_g.cpml.b_y, eq_g.cpml.b_z]),
             mode=ctx.bmode)
-        _band_support(c, "xyz")
+        if ctx.edge:
+            c["band_edge_idx"], c["band_edge_n"] = _strip_ring_order(
+                ctx, s, c["band_idx"], None if ctx.axes is not None else
+                [eq_g.cpml.b_x, eq_g.cpml.b_y, eq_g.cpml.b_z])
         # a middle strip has no x slab: nsx = 0. The y/z plane sets come from
         # the GLOBAL profile when it is the one being sliced, so every strip
         # agrees about a shared plane -- lap_d is exchanged on its slab and
@@ -1662,7 +1701,9 @@ class SEMModelParallel:
                 mode=ctx.bmode),
             **s.tail(ctx),
         }
-        _band_support(c, "xz")
+        if ctx.edge:
+            c["band_edge_idx"], c["band_edge_n"] = _strip_ring_order(
+                ctx, s, c["band_idx"], [cp_g.b_x, cp_g.b_z])
         # differentiable: element subset + per-node slices, their autograd
         # chains reaching the caller's model
         mat = (eq_g._inv_rho[s.eids].to("cuda", torch.float32),
@@ -1692,14 +1733,16 @@ class SEMModelParallel:
             **s.rec(),
             "pin_mask": s.sl(_pin_mask_global(eq_g)),
             "outer_edge_idx": _local_subset(cp.outer_edge_idx, s.gidx, dev),
-            # BS rings sliced from the GLOBAL band, never rebuilt on the strip
-            "band_node_idx": _i64(torch.nonzero(
-                s.sl(_pin_band_global(eq_g, mode=ctx.bmode)) > 0).reshape(-1)),
-            "band_elem_idx": _elastic_band_elems(s.ml, eq_g, s.eids),
             "elem_band": _elastic_band_mask(s.ml, eq_g, s.eids).to(
                 device="cuda", dtype=torch.int32).contiguous(),
             **s.tail(ctx),
         }
+        # BS rings sliced from the GLOBAL band, never rebuilt on the strip
+        c["band_node_idx"] = _i64(torch.nonzero(
+            s.sl(_pin_band_global(eq_g, mode=ctx.bmode)) > 0).reshape(-1))
+        c["band_elem_idx"] = _elastic_band_elems(
+            s.ml, eq_g, s.eids,
+            ring=c["band_node_idx"] if ctx.bmode == "rim" else None)
         _elastic_cpml_consts(c, cp, el)
         mat = (eq_g._lam[s.eids].to("cuda", torch.float32),
                eq_g._mu[s.eids].to("cuda", torch.float32),
@@ -1737,22 +1780,26 @@ class SEMModelParallel:
             "ac_inv_Mg": s.sl(ac._inv_M_geo),
             "outer_edge_idx": _local_subset(cp_el.outer_edge_idx, s.gidx, dev),
             "has_cpml": True,
-            # fluid band on nodes, solid band on nodes AND elements (its
-            # histories are element-local) -- all sliced from the global build
-            "band_node_idx": _i64(torch.nonzero(
-                s.sl(_pin_band_global(eq_g, cp_el.node_in_pml, mode=ctx.bmode)) > 0
-            ).reshape(-1)),
-            "band_elem_idx": _elastic_band_elems(s.ml, eq_g, s.eids,
-                                                 cp_el.node_in_pml),
             "ckpt_every": int(getattr(ctx.p.equation,
                                       "bs_frame_checkpoint_every", 50)),
             **s.tail(ctx),
         }
+        # fluid band on nodes, solid band on nodes AND elements (its
+        # histories are element-local) -- all sliced from the global build
+        c["band_node_idx"] = _i64(torch.nonzero(
+            s.sl(_pin_band_global(eq_g, cp_el.node_in_pml, mode=ctx.bmode)) > 0
+        ).reshape(-1))
+        c["band_elem_idx"] = _elastic_band_elems(
+            s.ml, eq_g, s.eids, cp_el.node_in_pml,
+            ring=c["band_node_idx"] if ctx.bmode == "rim" else None)
         for nm in ("a_x", "b_x", "dbx_dx", "a_z", "b_z", "dbz_dz"):
             c[nm] = s.sl(getattr(cp_ac, nm))
         c["band_idx"] = _band_nodes(
             s.ml, (c["b_x"], c["b_z"], c["dbx_dx"], c["dbz_dz"]),
             _strip_model_nodes(ctx, s, [cp_ac.b_x, cp_ac.b_z]), mode=ctx.bmode)
+        if ctx.edge:
+            c["band_edge_idx"], c["band_edge_n"] = _strip_ring_order(
+                ctx, s, c["band_idx"], [cp_ac.b_x, cp_ac.b_z])
         pml = _ifc_pml_subset(eq_g, s.ex0, s.ex1, ctx.no, ctx.nxg, s.gidx, dev)
         if pml is not None:     # the band points' stretching of both loads
             c["ifc_pml_g"], c["ifc_pml_cf"] = pml
@@ -1951,6 +1998,10 @@ class SEMModelParallel:
         """
         bs, kind, kind_e = self._bs_knobs(memory, bs_store_dtype,
                                           bs_store_dtype_elem)
+        # the strips' consts carry band_edge_idx only when a bf16 / int8 node
+        # ring will keep its model nodes exact (prop_c._band_edge)
+        from . import boundary_saving as bsm
+        self._bs_edge = bool(bs and kind and bsm._EXACT_EDGE)
         dev = torch.device("cuda")
         wav = torch.as_tensor(wavelet, device=dev, dtype=torch.float32)
         pats = self._source_patterns(eq_g, source, dev)
@@ -1963,8 +2014,12 @@ class SEMModelParallel:
         for pp in parts:
             pp.c.update(bs=bs, bs_kind=kind, bs_kind_e=kind_e, need_bwd=need_bwd)
         self._assert_cuts_are_pml_free(eq_g, parts)
-        seis = self.fam.fn.apply(wav, parts, _DDExchange(parts, self._dist),
-                                 bs, *mats)
+        # the backward at a power of two, as on the single-GPU drivers
+        # (cdrive.apply_recorded); one for every rank, as their adjoints meet in
+        # the halo sums -- none inside PropSEM.forward, which scales its call
+        box = call_scale(need_bwd, _all_reduce_max if self._dist else None, dev)
+        seis = apply_scaled(box, self.fam.fn,
+                            (wav, parts, _DDExchange(parts, self._dist), bs, *mats))
         return self._strip_record(parts, seis, nrec, dev)
 
     __call__ = forward

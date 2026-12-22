@@ -50,20 +50,351 @@ and this project adheres to
   element's layer bounds (`labels['layer_bounds']`, before any stretching) for evaluating a
   model inside the mesh layers as SPECFEM does, and `labels['honors_moho']`. Without the flag a
   layer list missing those faces is refused; meshes with them are unchanged, to the bit.
+- **Whole-Earth snapshots** (`simulate(snapshot_times=..., snapshot_field=...)`): the
+  displacement or velocity of the whole Earth after the given steps at the nodes of the mesh,
+  the outer core's from its potential (`GlobeSEM3D.whole_earth`: `∇χ + χ∇ln ρ`, the
+  `w|J|`-weighted mean at shared nodes); eager, one device. They used to be the solid's
+  displacement alone. `SEMPropagator` takes its snapshots through `_snapshot`, which a
+  subclass may override (the other equations' snapshots are unchanged). Notebook
+  `113_sem_global_cutaway_movie`: the 1994 Bolivia earthquake through PREM as a cut-away
+  movie.
+- **Whole-Earth SEM, `sweep.sem.globe`**: the solid crust, mantle and inner core
+  in displacement and the fluid outer core in SPECFEM3D_GLOBE's potential
+  (`u = ∇χ + χ∇ln ρ`, `p = −ρχ̈`), coupled across the CMB and the ICB, on an
+  unstructured hex mesh. `cubed_sphere_mesh` (six chunks around a central cube,
+  PREM's discontinuities as element boundaries; `doubling=SPECFEM_DOUBLINGS` halves the
+  lateral resolution three times on the way down, as SPECFEM),
+  `read_specfem_mesh` (SPECFEM3D_GLOBE's `DATABASES_MPI`, all slices and regions
+  merged), `prem_on_mesh`, `GlobeSEM3D` and `simulate` (CMTSOLUTION sources to
+  North/East/up seismograms at STATIONS, SPECFEM's time axis), eager and CUDA
+  (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
+  `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
+  conventions the 30-minute records of 129 stations agree with its
+  double-precision run to 3e-12; the CUDA step takes 1 ms there. Any 3-D model
+  enters as values on the GLL nodes. `simulate(impl='eager')` compiles its step
+  with `torch.compile` by default, as `PropSEM` (`eager_options=`;
+  `EagerOptions(use_compile=False)` runs it uncompiled). Notebook
+  `105_sem_global_prem`, user guide "Whole Earth".
+- **Faster whole-Earth steps on CUDA** (`impl='c'`): gravity computed within the
+  stiffness kernel's pass (a kernel of its own had cost as much as the stiffness), the
+  three standard linear solids' memory variables loaded together (the adjoint of the
+  attenuation 2.8 times faster), the stations recorded one warp each, the checkpoint tape
+  keeping each step's force (one stiffness evaluation less per backward step), and the
+  stations' locations kept on the mesh (0.5 s less on every later `simulate`). On
+  SPECFEM's NEX = 32 mesh a step went from 0.78 to 0.73 ms elastic and from 2.42 to
+  1.94 ms with the full 1-D physics, a gradient step from 3.64 to 3.17 ms elastic and from
+  12.6 to 8.4 ms with the full physics; the elastic gradient keeps the force on its tape
+  (30 minutes: 18.6 GiB, was 14.5 GiB). The TI (and fully anisotropic) elements' `Δc : ε`
+  and its gradient are now part of the stiffness and imaging kernels' pass, in an
+  instantiation of each kernel that runs the TI elements alone (the driver passes the other
+  elements after the TI list), instead of kernels of their own that gathered, differentiated
+  and scattered again: on SPECFEM's NEX = 64 one-crust mesh with every term (43% of the
+  solid elements TI) a step went from 7.19 to 6.72 ms (SPECFEM under MPS on the same card:
+  6.85 ms), on the NEX = 32 PREM mesh from 1.95 to 1.89 ms and a full-physics gradient step
+  from 8.16 to 7.89 ms.
+- **Faster compiled eager whole-Earth step in fp64** (`impl='eager'`). Compiled, the
+  step's derivatives of the gathered displacement, the metric and the stress were one fused
+  kernel that in fp64 needed more registers than a thread has and spilled (18 of the 20 ms
+  of an elastic step on an A100); the derivative along the contiguous axis is now a GEMM in
+  fp64, whose input makes Inductor write the gathered field once. The gravity's `ρHs`, a
+  product of node values, is assembled as `Σ_e w|J|` times `ρHs` instead of element by
+  element, which had pushed the divergence's kernel over the same limit. On SPECFEM's
+  NEX = 32 mesh an fp64 step went from 19.9 to 3.8 ms elastic and from 44.9 to 9.2 ms with
+  the full 1-D physics, an elastic fp64 gradient step from 46 to 13.6 ms; fp32 keeps its speed.
+- **Faster compiled eager whole-Earth step with memory variables** (`impl='eager'`):
+  each attenuation memory variable is a state field of its own
+  (`GlobeSEM3D.init_state`: `5 L` fields `R_lj` and the five strain components, no
+  longer two `(L, 5, ...)`/`(5, ...)` arrays), so their update joins the stress's kernel,
+  which reads them anyway, instead of reading them all again; `simulate`'s sources are
+  `NodeLoad`s on their elements' nodes that the step adds to its force, instead of three
+  whole arrays scaled by the wavelet every step; and the CMB/ICB pressure goes into the
+  force's buffer. On SPECFEM's NEX = 32 mesh an fp32 step went from 3.6 to 2.3 ms with
+  the memory variables, from 4.6 to 3.5 ms with the full 1-D physics and from 2.0 to
+  1.9 ms elastic; fp64 from 7.3 to 4.9, 9.2 to 7.6 and 3.8 to 3.6 ms. Without checkpoints
+  the full physics' fp64 gradient keeps 0.93 GiB a step on its tape (was 0.68 GiB).
+- **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
+  the element layer under each given radius is a conforming 2:1 transition, 28
+  hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces
+  carry one symmetric pattern, so the six chunks meet at their edges whatever their
+  orientation. With `SPECFEM_DOUBLINGS` (under the Moho, 1650 km and 3860 km deep)
+  `nex = 32` has 38 560 elements instead of 327 680; against SPECFEM at `NEX = 64`
+  the records converge (median relative L2 below 150 s: 4.3e-3 at `nex = 32`, where
+  SPECFEM's own `NEX = 32` is at 5.9e-3; 1.3e-4 at `nex = 64`).
+- **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
+  SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
+  (memory variables in the stress and their discrete adjoint, checkpointed).
+  `q_attenuation` fits `Q_mu` over the band by least squares (SPECFEM fits by a
+  simplex search; the two `Q(ω)` agree within 0.4 %), `specfem_period_band(nex)` gives its band, `memory=False` is its
+  `PARTIAL_PHYS_DISPERSION_ONLY`, `specfem_attenuation` reads a run's files. On
+  SPECFEM's NEX = 32 mesh with its relaxation times the 30-minute records agree with its
+  double-precision run to 2e-10 with and without the memory variables. Notebook
+  `106_sem_global_attenuation`.
+- **Transverse isotropy of the whole Earth** (`sweep.sem.globe.anisotropy`):
+  SPECFEM3D_GLOBE's radial-axis TI (the 21 `c_ij` of the Love parameters rotated
+  to each node's radial frame), eager and CUDA, with attenuation too,
+  differentiable in `kappa`, `mu`, `kappah`, `muh` and `eta`. `prem_ti_on_mesh`
+  (PREM's TI upper mantle), `specfem_transverse` (a run's own arrays). On
+  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
+  run to 2e-12, with attenuation to 2e-10. Notebook
+  `107_sem_global_transverse_isotropy`.
+- **Gravity of the whole Earth** (`sweep.sem.globe.gravity`): SPECFEM3D_GLOBE's
+  `GRAVITY` (Cowling: the background field of PREM's density acts on the solid,
+  the outer core and the CMB/ICB coupling; the potential's perturbation is
+  neglected), `g(r)` the exact integral of PREM's density polynomials, eager and CUDA, with attenuation and
+  TI too. `GlobeSEM3D.build(..., gravity=True)`, `gravity_tables()`. On
+  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
+  run to 4e-4, the accuracy of SPECFEM's own `g(r)` (the integral of a spline through 640
+  samples of the density, up to 1.8e-3 off). Notebook `108_sem_global_gravity`.
+- **Rotation of the whole Earth**: SPECFEM3D_GLOBE's `ROTATION`, the Coriolis
+  term in the solid (from the half-step velocity) and the outer core's memory
+  arrays, eager and CUDA (its discrete adjoint too), with gravity, attenuation
+  and TI. `GlobeSEM3D.build(..., rotation=True)` (`Ω = 2π / 24 h`, or a rate in
+  rad/s). On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
+  double-precision run to 1.2e-12, with gravity to 4e-4. Notebook
+  `109_sem_global_rotation`.
+- **Ellipticity, topography and the ocean load of the whole Earth**
+  (`sweep.sem.globe.shape`, `sweep.sem.globe.ocean`): `EarthShape(ellipticity=,
+  topography=)` (`ε(r)` of PREM's density by Radau's approximation to Clairaut's
+  equation; SPECFEM's ETOPO grid read by `read_topography`) stretches `cubed_sphere_mesh(..., shape=)` as SPECFEM's mesher
+  and places sources and stations on it; `ocean_load(mesh, topo)` is its `OCEANS`
+  (eager and CUDA, with its adjoint). `specfem_shape` / `specfem_ocean_load` read a
+  run's. On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
+  double-precision run to 1.4e-12 with the ocean load and to 7e-5 with ellipticity (the
+  accuracy of SPECFEM's own `ε(r)`, 8e-4 off at the surface).
+- **Full anisotropy of the whole Earth**: `GlobeSEM3D.build(..., anisotropy=)` takes
+  21 `c_ij` per GLL node (SPECFEM's `ANISOTROPIC_3D_MANTLE`; on the inner core its
+  hexagonal `ANISOTROPIC_INNER_CORE`), with SPECFEM's attenuation shifts of the
+  tensor, eager and CUDA, differentiable in the `c_ij`. `read_specfem_mesh` reads a
+  run's TI arrays or `c_ij` by what its databases hold, so SPECFEM's 3-D models
+  (with 3-D Q) run on its mesh as they are.
+- **Point forces of the whole Earth**: `simulate` takes `ForceSolution` sources
+  (`read_forcesolution`, SPECFEM's FORCESOLUTION) with its five force time
+  functions and start times; on SPECFEM's NEX = 32 mesh they agree with its run to
+  2e-12. The whole-Earth gradients (`impl='c'`) agree with SPECFEM3D_GLOBE's
+  adjoint kernels (`K_μ`, `K_κ`, `K_ρ`) to 1e-4 and better on its mesh.
+- **The whole Earth on several GPUs**: `simulate(..., devices=[...])` cuts the Earth into
+  lateral column parts (`sweep.sem.globe.dd`), one per device, from one process (for
+  memory), and `devices="dist"` runs one part per `torchrun` process with NCCL point-to-point
+  sums of the shared nodes (for speed); eager and CUDA, records and gradients as on one
+  device (eager to fp64 rounding, CUDA within its own run-to-run spread), every rank getting
+  the whole record and the whole gradient. The CUDA time loop runs its steps and its adjoint
+  steps in phases (`dd_phase` of the globe input structs) so that the shares are summed
+  between them. On four A100s the full physics at NEX = 32 runs 3 times faster than on one
+  (eager fp64; `impl='c'` with the overlap below), an elastic step 2 (forward) to 2.4
+  (gradient) times with the overlap. Against SPECFEM on its NEX = 64 mesh with every 1-D
+  term, eager fp64 on four cards agrees to 3.8e-14 in median, as on one.
+- **The whole Earth on several GPUs overlaps its sums with the work on the inner
+  elements** (`impl='c'`, `devices="dist"`), as SPECFEM does: every part's elements are
+  reordered outer first (those with a node another part holds), a phase stops once the outer
+  elements have made a sum's shares complete, and the shares travel while the inner elements'
+  phase runs (the inner solid elements split between the step's two sums), in the step and in
+  its adjoint step (`dd_phase` 1-6 of the globe input structs, with the element ranges
+  `dd_e_outer`, `dd_f_outer`, `dd_ti_outer`, `dd_e_split`, `dd_ti_split`). The messages are
+  NCCL's own point-to-point calls, made directly (`sweep.sem.globe.nccl`, the library torch
+  loaded) on a stream of the highest priority, with the gathers and the adds on it too: a
+  `torch.distributed` call costs 60-100 µs of CPU, a small part's whole step, and at the
+  default priority the messages waited for the inner kernels' blocks. NEX 32 elastic on A100
+  PCIe cards, each rank pinned to its card's NUMA node, ms per step on 1 / 2 / 4 cards: forward
+  0.73 / 0.43 / 0.37 (was 0.73 / 0.50-0.65 / 0.79), gradient 3.1 / 1.8 / 1.3 (was 3.2 / 2.4 /
+  2.9). Records and gradients agree with one card as one card agrees with itself.
+- **The eager whole Earth on several GPUs replays its steps as CUDA graphs** (`impl='eager'`,
+  `devices="dist"` on CUDA ranks). A forward without a gradient and a checkpointed gradient
+  (`checkpoint_chunk`) capture each rank's chunk of steps once and replay it, as the one-card
+  checkpointed rollout does: the forward chunk (the sources read off the wavelet at a step
+  counter on the device, the steps with the sums' NCCL messages inside, the stations, the
+  checkpoint) and the backward chunk (restore, recompute, `torch.autograd.grad`,
+  accumulate). The part is sliced from the whole equation once a call, its tensors that
+  carry the gradient swapped for leaves, and one `autograd.grad` through the slicing gives
+  the whole equation's gradient (the parts were sliced again every chunk). The sums are
+  NCCL's own point-to-point calls made directly (`sweep.sem.globe.nccl`, now fp32 and fp64,
+  queued on the step's stream). Launched from Python every step with `torch.distributed`'s
+  messages, a NEX 32 part's step had become longer than its GPU work, so more cards made the
+  elastic step slower. A100 PCIe, SPECFEM's NEX 32 mesh, fp32, each rank pinned to its card's
+  NUMA node, ms per step on 1 / 2 / 4 cards before -> after: elastic forward 1.19 / 1.70 /
+  2.03 -> 1.19 / 0.72 / 0.48, elastic gradient 4.54 / 6.11 / 6.69 -> 4.54 / 2.90 / 2.07, full
+  physics forward 3.15 / 2.16 / 2.22 -> 3.15 / 1.78 / 1.03, full gradient 12.2 / 11.0 / 9.88
+  -> 12.2 / 6.54 / 3.96 (NEX 64 and fp64 in the user guide). Slicing the part once a call
+  saves the full-physics gradient about 40 ms a chunk on sweep's NEX 32 mesh; capturing adds
+  about 0.1 s to a forward call and 1-2 s to a gradient. Records and gradients agree with one
+  card to fp64 rounding (sweep's NEX 16 mesh, full physics, 300 s, two and four ranks: 3e-13
+  and 5e-13 per station in median, where one card differs from itself by 2.7e-13). A rank
+  that cannot capture its chunks (a host synchronisation in a step) makes every rank run
+  them from Python as before, after one warning; `sweep.sem.globe.dd.USE_CUDA_GRAPHS = False`
+  turns the graphs off. The full tape (`checkpoint_chunk=None`) still steps from Python.
+- **The compiled eager fp32 whole-Earth gradient is 3.6 times faster** (elastic, SPECFEM's
+  NEX = 32 mesh, A100: 25.4 -> 7.1 ms a step): the backward of the displacement's gradient
+  fused into one kernel that spilled its registers, so the derivative along the contiguous
+  axis is a GEMM wherever a gradient flows through it (as in fp64), with TF32 off; the
+  forward without a graph keeps its multiply-adds. The full-physics gradients are still
+  slower than they should be (5 and 8 times their forward in fp32 and fp64).
+- **The compiled eager whole-Earth step is 1.1 to 2.4 times faster** (`impl='eager'`;
+  SPECFEM's NEX = 32 mesh on an A100, ms a step before -> after): fp32 elastic 1.88 -> 1.19,
+  full physics 3.53 -> 3.13, elastic gradient 7.14 -> 4.57, full gradient 18.2 -> 12.2
+  (`impl='c'` 0.72, 1.94, 3.16, 8.20); fp64 3.54 -> 2.22, 7.56 -> 5.86, 12.8 -> 11.0,
+  61.7 -> 25.8. The gathers and the scatter skip Inductor's bounds check on every indirect
+  load (`aten._unsafe_index` on an int32 copy of `ibool`) and the GLL derivative matrix
+  enters the kernels as constants, which takes the fused stiffness kernel from 207 to 128
+  registers a thread (0.98 -> 0.47 ms) and lets fp64 take all three reference derivatives
+  as multiply-adds without a graph; in fp32 the derivative of a GLL contraction is the
+  contraction with `Dᵀ` (`_GLLContract`, a derivative rule of the operator), so the backward
+  needs no GEMM, while fp64, whose transposed kernels would spill, keeps autograd's
+  derivative and the GEMM along ξ where a gradient flows; the TI elements' 21 `c_ij` are
+  separate tensors (a row selected from the stacked one cost a `select_backward` of all 21
+  rows) and `λ + 2μ`, `λ` and the memory variables' `c_l` are formed from `κ` and `μ` in the
+  step, so the checkpointed backward sums fewer per-step gradients; the metric's nine terms
+  are contiguous arrays. The checkpointed rollout (`memory=Ckpt`, any SEM equation) samples
+  its receivers with `index_select`, whose derivative scatters with atomics where advanced
+  indexing's sorted the indices every step. The records and gradients agree with the step
+  before to rounding (fp64 1e-15 and 1e-14); the first call compiles 15-25% longer, and the
+  full physics' fp64 tape takes 1.08 GiB a step without checkpoints (was 0.93).
+- The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
+  eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
+  two-level form lost the long periods over many steps (a 30-minute run at a
+  quarter of SPECFEM's step was off by 0.6 % below 250 s). The CUDA records on
+  SPECFEM's mesh moved from 1.7e-4 to 1.0e-5 of SPECFEM's.
+- **`sweep.sem.mesh.hexn.HexMesh`**: an unstructured hex mesh of any order
+  (connectivity plus node positions, the metric from the GLL nodes, coincident
+  nodes merged by a KD-tree, faces matched by their nodes). `SEMPropagator`
+  locates and stamps points on it (a moment tensor on a shared face split by
+  solid angle) and `FluidSolidInterface3D.detect` finds its fluid-solid faces,
+  so the existing displacement-form classes run on it unchanged.
+- `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
+  3-D forward runs the CPML shell kernel over every cell (a cell outside every
+  band takes the interior kernel's arithmetic there) in v0.3.5's 32x4x2 block;
+  the fused adjoint runs the interior cells on the interior kernel's own body.
+  Bit-identical to `"split"` at every `spatial_order`. Three kernels per
+  forward step instead of nine (six instead of eighteen per gradient step);
+  per-step GPU time with one shot and a 20-cell CPML, fused/split, is 0.56 to
+  0.64 at 32^3, 0.72 to 0.77 at 64^3 and 0.90 to 0.93 at 128^3 forward on a
+  V100, A100 PCIe and RTX 6000 Ada, up to 1.04 at 192^3; `"split"` stays the
+  default. The fused forward is 0.96 to 1.00 times v0.3.5's on the V100, 0.99
+  to 1.04 on the A100 and 0.79 to 1.13 on the Ada (32^3 to 192^3, 1 and 4
+  shots).
+- `impl="c"`, `Acoustic` (2-D): `CUDAOptions(step_launch="split" | "fused")`.
+  `"split"` (the default, unchanged) runs the interior and the CPML ring as two
+  kernels per step; `"fused"` runs one kernel over the whole grid, the one
+  `ViscoAcoustic` uses. Results are bit-identical up to `spatial_order=8` and
+  agree to float32 rounding at 16. `"fused"` is one launch fewer per step (two
+  per gradient step) and is the faster one on small grids: per-step GPU time
+  with one shot and a 50-cell CPML, fused/split, is 0.75 (128^2) to 1.25
+  (2048^2) forward and 0.76 to 1.22 gradient on a V100, 0.81 to 1.16 forward
+  and 0.76 to 1.21 gradient on an A100 PCIe, 0.76 to 1.19 forward and 0.73 to
+  0.96 gradient on an RTX 6000 Ada. Equations other than `Acoustic` and
+  `Acoustic3D` refuse `"fused"`; `DDPropagator` runs `"split"`. The core ABI goes from 5 to 7 (one
+  new input field, with the SEM ring fields below), so a core built from an
+  older tree is refused.
+- Finite differences: `forward(..., pml_r_val=...)` sets the target
+  reflection coefficient of the `cpmls` and `cpmlr` damping profiles, until
+  now fixed at 1e-3 (still the default; records without the argument are
+  unchanged, bit for bit). `sweep.equations.pml.suggested_r_val(kind, width)`
+  gives a value that follows the PML width, for use with `max_vel` = the
+  model's maximum velocity; on Acoustic and Elastic from 20 cells on it
+  reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
+  conditions on what they do rather than on their names: `physics`,
+  `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
+  `"curved"`), `topography` and `cpml`. For example
+  `find(physics="elastic", symmetry="tti", ndim=3, topography=True)` is
+  `[ElasticTTISEM3DDeformed]`. Each class states its physics in a `traits`
+  class attribute (a subclass only what differs from its bases), read with
+  `sweep.sem.equations.traits(cls)`; `summary()` and `describe()` carry the
+  four as new entries and columns. `find` only lists: a condition left out
+  does not filter, and an unknown condition or value raises. No existing class
+  or call changes.
+- SEM: `sweep.sem.equations.select(physics=..., ndim=... | shape=..., ...)`
+  returns the one class that meets `find`'s conditions, to pass to `PropSEM`.
+  The medium defaults to the plain one (`symmetry="iso"`, `attenuation=None`);
+  `formulation` and `mesh` have no default. Several classes left raise
+  `AmbiguousEquation` with the candidates and the columns they differ in (the
+  displacement and velocity-stress forms, a flat and a curved mesh: their
+  numbers differ, so none is picked); none left raises `NoEquation` with the
+  conditions whose removal leaves some.
+- Finite differences: `sweep.equations.find(...)`, `select(...)`,
+  `describe()`, `summary(cls)` and `traits(cls)`, the counterparts of the SEM
+  ones over the 33 registered classes. The conditions are `physics`,
+  `symmetry`, `attenuation`, `formulation`, `grid` (`"node"`, `"sg"`, `"rsg"`,
+  `"curvilinear"`), `purpose` (`"forward"`, `"born"`, `"das"`),
+  `parameterization`, `ndim`, and `c`, `free_surface`, `topography` for what a
+  class supports. `select(physics="elastic", symmetry="tti", ndim=3)` is
+  `ElasticTTISG3D`; in 2-D the three TTI discretisations raise
+  `AmbiguousEquation` until `formulation=` or `grid=` is stated.
+- CLI: `sweep find key=value ...` lists the classes of both families that meet
+  the conditions (`sweep find physics=elastic symmetry=tti ndim=3`);
+  `--family fd|sem` searches one.
+- Examples: a notebook on looking an equation up, "Choosing an equation · find
+  and select" (104, under Wavefield topics): 2-D elastic TTI found in both
+  families, the ambiguity among the three finite-difference classes, and
+  `ElasticTTISG` and `ElasticTTISEM2DDeformed` run on one medium.
+- CLI: `sweep select key=value ...` names the one class the conditions leave
+  in each family, with its import and its models, or prints the candidates
+  and what to state where there is not exactly one (exit 0 / 1; 2 for a query
+  no family can run).
+- A torch built for a newer CUDA than the NVIDIA driver supports (PyPI's
+  default torch is the CUDA 13 build, which needs driver R580) sees no GPU
+  without an error, and a run that falls back to the host runs on, slowly.
+  sweep now says so: the first load of the host core warns once, and the
+  reason `sweep.backend.torch.diagnostics()` gives for an unusable CUDA backend
+  names both versions and the `pip install torch --index-url ...` command for
+  a CUDA 12 build that fits the driver, with the mainland-China mirror, or the
+  driver release that runs the torch installed. Below CUDA 12 no pip command
+  helps, so the message points a data-centre GPU to the new installation-page
+  section "Driver older than R525": CUDA forward compatibility (`cuda-compat`
+  on `LD_LIBRARY_PATH`), which runs the CUDA 12 builds on R470 without root.
+  Nothing is said when the driver cannot be probed, when torch sees a GPU, or
+  when the driver supports torch's CUDA major. No change to which core loads or
+  to any result.
+- SEM: `ElasticSHSEM2DDeformed` runs on `impl='c'`, on the CUDA kernels of
+  `AcousticPotentialSEM2D`: it is that equation with `vp = vs` and the density
+  `1 / (rho vs^2)`, so it has that row of the dispatch as its own, and the shot
+  batch, per-shot models, `BoundarySaving()` (with a C-PML; fp32, bf16 and int8
+  rings), `compute_illumination` and `SEMGraphGradRunner` take it too. On an
+  A100 the records (`u_y`, `vy`) and the gradients in `vs` and `rho` are
+  eager's in float64 to 2e-5 relative L2 (eager in float32 is as far), with a
+  C-PML and in the bare box. One forward and backward on a 201 x 401 model
+  (order 4, 1000 steps, one shot) takes 0.079 s with the full tape (2.0 GB) and
+  0.14 s with `BoundarySaving()` (1.0 GB), against 0.42 s on eager (compiled,
+  its default checkpointing; 0.49 GB).
+
+### Changed
+- **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from
+  the formulas, with a cancellation in the convolution weights fixed.** In `sem.cpml.elastic`
+  the recursive-convolution weights (Xie et al. 2014) are computed in a cancellation-free
+  form, the stretched-strain and inertia coefficients as the partial fractions of a ratio
+  and of a product of the two axes' stretches (`_ratio_residues`, `_inertia_residues`), and
+  the corner pole separation as a general `pole_gap` (a new keyword of `build_elastic_cpml`);
+  `ViscoElasticSEM2DDeformed` updates its memories as one recursion on the strain triple
+  (`r_iso, r_dev, r_sh`, renaming `e1, e11, e13`). The coefficients move by rounding
+  (≤ 3e-14 in double) except at the nodes where `alpha dt / 2` is below the precision's
+  epsilon (in double the outer-edge nodes whose frequency shift rounds to ~1e-14 instead of
+  0; in float32 every node with `alpha < 1e-4 / dt`, which is the whole layer when
+  `f_dominant` is set near 0): there the old weights `(1 - exp(-alpha dt / 2)) / alpha`
+  cancelled to 0, freezing those memories, and are now the correct limit `dt/2`. The records
+  against SPECFEM2D's C-PML are unchanged (6.8e-7 elastic, 2.45e-7 attenuating,
+  `test/sem/specfem_compare`).
+
+### Deprecated
+- The remaining old spellings of the gradient-memory mode now emit a
+  `DeprecationWarning` that names the current one: `use_ckpt=` on `PropTorch`
+  and `PropJax` (`memory=Ckpt(...)` for `True`, `memory=Full()` for `False`),
+  the `forward()` keywords `transfer_interval=`, `boundary_on_cpu=`,
+  `use_pinned_memory=`, `boundary_ring_buffers=` and
+  `boundary_disk_async_read=` (the `BoundarySaving(...)` fields on the
+  propagator), and `import geophyai` (`import sweep`). They keep working
+  unchanged, like the spellings that already warned (`MemoryOptions`,
+  `boundary_saving_config={...}`, the loose constructor keywords). Each warning
+  fires once per process and is attributed to the calling line, whatever the
+  depth of the call chain in between.
+
+### Removed
+- `sweep.sem.prop_c.make_sem_propagator`, the `impl` switch from before
+  `PropSEM` chose its own backend. Nothing in sweep called it, and its
+  `impl='auto'` chose from a two-class list of its own instead of the CUDA
+  dispatch table that `PropSEM` reads, so the two could pick different
+  backends for the same equation. Use `PropSEM(impl=...)`; a propagator for an
+  equation object is `sweep.sem.SEMPropagator.build(eq, ...)` (eager) or
+  `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
-- A core build killed midway (SIGKILLed by a timeout, a restarted notebook
-  kernel, a cancelled job) no longer hangs every later build in the same
-  extension directory. Its lock file stayed behind, and the next process
-  waited on it until someone deleted it by hand; with `impl='auto'` building
-  the host core on a CPU device's first run, that could be any CPU run. The
-  lock (staging, CUDA core, host core) now names its holder, and a waiter on
-  the holder's machine removes it once that process has exited; the process
-  that takes the lock then checks the holder's work instead of assuming it was
-  done. On Linux ninja runs under a launcher that has it SIGTERMed when the
-  process that started it dies, so when that process alone is killed (a
-  subprocess timeout, `kill -9`) its compilers stop instead of running beside
-  the next build. A holder on another machine is still waited on.
 - **`reduce_angles(specfem_nudge=True)`** reproduces SPECFEM's `reduce`, which moves a point on
   the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; sweep's
   default leaves the point where it was asked for. Stations at longitude 0 and at the north
@@ -124,6 +455,458 @@ and this project adheres to
   and `Qmu` are in its `CUSTOM_REAL`, `tau_s` and `f_c_source` in double precision in either
   build, so the size of `tau_s` cannot tell the build (`read_specfem_mesh` passes the solver
   data's precision).
+- `DASMu`, `DASMu3D`: the integrated strains (`exx`, `ezz`, `exz`; in 3-D also
+  `eyy`, `exy`, `eyz`) were accepted as `source_type`, but nothing in the step
+  reads them back, so the source excited no wave and the record was zero away
+  from it, without an error. They are now receivers only, and asking for one as
+  a source raises a `ValueError` that lists the source fields. Use the stresses
+  (`sxx`, `szz`, `sxz`, ...) for a strain or moment-tensor source. Every other
+  source field the FD equations declare does excite a wave.
+- SEM, `impl='c'`: a fluid-solid (`AcousticElasticSEM2D`) shot batch stored
+  its boundary-saving rings in fp32 whatever `BoundarySaving(storage_dtype=...)`
+  and `bs_store_dtype_elem` asked for, without an error: the batch handed the
+  coupled driver no store dtype. It took fp32's memory (two shots, 49 x 81,
+  nt=1000, int8 asked for: a 395.6 MB peak, against 148.7 MB on the per-shot
+  loop) and gave the fp32 ring's gradient. It now stores them as the loop
+  does (int8: 153.3 MB), with one int8 scale per field, step and shot, and
+  its gradient equals the loop's at the same precision to the CUDA-atomics
+  floor. The acoustic and SH batches ran with `bs_store_dtype_elem`, which
+  their node-only rings cannot use and a single shot refuses; they refuse it
+  now too. The CUDA-graph runner takes no store dtype and keeps fp32 rings.
+- SEM: `create_graph=True` (a Hessian-vector product by double backward)
+  through `impl='c'` or `memory=BoundarySaving()` came back without an error
+  and wrong: their backward is off the autograd tape, so the second derivative
+  saw only the chain from vp to the moduli (2-D acoustic, 41 x 81, 700 steps:
+  1/27 of the difference of two gradients, cosine -0.37). Both now raise,
+  pointing to eager `Full()` with `use_compile=False` or a difference of
+  gradients. The compiled eager step now refuses in the first backward with
+  the same pointer; it used to fail in the second, in torch's words
+  ("aot_autograd does not currently support double backward"). `Ckpt()`'s
+  refusal, which named `Full()` alone, names `use_compile=False` too. First
+  derivatives are unchanged.
+- Eager, `register_gradient`: an exception raised during the backward by the
+  registered condition reached the caller, but on the CPU the process then
+  aborted at exit (`Fatal Python error: gilstate_tss_set`, exit code 134). The
+  backward steps PyTorch had already queued stay on the calling thread until
+  its next backward, and they kept a receiver index that shares memory with a
+  NumPy array until after the interpreter had finalized. Such an exception now
+  makes one trivial CPU backward run at exit, which releases them first.
+- `impl='c'`, `AcousticBorn`, `AcousticVRZ`, `Acoustic3D`, `AcousticBorn3D`,
+  `AcousticVRZ3D`: the records differed from eager's by 2e-5 to 3e-4
+  (relative), and a data residual magnified that into gradient differences of
+  1e-3 to 1e-2. The C-PML term d(a psi)/dx was taken by the product rule,
+  a dpsi/dx + da/dx psi, in these kernels and by differencing the product in
+  eager. Both now difference the product with the stencil of `spatial_order`,
+  as `Acoustic` already did, and the adjoint is its exact transpose. Eager
+  `Acoustic3D` and `AcousticBorn3D` (and the 3-D equations `sweep.symbolic`
+  generates) took the first derivatives with second-order `torch.gradient`;
+  they now use the stencil of `spatial_order` too. The records of `impl='c'`
+  and eager float64 now agree to 3e-7 to 3e-6, the float32 rounding of eager.
+  Boundary saving for the two VRZ classes keeps a band 2M-1 cells wide (it
+  was M+1). With `spatial_order=8`, a 3-D `Acoustic3D` step takes 0.96 to
+  1.04 times as long as before on a V100 and an A100 PCIe for the forward and
+  0.82 to 0.96 for the gradient; on an RTX 6000 Ada 0.97 to 1.12 for the
+  forward and 0.90 to 1.00 for the gradient (32^3 to 192^3, 1 and 4 shots).
+- Eager: three differences from `impl='c'` at the edges of the grid.
+  - On an axis with an absorbing layer on one side only (a free surface, or a
+    face of width 0), the CPML strips split the axis at its middle, so a
+    layer that reached past the middle was cut in two and d(a psi) at the cut
+    did not see the other side. With a free surface `Acoustic3D` and
+    `AcousticBorn3D` differed from `impl='c'` by 5e-5 to 1.7e-4. The strips
+    now split an axis at its longest run of non-absorbing cells.
+  - The compiled kernels never update the outermost `spatial_order // 2`
+    cells, which stay zero; eager updated them. With a thin absorbing layer,
+    or a fast medium, the records differed by up to 2.7e-5 for the
+    second-order acoustic classes and 4.7e-3 for the first-order staggered
+    ones (4500 m/s). Eager now zeroes those cells: the second-order classes
+    once a step, and `Elastic`, `ElasticVRR`, `ElasticBorn`, `ElasticTTISG`,
+    `ViscoElastic`, `DASMu`, `AcousticVTI1st`, `Elastic3D`, `DASMu3D`,
+    `AcousticVTI1st3D` and `ElasticTTISG3D` after the velocity half-step and
+    after the stress half-step. Records now agree with `impl='c'` to the
+    float32 rounding of eager. Uncompiled, a step is 0-4% (second-order) and
+    3-14% (first-order) slower; compiled, it is unchanged.
+  - `DASZhao` and `DASZhao3D` take their second derivatives as a difference
+    of first derivatives that the compiled kernels compute only inside the
+    outermost `spatial_order // 2` cells, so their compiled update never
+    reaches the outermost `spatial_order` cells; eager updated them. With a
+    10-cell absorbing layer the records differed by 1.9e-3 (2-D) and 9.3e-4
+    (3-D) at `spatial_order=6`, 2.0e-2 and 1.1e-2 at 8. Eager now zeroes the
+    strain rates there after each update (`FirstOrderEquation.HALO_WALL_STENCILS`
+    = 2), and the records agree with `impl='c'` to the float32 rounding of
+    eager. A step takes the same time and memory as before (forward and
+    uncompiled gradient 0.98 to 1.00 on an RTX 6000 Ada).
+- `impl='c'`, the staggered-grid classes `Elastic`, `ElasticBorn`,
+  `ElasticVRR`, `ElasticTTISG`, `ViscoElastic`, `DASMu`, `DASZhao`,
+  `AcousticVTI1st` (2-D) and `DASZhao3D`, `AcousticVTI1st3D`: on the high side
+  of an axis the CPML branch started one cell late, so the memory variable of
+  the half-cell fields was dropped in the cell just before the absorbing band.
+  With a 10-cell layer the records of `Elastic` differed from eager's by
+  2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
+  CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
+  a 3-D one about 1%.
+- SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
+  the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
+  built with `--use_fast_math`, flushes to zero. Per pascal these gradients
+  are small -- under a unit Ricker and `sum(d**2)`, ~1e-33 for a 2-D Biot
+  rock -- so against eager float64 the 2-D Biot classes were off by 4e-3 to
+  0.75 in H, mu, C, M (`ViscoBiotVSSEM2DDeformed` by 4e-2 and 0.12 in Qp and
+  Qs), and `ElasticVSSEM2DDeformed` by 5e-5 to 1.3e-4 in vp, vs, rho under a
+  unit explosion (`source_type=["sxx", "szz"]`) and by up to 1.4e-2 under a
+  vertical force of 1e-4. `PropSEM` now runs the backward on
+  the incoming gradient times the power of two that brings its largest entry
+  into [0.5, 1), and divides the gradients it returns by it. That is exact
+  where nothing under- or overflows (eager gives the same bits, but for the
+  Biot drag gradients below), and `impl='c'` is now as close to eager float64
+  as eager float32 is, from 1e-2 to 1e15 times a unit wavelet (from 1e-6 in
+  the elastic solid); below 1e-2 the exact Biot moduli gradients are under
+  FLT_MIN themselves. A `create_graph` backward runs unscaled. It costs
+  0.6-1.0 ms per call.
+- SEM, `impl='c'`: the low-level `SEMCudaPropagator`, `SEMGraphGradRunner`
+  and `SEMModelParallel` lost the same increments. At a unit Ricker with
+  `PropSEM`'s acquisition, against eager float64, `SEMCudaPropagator` was off
+  by 6e-3 to 5e-2 in a 2-D Biot rock's H, mu, C, M and by 4e-4 to 6e-4 in
+  `ElasticVSSEM2DDeformed`'s vp, vs, rho under an explosion, and all three
+  entries by 0.88 to 0.96 in `ElasticSEM2DDeformed`'s under one. Each CUDA
+  call they make now runs its backward the same way, from its records back
+  to the arrays the kernels read (`cdrive.apply_recorded`,
+  `SEMModelParallel.run`), and they match `PropSEM` at a unit wavelet (3e-6
+  to 2e-5). The models those arrays are built from lie outside the scale:
+  with velocities, the gradients in the moduli are denormal at 1e-2 times a
+  unit wavelet, where vp, vs, rho of the displacement explosion are off by
+  about 1e-4 (`PropSEM` by 3e-6); a misfit times `2**40`, with the gradients
+  divided by it again, brings them to 3e-6 to 5e-6 down to 1e-4 times the
+  wavelet. The ranks of a domain decomposition run at
+  one scale, each rank's peak going through an all-reduce (max), one float64
+  per backward: with a scale per rank the 2-GPU gradient was off by 0.21 to
+  0.29 from the single-domain one. `SEMGraphGradRunner` picks the scale
+  inside its captured backward, again at every replay. A call inside
+  `PropSEM.forward` is not scaled a second time; the receiver term of the
+  illumination takes the call's own scale back out. It costs 0.3-1.1 ms per
+  `SEMCudaPropagator` call on an RTX 6000 Ada, about 1 % of a two-strip
+  `SEMModelParallel` call, and nothing measurable under `SEMGraphGradRunner`.
+- SEM, Biot: the gradients in rho, rho_f, m and b go through the backward of
+  the drag operators' `torch.linalg.matrix_exp`, which is the less accurate
+  the larger its cotangent (against mpmath: 3e-15 at 1, 7e-10 at 2**20, 6e-4
+  at 2**40). With `sum(d**2)` and a wavelet of 1e15 they were off by 2e-2 to
+  3e-2 on both impls, and eager float64 was off by up to 2.3e-4 in m under
+  the misfits of `test/sem/test_sem_c_biot2d.py`. The scaled backward above
+  takes them to float32's error up to 1e12 times a unit wavelet. At 1e15 the
+  cotangent still carries the forward wavefield's size, so the exponential
+  runs its own backward at a power of two too
+  (`sweep.sem.backward_scale.matrix_exp`): m and b are within 3.7e-6 and
+  3.3e-6 of float64 there on `impl='c'` (eager float32 3.9e-6 and 3.1e-6),
+  where the records' scale alone left them at 3e-5 to 5e-5.
+- `impl='c'`: the CUDA core keeps float32 denormals. It is built
+  `--use_fast_math --ftz=false`, fast math without the flush to zero, which
+  read and wrote every value below FLT_MIN (1.18e-38) as 0. With the flush
+  the SEM gradients of a large model lost their weak parts even with the
+  scaled backward above: an `ElasticSEM3D` solid 100 times the size of the
+  test meshes (dh 2 km) was off by 0.15 in vp against eager float64 under a
+  unit wavelet and by 1.3 at 1e-2 times it, and one 10 times larger by 0.14
+  at 1e-4; now 2.4e-6, 3.3e-6 and 4.8e-6, as eager float32 (1.9e-6, 1.8e-6,
+  4.7e-6). On the FD equations the part of a gradient that underflow
+  changes (against the same run with the wavelet and the data times 2**20)
+  falls from 6e-7 to 1e-6 to below 1e-12 on elastic2d and from up to 1.6e-5
+  to 4.7e-6 on elastic3d with int8 boundaries (none on acoustic2d and
+  acoustic3d). With the wavelet at 2**-30 times a unit one, nine FD equations
+  (elastic, DAS, staggered elastic TTI, elastic Born, visco-elastic and the
+  first-order VTI ones) returned zero for some or all of their gradients on
+  `impl='c'`, where eager float32 was off by 3.5e-5 to 0.59; now `impl='c'`
+  is off by at most 1.5 times eager's error (`DASZhao`, 0.47 against 0.31 in
+  vs) and mostly by less (`Elastic` 8.7e-4 against 5.3e-3, `Elastic3D`
+  2.1e-2 against 6.1e-2). A GPU computes on denormals at full speed: the
+  step time of 3-D SEM and FD runs moved by at most 0.4% on an RTX 6000 Ada
+  (2% on a small, launch-bound SEM run, from one slow round) and 0.9% on an
+  A100. Results move by up to 1e-6 in
+  the records and 1.8e-5 in the gradients (elastic3d, int8 boundaries), so
+  bitwise baselines recorded with an earlier core no longer match. Float32
+  atomics (source injection, the SEM assembly) flush in
+  hardware whatever the build. The device's int8 and fp16 boundary
+  quantizers guarded 1/max|block| with `max > 0` and leaned on the flush to
+  read a denormal maximum as 0: without it elastic fp16 boundary saving came
+  back NaN. They now store a block whose reciprocal overflows as zeros, as
+  the host core does. A core cached by an earlier tree is rebuilt (the flags
+  are part of its stamp). The host (CPU) core still flushes: x86 pays a
+  microcode assist on every operation with a denormal (2.3-2.5x).
+- SEM, `impl='c'`: the 3-D displacement classes (`ElasticSEM3D`,
+  `ElasticSEM3DDeformed`) lost the weak part of their gradients in a large
+  model, with the misfit scaled up too. Their imaging kernels formed the
+  products of the forward and adjoint gradients first and multiplied the
+  quadrature weight in last, so their partial sums were the result divided
+  by the weight, which grows as h**3 with the element, and in large elements
+  they fell below FLT_MIN. The weight now goes into the adjoint's gradients
+  first, the order of eager's backward. In a model 2**7 times the test meshes
+  with the wavelet at 2**-14 and the misfit times 2**40, vp is within 4.9e-7
+  (`ElasticSEM3D`) and 3.4e-7 (`ElasticSEM3DDeformed`) of eager float64,
+  eager float32 within 3.6e-7 and 3.3e-7, where `impl='c'` was off by 2.5e-4
+  and 2.6e-4 (A100); in a solid 100 times the test meshes at 1e-4 times a
+  unit wavelet with the misfit times 2**40, within 1.6e-6 (eager float32
+  1.5e-6) where it was off by 3.1e-4. The step time is the same within 2%
+  (A100).
+- `AcousticVRZ`, `AcousticVRZ3D`, `impl='c'`: the z gradient overflowed where
+  eager's stayed finite. The gradient kernels formed lambda vp**2 z grad p
+  first and multiplied by dt**2 last, up to 1/dt**2 (1e6 at dt = 1e-3) times
+  the largest product of eager's backward; they now multiply dt**2 into
+  lambda first. On the model of `test/test_c_gradient_scale.py` the z
+  gradient stays finite up to 2**48 times a unit Ricker in 2-D and 2**52 in
+  3-D (eager up to 2**46 and 2**50), where it overflowed from 2**40 and 2**44.
+  The step time is the same within 1% (A100).
+- SEM: a receiver exactly on an element edge, face or corner was located in
+  whichever element the search tried first. On a Quad9 / Hex27 mesh that order
+  follows the element centres' round-off, so the float32 and the float64 mesh
+  of one model took opposite sides (205 of a 2-D model's 633 edge grid points;
+  in 3-D the y faces), and `impl='c'`, which runs float32, read other elements
+  than an eager float64 run. The fields the elements hold apart jump across the
+  edge: there the Biot records (`BiotVSSEM2DDeformed`, `BiotVSSEM3DDeformed`)
+  differed by 2.5e-2 in `qz` and 5e-4 to 3e-3 in the stresses. On a Quad4 /
+  Hex8 mesh `int(x / dx_e)` put the point on the lower side wherever a grid
+  spacing float64 does not hold (0.1, 7.3) rounds the quotient down. Every mesh
+  now puts a point on a face in the element with the higher index along each
+  axis (to its right, below it, at larger y), at local coordinate -1 there, in
+  both dtypes; on a float32 Quad9 / Hex27 mesh the band that counts as on the
+  face grows with the largest coordinate over the element size (a 58 km line
+  of 29 m elements puts its edge points 1.1e-4 off the edges, past the fixed
+  1e-4 there was). The element-local records of such receivers now come from
+  those elements; float64 took the one above before, and in 3-D mostly the
+  lower one in x and y. Continuous fields change at round-off. Sources are
+  stamped on the shared nodes, or by `EdgeStamp` over every element at the
+  point, and do not change, except a moment source on a long float32 mesh that
+  the fixed band missed, now spread over the elements there too. On
+  `AcousticElasticSEM2D` a receiver exactly on the sea floor takes the rock's
+  recipe in both dtypes (`p` is `-kappa div u`); put a hydrophone just above
+  the floor.
+- A source or receiver outside the model ran without a word, and what it gave
+  depended on where it sat and on the impl. In the absorbing pad it was damped
+  (ten cells in, a 2-D acoustic record had lost a quarter of its amplitude);
+  in the last few pad cells and in the stencil halo `impl='c'` and
+  `impl='eager'` disagreed by 30% to 100% (a halo receiver recorded zeros on
+  `impl='c'`); beyond the runtime grid `impl='eager'` refused the source with
+  its padded indices while `impl='c'` skipped the cell and returned a zero
+  record. Every impl now raises the same `ValueError` before running for a
+  point outside `0 <= c <= n - 1` on any axis, with the point's own
+  coordinates: one source per shot, an encoded super-shot, receivers,
+  per-shot models, `location_interp` (the point itself; its weights may still
+  reach into the pad), 2-D and 3-D. A geometry that extends past the model
+  now needs a larger model.
+- SEM: `SEMCudaPropagator` picked its kernels by `isinstance`, so a class that
+  subclasses a CUDA-routed equation without having a route of its own ran its
+  parent's kernels when the propagator was called directly, without an error:
+  `ViscoAcousticPotentialSEM2D` on `AcousticPotentialSEM2D`'s,
+  `ViscoElasticSEM2DDeformed` on `ElasticSEM2DDeformed`'s. The two lost their
+  attenuation (on an A100, 0.30 and 0.55 relative L2 from eager at Q = 20;
+  `ElasticSHSEM2DDeformed` now has a row of its own, see Added). The dispatch, the
+  shot-batch and CUDA-graph paths and the boundary-saving and checkpoint
+  predicates now match the exact class, and those calls raise
+  `NotImplementedError` (use `impl='eager'`).
+  `SEMGraphGradRunner(...)(wavelet, eq=...)` refuses an equation of another
+  class than the one it graphed. `PropSEM` already checked the exact class and
+  is unchanged.
+- `Acoustic1st` defaulted to `backend='jax'`, alone among the equation classes,
+  so `Acoustic1st(device=...)` raised `ModuleNotFoundError: No module named
+  'jax'` where jax is not installed. It now defaults to `'torch'` like every
+  other class; pass `backend='jax'` for `PropJax`.
+- `AcousticVTI1st` / `AcousticVTI1st3D` with `impl='c'` and
+  `Ckpt(mode='recursive')`: the compiled recursive-checkpoint backward is not
+  implemented, but the request was accepted and failed with a `RuntimeError`
+  at the first backward, after the whole forward. It is now refused at
+  construction, as for the other classes without one; use
+  `Ckpt(mode='chunk')`.
+- Domain decomposition: every `ModelParallel` built its own sub-groups with
+  `dist.new_group`, and torch.distributed keeps a group -- under NCCL a
+  communicator whose buffers live outside the torch allocator -- until
+  `destroy_process_group`, so deleting the instance (with `gc.collect()` and
+  `torch.cuda.empty_cache()`) freed none of it. A script that builds one
+  `ModelParallel` per iteration lost one communicator per build until the card
+  ran out of memory: 76 MiB per build for a 2x2 mesh on four A100 PCIe cards
+  (NVLink pairs), 868 MiB for a 1x2 mesh on an NVLink pair, more where NCCL
+  opens more channels. `ModelParallel` now takes its groups from the new
+  `sweep.parallel.mesh.shared_mesh`, which builds them once per grid and
+  process; records and gradients are bit-identical.
+
+### Changed
+- **`Acoustic` (2-D) on `impl='c'`: one launch a step for the sources and
+  receivers.**  The forward's source injection and receiver sampling, and the
+  backward's adjoint-source injection and source-wavelet sampling, each ran as
+  two tiny launches a step; they are now one (a block per shot adds the
+  sources, then reads the receivers).  Records and gradients are bit-identical
+  (Full, boundary saving and checkpointing, orders 4-16, CPML 20 and 50 cells,
+  free surface on and off, a receiver on each source cell).  Launches per step
+  4 -> 3 forward, 8 -> 6 with the backward.  On small grids, where each step is
+  ~10 us and the launches are most of it, a call runs 3-17% faster (forward)
+  and 0-29% (gradient) at 128^2-512^2 with a 50-cell CPML, most at one shot on
+  the smallest grids (RTX 6000 Ada, 1 and 4 shots); 1024^2 and up are
+  unchanged.  Other equations keep the two launches: the
+  generic driver takes the one-launch hooks only where an equation has them.
+- SEM: `build_axis_aligned_quad9` and `build_topography_quad9`, and through
+  them `PropSEM` on the 2-D `Deformed` equations and the 2-D DD strips, pack
+  the per-element control nodes with tensor operations instead of a Python
+  loop over the elements. A 310 x 515 element mesh builds in 0.010 s instead
+  of 44.7 s on an A100 and in 0.052 s instead of 23.2 s on the CPU; the loop
+  was most of a 2-D `PropSEM`'s first call. The meshes are unchanged bit for
+  bit.
+- SEM: `BoundarySaving()` on the acoustic paths (`AcousticPotentialSEM2D` and
+  `ElasticSHSEM2DDeformed` on its kernels, `AcousticSEM3D`,
+  `AcousticSEM3DDeformed`, the fluid of `AcousticElasticSEM2D`; single domain
+  and DD strips, `impl='c'` and `'eager'`) rings the wavefield alone (`chi`,
+  `u`) and none of the C-PML memory fields. On the ring the reverse march
+  takes the memories as zero and sets the stiffness force from the three field
+  levels the ring holds, `w_sum = ((chi^{k+1} - 2 chi^k + chi^{k-1}) / dt^2 -
+  M^{-1} f^k) / kappa`; off the ring nothing changes. A ring node holds one
+  field instead of five (2-D) or seven (3-D). With `bs_band_mode='rim'` the
+  element rings of `ElasticSEM2DDeformed` and of the coupled path's solid hold
+  the band's first element layer, as the node ring does, instead of the whole
+  band. Peak memory of one forward and backward, full band / rim (RTX 6000
+  Ada; 2-D 97 x 193, 1500 steps; 3-D 41 x 41 x 65, 500 steps): the potential
+  form 291 / 72 MB -> 119 / 44 MB, `AcousticSEM3D` 2180 / 552 MB -> 726 / 260
+  MB, the coupled path 1432 / 933 MB -> 1064 / 289 MB, `ElasticSEM2DDeformed`
+  rim 796 MB -> 220 MB; a 161^3 `AcousticSEM3D` DD rank over 1000 steps 6314 /
+  1453 -> 2331 / 682 bytes per node. One forward and backward on the 2-D and
+  3-D grids takes 0.39 to 1.0 times as long as before (A100 and RTX 6000 Ada;
+  fp32, bf16 and int8 rings; single domain and DD). With an fp32 ring the
+  gradients stay at the save-all tape's run-to-run floor.
+- SEM: a `'bf16'` or `'int8'` ring (`BoundarySaving(storage_dtype=...)`) on
+  those paths keeps its nodes on the model (the model's edge line with
+  `bs_band_mode='rim'`, its outermost element layer with `'full'`) in fp32
+  beside it, 4 bytes per node and step; the ring's own save and load kernels
+  write the copy and, in the reverse march, restore those nodes from it. A
+  forward and backward takes 0.995 to 1.003 times as long as without the copy
+  (RTX 6000 Ada and A100; potential, coupled and `AcousticSEM3D` rim rings,
+  bf16 and int8). The vp gradient against eager float64 on a 49 x 65 potential
+  grid (RTX 6000 Ada) goes from 5.1e-04 to 4.7e-06 with a rim bf16 ring, from
+  1.6e-03 to 4.0e-06 with rim int8 and from 1.1e-02 to 5.3e-06 with full int8,
+  the save-all tape being at 4.3e-06; with the source inside the C-PML (a DD
+  strip) rim int8 goes from 1.2e-02 to 4.4e-06 against the single-strip tape,
+  two such tapes differing by 4.4e-06. `AcousticSEM3D` with a rim int8 ring
+  goes from 3.4e-04 to 9.8e-07 (the tape 1.0e-06). The coupled path's solid
+  rings carry no copy: there rim int8 goes from 7.8e-05 / 1.1e-04 / 2.7e-04 (vp
+  / vs / rho) to 3.8e-05 / 1.1e-04 / 2.6e-04 and full int8 from 7.1e-04 /
+  8.9e-04 / 1.0e-03 to 3.4e-05 / 1.0e-04 / 2.6e-04. On eager,
+  `AcousticSEM3DDeformed` already ringed `u` alone, so there the copy adds
+  memory: an int8 ring takes 456 MB instead of 430 MB (rim) and 656 MB instead
+  of 549 MB (full) on the 41 x 41 x 65 grid, for a gradient against `Full()` of
+  1.6e-07 instead of 3.5e-05 and 1.8e-07 instead of 1.5e-04.
+  `AcousticSEM2D` and `AcousticSEM2DDeformed` (eager only) keep the copy too:
+  an int8 ring moves their vp gradient against `Full()` (float64, 49 x 65) by
+  1e-15 instead of 1.1e-04 (rim) and 2.2e-04 (full). Their ring holds `u`
+  alone, so the copy adds memory: a forward and backward of `AcousticSEM2D` on
+  the 97 x 193 grid over 1500 steps peaks at 22.1 MB instead of 18.8 MB (rim
+  int8) and 54.4 MB instead of 37.5 MB (full int8), float32, on an A100 and an
+  RTX 6000 Ada alike (`AcousticSEM2DDeformed` 0.6 MB above both), in 0.94 to
+  1.05 times the time on the A100 and 0.99 to 1.04 on the Ada.
+- SEM: the per-step scale of an int8 node ring (its largest |field|, per shot)
+  is reduced by one block per 2048 ring nodes, at most 1024 per shot, instead
+  of one block per shot; the scales are bitwise those of before. With an int8
+  ring a forward and backward took 1.10 to 3.77 times as long as with an fp32
+  ring on an A100 and 0.95 to 2.23 times on an RTX 6000 Ada, and now takes
+  0.96 to 1.11 and 0.96 to 1.07 times (the grids above; the potential form,
+  the coupled path and `AcousticSEM3D`, single domain and an `AcousticSEM3D`
+  DD pair, full band and rim). `AcousticSEM3D` with a full band on the A100:
+  0.61 s -> 0.17 s, its scale kernel 458 ms -> 5.5 ms of GPU time.
+- Core C ABI 5 -> 7 (with `single_step_launch` above): the forward and
+  backward input structs of the SEM
+  acoustic, fluid-solid and 3-D C-PML entries end with `band_edge_idx` (the
+  order a bf16 / int8 node ring is stored in: `band_idx` with its `n` nodes
+  on the model first, whose copy the ring's kernels find by position;
+  `band_idx` keeps its own order) and `band_edge` (the copy, `(nt, B, n)`
+  fp32); their memory-ring fields stay and must be empty. A core built from
+  an older tree is refused.
+- SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
+  now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
+  is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second
+  derivatives need `impl='eager'`, as on the other classes with CUDA kernels.
+- Docs: the SEM user guide is split into five pages. `user-guide/sem.md` keeps
+  the solver call, meshes, models, sources, receivers and snapshots;
+  `sem-memory.md` has eager speed, shot batching and boundary saving,
+  `sem-physics.md` the plane waves, anisotropy, attenuation, SH and Biot,
+  `sem-parallel.md` the domain decomposition, and `sem-validation.md` the
+  comparisons with SPECFEM2D and SPECFEM3D, the Biot checks, the
+  boundary-saving and multi-GPU measurements and backend parity. The
+  implementation notes (ring and tape layout, the CUDA driver modules, how the
+  domain decomposition matches the single-domain adjoint, the attenuation
+  memory updates and the nonlinear fit, the sea-floor coupling in the C-PML,
+  the plane-wave loads, the Biot discretisation and its CUDA kernels) move to
+  the new developer page `dev/sem_internals.md`. `sem.md` gains a "Choosing an
+  equation" section with a table of what each class runs on `impl='c'` (boundary
+  saving, shot batch, domain decomposition, illumination). Links into the old
+  page's sections point to their new pages.
+- Docs: the pure-qP VTI / TTI derivation page moved from the user guide
+  (Core concepts → Equations) to the API reference as
+  `api/equations/acoustic_vti.md`, where it now also carries the class
+  reference of `AcousticVTI`, `AcousticTTI` and their Born equations.
+- `PropSEM`: three refusals now name the classes that would do. An `abcn` for
+  a class without a C-PML lists the classes of the same medium that take one
+  (for `ElasticSEM3D`: `ElasticVSSEM3D`, `ElasticVSSEM3DDeformed`, and that
+  they are another formulation); a `topography` on a flat-mesh class names its
+  curved-mesh class; a `shape` of the other dimension lists the counterparts.
+  The messages keep their previous text and add to it.
+- Examples: the Wavefields and Anisotropic notebook groups repeated the
+  per-equation notebooks under FD equations and are folded into them. Ten
+  notebooks are removed (04, 05, 06, 10, 16, 28, 29, 30, 40, 62); what only
+  they showed is now a section of the FD notebook of the same equation: the
+  two attenuation switches and the loss with distance (69 `ViscoAcoustic`),
+  `Qp` and `Qs` one at a time and the constant-Q band (75 `ViscoElastic`),
+  viscosity and the slow wave (77 `Biot`), a shear-only interface
+  (72 `PseudoelasticP`), and the shear artefact with the δ = ε disk around the
+  source (71 `AcousticVTI1st`; the disk has to be about two wavelengths wide,
+  an 8-cell disk does not remove the artefact). The other Wavefields notebooks
+  become "Wavefield topics", joined by elastic TTI in 3-D (27); pure-qP LSRTM
+  (34) moves to Imaging. The notebook counts on the Examples page are
+  corrected.
+
+## [0.3.7] - 2026-12-02
+
+### Fixed
+- Apple GPUs (MPS): sweep runs there on the eager backend. MPS has no
+  float64, and 0.3.6 cast device tensors to float64 in several places, so
+  every generated equation failed at construction with
+  `RuntimeError: Undefined type Double` (the stencil taps were cast before
+  they were moved to the CPU), and so did the qP family, `PseudoelasticP`,
+  `ViscoElastic`, every SEM run with topography, every Biot SEM run and SEM
+  illumination. The float64 setup work now runs on the CPU and returns in the
+  caller's device and dtype, keeping the autograd graph; float64 work inside
+  the time step stays on the device where the device has float64 (CPU, CUDA:
+  unchanged) and moves to the CPU on MPS (`sweep._float64.float64_device`);
+  SEM illumination sums in float32 on MPS (`accumulate_dtype`). CPU and MPS
+  agree to float32 round-off (record 2e-7, gradient 8e-8). A test guard,
+  `NoDeviceFloat64`, raises on any float64 tensor on a non-CPU device, so a
+  CUDA run catches what would fail on MPS. Measured on an M3 Max (36 GB),
+  42 of the 62 notebooks run to the end on MPS; the ones that need
+  `impl='c'` or several NVIDIA GPUs stop at the top with a message
+  ([Installation, macOS](https://sweepx.deepwave.group/solver/getting-started/installation/#macos-apple-silicon)).
+- `impl='c'` gradients with more than one shot: `Acoustic3D`'s wavelet
+  gradient and `ElasticTTI2nd`'s rho gradient (CUDA and host core). The two
+  per-source kernels behind them (`accumulate_source_grad_3d`,
+  `tti2nd_rho_grad_source_correction`) read the shot from `blockIdx.y` and the
+  source from `blockIdx.x`, while their launch grid puts the shot in
+  `blockIdx.x` and the source in `blockIdx.y * blockDim.x + threadIdx.x`, as
+  every other per-source kernel does; only shot 0 was visited. The Acoustic3D
+  wavelet gradient of every later shot stayed zero, and the source-cell term of
+  ElasticTTI2nd's rho gradient was added for shot 0 only. Both kernels now use
+  the launch grid's layout. Two shots against eager (relative L2): Acoustic3D
+  wavelet gradient 0.51-0.54 before, 2-4e-3 after (one shot: 3-4e-3);
+  ElasticTTI2nd rho gradient 0.47-0.89 before, ~1e-6 after. Single-shot
+  gradients, and every other gradient of a multi-shot run, are bit-identical.
+- On torch 2.6 to 2.8 a compiled eager step with its CPML memories on the
+  absorbing strips -- `EagerOptions(cpml_strips=True)`, and now the 3-D default
+  -- raised `InternalTorchDynamoError` ("unexpected keyword argument
+  'dynamic_attributes'") from inside Dynamo, past the compile fallback: their
+  Dynamo fails on the slice of a `NamedTuple`, with which each strip-held field
+  was rebuilt. The fields are rebuilt field by field now, and the step
+  compiles there (3-D gradients through Inductor on a GPU matched the
+  uncompiled step to 1.3e-6). The same tensors make the same `Strips`, so
+  other torch versions trace the same graphs as before.
+- A core build killed midway (SIGKILLed by a timeout, a restarted notebook
+  kernel, a cancelled job) no longer hangs every later build in the same
+  extension directory. Its lock file stayed behind, and the next process
+  waited on it until someone deleted it by hand; with `impl='auto'` building
+  the host core on a CPU device's first run, that could be any CPU run. The
+  lock (staging, CUDA core, host core) now names its holder, and a waiter on
+  the holder's machine removes it once that process has exited; the process
+  that takes the lock then checks the holder's work instead of assuming it was
+  done. On Linux ninja runs under a launcher that has it SIGTERMed when the
+  process that started it dies, so when that process alone is killed (a
+  subprocess timeout, `kill -9`) its compilers stop instead of running beside
+  the next build. A holder on another machine is still waited on.
 - The eager default, `memory=Ckpt` with `torch.compile` on, no longer fails the
   first forward of a CPU process in grad mode with "PyTorch's device state was
   initialized in the forward pass of a Checkpoint" -- on
@@ -245,6 +1028,57 @@ and this project adheres to
   as well; GPU results are unchanged bit for bit.
 
 ### Added
+- **Sources and receivers between grid points**: `PropTorch(...,
+  location_interp='linear' | 'hicks', hicks_halfwidth=4)` takes fractional
+  `(x, [y,] z)` grid indices. Each point is spread over the grid points around
+  it (bilinear/trilinear, or the Kaiser-windowed sinc of Hicks 2002 on
+  `2 * hicks_halfwidth` points per axis); on `impl='c'` and `'eager'`, every
+  memory strategy, one shot, several shots and encoded shots. A point on the
+  grid stays one point, so whole-index runs are unchanged bit for bit. On a
+  homogeneous 2-D model the median misfit of off-grid receivers to the analytic
+  solution was 1.0 % (15 Hz) and 2.8 % (25 Hz) with `'hicks'`, the same as with
+  every point on the grid (0.8 %, 2.9 %), against 14 % and 23 % rounded to the
+  grid. Weights that would fall beyond a free surface, above the topography or
+  outside the padded grid raise. Not on `PropJax`, curvilinear grids or domain
+  decomposition. Docs: `docs/user-guide/propagators.md#location-interp`;
+  notebook 86 (*Wavefields*); the agent skill's conventions and
+  `references/propagators.md`.
+- **From-scratch notebooks** (new *From scratch* section of the examples,
+  78–85): an acoustic finite-difference simulator and FWI written step by step
+  in plain PyTorch, for readers new to FWI. Finite-difference weights and the
+  2-D Laplacian; time stepping, the CFL limit and numerical dispersion; a
+  damping layer and the free surface; a batched forward function; the gradient
+  by autograd with a finite-difference check; a hand-written adjoint that
+  matches autograd to rounding error; an inversion of Marmousi; gradient
+  checkpointing and the same problem solved with `Acoustic`.
+- **FD equation notebooks** (new *FD equations* section of the examples): one
+  notebook per finite-difference equation, each with a parameter cell for the
+  source and receiver types, the list of what the equation accepts, wavefield
+  snapshots, shot gathers, and its Born and 3-D versions where they exist. Notebook 63
+  (`Acoustic`: a marine model with a salt dome, surface and borehole lines,
+  free surface, `AcousticBorn`, `Acoustic3D`, Marmousi), 64 (`Elastic`: a land
+  model with a weathering layer, explosion and vertical and horizontal forces
+  on `vx` / `vz`, `ElasticBorn`, `Elastic3D`) and 65 (`DASZhao`: surface and
+  borehole fibres next to geophones, straight and helical fibres, `DASMu` with
+  a free surface, `DASZhao3D`), and 66–77 for the rest: `Acoustic1st`
+  (up/down separation on ocean-bottom nodes), `AcousticVRZ` / `AcousticVRR`
+  (density-only reflections, `AcousticVRZ3D`), `AcousticCurvilinear`,
+  `ViscoAcoustic` (a gas cloud), the pure-qP `AcousticVTI` / `AcousticTariq` /
+  `AcousticTTI` (with `AcousticTTIBorn`), `AcousticVTI1st` (with the 3-D form),
+  `PseudoelasticP`, `ElasticVRR`, `ElasticCurvilinear`, `ViscoElastic`, the three
+  elastic TTI discretisations, and `Biot` (slow waves at a brine–gas contact).
+- `impl='c'` runs `AcousticVTI`, `AcousticTTI`, `AcousticVTIBorn`,
+  `AcousticTTIBorn`, `ElasticBorn` and `ViscoAcoustic` on a CPU device: the
+  host core now builds every `PropTorch` equation (only the SEM kernels stay
+  CUDA-only). The visco-acoustic spectral step runs its 2-D FFT on pocketfft
+  (header-only, BSD-3, `csrc/host/third_party/pocketfft`) in the host core;
+  cuFFT stays on CUDA. The six run their kernels on the plain virtual-grid
+  launcher (no SIMD row split yet). Each matches eager on the CPU as closely
+  as the CUDA core does (ViscoAcoustic and ElasticBorn within 2.5e-6 of the
+  CUDA core), and is bit-identical run to run and at any thread count. The
+  CUDA core's machine code is unchanged (SASS and register use of the touched
+  translation units identical on sm_70-sm_90). The visco-acoustic cuFFT work
+  area is now sized by the core of the model's device.
 - Domain decomposition of the eager propagator: `ModelParallel(prop, mesh,
   exchange_steps=...)` with an `impl="eager"` propagator runs one tile per
   rank -- x strips in 2-D, an x/y tile grid in 3-D -- by autograd alone -- each tile is the single-domain eager
@@ -365,214 +1199,93 @@ and this project adheres to
   backward on the same model. It assembles the full Hessian and the Gauss-Newton
   matrix of a small model with `hessian_vector_products`. The user guide
   (*Propagators*, "Second derivatives") and the Agent Skill describe the routes.
-- **Whole-Earth snapshots** (`simulate(snapshot_times=..., snapshot_field=...)`): the
-  displacement or velocity of the whole Earth after the given steps at the nodes of the mesh,
-  the outer core's from its potential (`GlobeSEM3D.whole_earth`: `∇χ + χ∇ln ρ`, the
-  `w|J|`-weighted mean at shared nodes); eager, one device. They used to be the solid's
-  displacement alone. `SEMPropagator` takes its snapshots through `_snapshot`, which a
-  subclass may override (the other equations' snapshots are unchanged). Notebook
-  `70_sem_global_cutaway_movie`: the 1994 Bolivia earthquake through PREM as a cut-away
-  movie.
-- **Whole-Earth SEM, `sweep.sem.globe`**: the solid crust, mantle and inner core
-  in displacement and the fluid outer core in SPECFEM3D_GLOBE's potential
-  (`u = ∇χ + χ∇ln ρ`, `p = −ρχ̈`), coupled across the CMB and the ICB, on an
-  unstructured hex mesh. `cubed_sphere_mesh` (six chunks around a central cube,
-  PREM's discontinuities as element boundaries; `doubling=SPECFEM_DOUBLINGS` halves the
-  lateral resolution three times on the way down, as SPECFEM),
-  `read_specfem_mesh` (SPECFEM3D_GLOBE's `DATABASES_MPI`, all slices and regions
-  merged), `prem_on_mesh`, `GlobeSEM3D` and `simulate` (CMTSOLUTION sources to
-  North/East/up seismograms at STATIONS, SPECFEM's time axis), eager and CUDA
-  (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
-  `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
-  conventions the 30-minute records of 129 stations agree with its
-  double-precision run to 3e-12; the CUDA step takes 1 ms there. Any 3-D model
-  enters as values on the GLL nodes. `simulate(impl='eager')` compiles its step
-  with `torch.compile` by default, as `PropSEM` (`eager_options=`;
-  `EagerOptions(use_compile=False)` runs it uncompiled). Notebook
-  `62_sem_global_prem`, user guide "Whole Earth".
-- **Faster whole-Earth steps on CUDA** (`impl='c'`): gravity computed within the
-  stiffness kernel's pass (a kernel of its own had cost as much as the stiffness), the
-  three standard linear solids' memory variables loaded together (the adjoint of the
-  attenuation 2.8 times faster), the stations recorded one warp each, the checkpoint tape
-  keeping each step's force (one stiffness evaluation less per backward step), and the
-  stations' locations kept on the mesh (0.5 s less on every later `simulate`). On
-  SPECFEM's NEX = 32 mesh a step went from 0.78 to 0.73 ms elastic and from 2.42 to
-  1.94 ms with the full 1-D physics, a gradient step from 3.64 to 3.17 ms elastic and from
-  12.6 to 8.4 ms with the full physics; the elastic gradient keeps the force on its tape
-  (30 minutes: 18.6 GiB, was 14.5 GiB). The TI (and fully anisotropic) elements' `Δc : ε`
-  and its gradient are now part of the stiffness and imaging kernels' pass, in an
-  instantiation of each kernel that runs the TI elements alone (the driver passes the other
-  elements after the TI list), instead of kernels of their own that gathered, differentiated
-  and scattered again: on SPECFEM's NEX = 64 one-crust mesh with every term (43% of the
-  solid elements TI) a step went from 7.19 to 6.72 ms (SPECFEM under MPS on the same card:
-  6.85 ms), on the NEX = 32 PREM mesh from 1.95 to 1.89 ms and a full-physics gradient step
-  from 8.16 to 7.89 ms.
-- **Faster compiled eager whole-Earth step in fp64** (`impl='eager'`). Compiled, the
-  step's derivatives of the gathered displacement, the metric and the stress were one fused
-  kernel that in fp64 needed more registers than a thread has and spilled (18 of the 20 ms
-  of an elastic step on an A100); the derivative along the contiguous axis is now a GEMM in
-  fp64, whose input makes Inductor write the gathered field once. The gravity's `ρHs`, a
-  product of node values, is assembled as `Σ_e w|J|` times `ρHs` instead of element by
-  element, which had pushed the divergence's kernel over the same limit. On SPECFEM's
-  NEX = 32 mesh an fp64 step went from 19.9 to 3.8 ms elastic and from 44.9 to 9.2 ms with
-  the full 1-D physics, an elastic fp64 gradient step from 46 to 13.6 ms; fp32 keeps its speed.
-- **Faster compiled eager whole-Earth step with memory variables** (`impl='eager'`):
-  each attenuation memory variable is a state field of its own
-  (`GlobeSEM3D.init_state`: `5 L` fields `R_lj` and the five strain components, no
-  longer two `(L, 5, ...)`/`(5, ...)` arrays), so their update joins the stress's kernel,
-  which reads them anyway, instead of reading them all again; `simulate`'s sources are
-  `NodeLoad`s on their elements' nodes that the step adds to its force, instead of three
-  whole arrays scaled by the wavelet every step; and the CMB/ICB pressure goes into the
-  force's buffer. On SPECFEM's NEX = 32 mesh an fp32 step went from 3.6 to 2.3 ms with
-  the memory variables, from 4.6 to 3.5 ms with the full 1-D physics and from 2.0 to
-  1.9 ms elastic; fp64 from 7.3 to 4.9, 9.2 to 7.6 and 3.8 to 3.6 ms. Without checkpoints
-  the full physics' fp64 gradient keeps 0.93 GiB a step on its tape (was 0.68 GiB).
-- **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
-  the element layer under each given radius is a conforming 2:1 transition, 28
-  hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces
-  carry one symmetric pattern, so the six chunks meet at their edges whatever their
-  orientation. With `SPECFEM_DOUBLINGS` (under the Moho, 1650 km and 3860 km deep)
-  `nex = 32` has 38 560 elements instead of 327 680; against SPECFEM at `NEX = 64`
-  the records converge (median relative L2 below 150 s: 4.3e-3 at `nex = 32`, where
-  SPECFEM's own `NEX = 32` is at 5.9e-3; 1.3e-4 at `nex = 64`).
-- **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
-  SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
-  (memory variables in the stress and their discrete adjoint, checkpointed).
-  `q_attenuation` fits `Q_mu` over the band by least squares (SPECFEM fits by a
-  simplex search; the two `Q(ω)` agree within 0.4 %), `specfem_period_band(nex)` gives its band, `memory=False` is its
-  `PARTIAL_PHYS_DISPERSION_ONLY`, `specfem_attenuation` reads a run's files. On
-  SPECFEM's NEX = 32 mesh with its relaxation times the 30-minute records agree with its
-  double-precision run to 2e-10 with and without the memory variables. Notebook
-  `63_sem_global_attenuation`.
-- **Transverse isotropy of the whole Earth** (`sweep.sem.globe.anisotropy`):
-  SPECFEM3D_GLOBE's radial-axis TI (the 21 `c_ij` of the Love parameters rotated
-  to each node's radial frame), eager and CUDA, with attenuation too,
-  differentiable in `kappa`, `mu`, `kappah`, `muh` and `eta`. `prem_ti_on_mesh`
-  (PREM's TI upper mantle), `specfem_transverse` (a run's own arrays). On
-  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
-  run to 2e-12, with attenuation to 2e-10. Notebook
-  `64_sem_global_transverse_isotropy`.
-- **Gravity of the whole Earth** (`sweep.sem.globe.gravity`): SPECFEM3D_GLOBE's
-  `GRAVITY` (Cowling: the background field of PREM's density acts on the solid,
-  the outer core and the CMB/ICB coupling; the potential's perturbation is
-  neglected), `g(r)` the exact integral of PREM's density polynomials, eager and CUDA, with attenuation and
-  TI too. `GlobeSEM3D.build(..., gravity=True)`, `gravity_tables()`. On
-  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
-  run to 4e-4, the accuracy of SPECFEM's own `g(r)` (the integral of a spline through 640
-  samples of the density, up to 1.8e-3 off). Notebook `65_sem_global_gravity`.
-- **Rotation of the whole Earth**: SPECFEM3D_GLOBE's `ROTATION`, the Coriolis
-  term in the solid (from the half-step velocity) and the outer core's memory
-  arrays, eager and CUDA (its discrete adjoint too), with gravity, attenuation
-  and TI. `GlobeSEM3D.build(..., rotation=True)` (`Ω = 2π / 24 h`, or a rate in
-  rad/s). On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
-  double-precision run to 1.2e-12, with gravity to 4e-4. Notebook
-  `66_sem_global_rotation`.
-- **Ellipticity, topography and the ocean load of the whole Earth**
-  (`sweep.sem.globe.shape`, `sweep.sem.globe.ocean`): `EarthShape(ellipticity=,
-  topography=)` (`ε(r)` of PREM's density by Radau's approximation to Clairaut's
-  equation; SPECFEM's ETOPO grid read by `read_topography`) stretches `cubed_sphere_mesh(..., shape=)` as SPECFEM's mesher
-  and places sources and stations on it; `ocean_load(mesh, topo)` is its `OCEANS`
-  (eager and CUDA, with its adjoint). `specfem_shape` / `specfem_ocean_load` read a
-  run's. On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
-  double-precision run to 1.4e-12 with the ocean load and to 7e-5 with ellipticity (the
-  accuracy of SPECFEM's own `ε(r)`, 8e-4 off at the surface).
-- **Full anisotropy of the whole Earth**: `GlobeSEM3D.build(..., anisotropy=)` takes
-  21 `c_ij` per GLL node (SPECFEM's `ANISOTROPIC_3D_MANTLE`; on the inner core its
-  hexagonal `ANISOTROPIC_INNER_CORE`), with SPECFEM's attenuation shifts of the
-  tensor, eager and CUDA, differentiable in the `c_ij`. `read_specfem_mesh` reads a
-  run's TI arrays or `c_ij` by what its databases hold, so SPECFEM's 3-D models
-  (with 3-D Q) run on its mesh as they are.
-- **Point forces of the whole Earth**: `simulate` takes `ForceSolution` sources
-  (`read_forcesolution`, SPECFEM's FORCESOLUTION) with its five force time
-  functions and start times; on SPECFEM's NEX = 32 mesh they agree with its run to
-  2e-12. The whole-Earth gradients (`impl='c'`) agree with SPECFEM3D_GLOBE's
-  adjoint kernels (`K_μ`, `K_κ`, `K_ρ`) to 1e-4 and better on its mesh.
-- **The whole Earth on several GPUs**: `simulate(..., devices=[...])` cuts the Earth into
-  lateral column parts (`sweep.sem.globe.dd`), one per device, from one process (for
-  memory), and `devices="dist"` runs one part per `torchrun` process with NCCL point-to-point
-  sums of the shared nodes (for speed); eager and CUDA, records and gradients as on one
-  device (eager to fp64 rounding, CUDA within its own run-to-run spread), every rank getting
-  the whole record and the whole gradient. The CUDA time loop runs its steps and its adjoint
-  steps in phases (`dd_phase` of the globe input structs) so that the shares are summed
-  between them. On four A100s the full physics at NEX = 32 runs 3 times faster than on one
-  (eager fp64; `impl='c'` with the overlap below), an elastic step 2 (forward) to 2.4
-  (gradient) times with the overlap. Against SPECFEM on its NEX = 64 mesh with every 1-D
-  term, eager fp64 on four cards agrees to 3.8e-14 in median, as on one.
-- **The whole Earth on several GPUs overlaps its sums with the work on the inner
-  elements** (`impl='c'`, `devices="dist"`), as SPECFEM does: every part's elements are
-  reordered outer first (those with a node another part holds), a phase stops once the outer
-  elements have made a sum's shares complete, and the shares travel while the inner elements'
-  phase runs (the inner solid elements split between the step's two sums), in the step and in
-  its adjoint step (`dd_phase` 1-6 of the globe input structs, with the element ranges
-  `dd_e_outer`, `dd_f_outer`, `dd_ti_outer`, `dd_e_split`, `dd_ti_split`). The messages are
-  NCCL's own point-to-point calls, made directly (`sweep.sem.globe.nccl`, the library torch
-  loaded) on a stream of the highest priority, with the gathers and the adds on it too: a
-  `torch.distributed` call costs 60-100 µs of CPU, a small part's whole step, and at the
-  default priority the messages waited for the inner kernels' blocks. NEX 32 elastic on A100
-  PCIe cards, each rank pinned to its card's NUMA node, ms per step on 1 / 2 / 4 cards: forward
-  0.73 / 0.43 / 0.37 (was 0.73 / 0.50-0.65 / 0.79), gradient 3.1 / 1.8 / 1.3 (was 3.2 / 2.4 /
-  2.9). Records and gradients agree with one card as one card agrees with itself.
-- **The eager whole Earth on several GPUs replays its steps as CUDA graphs** (`impl='eager'`,
-  `devices="dist"` on CUDA ranks). A forward without a gradient and a checkpointed gradient
-  (`checkpoint_chunk`) capture each rank's chunk of steps once and replay it, as the one-card
-  checkpointed rollout does: the forward chunk (the sources read off the wavelet at a step
-  counter on the device, the steps with the sums' NCCL messages inside, the stations, the
-  checkpoint) and the backward chunk (restore, recompute, `torch.autograd.grad`,
-  accumulate). The part is sliced from the whole equation once a call, its tensors that
-  carry the gradient swapped for leaves, and one `autograd.grad` through the slicing gives
-  the whole equation's gradient (the parts were sliced again every chunk). The sums are
-  NCCL's own point-to-point calls made directly (`sweep.sem.globe.nccl`, now fp32 and fp64,
-  queued on the step's stream). Launched from Python every step with `torch.distributed`'s
-  messages, a NEX 32 part's step had become longer than its GPU work, so more cards made the
-  elastic step slower. A100 PCIe, SPECFEM's NEX 32 mesh, fp32, each rank pinned to its card's
-  NUMA node, ms per step on 1 / 2 / 4 cards before -> after: elastic forward 1.19 / 1.70 /
-  2.03 -> 1.19 / 0.72 / 0.48, elastic gradient 4.54 / 6.11 / 6.69 -> 4.54 / 2.90 / 2.07, full
-  physics forward 3.15 / 2.16 / 2.22 -> 3.15 / 1.78 / 1.03, full gradient 12.2 / 11.0 / 9.88
-  -> 12.2 / 6.54 / 3.96 (NEX 64 and fp64 in the user guide). Slicing the part once a call
-  saves the full-physics gradient about 40 ms a chunk on sweep's NEX 32 mesh; capturing adds
-  about 0.1 s to a forward call and 1-2 s to a gradient. Records and gradients agree with one
-  card to fp64 rounding (sweep's NEX 16 mesh, full physics, 300 s, two and four ranks: 3e-13
-  and 5e-13 per station in median, where one card differs from itself by 2.7e-13). A rank
-  that cannot capture its chunks (a host synchronisation in a step) makes every rank run
-  them from Python as before, after one warning; `sweep.sem.globe.dd.USE_CUDA_GRAPHS = False`
-  turns the graphs off. The full tape (`checkpoint_chunk=None`) still steps from Python.
-- **The compiled eager fp32 whole-Earth gradient is 3.6 times faster** (elastic, SPECFEM's
-  NEX = 32 mesh, A100: 25.4 -> 7.1 ms a step): the backward of the displacement's gradient
-  fused into one kernel that spilled its registers, so the derivative along the contiguous
-  axis is a GEMM wherever a gradient flows through it (as in fp64), with TF32 off; the
-  forward without a graph keeps its multiply-adds. The full-physics gradients are still
-  slower than they should be (5 and 8 times their forward in fp32 and fp64).
-- **The compiled eager whole-Earth step is 1.1 to 2.4 times faster** (`impl='eager'`;
-  SPECFEM's NEX = 32 mesh on an A100, ms a step before -> after): fp32 elastic 1.88 -> 1.19,
-  full physics 3.53 -> 3.13, elastic gradient 7.14 -> 4.57, full gradient 18.2 -> 12.2
-  (`impl='c'` 0.72, 1.94, 3.16, 8.20); fp64 3.54 -> 2.22, 7.56 -> 5.86, 12.8 -> 11.0,
-  61.7 -> 25.8. The gathers and the scatter skip Inductor's bounds check on every indirect
-  load (`aten._unsafe_index` on an int32 copy of `ibool`) and the GLL derivative matrix
-  enters the kernels as constants, which takes the fused stiffness kernel from 207 to 128
-  registers a thread (0.98 -> 0.47 ms) and lets fp64 take all three reference derivatives
-  as multiply-adds without a graph; in fp32 the derivative of a GLL contraction is the
-  contraction with `Dᵀ` (`_GLLContract`, a derivative rule of the operator), so the backward
-  needs no GEMM, while fp64, whose transposed kernels would spill, keeps autograd's
-  derivative and the GEMM along ξ where a gradient flows; the TI elements' 21 `c_ij` are
-  separate tensors (a row selected from the stacked one cost a `select_backward` of all 21
-  rows) and `λ + 2μ`, `λ` and the memory variables' `c_l` are formed from `κ` and `μ` in the
-  step, so the checkpointed backward sums fewer per-step gradients; the metric's nine terms
-  are contiguous arrays. The checkpointed rollout (`memory=Ckpt`, any SEM equation) samples
-  its receivers with `index_select`, whose derivative scatters with atomics where advanced
-  indexing's sorted the indices every step. The records and gradients agree with the step
-  before to rounding (fp64 1e-15 and 1e-14); the first call compiles 15-25% longer, and the
-  full physics' fp64 tape takes 1.08 GiB a step without checkpoints (was 0.93).
-- The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
-  eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
-  two-level form lost the long periods over many steps (a 30-minute run at a
-  quarter of SPECFEM's step was off by 0.6 % below 250 s). The CUDA records on
-  SPECFEM's mesh moved from 1.7e-4 to 1.0e-5 of SPECFEM's.
-- **`sweep.sem.mesh.hexn.HexMesh`**: an unstructured hex mesh of any order
-  (connectivity plus node positions, the metric from the GLL nodes, coincident
-  nodes merged by a KD-tree, faces matched by their nodes). `SEMPropagator`
-  locates and stamps points on it (a moment tensor on a shared face split by
-  solid angle) and `FluidSolidInterface3D.detect` finds its fluid-solid faces,
-  so the existing displacement-form classes run on it unchanged.
+- **`sweep.symbolic`: write a wave equation as a PDE, get an eager equation
+  class.** `PDE([Eq(p.dt2, vp**2 * laplace(p))], name=..., free_surface="zero")
+  .build(ndim=2)` writes the class as Python source (`PDE.source`, `PDE.export`)
+  and runs through `PropTorch(impl="eager")` with autograd gradients,
+  `torch.compile`, eager boundary saving and `cpml_strips`. Supported: second-order
+  fields, any number of them coupled, right-hand sides linear in the fields with
+  model-only coefficients on per-axis second derivatives (`p.dz2`, `p.dx2`,
+  `laplace(p)`) or on fields; C-PML on every second derivative; a pressure-release
+  free surface (flat, per edge in 2-D, topography). First-order staggered-grid
+  systems: `Field("vx", time_order=1, stagger="x")`, `Eq(vx.dt, ...)`, each
+  right-hand side a model-only coefficient times first derivatives of the other
+  fields, taken as forward or backward staggered differences from the fields'
+  declared positions; C-PML (`cpmls`) on every derivative; the step's sub-steps
+  double as the `interior_substeps` of eager boundary saving; no free surface
+  yet. A first-order equation may add dissipative terms, a model-only
+  coefficient times second derivatives of its own field (`nu * laplace(vx)`,
+  `kappa * T.dz2`: unsteady Stokes flow, heat conduction), stepped explicitly
+  with the second-order stencil and no CPML (stable for
+  `dt <= h**2 / (2 * ndim * nu)` at spatial order 2, 0.62 times that at order
+  8); such a class refuses boundary saving, naming the terms, and runs with
+  `Full()` and `Ckpt()`. A 2-D generated class takes per-shot batched models,
+  `(B, nz, nx)`, as `Acoustic` and `Elastic` do. `PDE.latex()` prints the
+  system, and its coefficients' definitions, as LaTeX (`vp` as `v_p`, `sxz`
+  as `\sigma_{xz}`, overridable). `Coefficient("mu", rho * vs**2)` is computed once per run
+  (`prepare_models`); the step's products of models and `dt` (`dt/rho`) once
+  per uncompiled rollout, as in the shipped equations. Anything else raises
+  when the PDE is built. Restating `Acoustic` / `Acoustic3D` reproduces them bit
+  for bit, record and gradient, with the same peak memory; restating
+  `Acoustic1st` bit for bit uncompiled, the 2-D `Elastic` too but for its `rho`
+  gradient (~1e-8: it computes `dt / rho` twice), the 3-D `Elastic` record bit
+  for bit and gradients to ~4e-7. Docs page *Symbolic PDEs*;
+  `test/test_symbolic_pde.py`, `test/test_symbolic_first_order.py`.
+- **`sweep.operators.Derivative`: a finite-difference derivative of any order
+  along one axis.** `Derivative(order, accuracy, ndim, stagger=None)`, called
+  as `d.dx(u, h)`, takes stencil weights from Fornberg's recursion in exact
+  rational arithmetic (`sweep.scalars.fd_weights`, `fd_stencil`): centred for
+  any order, or half a cell forward or backward for an odd order (the
+  staggered-grid convention). Order 2 centred is bitwise the second derivative
+  of `separable_d2_2d/3d` in float32, where it takes the equations' zero-sum
+  float32 coefficients (float64 keeps the exact weights), and order 1
+  staggered is bitwise `StaggeredDerivative`; mixed derivatives compose
+  (`d.dz(d.dx(u))`). It runs
+  as a conv uncompiled and as fused slices under `torch.compile`, with no
+  absorbing layer. `test/test_fd_derivative.py`.
+- **`sweep.symbolic`: derivatives of order 3 and higher.** `u.dx3`, `u.dz4`,
+  `u.deriv("x", 4)` or a chain (`u.dx2.dx2`), taken with
+  `sweep.operators.Derivative` where the result lands on the field updated. A
+  second-order equation takes even orders of any field (a plate's flexural
+  waves, `u_tt = -kappa * (u.dx4 + u.dz4)`). A first-order system takes odd
+  orders of the other fields as staggered differences, and even orders of the
+  field itself as dissipative terms (hyperdiffusion). None gets a CPML
+  correction. Odd derivatives in a second-order equation, odd derivatives of a
+  first-order field in its own equation (Airy, KdV) and mixed derivatives
+  raise. Against their Fourier solutions, flexural waves converge as `dt**2`
+  and hyperdiffusion as `dt`. The flexural gradient matches finite differences.
+  `Ckpt()` and `BoundarySaving()` work, and the step compiles as one graph.
+  `test/test_symbolic_high_order.py`.
+- **`sweep.symbolic`: damping and coupling terms in first-order systems.** A
+  field without a derivative times a model-only coefficient: the field itself
+  (`-r / ts`, a relaxation, stepped with the trapezoidal rule, stable for any
+  `dt`) or another field at the same position (`- r` in a stress equation,
+  read at the time centre of the step: the mean of its values before and after
+  its update when it is updated earlier in the same sub-step). Memory-variable
+  attenuation can now be written: the GSLS system of `ViscoElastic` reproduces
+  it to float32 round-off, record and gradients. A damping refuses
+  `BoundarySaving()`. `test/test_symbolic_local_terms.py`.
+- **`sweep.symbolic`: damping in second-order equations.** `p.dt2 + eta *
+  p.dt = ...`: the field's own first time derivative times a model-only
+  coefficient, taken centred in time (second order in `dt`). Sponge and
+  Rayleigh damping, the telegraph equation. At `eta = 0` the class is the
+  undamped one bit for bit. A damping refuses `BoundarySaving()`.
+  `test/test_symbolic_second_order_damping.py`.
+- **`sweep.symbolic`: first, mixed and model derivatives in second-order
+  equations.** `p.dx`, `p.dz.dx` and `rho.dx`, taken as `AcousticTTI` takes
+  its mixed term (centred, the first derivative stretched by the CPML of
+  `p.dx2`). Variable density, `vp**2 * (laplace(p) - grad(rho).grad(p) /
+  rho)`, and TTI can be written: elliptic TTI matches `AcousticTTI` at
+  `epsilon = delta` to 2.4e-6. A first or mixed derivative needs the field's
+  second derivative along that axis. `cpml_stretch` in `equations/_cpml.py`
+  reads strip-held memory. `test/test_symbolic_mixed_derivatives.py`.
+- **`sweep.symbolic`: memory fields in second-order systems.** A first-order
+  field without a stagger, `Field("r", time_order=1)`, next to second-order
+  fields: `p.dt2 = vp**2 * (laplace(p) + r)`, `r.dt = -r / tau + k *
+  laplace(p)`, a standard linear solid. The memory field sits at the half time
+  levels and the second-order fields read the mean around their time (second
+  order in `dt`). It takes no derivative of its own; the class refuses
+  `BoundarySaving()`. `test/test_symbolic_mixed_order.py`.
 - **Agent Skill for AI coding assistants** in `skills/sweep-solver/`
   ([agentskills.io](https://agentskills.io) format): a `SKILL.md` entry point
   plus on-demand references (equations, propagators, boundaries, gradients,
@@ -947,6 +1660,31 @@ and this project adheres to
   min.
 
 ### Changed
+- A fractional source or receiver coordinate without `location_interp` raises
+  a `ValueError` instead of being truncated toward zero (`12.6` ran at `12`). A
+  float within `1e-6` of a grid index is rounded to it (`9.9999999` ran at `9`,
+  now at `10`).
+- The example notebooks live in one folder per examples section:
+  `docs/notebooks/<section>/NN_name.ipynb` (`fd-equations`, `fwi`, `nn-fwi`,
+  `wavefields`, `anisotropic`, `sem`, `imaging`, `hpc`, `extending`,
+  `symbolic`, `sensitivity`); `00_hello_fwi.ipynb` stays at the top. The rendered pages
+  move with them, to `notebooks/<section>/NN_name/`. Links between notebooks
+  that pointed at `NN_name.ipynb` (which did not resolve on the rendered site)
+  now point at the pages.
+- **The eager step (`PropTorch(impl='eager')`) compiles from torch 2.6.** On an
+  older torch, a 2.6 pre-release included (NGC's `2.6.0a0` builds, nightlies),
+  it runs uncompiled and says so once: the records and gradients of
+  `use_compile=False`, several times slower; `steps_per_call` and the
+  `compile_*` options are accepted and do nothing, and `sweep.autodiff`'s
+  `route='auto'` on `memory=Full()` takes forward mode, as uncompiled. Older
+  Dynamo breaks the compiled step's graph at every stencil: 2.2 and 2.3 cannot
+  trace an `autograd.Function` with `setup_context`, the form of the stencils'
+  transposed derivative (below), and 2.4 and 2.5 hand its `forward` a context
+  wherever no gradient is taken (15 breaks a step for an `Acoustic` gradient,
+  22 for `Elastic`; `compile_fullgraph=True` raised). The cu121 index stops at
+  torch 2.5; cu124 and cu126 bring 2.6 or later for the same driver (>= 525)
+  and still carry V100 kernels. `PropSEM(impl='eager')` still compiles from
+  torch 2.0.
 - **`ModelParallel(prop, mesh, overlap=...)`** chooses between the overlapped
   forward (each step's halo exchange on a comm stream while the interior
   computes; the default, where the cut geometry allows it) and the serial
@@ -1022,7 +1760,7 @@ and this project adheres to
   them on or off, and raise where they cannot take effect. A step whose C++
   wrapper does not build compiles without it, with one warning, instead of
   running uncompiled; PropSEM refuses both options. See
-  [Inductor options of the eager step](docs/user-guide/propagators.md#inductor-options).
+  [Inductor options of the eager step](docs/user-guide/eager-tuning.md#inductor-options).
 - **`impl=None` on a GPU runs the velocity-stress and Biot SEM classes on the CUDA
   kernels** (`ElasticVSSEM2DDeformed` and its VTI, TTI and visco-elastic variants, the
   3-D velocity-stress classes, the Biot classes), with `Ckpt(chunks=64)` as their default
@@ -1057,7 +1795,7 @@ and this project adheres to
   step's backward into more full-grid kernels (a 160³ acoustic gradient took
   2.95 instead of 2.62 ms a step on an RTX 6000 Ada). Records are the same
   bit for bit either way. See
-  [Several time steps per compiled call](docs/user-guide/propagators.md#steps-per-call).
+  [Several time steps per compiled call](docs/user-guide/eager-tuning.md#steps-per-call).
 - **Eager boundary saving takes `steps_per_call` steps a call too.** A call of
   `k` steps (`_BoundarySaveSteps`) stores the `k` steps' boundary rings
   together; its backward reconstructs the `k` inputs backwards in time and
@@ -1079,8 +1817,12 @@ and this project adheres to
   from 4 shots, 2.4-2.5x (acoustic) and 1.65x (elastic), within 1.71x and
   1.21x of `impl='c'` at 8 shots. A 160^3 gradient with `steps_per_call=2`
   ran 1.45x (acoustic) and 1.56x (elastic) faster than before. The first
-  compile of a gradient takes 45-150 s. Previously an explicit
-  `steps_per_call > 1` was refused with boundary saving.
+  compile of a gradient takes 45-150 s. Each step's reconstructed input joins
+  the gradient path as an exact `+ 0` (`s + (z - z.detach())`): as an
+  `autograd.Function` returning a copy of it, which does not depend on the
+  path, Inductor on torch 2.6 to 2.8 compiled it as needing no gradient and
+  the backward raised. Previously an explicit `steps_per_call > 1` was refused
+  with boundary saving.
 - **The compiled slice stencils differentiate as their transpose.** The
   zero-padded correlation that `torch.compile`d eager steps evaluate
   (`sweep.operators.torch._apply_taps`) is an `autograd.Function` whose
@@ -1199,10 +1941,11 @@ and this project adheres to
   dict) replaces the call argument `compile_step`, which is gone (passing it
   raises a `TypeError` that names the replacement): `use_compile` -- default
   `True`, as on PropTorch -- `compile_mode`, `compile_dynamic`, `compile_backend`
-  and `compile_fullgraph` reach `torch.compile`, behind the FD eager path's guards
-  (no `torch.compile`, torch 2.3's Inductor on CPU, Dynamo's recompile cap, the
-  compile notices). As on PropTorch, `eager_options` with
-  `impl='c'` raises; `store_last_wavefield` and `cpml_strips` have no SEM
+  and `compile_fullgraph` reach `torch.compile`, behind the guards the FD eager
+  path had until it needed torch 2.6 (above): no `torch.compile`, torch 2.3's
+  Inductor on CPU, Dynamo's recompile cap, the compile notices. As on
+  PropTorch, `eager_options` with `impl='c'` raises; `store_last_wavefield` and
+  `cpml_strips` have no SEM
   counterpart and raise when set, and so do the CUDA-graph compile modes
   (`reduce-overhead`, `max-autotune`) together with `BoundarySaving()` or `Ckpt()`
   on CUDA, whose rollouts step again from kept states that those graphs overwrite. The low-level `SEMPropagator.forward` takes
@@ -1437,7 +2180,10 @@ and this project adheres to
   those cells (the second-order reach is measured on the equation) and each
   sub-step's fields are restored as soon as it is inverted, on the k-steps-a-call
   path too: the interior matches to round-off (fp64 1e-15 on the 15 2-D and
-  3-D equations checked).  The outermost M to M + 1 cells next to an absorbing
+  3-D equations checked).  The wider ring costs memory: a 2-D `Acoustic` ring
+  at the default order holds twice the cells, so its boundary storage doubles
+  (Marmousi at 25 m, 141 x 681, 2000 steps: 31 to 63 MiB in fp32, a
+  gradient's peak 70 to 101 MiB on an RTX 6000 Ada).  The outermost M to M + 1 cells next to an absorbing
   face keep an error (`impl='c'` has none): the backward re-runs the step from
   a state without CPML memory, up to 4e-3 of the gradient's maximum on the
   first cell of `AcousticVRR` and `ElasticVRR`.  The default keeps it; a
@@ -3221,7 +3967,8 @@ see the
 [GitHub commit history](https://github.com/DeepWave-KAUST/sweep/commits/dev)
 for changes prior to this entry.
 
-[Unreleased]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.6...dev
+[Unreleased]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.7...dev
+[0.3.7]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/DeepWave-KAUST/sweep/compare/v0.3.3...v0.3.4

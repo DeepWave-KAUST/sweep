@@ -62,9 +62,9 @@ a CPU run gets what a CUDA run gets from `impl="c"`: the compiled numerics
 (as close to eager as the CUDA core is, ~1e-5 relative on acoustic2d),
 boundary saving by default, no source-wavelet gradient for the elastic, DAS
 and VTI 1st-order equations, and no double backward; pass `impl="eager"` for
-those. `ViscoAcoustic` (cuFFT) is CUDA-only,
-and `ElasticBorn`, the qP equations and the SEM kernels are not in the host
-core yet. Boundary saving and checkpointing work on the host core with
+those. Every `PropTorch` equation is in the host core (the visco-acoustic
+spectral step runs on pocketfft there); the SEM kernels (`PropSEM`) are not.
+Boundary saving and checkpointing work on the host core with
 on-device storage; staging to `'cpu'`/`'disk'` and pinned memory are refused
 there, since the compute device already is host RAM.
 
@@ -84,12 +84,11 @@ access loads a core through ctypes (`sweep.backend.c` — `loader.py`,
 `adapt.py`, `entries.py`, `runners.py`, the generated `abi.py`; `jit.py`
 decides which CUDA core, `hostcore.py` which host core). Each entry picks the
 core by the device of the tensors it is given, so `sweep._C.acoustic2d_forward`
-serves CUDA and CPU models alike. The cores cover the acoustic (2-D/3-D), VRZ,
-Born, VTI 1st-order, elastic (2-D/3-D), elastic TTI (SG 2-D/3-D, 2nd), elastic
-VRR, DAS and visco-acoustic propagators, and the CUDA core also elastic Born,
-qP (VTI/TTI) and SEM — `sweep list equations` is the authoritative list. The
-host core leaves out `ViscoAcoustic` (cuFFT) and, not ported yet, `ElasticBorn`,
-`AcousticVTI` / `AcousticTTI` with their Born twins and the SEM kernels
+serves CUDA and CPU models alike. Both cores cover the acoustic (2-D/3-D), VRZ,
+Born, VTI 1st-order, elastic (2-D/3-D), elastic Born, elastic TTI (SG 2-D/3-D,
+2nd), elastic VRR, DAS, qP (VTI/TTI and their Born twins) and visco-acoustic
+propagators, and the CUDA core also SEM — `sweep list equations` is the
+authoritative list. The host core leaves out the SEM kernels only
 (`sweep.backend.c.hostcore.HOST_UNPORTED`).
 
 You can inspect backend capability from Python:
@@ -130,7 +129,7 @@ Example diagnostics output:
                   "shipped_reason": "the install ships no host (CPU) core (no lib/cpu/libsweep_core.so)",
                   "cached": ".../sweep_C/core_cpu/libsweep_core.so",
                   "can_build": True, "build_reason": "ok (g++ 11)",
-                  "unported": ["visco_acoustic2d"], "available": True},
+                  "unported": ["sem2d", "sem3d"], "available": True},
 }
 ```
 

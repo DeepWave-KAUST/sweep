@@ -105,7 +105,7 @@ loss = L2Loss()(syn, observed)  # both are (B, nt, nrec, nfield)
         eager_options=None,
         cuda_options=None,
         memory=None,    # Full() / BoundarySaving(...) / Ckpt(...); None: impl default
-        use_ckpt=None,  # legacy knob; None: impl default (see below)
+        use_ckpt=None,  # deprecated, use memory=; None: impl default (see below)
         ckpt_chunks=100,
         pml_type=None,  # None: equation.default_pml_type ('cpmlr' / 'cpmls')
     )
@@ -131,8 +131,9 @@ loss = L2Loss()(syn, observed)  # both are (B, nt, nrec, nfield)
 
         The three strategies are the types `Full`, `BoundarySaving` and `Ckpt`
         from `sweep.propagator.options`; the older
-        `MemoryOptions(strategy=...)` and `boundary_saving_config={...}`
-        spellings still work and emit a `DeprecationWarning`.
+        `MemoryOptions(strategy=...)`, `use_ckpt=` and
+        `boundary_saving_config={...}` spellings still work and emit a
+        `DeprecationWarning`.
 
     See [PropTorch](prop_torch.md) for parameter meanings.
 
@@ -151,7 +152,7 @@ loss = L2Loss()(syn, observed)  # both are (B, nt, nrec, nfield)
         device=None,
         backend=None,   # 'jax' or None
         memory=None,    # Full() / BoundarySaving(...) / Ckpt(...); None: checkpointing
-        use_ckpt=None,  # legacy knob; None: checkpointing
+        use_ckpt=None,  # deprecated, use memory=; None: checkpointing
         ckpt_chunks=100,
         pml_type=None,  # None: equation.default_pml_type
         scan_unroll=1,

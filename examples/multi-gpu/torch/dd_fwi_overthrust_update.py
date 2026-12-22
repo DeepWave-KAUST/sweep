@@ -42,6 +42,7 @@ if str(REPO / "src") not in sys.path:
 from sweep.datasets import load                          # noqa: E402
 from sweep.equations import Acoustic3D                   # noqa: E402
 from sweep.parallel import MeshTopology, ModelParallel, pad_to_mesh  # noqa: E402
+from sweep.propagator.options import BoundarySaving     # noqa: E402
 from sweep.propagator.torch import PropTorch             # noqa: E402
 
 
@@ -79,10 +80,8 @@ def build_prop(shape, dev, a):
     return PropTorch(eq, backend="torch", impl="c", shape=shape, dev=dev,
                      dh=a.dh, dt=a.dt, nt=a.nt, abcn=a.abcn,
                      source_type=["h1"], receiver_type=["h1"],
-                     free_surface=True, B=1, use_ckpt=False,
-                     boundary_saving_config={"enabled": True, "storage": "gpu",
-                                             "transfer_interval": 1,
-                                             "pinned_memory": False})
+                     free_surface=True, B=1,
+                     memory=BoundarySaving(storage="gpu"))
 
 
 def misfit(ddp, wav, shots, rec, vp_phys, mesh, grad=False):

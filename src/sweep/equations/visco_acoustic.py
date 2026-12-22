@@ -109,13 +109,20 @@ def _ring_tail_slices(steps, grid, M):
     return -(-int(steps) * 2 * M * (nx + nz) // (nz * nx))
 
 
-def _fft_work_area_slot(B, grid):
+def _fft_work_area_slot(B, grid, device=None):
     """The cuFFT work area of the spectral step's 2-D C2C plan for this batch
     and grid, as one flat float32 slot: the compiled backend builds the very
     plan ATen would (same layout, same batch), sets its own work area from the
-    pool and allocates nothing per transform."""
+    pool and allocates nothing per transform.  Asked of the core of
+    ``device`` (the host core needs none and answers 0); the pybind shim
+    reaches the CUDA core only and takes no device."""
     from sweep.propagator._c import _get_C
-    nbytes = int(_get_C().visco_acoustic2d_fft_workspace_bytes(int(B), int(grid[0]), int(grid[1])))
+    fn = _get_C().visco_acoustic2d_fft_workspace_bytes
+    args = (int(B), int(grid[0]), int(grid[1]))
+    try:
+        nbytes = int(fn(*args, device=device)) if device is not None else int(fn(*args))
+    except TypeError:
+        nbytes = int(fn(*args))
     return [max(1, (nbytes + 3) // 4)]
 
 
@@ -178,6 +185,11 @@ class ViscoAcoustic(SecondOrderEquation):
         validated against the Kjartansson power law to 0.4% over the band;
         attenuation to 2%).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation="constant-q", formulation="pressure",
+                  grid="node", purpose="forward", parameterization=None, ndim=2)
     # Read in the step with getattr(..., None) and attached only sometimes.
     # The class default keeps the read safe for Dynamo before torch 2.5,
     # whose guard on it is a plain attribute access: on an instance without
@@ -474,7 +486,7 @@ class ViscoAcoustic(SecondOrderEquation):
             # cuFFT work area.
             if not spectral:
                 return [grid_slot(B, grid)]
-            return [grid_slot(B, grid)] + [complex_slot(B, grid)] * (3 if d else 2) + [_fft_work_area_slot(B, grid)]
+            return [grid_slot(B, grid)] + [complex_slot(B, grid)] * (3 if d else 2) + [_fft_work_area_slot(B, grid, self.device)]
 
         def backward_workspace_shapes(B, nt, grid, mode):
             # [0] the reverse step's vp^2*Lap(u) carrier (every mode), then the
@@ -490,7 +502,7 @@ class ViscoAcoustic(SecondOrderEquation):
                 shapes.append(grid_slot(B, grid))
             if a and mode == "ckpt":
                 shapes.append(grid_slot(B, grid))
-            shapes.append(_fft_work_area_slot(B, grid))
+            shapes.append(_fft_work_area_slot(B, grid, self.device))
             return shapes
 
         def derived_model_nvar(mode):

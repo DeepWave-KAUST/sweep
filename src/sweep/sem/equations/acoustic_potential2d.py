@@ -43,6 +43,7 @@ from typing import ClassVar, Optional
 import torch
 
 from .._assembly import assemble, contract, phys_grads
+from ..boundary_saving import pin_to_ring
 from ..cpml.acoustic import CPMLProfile
 from ..mesh.boundaries import free_surface_node_idx
 from ..fields import DerivedInitState, DirichletNodes, FieldSpec
@@ -55,6 +56,10 @@ from ..receivers import fluid_receivers
 @dataclass
 class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     """SPECFEM-normalized variable-density acoustic (potential χ) on Quad9."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="potential")
 
     # PropSEM fills ``rho`` from its ``density=`` and takes ``models=[vp, ...]``
     takes_density: ClassVar[bool] = True
@@ -244,7 +249,10 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
         return w_sum, psi_x_new, psi_z_new, zeta_x_new, zeta_z_new
 
     # ------------------------------------------------------------------ #
-    def step(self, fields: tuple, src, dt: float) -> tuple:
+    def step(self, fields: tuple, src, dt: float, target=None) -> tuple:
+        """One leapfrog step. ``target``: the ring mask and the step's output
+        on it, for chi's update (boundary saving only; see
+        ``boundary_saving.pin_to_ring``)."""
         chi_now, chi_prev, psi_x, psi_z, zeta_x, zeta_z = fields
         dt2 = dt * dt
         if self.cpml is not None:
@@ -255,6 +263,8 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
                         + dt2 * self._inv_M * src[0])
             chi_next, psi_x, psi_z, zeta_x, zeta_z = self._apply_dirichlet(
                 chi_next, psi_x, psi_z, zeta_x, zeta_z)
+            if target is not None:
+                chi_next = pin_to_ring(chi_next, self.kappa_node, *target[0])
         else:
             K = self.stiffness_apply(chi_now)
             chi_next = (2.0 * chi_now - chi_prev
@@ -268,20 +278,25 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     # vanish, and the Dirichlet nodes are zero at every level); the CPML band
     # is ring-saved / restored by the BS framework (cpml_node_masks).
     # ================================================================== #
-    # Ring-save chi AND the four CPML memories on the full band, so the
-    # reverse reconstruction restores the exact step input everywhere and the
-    # BS gradient equals the full-tape gradient (the memories are exactly zero
-    # outside the band).
-    # The memories at offset 0, like chi: a step's input memories are the
-    # previous step's output. They read ring[i - 1] before, one step stale,
-    # which cost 7e-5 of the vp gradient on the model's edge line.
-    bs_ring_save: ClassVar[list] = [0, 2, 3, 4, 5]
-    bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1), (2, 1, 0),
-                                       (3, 2, 0), (4, 3, 0), (5, 4, 0)]
-    # Each memory field is exactly zero off ITS axis's support (psi_x' =
-    # b_x * q + a_x * psi_x from zero), so its ring lives on band & (b_x != 0)
-    # rather than on the whole band -- see boundary_saving.band_support_idx.
-    bs_ring_support: ClassVar[dict] = {2: "b_x", 3: "b_z", 4: "b_x", 5: "b_z"}
+    # The ring holds chi only. The band's C-PML memories come back zeroed, and
+    # the step is linear in the fields, so the adjoint never reads them; the
+    # model gradient does, at one place: kappa's factor in chi's update is
+    # w_sum, and on the model's edge line w_sum reads the memories of the band
+    # element next door. The ring holds chi^{n+1}, chi^n and chi^{n-1} on
+    # those nodes, so the per-step VJP pins chi's update to the ring
+    # (boundary_saving.pin_to_ring, kappa the factor) and the kappa gradient
+    # reads the true increment. inv_rho's factor reads chi only (exact on the
+    # ring) and inv_M's the source only. Ringing the four memories too gave
+    # the same gradient to round-off (rim and full) at 2.6x the ring, and a
+    # larger error with a bf16 / int8 ring, whose quantised memories reached
+    # the edge line (bf16 5.4e-4 -> 1.6e-4 against the full tape, int8 1.6e-3 ->
+    # 8.2e-4, 49x65 grid).
+    bs_ring_save: ClassVar[list] = [0]
+    bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1)]
+    bs_pin_fields: ClassVar[tuple] = (0,)
+    # a bf16 / int8 ring keeps its nodes on the model exact: the pin reads
+    # their second time difference (boundary_saving.ring_exact_positions)
+    bs_exact_edge: ClassVar[bool] = True
     # (The C-PML memory adjoint is threaded by the framework default; it used to
     # be dropped, which cost cos 0.99972 against the full tape on Marmousi at
     # 6.3 s -- see boundary_saving.grad_idx.)
@@ -299,12 +314,16 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
         return {"inv_M": self._inv_M, "inv_rho": self._inv_rho,
                 "kappa": self.kappa_node}
 
-    def bs_recompute(self, fields, src, dt, leaves):
+    def bs_recompute(self, fields, src, dt, leaves, target=None):
+        """One forward step with the model tensors replaced by their leaves
+        (the per-step VJP); ``target`` pins chi's update to the ring."""
         saved = (self._inv_M, self._inv_rho, self.kappa_node)
         self._inv_M, self._inv_rho = leaves["inv_M"], leaves["inv_rho"]
         self.kappa_node = leaves["kappa"]
         try:
-            return self.step(fields, src, dt)
+            if target is None:
+                return self.step(fields, src, dt)
+            return self.step(fields, src, dt, target=target)
         finally:
             self._inv_M, self._inv_rho, self.kappa_node = saved
 

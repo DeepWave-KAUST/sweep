@@ -56,6 +56,11 @@ Before opening a PR, please confirm:
    existing modules under `src/sweep/`.
 4. The PR description explains *why* the change is needed; reviewers should
    not have to reconstruct intent from the diff.
+5. A test of `impl='c'` gradients compares them with eager float64 by the
+   relative L2 error per model, at a unit source in SI units, never by a
+   cosine alone, and the scale tests pass on a GPU
+   (`test/sem/test_sem_c_gradient_scale.py`, `test/test_c_gradient_scale.py`;
+   see [docs/dev/environment_and_tests.md](docs/dev/environment_and_tests.md)).
 
 ## Adding a new equation
 
@@ -79,7 +84,7 @@ Two entry points:
 - The [Extending guide](docs/user-guide/extending.md) — reference: interface
   contract, `CUDALayoutSpec` field table, C++ registration pattern,
   out-of-scope boundary.
-- The [Add a new equation notebook](docs/notebooks/18_extending_add_new_equation.ipynb)
+- The [Add a new equation notebook](docs/notebooks/extending/18_extending_add_new_equation.ipynb)
   — runnable walkthrough: builds a toy `MyScalar` from scratch, runs it
   end-to-end against `PropTorch`, plots the result.
 

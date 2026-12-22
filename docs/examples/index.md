@@ -19,6 +19,29 @@ linked at the bottom of this page.
 
 <div class="grid cards" markdown>
 
+-   [![From scratch](../figures/gallery/84_scratch_fwi.png){ loading=lazy }](from-scratch/index.md)
+
+    **From scratch**
+
+    ---
+
+    An acoustic simulator and FWI written step by step in plain PyTorch:
+    finite differences, time stepping, boundaries, gradients by autograd and
+    by a hand-written adjoint, and an inversion of Marmousi.
+
+    [:octicons-arrow-right-24: 8 notebooks](from-scratch/index.md)
+
+-   [![FD equations](../figures/gallery/64_fd_elastic.png){ loading=lazy }](fd-equations/index.md)
+
+    **FD equations**
+
+    ---
+
+    One notebook per finite-difference equation: wavefields, the source and
+    receiver types it accepts, shot gathers, its Born and 3-D versions.
+
+    [:octicons-arrow-right-24: 15 notebooks](fd-equations/index.md)
+
 -   [![FWI](../figures/gallery/01_fwi_acoustic_marmousi.png){ loading=lazy }](fwi/index.md)
 
     **FWI**
@@ -41,27 +64,17 @@ linked at the bottom of this page.
 
     [:octicons-arrow-right-24: 1 notebook](nn-fwi/index.md)
 
--   [![Wavefields](../figures/gallery/30_wavefield_visco_elastic.png){ loading=lazy }](wavefields/index.md)
+-   [![Wavefield topics](../figures/gallery/15_wavefield_topography.png){ loading=lazy }](wavefields/index.md)
 
-    **Wavefields**
-
-    ---
-
-    Elastic sources, DAS, topography, per-edge free surfaces, attenuation,
-    poroelastic waves and solver settings.
-
-    [:octicons-arrow-right-24: 9 notebooks](wavefields/index.md)
-
--   [![Anisotropic](../figures/gallery/27_wavefield_elastic_tti_3d.png){ loading=lazy }](anisotropic/index.md)
-
-    **Anisotropic**
+    **Wavefield topics**
 
     ---
 
-    Pseudo-acoustic VTI, pure-qP Born and LSRTM, rotated staggered-grid TTI in
-    2-D and 3-D, and the displacement formulation.
+    Topics that are not tied to one equation: solver settings, topography,
+    free surfaces on any face, sources and receivers between grid points,
+    elastic TTI in 3-D, and choosing an equation class with `find` / `select`.
 
-    [:octicons-arrow-right-24: 5 notebooks](anisotropic/index.md)
+    [:octicons-arrow-right-24: 6 notebooks](wavefields/index.md)
 
 -   [![SEM](../figures/gallery/41_fd_vs_sem_topography.png){ loading=lazy }](sem/index.md)
 
@@ -72,7 +85,7 @@ linked at the bottom of this page.
     The spectral-element solver: forward and backward, topography against
     finite differences, and Marmousi FWI.
 
-    [:octicons-arrow-right-24: 4 notebooks](sem/index.md)
+    [:octicons-arrow-right-24: 19 notebooks](sem/index.md)
 
 -   [![Imaging](../figures/gallery/08_rtm_acoustic_marmousi.png){ loading=lazy }](imaging/index.md)
 
@@ -80,10 +93,10 @@ linked at the bottom of this page.
 
     ---
 
-    RTM, custom imaging conditions, the reflection-FWI gradient, and
-    angle-domain gathers.
+    RTM, custom imaging conditions, the reflection-FWI gradient, Born modelling
+    and LSRTM (acoustic, anisotropic, elastic), and angle-domain gathers.
 
-    [:octicons-arrow-right-24: 5 notebooks](imaging/index.md)
+    [:octicons-arrow-right-24: 7 notebooks](imaging/index.md)
 
 -   [![HPC](../figures/gallery/25_domain_decomposition.png){ loading=lazy }](hpc/index.md)
 
@@ -94,7 +107,7 @@ linked at the bottom of this page.
     Memory strategies, boundary compression, multi-GPU data parallel, and
     domain decomposition.
 
-    [:octicons-arrow-right-24: 5 notebooks](hpc/index.md)
+    [:octicons-arrow-right-24: 7 notebooks](hpc/index.md)
 
 -   [![Extending](../figures/gallery/18_extending_add_new_equation.png){ loading=lazy }](extending/index.md)
 
@@ -106,6 +119,17 @@ linked at the bottom of this page.
 
     [:octicons-arrow-right-24: 1 notebook](extending/index.md)
 
+-   [![Symbolic PDEs](../figures/gallery/90_symbolic_flexural.png){ loading=lazy }](symbolic/index.md)
+
+    **Symbolic PDEs**
+
+    ---
+
+    Equations written with `sweep.symbolic`, from acoustic and elastic waves to
+    Maxwell, shallow water, MHD, heat flow and flexural plates.
+
+    [:octicons-arrow-right-24: 17 notebooks](symbolic/index.md)
+
 -   [![Sensitivity & resolution](../figures/gallery/21_radiation_elastic.png){ loading=lazy }](sensitivity/index.md)
 
     **Sensitivity & resolution**
@@ -115,7 +139,7 @@ linked at the bottom of this page.
     Radiation patterns and sensitivity kernels behind multiparameter trade-off,
     acoustic to poroelastic.
 
-    [:octicons-arrow-right-24: 4 notebooks](sensitivity/index.md)
+    [:octicons-arrow-right-24: 5 notebooks](sensitivity/index.md)
 
 </div>
 

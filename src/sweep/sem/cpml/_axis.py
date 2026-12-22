@@ -10,7 +10,7 @@ Two families, deliberately NOT merged into one function:
   in line-wrapping; the profiles they build are bit-compared against
   pre-refactor snapshots in test_sem_cpml_axis_shared.py.
 
-The SPECFEM2D displacement port (:mod:`.elastic`) keeps its own
+The displacement C-PML (:mod:`.elastic`) keeps its own
 ``_build_damping_axis``: it feeds a three-coefficient strain-stretching scheme
 whose needs genuinely differ, and forcing it through this module would trade
 one copy for a parameter soup. All three decide "inside the layer" with

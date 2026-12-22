@@ -33,6 +33,7 @@ from typing import ClassVar, Optional
 import torch
 
 from .._assembly import assemble, assemble_each, contract
+from ..boundary_saving import pin_to_ring
 from ..cpml.acoustic3d import CPML3DProfile
 from ..mesh.boundaries import free_surface_node_idx
 from ..mesh.nodes import node_field
@@ -43,6 +44,10 @@ from ..mesh.hex8 import Hex8Mesh, boundary_element_faces
 @dataclass
 class AcousticSEM3D(DerivedInitState, DirichletNodes):
     """Cached factors + ops for 3-D acoustic SEM on a :class:`Hex8Mesh`."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="scalar")
 
     field_specs: ClassVar[list] = [
         FieldSpec("u", supports_source=True, supports_receiver=True,
@@ -221,7 +226,10 @@ class AcousticSEM3D(DerivedInitState, DirichletNodes):
     # SEMPropagator interface. State layout = field_specs order:
     #   (u, u_prev, psi_x, psi_y, psi_z, zeta_x, zeta_y, zeta_z)
     # ================================================================== #
-    def step(self, fields: tuple, src, dt: float) -> tuple:
+    def step(self, fields: tuple, src, dt: float, target=None) -> tuple:
+        """One leapfrog step. ``target``: the ring mask and the step's output
+        on it, for u's update (boundary saving only; see
+        ``boundary_saving.pin_to_ring``)."""
         u_now, u_prev, psi_x, psi_y, psi_z, zeta_x, zeta_y, zeta_z = fields
         dt2, inv_M = dt * dt, self._inv_M
         b = src[0]                                  # source -> field 0 (u)
@@ -234,6 +242,8 @@ class AcousticSEM3D(DerivedInitState, DirichletNodes):
             (u_next, psi_x, psi_y, psi_z,
              zeta_x, zeta_y, zeta_z) = self._apply_dirichlet(
                 u_next, psi_x, psi_y, psi_z, zeta_x, zeta_y, zeta_z)
+            if target is not None:
+                u_next = pin_to_ring(u_next, self.vp_squared_node, *target[0])
         else:
             # c² per node, as on the CPML path (where w_sum = -K u / M)
             Ku = self.stiffness_apply(u_now)
@@ -246,22 +256,20 @@ class AcousticSEM3D(DerivedInitState, DirichletNodes):
     # Boundary-saving hooks (swap2nd reverse) — same shape as 2-D, with
     # six CPML memory fields zeroed in the reverse recompute.
     # ================================================================== #
-    # Ring-save u AND the six CPML memories on the full band so the reverse
-    # reconstruction restores the exact step input (memories are exactly zero
-    # outside the band) and the BS gradient equals the full-tape one.
-    # A step's input memories are the previous step's output, ring[i] like u
-    # (offset 0); only u_prev, u one level back, reads ring[i - 1]. They read
-    # ring[i - 1] before: one step stale, which the model's edge nodes see
-    # through the band element next door (3e-6 of the vp gradient, 7e-5 with
-    # the source next to the band).
-    bs_ring_save: ClassVar[list] = [0, 2, 3, 4, 5, 6, 7]
-    bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1), (2, 1, 0),
-                                       (3, 2, 0), (4, 3, 0), (5, 4, 0),
-                                       (6, 5, 0), (7, 6, 0)]
-    # psi_d / zeta_d are exactly zero off b_d's support, so each rings on
-    # band & (b_d != 0) -- the union of the three slabs is ~2.4x any one.
-    bs_ring_support: ClassVar[dict] = {2: "b_x", 3: "b_y", 4: "b_z",
-                                       5: "b_x", 6: "b_y", 7: "b_z"}
+    # The ring holds u only, as in AcousticSEM2D: the six C-PML memories come
+    # back zeroed, which the adjoint never reads (the step is linear in the
+    # fields), and vp^2's factor in u's update, w_sum, reads them on the
+    # model's edge line through the band element next door. The ring holds
+    # u^{n+1}, u^n and u^{n-1} there, so the per-step VJP pins u's update to
+    # it (boundary_saving.pin_to_ring, vp^2 the factor) and the gradient
+    # reads the true increment. Ringing the memories instead was 2.8x the
+    # ring for the same gradient.
+    bs_ring_save: ClassVar[list] = [0]
+    bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1)]
+    bs_pin_fields: ClassVar[tuple] = (0,)
+    # a bf16 / int8 ring keeps its nodes on the model exact: the pin reads
+    # their second time difference (boundary_saving.ring_exact_positions)
+    bs_exact_edge: ClassVar[bool] = True
 
     def reverse_step(self, fields, src, dt):
         u_ip1, u_i = fields[0], fields[1]
@@ -272,10 +280,14 @@ class AcousticSEM3D(DerivedInitState, DirichletNodes):
     def bs_model_tensors(self) -> dict:
         return {"vp2": self.vp_squared_node}
 
-    def bs_recompute(self, fields, src, dt, leaves):
+    def bs_recompute(self, fields, src, dt, leaves, target=None):
+        """One forward step with ``vp²`` replaced by its leaf (the per-step
+        VJP); ``target`` pins u's update to the ring."""
         saved = self.vp_squared_node
         self.vp_squared_node = leaves["vp2"]
         try:
-            return self.step(fields, src, dt)
+            if target is None:
+                return self.step(fields, src, dt)
+            return self.step(fields, src, dt, target=target)
         finally:
             self.vp_squared_node = saved

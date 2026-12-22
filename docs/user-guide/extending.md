@@ -17,7 +17,7 @@ The guide is in two parts you can read independently:
 
 For a **runnable walkthrough** that builds a toy `MyScalar` from Part 1 end
 to end, see the
-[Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb).
+[Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb).
 
 ## Registration is two lines
 
@@ -58,6 +58,10 @@ not list it, `get_equation` raises `KeyError`, and the CLI does not show it. Eve
 goes **inside** `my_scalar.py` (Part 1) and the CUDA directory (Part 2).
 
 ## Part 1 — Python-only (eager) equation
+
+A second-order wave equation, or a coupled system of them, need not be written
+by hand: [Symbolic PDEs](symbolic.md) generates the class below from the PDE,
+CPML and free surface included.
 
 ### When this is enough
 
@@ -146,7 +150,7 @@ and add the `psix / psiz / zetax / zetaz` CPML auxiliary fields to
 
 After your class is in place, add the decorator and the module import shown
 under [Registration is two lines](#registration-is-two-lines). The
-[Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb)
+[Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
 runs exactly this class end-to-end against `PropTorch` and plots the
 propagating P-wave ring.
 
@@ -174,7 +178,7 @@ Add Part 2 on top of Part 1 when any of the following is true:
 - you need disk-backed boundary storage (`BoundarySaving(storage="disk")`) or
   boundary tail truncation (`BoundarySaving(tail_steps=...)`), which only the
   C path implements — see
-  [memory-saving features](propagators.md#memory-saving-features)
+  [memory-saving features](memory.md)
 - you need recursive checkpointing, `Ckpt(mode="recursive")` (the eager
   backend checkpoints in chunks only)
 - you want hand-written CUDA kernels for the forward / adjoint inner loop
@@ -446,11 +450,11 @@ outside this guide.
 
 ## See also
 
-- [Add a new equation notebook](../notebooks/18_extending_add_new_equation.ipynb)
+- [Add a new equation notebook](../notebooks/extending/18_extending_add_new_equation.ipynb)
   — runnable walkthrough for Part 1 (builds and runs `MyScalar` end-to-end).
 - [Equations](equations.md) — user-facing summary of every shipped equation.
 - [Propagators](propagators.md) — how `PropTorch` / `PropJax` consume the
-  equation interface; details of the memory-saving features that motivate
+  equation interface; details of the [memory-saving features](memory.md) that motivate
   Part 2.
 - [Backends](backends.md) — `impl="eager"` vs `impl="c"` choice.
 - [`Acoustic` source](https://github.com/DeepWave-KAUST/sweep/blob/dev/src/sweep/equations/acoustic.py)

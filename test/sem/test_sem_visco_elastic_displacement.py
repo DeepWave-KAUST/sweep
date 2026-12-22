@@ -32,8 +32,8 @@ def _prop(equation=ViscoElasticSEM2DDeformed, **kw):
                    dtype=F64, impl="eager", **kw)
 
 
-def _shot(prop, models, rec=((80.0, 30.0), (100.0, 30.0), (110.0, 30.0))):
-    t = np.arange(NT) * DT - 0.08
+def _shot(prop, models, rec=((80.0, 30.0), (100.0, 30.0), (110.0, 30.0)), nt=NT):
+    t = np.arange(nt) * DT - 0.08
     a = (np.pi * 15.0 * t) ** 2
     w = torch.from_numpy((1 - 2 * a) * np.exp(-a))
     return prop(w, np.array([[60.3, 30.6]]), np.array([rec]), models=models)[0]
@@ -98,7 +98,7 @@ def test_the_absorbing_layer_attenuates_too():
     # the band's second copies of the memories, for sigma_zz and sigma_xz
     n_band = eq.band_elements.numel()
     band = [s for s in eq.field_specs if s.layout == "band"]
-    assert [s.name for s in band] == [f"{c}z_{l}" for l in range(3) for c in ("e1", "e11", "e13")] + [
+    assert [s.name for s in band] == [f"{c}z_{l}" for l in range(3) for c in ("r_iso", "r_dev", "r_sh")] + [
         "thetaz_old", "devz_old", "shz_old"]
     assert all(tuple(f.shape) == (n_band, 5, 5)
                for f, s in zip(eq.init_state(DT, "cpu", F64), eq.field_specs) if s.layout == "band")
@@ -179,7 +179,9 @@ def test_the_band_split_runs_the_same():
 def test_the_gradients_exist():
     p = _prop()
     models = _elastic(grad=True) + _q(p, 30.0, 20.0, grad=True)
-    (_shot(p, models) ** 2).sum().backward()
+    # 240 steps: the wavelet's peak (step 160) is past the receivers, and the tape of the
+    # run, about 29 MB a step, stays near 7 GB; NT steps of it are 21 GB
+    (_shot(p, models, nt=240) ** 2).sum().backward()
     for m in models:
         assert torch.isfinite(m.grad).all() and m.grad.abs().max() > 0
 

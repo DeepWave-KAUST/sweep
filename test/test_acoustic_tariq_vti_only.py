@@ -49,13 +49,14 @@ def _record(name, models):
     import sweep.equations as E
     from sweep.propagator.options import EagerOptions
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
 
     eq = getattr(E, name)(spatial_order=4, device="cpu", backend="torch")
     prop = PropTorch(eq, backend="torch", impl="eager",
                      eager_options=EagerOptions(use_compile=False),
                      shape=(NZ, NX), dev="cpu", dh=DH, dt=DT,
                      source_type=["h1"], receiver_type=["h1"],
-                     abcn=20, pml_type="cpmlr", nt=NT, B=1, use_ckpt=False)
+                     abcn=20, pml_type="cpmlr", nt=NT, B=1, memory=Full())
     t = torch.arange(NT, dtype=torch.float32) * DT - 0.06
     wav = (1 - 2 * (np.pi * 15 * t) ** 2) * torch.exp(-(np.pi * 15 * t) ** 2)
     src = np.array([[NX // 2, NZ // 2]], dtype=np.int32)

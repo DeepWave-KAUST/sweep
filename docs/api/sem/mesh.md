@@ -57,7 +57,7 @@ is the curved one (biquadratic elements) that follows a topography and, with
 `HexMesh` takes any conforming hex mesh as connectivity plus node positions -- a cubed
 sphere, SPECFEM's databases, an external mesher -- with the metric from the GLL nodes.
 The displacement-form equations and `SEMPropagator` run on it as on a `Hex27Mesh`; the
-whole-Earth solver (`sweep.sem.globe`, see [the user guide](../../user-guide/sem.md#whole-earth))
+whole-Earth solver (`sweep.sem.globe`, see [the user guide](../../user-guide/sem-globe.md))
 is built on it.
 
 ::: sweep.sem.mesh.hexn.HexMesh

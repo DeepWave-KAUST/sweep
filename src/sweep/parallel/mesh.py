@@ -167,3 +167,40 @@ class ModelParallelMesh:
 
     def local_extent(self, global_shape):
         return self.topology.local_extent(global_shape)
+
+
+#: Meshes handed out by :func:`shared_mesh`, keyed by (grid, world size, rank).
+_SHARED_MESHES: dict = {}
+
+
+def shared_mesh(grid: Tuple[int, int]) -> ModelParallelMesh:
+    """This process's :class:`ModelParallelMesh` for ``grid``, built on first use.
+
+    Each ``ModelParallelMesh`` creates its sub-groups with ``new_group``, and every
+    group is a communicator of its own (NCCL: device buffers outside the torch
+    allocator) that ``torch.distributed`` keeps until ``destroy_process_group`` --
+    dropping the mesh does not free it.  ``ModelParallel`` used to build a mesh per
+    instance, so a caller that builds one per iteration was left with one more
+    communicator per build.  The groups of one grid are the same every time, so
+    they are built once and reused.
+
+    Collective on first use for a grid, like the constructor: every rank builds the
+    same ``ModelParallel`` sequence, so every rank misses the cache together.  A mesh
+    whose groups are no longer registered (the default group was destroyed and
+    initialised again) is rebuilt.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return ModelParallelMesh(grid=tuple(grid))       # raises the constructor's error
+    key = (tuple(int(g) for g in grid), dist.get_world_size(), dist.get_rank())
+    mesh = _SHARED_MESHES.get(key)
+    if mesh is not None:
+        try:
+            for pg in (mesh.model_pg, mesh.shot_pg):
+                if pg is not None:
+                    dist.get_process_group_ranks(pg)
+        except (KeyError, ValueError, RuntimeError):
+            mesh = None
+    if mesh is None:
+        mesh = ModelParallelMesh(grid=tuple(grid))
+        _SHARED_MESHES[key] = mesh
+    return mesh

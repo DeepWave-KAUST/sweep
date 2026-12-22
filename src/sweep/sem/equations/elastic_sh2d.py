@@ -10,7 +10,8 @@ with ``vp = vs`` and the density ``1 / (rho vs^2)``, so it shares its operators,
 (double convolution) and its boundary-saving hooks. The surface is traction-free, the weak
 form's natural condition, so it has no Dirichlet nodes: the sides PropSEM leaves without an
 absorbing layer are free. Models ``vs, rho``; the source is a force along y (``u_y``), and the
-receivers record ``u_y`` or its velocity ``vy``. Eager.
+receivers record ``u_y`` or its velocity ``vy``. Eager, and impl='c' on the potential form's
+CUDA kernels (sweep.sem.prop_c._POTENTIAL_2D).
 """
 
 from __future__ import annotations
@@ -28,6 +29,10 @@ from .acoustic_potential2d import AcousticPotentialSEM2D
 @dataclass
 class ElasticSHSEM2DDeformed(AcousticPotentialSEM2D):
     """SH elastic SEM (``u_y``, traction-free surface) on a Quad9 mesh."""
+
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="sh", formulation="displacement")
 
     takes_density: ClassVar[bool] = False
     field_specs: ClassVar[list] = [

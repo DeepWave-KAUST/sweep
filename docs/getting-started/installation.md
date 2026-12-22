@@ -8,7 +8,18 @@ built for CUDA 13 and needs driver >= 580. With an older driver torch cannot sta
 CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
 `impl='c'` reports no visible GPU. Install the matching torch first, then sweep:
 
+!!! tip "On a Mac?"
+    Pick **macOS** in the selector. [macOS (Apple silicon)](#macos-apple-silicon) covers
+    what runs there and what does not.
+
 <div class="sweep-install" id="sweep-install">
+  <div class="sweep-install__row" data-key="os">
+    <div class="sweep-install__label">Your OS</div>
+    <div class="sweep-install__opts">
+      <button data-v="linux">Linux</button>
+      <button data-v="mac">macOS (Apple silicon)</button>
+    </div>
+  </div>
   <div class="sweep-install__row" data-key="pkg">
     <div class="sweep-install__label">Package</div>
     <div class="sweep-install__opts">
@@ -26,24 +37,26 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
   <div class="sweep-install__row" data-key="gpu">
     <div class="sweep-install__label">Your GPU</div>
     <div class="sweep-install__opts">
-      <button data-v="volta">V100</button>
-      <button data-v="std">T4 · A100 · H100 · RTX 20–40</button>
-      <button data-v="bw">B200 · RTX 50 (Blackwell)</button>
-      <button data-v="none">No NVIDIA GPU</button>
+      <button data-v="volta" data-os="linux">V100</button>
+      <button data-v="std" data-os="linux">T4 · A100 · H100 · RTX 20–40</button>
+      <button data-v="bw" data-os="linux">B200 · RTX 50 (Blackwell)</button>
+      <button data-v="none" data-os="linux">No NVIDIA GPU</button>
+      <button data-v="apple" data-os="mac">Apple silicon (M1–M4)</button>
     </div>
   </div>
   <div class="sweep-install__row" data-key="cuda">
     <div class="sweep-install__label">Compute Platform</div>
     <div class="sweep-install__opts">
-      <button data-v="auto" data-only-tool="uv">Auto</button>
-      <button data-v="cu121">CUDA 12.1</button>
-      <button data-v="cu124">CUDA 12.4</button>
-      <button data-v="cu126">CUDA 12.6</button>
-      <button data-v="cu128">CUDA 12.8</button>
-      <button data-v="cu129">CUDA 12.9</button>
-      <button data-v="cu130">CUDA 13.0</button>
-      <button data-v="cu132">CUDA 13.2</button>
-      <button data-v="cpu">CPU</button>
+      <button data-v="auto" data-os="linux" data-only-tool="uv">Auto</button>
+      <button data-v="cu121" data-os="linux">CUDA 12.1</button>
+      <button data-v="cu124" data-os="linux">CUDA 12.4</button>
+      <button data-v="cu126" data-os="linux">CUDA 12.6</button>
+      <button data-v="cu128" data-os="linux">CUDA 12.8</button>
+      <button data-v="cu129" data-os="linux">CUDA 12.9</button>
+      <button data-v="cu130" data-os="linux">CUDA 13.0</button>
+      <button data-v="cu132" data-os="linux">CUDA 13.2</button>
+      <button data-v="cpu" data-os="linux">CPU</button>
+      <button data-v="mps" data-os="mac">MPS · CPU</button>
     </div>
   </div>
   <div class="sweep-install__row sweep-install__row--cmd">
@@ -81,7 +94,10 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
 (function () {
   var root = document.getElementById("sweep-install");
   if (!root) return;
-  var state = { pkg: "sweepx", tool: "pip", gpu: "std", cuda: "cu126" };
+  var isMac = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) ||
+                          navigator.platform || "");
+  var state = { os: "linux", pkg: "sweepx", tool: "pip", gpu: "std", cuda: "cu126" };
+  var linuxPick = { gpu: "std", cuda: "cu126" };  // restored when switching back from macOS
   // Which compute platforms a card can use (torch.cuda.get_arch_list()):
   // cu121, cu124 and cu126 carry sm_70; cu128 (torch 2.11, what pip picks there),
   // cu129 and cu13x do not (nor does sweep's cu13 core). cu121, cu124 and cu126
@@ -90,11 +106,14 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     volta: ["cu126", "cu121", "cu124"],  // first = default
     std:   ["auto", "cu126", "cu121", "cu124", "cu128", "cu129", "cu130", "cu132"],
     bw:    ["auto", "cu130", "cu132", "cu128", "cu129"],  // first = default
-    none:  ["cpu"]
+    none:  ["cpu"],
+    apple: ["mps"]
   };
   var notes = {
     cu121: "Driver >= 525. This index stops at <strong>torch 2.5</strong>; pip picks 2.5.1. " +
-           "sweep loads its prebuilt <code>cu12</code> core &mdash; nothing compiles.",
+           "sweep loads its prebuilt <code>cu12</code> core &mdash; nothing compiles. " +
+           "PropTorch's <code>impl='eager'</code> runs uncompiled on it (it compiles from torch 2.6); " +
+           "cu124 and cu126 bring 2.6 or later for the same driver, V100 kernels included.",
     cu124: "Driver >= 525. This index stops at <strong>torch 2.6</strong>; pip picks 2.6.0. " +
            "sweep loads its prebuilt <code>cu12</code> core &mdash; nothing compiles.",
     cu126: "Driver >= 525 (<code>nvidia-smi</code> shows <em>CUDA Version: 12.x</em> or newer). " +
@@ -109,10 +128,24 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
            "sweep loads its prebuilt <code>cu13</code> core (built with CUDA 13.0; tested with torch cu130).",
     auto:  "uv reads your driver and picks the matching torch build; sweep then loads the " +
            "<code>cu12</code> or <code>cu13</code> core to match. Needs a recent uv (<code>pip install -U uv</code>).",
-    cpu:   "No compiled backend: use <code>impl='eager'</code> (pure PyTorch) or the JAX backend. " +
-           "On macOS a plain <code>pip install torch</code> is enough."
+    cpu:   "The Linux wheel carries a prebuilt host CPU core (from 0.3.7), so <code>impl='c'</code> " +
+           "runs compiled on the CPU too &mdash; nothing compiles. <code>impl='eager'</code> (pure PyTorch) " +
+           "and the JAX backend work as well. See <a href=\"../../user-guide/backends/\">Backends</a>.",
+    mps:   "PyPI's torch for macOS already includes MPS. sweep runs on the eager backend " +
+           "(<code>impl='eager'</code>) on the Apple GPU or the CPU; <code>impl='c'</code> needs CUDA. " +
+           "PyPI has no macOS wheel, so pip builds sweep from the source distribution " +
+           "(about a minute, no compiler needed). MPS has no float64: see " +
+           "<a href=\"#macos-apple-silicon\">macOS (Apple silicon)</a>."
   };
   function pick(key, v) {
+    if (key === "os" && v !== state.os) {
+      if (v === "mac") {
+        linuxPick = { gpu: state.gpu, cuda: state.cuda };
+        state.gpu = "apple"; state.cuda = "mps";
+      } else {
+        state.gpu = linuxPick.gpu; state.cuda = linuxPick.cuda;
+      }
+    }
     state[key] = v;
     if (state.tool !== "uv" && state.cuda === "auto") state.cuda = "cu126";
     var ok = allowed[state.gpu].filter(function (c) { return c !== "auto" || state.tool === "uv"; });
@@ -121,6 +154,10 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
   }
   function command() {
     var p = state.pkg, c = state.cuda;
+    if (state.os === "mac") {
+      return state.tool === "uv" ? "uv pip install torch " + p
+                                 : "pip install torch\npip install " + p;
+    }
     if (state.tool === "uv") {
       return "uv pip install " + p + " --torch-backend=" + c;
     }
@@ -133,11 +170,11 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
       var key = row.getAttribute("data-key");
       row.querySelectorAll("button").forEach(function (b) {
         var v = b.getAttribute("data-v");
+        var os = b.getAttribute("data-os");
         b.classList.toggle("is-on", state[key] === v);
-        if (key === "cuda") {
-          b.hidden = b.getAttribute("data-only-tool") === "uv" && state.tool !== "uv";
-          b.disabled = ok.indexOf(v) < 0;
-        }
+        b.hidden = (os && os !== state.os) ||
+                   (b.getAttribute("data-only-tool") === "uv" && state.tool !== "uv");
+        if (key === "cuda") b.disabled = ok.indexOf(v) < 0;
       });
     });
     document.getElementById("sweep-install-cmd").textContent = command();
@@ -149,14 +186,16 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     var row = b.closest(".sweep-install__row[data-key]");
     if (row) pick(row.getAttribute("data-key"), b.getAttribute("data-v"));
   });
-  render();
+  if (isMac) pick("os", "mac"); else render();
 })();
 </script>
 
 - **Which CUDA?** `nvidia-smi` shows the newest *CUDA Version* your driver supports;
   pick that or lower. Combinations your GPU cannot run are greyed out.
 - **Older CUDA 12 builds come with an older torch** (cu121: 2.5, cu124: 2.6, cu128:
-  2.11, cu129: 2.13). sweep runs on all of them. CUDA 11 supports `impl='eager'` only.
+  2.11, cu129: 2.13). sweep runs on all of them; PropTorch's `impl='eager'`
+  compiles its step from torch 2.6 and runs it uncompiled (several times slower)
+  on cu121's 2.5. CUDA 11 supports `impl='eager'` only.
 - **Wrong torch already installed?** Reinstall just torch with the command above plus
   `--force-reinstall`; sweep stays as is.
 
@@ -165,6 +204,83 @@ CUDA (`UserWarning: ... The NVIDIA driver on your system is too old`) and
     (task runner, agent, losses, I/O, networks, optimizers); `pip install sweep-solver`
     installs the solver alone (Python >= 3.9). Either way you `import sweep`: the bare
     name `sweep` is taken on PyPI.
+
+## Driver older than R525
+
+The CUDA 12 builds of torch need driver R525 or newer. On an older driver (R470 reports
+CUDA 11.4) a **data-centre GPU** (A100, V100, H100 and the like) can still run them
+through NVIDIA's CUDA forward compatibility: the `cuda-compat` package carries a newer
+`libcuda`, and putting it first on `LD_LIBRARY_PATH` makes torch load it in place of the
+driver's own. It needs no root and leaves the installed driver alone. GeForce and other
+consumer cards do not support it; there, update the driver, or install a CUDA 11 torch
+and use `impl='eager'` (see the notes above).
+
+```bash
+conda create -n sweep-compat -c conda-forge python=3.12 cuda-compat=12.8.1
+conda activate sweep-compat
+export LD_LIBRARY_PATH=$CONDA_PREFIX/cuda-compat:$LD_LIBRARY_PATH   # before the system libcuda
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install sweepx
+python -c "import torch; print(torch.cuda.is_available())"          # True
+```
+
+Put the `export` line in the job script or the environment's activation script, so every
+run has it. Without it torch prints `The NVIDIA driver on your system is too old` and sees
+no GPU.
+
+- **Use a compat release your driver accepts.** Checked on R470 with an A100: 12.1, 12.4,
+  12.6 and 12.8.1 work, 12.9.1 is refused (`CUDA error 803`), and a CUDA 13 torch does
+  not run this way at all. Match the torch to the compat release: `cu128` for 12.8,
+  `cu126` for 12.6.
+- **sweep's CUDA 12 core runs unchanged** under compat (checked on R470 A100s with
+  sweep's `impl='c'` tests and a four-GPU domain-decomposed inversion).
+- **Check that torch really sees the GPU** before a long run: a test suite or a script
+  that falls back to the CPU finishes without error and looks fine.
+
+## macOS (Apple silicon)
+
+sweep runs on a Mac on the eager backend (`impl='eager'`), on the Apple GPU (MPS) or
+the CPU. A Mac has no NVIDIA GPU, so `impl='c'` is unavailable: there is no CUDA core,
+and the CPU host core needs OpenMP and the GNU linker, which Apple's toolchain does
+not have. A script that asks for `impl='c'` runs eager instead.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install torch      # the macOS wheel already includes MPS
+pip install sweepx     # or: pip install sweep-solver
+```
+
+PyPI has a prebuilt wheel only for Linux x86-64, so on a Mac pip builds sweep from the
+source distribution. That takes about a minute and needs no compiler.
+
+Pick the device in this order:
+
+```python
+dev = torch.device("cuda" if torch.cuda.is_available()
+                   else "mps" if torch.backends.mps.is_available() else "cpu")
+```
+
+- **MPS has no float64.** Keep models, wavelets and records in float32. For float64
+  post-processing, move to the CPU first and then cast: `x.cpu().double()`, not
+  `x.double().cpu()`.
+- **sweep 0.3.6 and earlier fail on MPS** with `RuntimeError: Undefined type Double`
+  when an equation is built. Use `device="cpu"` there, or install from source.
+- **Not available on a Mac**, because these come from `impl='c'` or need several NVIDIA
+  GPUs: illumination (`solver.source_illumination`), space-lag ADCIGs, the split RWI
+  gradient, domain decomposition, multi-GPU runs and nvCOMP compression. The notebooks
+  that need them (07, 12, 22, 25, 26, 32, 33, 35, and 54, whose memory tables read
+  CUDA's peak memory) stop at the top with a message; 08 runs and shows its RTM image
+  without the illumination compensation.
+- **Memory is shared.** The CPU and the GPU draw on the same RAM, so a large 3-D model
+  or a full-storage adjoint can exhaust a laptop. Prefer `BoundarySaving()` or `Ckpt()`
+  and smaller shot batches. `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.6` (with
+  `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.5`) makes MPS raise an out-of-memory error instead
+  of pushing macOS into swap.
+- **Notebooks sized for a large NVIDIA GPU.** 27, 34, 48 and 56 ran a 36 GB Mac out of
+  memory, so off CUDA they stop at the top below 64 GB of memory; set
+  `SWEEP_NB_TRY_ANYWAY=1` to try them anyway. 13, 19, 31, 44, 45 and 60 run, but each
+  takes more than 25 minutes on an M3 Max. Measured on an M3 Max (36 GB), 42 of the
+  62 notebooks run to the end on MPS.
 
 ## From source
 
@@ -190,7 +306,8 @@ from sweep.equations import Acoustic
 from sweep.propagator.torch import PropTorch
 from sweep.signal import ricker
 
-dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+dev = torch.device("cuda" if torch.cuda.is_available()
+                   else "mps" if torch.backends.mps.is_available() else "cpu")
 solver = PropTorch(Acoustic(device=dev), shape=(64, 64), dh=10.0, dt=1e-3, dev=dev)
 wavelet = ricker(np.arange(500) * 1e-3 - 0.1, f=15.0).astype(np.float32)
 gather = solver(wavelet, np.array([[32, 4]]), np.array([[[ix, 4] for ix in range(64)]]),
@@ -209,12 +326,15 @@ device: cuda | backend: c
 gather: (1, 500, 64, 1) | finite: True
 ```
 
-`backend: c` means the compiled CUDA backend is working. If you see `device: cpu` on
+On a Mac, expect `device: mps | backend: eager`.
+
+`backend: c` on `device: cuda` means the compiled CUDA backend is working. If you see `device: cpu` on
 a GPU machine, torch cannot use your GPU: reinstall it with the selector above. If you
 see `device: cuda | backend: eager`, run `python -c "import sweep; sweep.precompile()"`:
-its error says why `impl='c'` is unavailable. Without a GPU, `backend: eager` is expected. With
+its error says why `impl='c'` is unavailable. On Linux without a GPU, expect `device: cpu | backend: c`:
+the wheel's host CPU core (from 0.3.7) runs the compiled backend on the CPU. With
 g++ older than 10, `torch.compile` cannot build the CPU step: sweep warns and runs it uncompiled
-(slower, same result).
+(slower, same result). On macOS, `torch.compile` builds the CPU step with Apple clang.
 
 How the core is picked, when nvcc is needed, building without a GPU and developer
 builds: [Building the CUDA core](../dev/building.md).

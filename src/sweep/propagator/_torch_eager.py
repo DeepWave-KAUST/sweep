@@ -26,11 +26,19 @@ from sweep.propagator._torch_eager_custom_grad import _CustomGradientMixin
 
 
 _DYNAMO_LIMIT_WARNED = False
+# Once-per-process notices: PropSEM's "this torch cannot compile the step"
+# (sweep._compile), and PropTorch's own, below DYNAMO_TOO_OLD's floor.
 _NO_COMPILE_WARNED = False
+_TOO_OLD_WARNED = False
 
-# Compiling inside a checkpointed forward breaks its recompute before torch 2.5
-# (see _rollout_ckpt).
-CKPT_PLAIN_WARMUP = torch.__version__ < (2, 5)
+# The step compiles from torch 2.6.0; on an older torch -- a 2.6 pre-release
+# included -- it runs uncompiled and says so once (_too_old_to_compile).  Older
+# Dynamo breaks the graph at every stencil of the compiled step: 2.2 and 2.3
+# trace no autograd.Function with ``setup_context``, the form of the stencils'
+# transposed derivative (``sweep.operators.torch._Taps``), and 2.4 and 2.5 hand
+# its ``forward`` a ctx (ArgsMismatchError) wherever they see no gradient to
+# take.
+DYNAMO_TOO_OLD = torch.__version__ < (2, 6)
 
 # An uncompiled rollout makes the step's time-invariant coefficients once
 # (``sweep.equations._invariants``).  A/B switch: False recomputes them every
@@ -46,14 +54,16 @@ HOIST_INVARIANTS = True
 # which other torch versions keep.
 OWN_CODE_PER_COMPILE = (2, 2) <= torch.__version__ < (2, 3)
 
-# torch 2.3's Inductor has two bugs, fixed in 2.4, that the step runs into.
+# torch 2.3's Inductor has two bugs, fixed in 2.4, that the step ran into.
 # Its buffer reuse misses that a complex result's ``.real`` still points into
 # the buffer and hands it to the next FFT's input: ViscoAcoustic's forward
 # turns to NaN, on GPU as on CPU.  Turning reuse off cures that and costs the
 # fused step no memory we could measure.  Its C++ backend also fuses a flat
 # loop into a group of loops of another shape and fails an assertion, mostly
 # while compiling the backward, where no fallback can catch it.  Nothing turns
-# that off, so on CPU the step runs uncompiled.
+# that off, so on CPU the step runs uncompiled.  PropTorch's step no longer
+# compiles on torch 2.3 at all (DYNAMO_TOO_OLD); PropSEM's (sweep._compile)
+# still does, on a GPU with reuse off.
 INDUCTOR_23 = (2, 3) <= torch.__version__ < (2, 4)
 
 # Two Inductor options the step compiles with on a 2-D grid on a CUDA device
@@ -65,7 +75,9 @@ INDUCTOR_23 = (2, 3) <= torch.__version__ < (2, 4)
 # boundary saving); a 3-D step keeps the GPU busy, and there they gained
 # nothing (combo_kernels made the elastic gradient 1.5 % slower).  cpp_wrapper
 # generates the host code of a call (allocations, kernel launches) as C++
-# instead of Python: the same kernels, so the same results bit for bit.
+# instead of Python: the same kernels, so the same results bit for bit where
+# they launch with the same configs (Inductor picks those by timing, for each
+# compile apart, and the pick moves float32 results by round-off).
 # combo_kernels launches the independent small kernels of a graph (C-PML
 # strips, source, receivers, boundary ring) as one: results the same up to
 # float32 round-off.
@@ -79,6 +91,28 @@ INDUCTOR_EXTRAS = ("cpp_wrapper", "combo_kernels")
 # of failing again (each failure costs the lowering of the graph).
 _CPP_WRAPPER_FAILED: dict = {}
 _COMBO_FAILED_WARNED = False
+
+
+def halo_wall_slots(equation, names, strips=None):
+    """The slots of the eager state (``strips``: its ``StripLayout``, or None)
+    that hold the equation's ``HALO_WALL_FIELDS``: the next wavefield of a
+    second-order equation, which the compiled kernels keep zero on the
+    grid-edge halo (``SecondOrderEquation.init_abc``)."""
+    fields = getattr(equation, "HALO_WALL_FIELDS", ())
+    return tuple(i if strips is None else strips.slots(i)[0]
+                 for i, name in enumerate(names) if name in fields)
+
+
+def apply_halo_wall(equation, wall, out):
+    """``out`` (a step's flat outputs) with the ``wall`` slots zeroed outside
+    ``equation.halo_keep`` (unchanged without the mask)."""
+    keep = getattr(equation, "halo_keep", None) if wall else None
+    if keep is None:
+        return out
+    out = list(out)
+    for k in wall:
+        out[k] = torch.where(keep, out[k], out[k].new_zeros(()))
+    return out
 
 
 def _takes_invariants(equation):
@@ -152,14 +186,12 @@ def _cpp_wrapper_companions():
 
 def _compile_kwargs(mode, dynamic, fullgraph, backend, extras):
     """torch.compile's keywords for the step: the EagerOptions settings, with
-    the Inductor ``extras`` (see INDUCTOR_EXTRAS) and torch 2.3's buffer-reuse
-    fix as options.  Without either, the mode is passed as it is."""
+    the Inductor ``extras`` (see INDUCTOR_EXTRAS) as options.  Without them,
+    the mode is passed as it is."""
     kwargs = {"mode": mode, "dynamic": dynamic, "fullgraph": fullgraph}
     if backend is not None:
         kwargs["backend"] = backend
     options = {**_cpp_wrapper_companions(), **extras} if extras.get("cpp_wrapper") else dict(extras)
-    if INDUCTOR_23 and backend in (None, "inductor"):
-        options["allow_buffer_reuse"] = False
     if options:
         kwargs["options"] = {**_mode_options(kwargs.pop("mode"), dynamic), **options}
     return kwargs
@@ -304,6 +336,8 @@ class _PropTorchEager(
         super().__init__(*args, **kwargs)
         self._check_compile_mode()
         self._inductor_extras = self._resolve_inductor_extras()
+        if self.use_compile and DYNAMO_TOO_OLD:
+            self._too_old_to_compile()
 
         self.register_buffer("dt", torch.tensor(self._dt, device=self.dev, dtype=torch.float32))
         self.register_buffer("dh", torch.tensor(self._grid_spacing, device=self.dev, dtype=torch.float32))
@@ -373,6 +407,7 @@ class _PropTorchEager(
         strips = self._strips
         num_wavefields = len(self.wavefield_names) if strips is None else len(strips)
         source_indices = tuple(self.source_indices)
+        wall = halo_wall_slots(equation, self.wavefield_names, strips)
 
         def step_func(*flat_args, source=None, invariants=None):
             wavefields = flat_args[:num_wavefields]
@@ -388,6 +423,7 @@ class _PropTorchEager(
                 out = equation.func(wavefields, models, dt, h, b, invariants=invariants)
             if strips is not None:
                 out = strips.flatten(out)
+            out = apply_halo_wall(equation, wall, out)
             if source is None:
                 return out
             # Injected inside the step, the compiled graph scatters the source
@@ -452,17 +488,9 @@ class _PropTorchEager(
         (that of a step that records) fails there, out of this wrapper's reach;
         the forward graph of the same step compiles first, with the same
         options and toolchain, and meets a failing C++ compiler before it.
-        On torch 2.3, Inductor runs with buffer reuse off, and not at all on
-        CPU (INDUCTOR_23)."""
+        Before torch 2.6 compilation is off from construction
+        (DYNAMO_TOO_OLD)."""
         if not self.use_compile:
-            return fn
-        if not hasattr(torch, "compile"):
-            self._no_compile(f"torch {torch.__version__} has no torch.compile (it needs torch >= 2.0)")
-            return fn
-        inductor = self.compile_backend in (None, "inductor")
-        if INDUCTOR_23 and inductor and "cuda" not in str(self.dev):
-            self._no_compile(f"torch {torch.__version__}'s Inductor miscompiles the step on CPU "
-                             "(fixed in torch 2.4)")
             return fn
         _raise_dynamo_recompile_limit()
         settings = (self.compile_mode, self.compile_dynamic, self.compile_fullgraph, self.compile_backend)
@@ -669,19 +697,22 @@ class _PropTorchEager(
             return
         refuse_forward_ad(what, why, instead=instead)
 
-    def _no_compile(self, why):
-        """This torch cannot compile the step (``why``): run uncompiled, and
-        say so once per process (the step is built per propagator and per
-        rollout)."""
-        global _NO_COMPILE_WARNED
+    def _too_old_to_compile(self):
+        """torch < 2.6 (DYNAMO_TOO_OLD): run uncompiled -- with the results of
+        use_compile=False; steps_per_call and the compile_* options, accepted
+        already, do nothing -- and say so once per process, on a flag of its
+        own (PropSEM's notices name another floor)."""
+        global _TOO_OLD_WARNED
         self.use_compile = False
-        if not _NO_COMPILE_WARNED:
-            _NO_COMPILE_WARNED = True
+        if not _TOO_OLD_WARNED:
+            _TOO_OLD_WARNED = True
             warnings.warn(
-                f"{why}: the eager propagator runs uncompiled, which gives the same result but "
-                "is several times slower (3-6x measured on GPU). Pass "
-                "eager_options=EagerOptions(use_compile=False) to skip this notice.",
-                RuntimeWarning, stacklevel=4)
+                f"torch {torch.__version__} predates 2.6.0, the first torch whose Dynamo compiles "
+                "the eager step as one graph: the eager propagator runs uncompiled, which gives "
+                "the same result but is several times slower (3-6x measured on GPU), and "
+                "steps_per_call and the compile_* options do nothing. Install torch 2.6 or "
+                "newer, or pass eager_options=EagerOptions(use_compile=False), without those "
+                "options, to skip this notice.", RuntimeWarning, stacklevel=4)
 
     def _disable_compile(self, exc):
         """Run uncompiled from now on, and say so once."""
@@ -762,7 +793,7 @@ class _PropTorchEager(
         ones, up to the first multiple of ``k`` after the inputs settle, and
         the last ``nt % k`` -- with no graph compiled for a remainder.  The
         calls sit on multiples of ``k`` whatever ``end`` is, so a rollout cut
-        at multiples of ``k`` (checkpoint chunks, the plain warm-up) takes the
+        at multiples of ``k`` (checkpoint chunks) takes the
         same steps compiled as one that is not, and a checkpoint's recompute
         the same as its forward.  ``invariants`` is the rollout's (or the
         checkpoint chunk's) dict of time-invariant coefficients
@@ -960,19 +991,6 @@ class _PropTorchEager(
         hoist = self._hoists_invariants()
         chunk_records = []
         start = 0
-        if self.use_compile and CKPT_PLAIN_WARMUP:
-            # Before torch 2.5, compiling inside a checkpointed forward saves
-            # tensors its recompute does not, and backward raises a
-            # CheckpointError.  Only the first compiled call compiles (see
-            # _SettledSteps), so run the steps up to and including it on the
-            # plain tape; it ends on a multiple of k, as the chunks then do.
-            advance = self._stepper(models, wavelet_steps, src, rec, nt, adj, settled, k, records=records)
-            compiled = False
-            while start < min(nt, 8 + 2 * k) and not compiled:
-                wavefield, block, n = advance(wavefield, start, nt)
-                compiled = n == k and settled.first is not None
-                chunk_records.append(block)
-                start += n
         if self.use_compile:
             # The first compile of the process initializes CUDA, which the
             # checkpointed forward it runs in refuses (sweep._compile).
@@ -1017,9 +1035,9 @@ class _PropTorchEager(
         """
         records = self._records(runtime_models, wavelet_steps)
         k = 1 if return_wavefield else self._resolved_steps_per_call(records)
-        # Set up compiling the calls before deciding on the dict: a torch
-        # without torch.compile (or torch 2.3 on a CPU) turns compiling off
-        # right there, and the rollout then runs as an uncompiled one does.
+        # Set up compiling the calls (nothing compiles yet), then decide on the
+        # dict, which follows use_compile: off from construction before torch
+        # 2.6 (DYNAMO_TOO_OLD), or since a compiler failed (_disable_compile).
         self._steps_fn(k)
         invariants = {} if self._hoists_invariants() else None
         advance = self._stepper(runtime_models, wavelet_steps, src, rec, nt, adj, _SettledSteps(), k,
@@ -1069,6 +1087,8 @@ class _PropTorchEager(
                 f"snapshot_grid must be 'physical' or 'computational'; got {snapshot_grid!r}")
         if models is not None and not isinstance(models, (list, tuple)):
             models = list(models)
+        self._warn_pml_reference_velocity(
+            models if models is not None else self.parameters(), kwargs)
 
         # Custom-gradient routing: a call that records the gradient of a model
         # with a gradient-mode imaging condition takes the hooked path, whose

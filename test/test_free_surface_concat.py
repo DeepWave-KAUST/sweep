@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+from conftest import requires_compile
 from sweep.equations._free_surface import _concat
 
 
@@ -52,6 +53,7 @@ def test_concat_with_torch_cpu_tensor():
 # ---------------------------------------------------------------------------
 
 
+@requires_compile
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for compile path")
 def test_concat_with_cuda_compile():
     """Flat elastic free-surface with ``use_compile=True`` on CUDA.
@@ -63,6 +65,7 @@ def test_concat_with_cuda_compile():
     """
     from sweep.equations import Elastic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
     from sweep.signal import ricker
 
     nz, nx, nt, dt = 60, 80, 80, 1e-3
@@ -82,7 +85,7 @@ def test_concat_with_cuda_compile():
         abcn=20,
         dh=10.0,
         dt=dt,
-        use_ckpt=False,
+        memory=Full(),
         impl="eager",
         # use_compile=True is the EAGER_DEFAULTS — make it explicit so a
         # future flip of the default doesn't silently neuter this test.

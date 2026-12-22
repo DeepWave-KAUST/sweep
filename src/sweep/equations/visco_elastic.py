@@ -16,6 +16,7 @@ import itertools
 import numpy as np
 
 from ._invariants import once
+from ._halo_wall import halo_wall
 from .base import FirstOrderEquation
 from .cuda_layout import CUDALayoutSpec, record_multi
 from .elastic import Elastic
@@ -115,9 +116,17 @@ def _gsls_strength_function():
         return _GSLS_STRENGTHS
     import torch
 
+    from sweep._float64 import float64_device
+
+    def _host64(t):
+        # float64 where the device has it, else on the host (MPS): move, then
+        # cast -- casting on an MPS tensor first is what fails. No detach: a
+        # double backward (create_graph) differentiates through Q and g here.
+        return t.to(float64_device(t.device)).double()
+
     class _GSLSStrengths(torch.autograd.Function):
         """``tau_l = q N_l(q) / D(q)`` elementwise with ``q = 1/Q`` (float64
-        internally).  Saves only ``Q``; the backward is the analytic
+        internally; on the host for MPS).  Saves only ``Q``; the backward is the analytic
         derivative, so the per-cell ``L x L`` solve never materialises."""
 
         @staticmethod
@@ -125,31 +134,31 @@ def _gsls_strength_function():
             ctx.fit = fit
             ctx.save_for_backward(Q)
             ctx.save_for_forward(Q)
-            q = 1.0 / Q.double()
+            q = 1.0 / _host64(Q)
             d = _horner(fit.D, q)
-            return tuple((q * _horner(n, q) / d).to(Q.dtype) for n in fit.N)
+            return tuple((q * _horner(n, q) / d).to(device=Q.device, dtype=Q.dtype) for n in fit.N)
 
         @staticmethod
         def jvp(ctx, Q_tangent, fit_tangent):
             # d tau_l = tau_l'(q) dq with dq = -q^2 dQ, the backward's derivative
             (Q,) = ctx.saved_tensors
             fit = ctx.fit
-            q = 1.0 / Q.double()
+            q = 1.0 / _host64(Q)
             d = _horner(fit.D, q)
             dd = _horner(fit.dD, q)
-            dq = -(q * q) * Q_tangent.double()
+            dq = -(q * q) * _host64(Q_tangent)
             out = []
             for n_c, dn_c in zip(fit.N, fit.dN):
                 n = _horner(n_c, q)
                 dtau = (n + q * _horner(dn_c, q)) / d - q * n * dd / (d * d)
-                out.append((dtau * dq).to(Q.dtype))
+                out.append((dtau * dq).to(device=Q.device, dtype=Q.dtype))
             return tuple(out)
 
         @staticmethod
         def backward(ctx, *grads):
             (Q,) = ctx.saved_tensors
             fit = ctx.fit
-            q = 1.0 / Q.double()
+            q = 1.0 / _host64(Q)
             d = _horner(fit.D, q)
             dd = _horner(fit.dD, q)
             gq = torch.zeros_like(q)
@@ -158,8 +167,8 @@ def _gsls_strength_function():
                     continue
                 n = _horner(n_c, q)
                 dtau = (n + q * _horner(dn_c, q)) / d - q * n * dd / (d * d)
-                gq = gq + g.double() * dtau
-            return (-(q * q) * gq).to(Q.dtype), None
+                gq = gq + _host64(g) * dtau
+            return (-(q * q) * gq).to(device=Q.device, dtype=Q.dtype), None
 
     _GSLS_STRENGTHS = _GSLSStrengths
     return _GSLS_STRENGTHS
@@ -326,6 +335,11 @@ class ViscoElastic(FirstOrderEquation):
         1252-1264, doi:10.1190/1.1442386 -- the constant-Q fit (linear least
         squares for the strengths at fixed relaxation frequencies).
     """
+
+    # what picks this class: see sweep.equations.find; a subclass states only
+    # what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation="gsls", formulation="velocity-stress",
+                  grid="sg", purpose="forward", parameterization=None, ndim=2)
     MODEL_SPECS = (
         ModelSpec("vp", aliases=("p_velocity",), description="P-wave phase velocity at f_ref.", unit="m/s"),
         ModelSpec("vs", aliases=("s_velocity",), description="S-wave phase velocity at f_ref.", unit="m/s"),
@@ -341,6 +355,7 @@ class ViscoElastic(FirstOrderEquation):
     # elastic pieces are reused by composition instead.
     C_NAME = "visco_elastic2d"
     default_pml_type = "cpmls"   # staggered-grid CPML (8 profiles)
+    HALO_WALL_IN_STEP = True
     supports_per_edge_free_surface = True
     takes_invariants = True
     supports_per_edge_free_surface_c = True
@@ -483,6 +498,10 @@ class ViscoElastic(FirstOrderEquation):
          m_vxx, m_vxz, m_vzx, m_vzz,
          m_txxx, m_txxz, m_tzzx, m_tzzz,
          m_txzx, m_txzz) = elastic_velocity_substep(*base, **kw)
+        # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP);
+        # the memory variables are never differentiated, so they need no wall
+        keep = getattr(self, "halo_keep", None)
+        vx, vz = halo_wall(keep, vx, vz)
 
         exx, ezz, vx_z, vz_x, m_vxx, m_vzz = elastic_velocity_gradients(
             vx, vz, m_vxx, m_vzz,
@@ -543,6 +562,7 @@ class ViscoElastic(FirstOrderEquation):
 
         if free_surface:
             szz, sxz, sxx = self._fs_zero_traction(szz, sxz, sxx)
+        sxx, szz, sxz = halo_wall(keep, sxx, szz, sxz)
 
         return (
             vx, vz, sxx, szz, sxz,

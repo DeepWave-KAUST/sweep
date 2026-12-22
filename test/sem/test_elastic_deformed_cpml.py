@@ -1,4 +1,4 @@
-"""SPECFEM2D-style C-PML for the 2nd-order *displacement* elastic SEM (Quad9).
+"""C-PML (Xie et al. 2014) for the 2nd-order *displacement* elastic SEM (Quad9).
 
 The 2nd-order displacement elastic CPML is notoriously prone to a late-time
 instability unless the acceleration/mass damping term is included (see

@@ -256,7 +256,7 @@ struct Driver {
         sctx.x_base = xb;
         sctx.x_limit = xe;
         auto L = fdtd::Wave2D::make(xe - xb, s.nz, s.B);
-        SWEEP_LAUNCH((Tables<TILT>::forward()[sweep_order_slot(s.order)]), L.grid, L.block,
+        SWEEP_LAUNCH_ENTRY((Tables<TILT>::forward()[sweep_order_slot(s.order)]), L.grid, L.block,
             view, s.models, cpml, sctx);
     }
 
@@ -379,9 +379,9 @@ struct Driver {
             gr = ws.grads;
         }
         const int slot = sweep_order_slot(s.order);
-        SWEEP_LAUNCH((Tables<TILT>::prep()[slot]), s.launch_config.grid, s.launch_config.block,
+        SWEEP_LAUNCH_ENTRY((Tables<TILT>::prep()[slot]), s.launch_config.grid, s.launch_config.block,
             adj_view, st, s.models, cpml, ctx, ws.scr, gr, s.exact_s);
-        SWEEP_LAUNCH(qp_adjoint_apply_by_order[slot], s.launch_config.grid, s.launch_config.block,
+        SWEEP_LAUNCH_ENTRY(qp_adjoint_apply_by_order[slot], s.launch_config.grid, s.launch_config.block,
             adj_view, ws.scr, cpml, ctx);
     }
 
@@ -454,7 +454,7 @@ struct Driver {
     {
         auto for_view = forward.view();
         // p^{it-1} on the deep interior, without the step-it source ...
-        SWEEP_LAUNCH((Tables<TILT>::reverse()[sweep_order_slot(s.order)]), s.launch_config.grid, s.launch_config.block,
+        SWEEP_LAUNCH_ENTRY((Tables<TILT>::reverse()[sweep_order_slot(s.order)]), s.launch_config.grid, s.launch_config.block,
             for_view, s.models, cpml, ctx, save_width);
         // ... plus it; a source cell inside the frame is overwritten below.
         SWEEP_LAUNCH(add_source, s.source_config.grid, s.source_config.block,

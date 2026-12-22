@@ -87,7 +87,8 @@ def _grad(p):
     vp[40:60, 40:80] += 150.0
     vp = vp.clone().requires_grad_(True)
     src = np.array([[[50, 60]]], dtype=np.int64)
-    rec = np.array([[[22, x] for x in range(4, 116, 6)]], dtype=np.int64)
+    # (x, z): a column at x = 22 down to the model's last rows (z = 0..99)
+    rec = np.array([[[22, z] for z in range(4, 100, 6)]], dtype=np.int64)
     from sweep.signal import ricker
     wav = torch.as_tensor(ricker(np.arange(160) * 1e-3, f=10.0),
                           dtype=torch.float32, device=DEV)[None]

@@ -21,6 +21,7 @@ torch = pytest.importorskip("torch")
 from sweep.equations import ElasticTTI2nd, supports_torch_binding
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 
 MODEL_NAMES = ["vh", "vs", "rho", "epsilon", "eta", "theta"]
 
@@ -49,7 +50,7 @@ def test_free_surface_raises():
         PropTorch(
             eq, (24, 28), dh=10.0, dt=1e-3, nt=8, abcn=4,
             free_surface=True, device="cpu", impl="eager",
-            eager_options=EagerOptions(use_compile=False), use_ckpt=False,
+            eager_options=EagerOptions(use_compile=False), memory=Full(),
         )
 
 
@@ -58,7 +59,7 @@ def _cpu_prop(shape, nt, dt, abcn=20):
     return PropTorch(
         eq, shape, dh=10.0, dt=dt, nt=nt, abcn=abcn, device="cpu",
         impl="eager", eager_options=EagerOptions(use_compile=False),
-        use_ckpt=False,
+        memory=Full(),
         source_type=["uz"], receiver_type=["ux", "uz"],
     )
 

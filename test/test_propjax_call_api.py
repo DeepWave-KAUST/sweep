@@ -17,6 +17,7 @@ jnp = pytest.importorskip("jax.numpy")
 
 from sweep.equations import Acoustic
 from sweep.propagator.jax import PropJax
+from sweep.propagator.options import Full
 
 NZ, NX = 40, 48
 DH, DT, NT, ABCN = 10.0, 1e-3, 60, 12
@@ -26,7 +27,7 @@ def _solver():
     eq = Acoustic(spatial_order=4, backend="jax")
     return PropJax(eq, (NZ, NX), dh=DH, dt=DT, nt=NT, abcn=ABCN,
                    source_type=["h1"], receiver_type=["h1"],
-                   backend="jax", use_ckpt=False)
+                   backend="jax", memory=Full())
 
 
 def _geom():

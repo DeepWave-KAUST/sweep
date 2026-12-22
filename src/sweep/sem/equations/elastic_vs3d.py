@@ -48,6 +48,10 @@ from ..receivers import solid_receivers
 class ElasticVSSEM3D(DerivedInitState):
     """1st-order velocity-stress elastic SEM on an axis-aligned Hex8 mesh."""
 
+    # what picks this class: see sweep.sem.equations.find; a subclass states
+    # only what differs from its bases
+    traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress")
+
     # Positional state layout (see fields.py). 3 v + 6 σ + 9 σ-div memory
     # + 9 v-grad memory = 27 fields. The CPML memory lives on the C-PML band
     # elements only (``band``: zero everywhere else); none when cpml is None.

@@ -238,9 +238,10 @@ def _fd_vz(source_type):
     records correlate to 1.00000 for all three source types."""
     from sweep.equations import Elastic
     from sweep.propagator.torch import PropTorch
+    from sweep.propagator.options import Full
     eq = Elastic(spatial_order=4, device="cpu", backend="torch")
     prop = PropTorch(eq, shape=(FZ, FX), abcn=20, dh=FDH, dt=FDT,
-                     free_surface=False, impl="eager", use_ckpt=False,
+                     free_surface=False, impl="eager", memory=Full(),
                      eager_options={"use_compile": False},
                      source_type=list(source_type), receiver_type=["vz"])
     src, rec = _fd_geometry()

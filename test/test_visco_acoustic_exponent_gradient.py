@@ -107,9 +107,10 @@ def _jax_loss():
     jax = pytest.importorskip("jax")
     jnp = jax.numpy
     from sweep.propagator.jax import PropJax
+    from sweep.propagator.options import Full
 
     eq = ViscoAcoustic(SO, "cpu", "jax")
-    prop = PropJax(eq, (NZ, NX), dh=DH, dt=DT, abcn=ABCN, nt=NT, use_ckpt=False)
+    prop = PropJax(eq, (NZ, NX), dh=DH, dt=DT, abcn=ABCN, nt=NT, memory=Full())
     vp, q, om, q_true = _models()
     src, rec = _geometry()
     w = _wavelet()[None]

@@ -17,6 +17,7 @@ import torch
 
 from sweep.equations import AcousticCurvilinear
 from sweep.propagator.torch import PropTorch
+from sweep.propagator.options import Full
 from sweep.signal import ricker
 
 DH, DT, NT, ABCN, NX = 10.0, 1e-3, 700, 30, 120
@@ -26,7 +27,7 @@ def _record(nz, surface_row, depth_m):
     eq = AcousticCurvilinear(spatial_order=4, device="cpu", backend="torch")
     prop = PropTorch(eq, shape=(nz, NX), free_surface=True,
                      topography=np.full(NX, float(surface_row)),
-                     abcn=ABCN, dh=DH, dt=DT, use_ckpt=False, impl="eager",
+                     abcn=ABCN, dh=DH, dt=DT, memory=Full(), impl="eager",
                      eager_options={"use_compile": False})
     t = np.arange(NT, dtype=np.float32) * DT - 0.12
     w = torch.tensor(ricker(t, f=10.0).astype(np.float32))

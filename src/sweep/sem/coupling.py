@@ -185,7 +185,7 @@ class InterfaceCPML:
               dt: float) -> "Optional[InterfaceCPML]":
         """``None`` when no interface point sits in a band (the plain terms
         are then the whole coupling)."""
-        from .cpml.elastic import _compute_coef_convolution as conv
+        from .cpml.elastic import recursive_convolution_weights as conv
         if ifc.n_face == 0:
             return None
         if cpml_ac.sigma_x is None or cpml_el.d_x is None:

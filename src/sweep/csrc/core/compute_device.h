@@ -15,6 +15,7 @@
 // / pinned memory) move bytes between the compute tier and the host; on the
 // host core the two are the same tier, so the entry prologue refuses them
 // (``refuse_host_staging``) rather than running a memcpy ring onto itself.
+#include <cstdint>
 #include "buf.h"
 #include "check.h"
 
@@ -51,6 +52,35 @@ inline void refuse_host_staging(const Input& p, const char* entry)
     SWEEP_CHECK(!p.use_pinned_memory,
                 entry, ": pinned host memory is a CUDA-core staging option; nothing to pin on the host core");
 #endif
+}
+
+// The FD kernels reach shot ``b`` of a (B, 1, *spatial) field with 32-bit
+// offsets (``int shift = b * spatial_size``, ``vp + spatial_size * b``), so a
+// call whose shots x padded cells exceeds INT32_MAX would wrap and read or
+// write another shot's cells, or memory outside the tensor, without an error.
+// Every model slot is checked (they share the wavefields' batch layout); the
+// message says how many shots per call fit.  A template for the same reason as
+// refuse_host_staging: ForwardInputCore and BackwardInputCore both carry
+// ``models``.
+template <class Input>
+inline void refuse_int32_overflow(const Input& p, const char* entry)
+{
+    constexpr int64_t kMaxExtent = INT32_MAX;
+    for (int64_t i = 0; i < p.models.size(); ++i) {
+        const Buf& m = p.models[i];
+        if (!m.defined() || m.numel() <= kMaxExtent) continue;
+        const int64_t shots = m.dim() > 0 && m.size(0) > 0 ? m.size(0) : 1;
+        const int64_t cells = m.numel() / shots;
+        SWEEP_CHECK(cells <= kMaxExtent,
+                    entry, ": one shot spans ", cells, " grid cells (absorbing layers included), "
+                    "more than the 2^31-1 the compiled kernels' 32-bit offsets can address; split "
+                    "the model over devices with sweep.parallel.ModelParallel");
+        SWEEP_CHECK(false,
+                    entry, ": ", shots, " shots x ", cells, " grid cells (absorbing layers included) = ",
+                    m.numel(), " exceeds the 2^31-1 the compiled kernels' 32-bit offsets can address; "
+                    "this grid fits at most ", kMaxExtent / cells, " shots per call -- run the shots "
+                    "in smaller batches");
+    }
 }
 
 }  // namespace sweep

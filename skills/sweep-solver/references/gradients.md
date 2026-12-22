@@ -71,7 +71,7 @@ The backward needs the forward wavefield. Choose how it is kept with
 | `Ckpt(mode="recursive", count=n)` | fixed `n` checkpoints | most recompute | | `impl='c'` only |
 
 Rules: one strategy per propagator; contradictory requests (`memory=BoundarySaving(),
-use_ckpt=True`) raise. `use_ckpt=False` alone means `Full()`. Equations that cannot reverse
+use_ckpt=True`) raise. The deprecated `use_ckpt=False` alone means `Full()`. Equations that cannot reverse
 their step refuse boundary saving instead of returning a wrong gradient: `ViscoAcoustic`
 (both impls), `ViscoElastic` (c), `DASZhao3D` (c), `Biot` (both), the pure-qP
 `AcousticVTI/TTI` (eager; on c `int8` is refused). Boundary saving + `topography=` is refused on
@@ -191,7 +191,7 @@ wavefields keyed by field name, on the padded grid). `mode="imaging"` leaves `.g
 is read with `solver.imaging(wavelet, sources, receivers, models=..., observed=obs)` (returns
 `{name: image}`). `solver.clear_gradients()` removes registrations.
 
-- **`mode="gradient"` requires `memory=Full()` (or `use_ckpt=False`)**: the hooks read every
+- **`mode="gradient"` requires `memory=Full()`**: the hooks read every
   step's forward wavefield off the full tape. `register_gradient` raises `ValueError` on a
   propagator built with `Ckpt()` (the eager default) or `BoundarySaving()`. Older versions
   **silently ignored** the registration under checkpointing and returned the ordinary autograd

@@ -34,7 +34,7 @@ pip install sweep-solver          # solver only, Python >= 3.9
   wheel ships it; a git clone builds it once (g++ >= 9 or clang++ >= 10, with OpenMP) on the
   first CPU run (1-3 min, announced on stderr, then cached; ahead of time:
   `python -m sweep.build --cpu`).
-  With no such compiler, or for an equation the host core lacks, CPU runs are `impl='eager'`.
+  With no such compiler, CPU runs are `impl='eager'`.
 - Check an environment: `python scripts/check_env.py`.
 
 ## Minimal forward + gradient
@@ -82,8 +82,7 @@ else stays.
 
 ## Choose
 
-**Equation by physics** (2-D unless noted; `impl='c'` yes = on CUDA and the CPU, CUDA only = the
-host core lacks it; full table with fields and flags in `references/equations.md`):
+**Equation by physics** (2-D unless noted; `impl='c'` yes = on CUDA and the CPU (host core); full table with fields and flags in `references/equations.md`):
 
 | Physics | Class | `models=[...]` order | `impl='c'` | Free surface |
 |---|---|---|---|---|
@@ -91,11 +90,11 @@ host core lacks it; full table with fields and flags in `references/equations.md
 | Variable density acoustic | `AcousticVRZ` / `AcousticVRZ3D` (`z` = impedance) | `vp, z` | yes | top |
 | | `Acoustic1st` (velocity-pressure; default `backend='jax'`!) | `vp, rho` | no | **not modelled correctly**, see Pitfalls |
 | Born / LSRTM | `AcousticBorn` / `AcousticBorn3D` | `vp, mp` | yes | top |
-| Elastic Born / LSRTM | `ElasticBorn` (2-D) | `vp, vs, rho, dvp, dvs, drho` | CUDA only | yes (2-D per-edge) |
-| Visco-acoustic (const. Q) | `ViscoAcoustic` | `vp, Q, omega` | CUDA only | yes (2-D per-edge) |
+| Elastic Born / LSRTM | `ElasticBorn` (2-D) | `vp, vs, rho, dvp, dvs, drho` | yes | yes (2-D per-edge) |
+| Visco-acoustic (const. Q) | `ViscoAcoustic` | `vp, Q, omega` | yes | yes (2-D per-edge) |
 | Isotropic elastic | `Elastic` / `Elastic3D` | `vp, vs, rho` | yes | yes (2-D per-edge) |
 | Visco-elastic | `ViscoElastic` | `vp, vs, rho, Qp, Qs` | yes | yes |
-| VTI / TTI acoustic (pure qP) | `AcousticVTI` / `AcousticTTI` | `vp, epsilon, delta[, theta]` | CUDA only | **refused** |
+| VTI / TTI acoustic (pure qP) | `AcousticVTI` / `AcousticTTI` | `vp, epsilon, delta[, theta]` | yes | **refused** |
 | VTI acoustic 1st order | `AcousticVTI1st` / `AcousticVTI1st3D` | `vp, epsilon, delta, rho` | yes | refused |
 | Elastic TTI | `ElasticTTISG` / `ElasticTTISG3D` | `vp0, vs0, rho, epsilon, delta, gamma, theta, phi` | yes | refused |
 | DAS (strain / strain rate) | `DASZhao`, `DASMu` (+`3D`) | `vp, vs, rho` | yes | top |
@@ -127,7 +126,7 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
 | Item | Convention |
 |---|---|
 | Model arrays | `(nz, nx)` / `(nz, ny, nx)`, depth first, **physical region only** (CPML padded outside internally). Pass a list in `eq.models` order |
-| Source / receiver coordinates | integer **grid indices** in `(x, z)` / `(x, y, z)` order (depth **last**, opposite to arrays). Floats are truncated toward zero |
+| Source / receiver coordinates | **grid indices** in `(x, z)` / `(x, y, z)` order (depth **last**, opposite to arrays). Whole indices by default (a fractional one raises); `location_interp='linear'`/`'hicks'` takes fractional ones (`references/propagators.md` §3) |
 | `sources` | `(nshots, ndim)` one point source per shot; or `(1, nsrc, ndim)` = one encoded super-shot |
 | `receivers` | always 3-D `(nshots, nrec, ndim)`; repeat a fixed spread per shot |
 | `wavelet` | `(nt,)` shared, `(nshots, nt)` per shot, or `(nsrc, nt)` when encoded; `nt` = its length |
@@ -153,9 +152,10 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
    equation with `device=device`.
 4. **Coordinates are `(x, z)` but `shape`/`dh`/models are `(z, x)`.** Swapping them gives a
    valid-looking but wrong survey. Out-of-range indices are **not checked**: a source at
-   `x >= nx` or `z < 0` silently lands in the CPML. Convert metres with `round(x / dh)`.
+   `x >= nx` or `z < 0` silently lands in the CPML. Convert metres with `round(x / dh)`, or
+   pass `x / dh` to a propagator built with `location_interp='hicks'`.
 5. **`impl='c'` ignores `return_wavefield=True`** (returns the record only). Snapshots need
-   `impl='eager'` with `memory=Full()` (or `use_ckpt=False`); eager's default checkpointing raises.
+   `impl='eager'` with `memory=Full()`; eager's default checkpointing raises.
 6. **`impl='c'` needs float32 torch tensors on the propagator's device** (numpy arrays and
    float64 are refused); eager converts. Gradients come back on the model's device.
 7. **Gradient calls still waiting for `backward()` each hold boundary storage on `impl='c'`:**
@@ -195,8 +195,8 @@ packs the saved ring losslessly with nvCOMP on `impl='c'`, needs `nvidia-nvcomp-
     device they keep auto on eager. Pass `impl="eager"` explicitly when you pass eager options;
     `cuda_options` likewise needs `impl="c"`.
 17. **Unknown keyword arguments raise `TypeError`** (constructor and call). `dev=` is a deprecated
-    alias of `device=`; `boundary_saving_config={...}` / `MemoryOptions` are deprecated: use
-    `memory=`.
+    alias of `device=`; `use_ckpt=` / `boundary_saving_config={...}` / `MemoryOptions` are
+    deprecated (each warns once): use `memory=`.
 18. **Wavelet / background gradients that `c` does not compute are refused:** on `impl='c'`
     only `Acoustic`, `Acoustic3D`, `AcousticVTI`, `AcousticTTI` and `ViscoAcoustic` return the
     wavelet gradient; the others (Born, VRZ, elastic, DAS, first-order VTI) raise if the wavelet

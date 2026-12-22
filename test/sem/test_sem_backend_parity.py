@@ -15,12 +15,15 @@ Two things this pins that were broken:
 * ``_forward_c`` hard-coded a scalar source, which is why it could only serve
   acoustic equations. Both backends now derive (kind, payload) the same way.
 
-Harness note, learned the hard way: the source amplitude is a parameter of the
-TEST, not physics. With a unit source the elastic seismograms come out ~1e-13,
-so a squared-error loss is ~1e-26 and its gradient ~1e-27 -- fp32 round-off
-near underflow, where a first version of this comparison reported a 60%
-"gradient disagreement" that was entirely an artefact. Scale the source so the
-fields are O(1), and compute the metrics in float64.
+Harness note. With a unit source the elastic seismograms come out ~1e-13, a
+squared-error loss ~1e-26, and the moduli gradients sit near FLT_MIN. A first
+version of this comparison saw a 60% gradient disagreement there and put it down
+to round-off; it was the CUDA core flushing float32 below FLT_MIN to zero, which
+impl='c' did and eager did not (``sweep.sem.backward_scale``,
+``test_sem_c_denormals``). This file compares the two backends with each other at
+a source of 1e12 and a scale-free loss, so the floor it measures is their
+round-off; ``test_sem_c_gradient_scale`` holds impl='c' to eager float64 at the
+unit source and at the extreme scales.
 """
 from __future__ import annotations
 
@@ -72,9 +75,8 @@ def _wav():
     return torch.tensor(w.astype(np.float32), device="cuda")
 
 
-def _is_acoustic(cls):
-    n = cls.__name__
-    return "Acoustic" in n and "Elastic" not in n
+def _receiver_fields(cls):
+    return [s.name for s in cls.field_specs if s.supports_receiver]
 
 
 # one constant per model name: the elastic set, a moderate VTI / TTI medium and Q
@@ -196,8 +198,9 @@ def test_every_cuda_route_names_a_method_that_exists():
     """What a dispatch TABLE can get wrong that an isinstance chain could not:
     a method name that is a string, so a typo or a rename survives import and
     fails only when that one equation is run. Both entries of every row, and
-    the order (most derived first) that keeps a deformed equation off its flat
-    twin's row."""
+    one row per class: the rows are looked up by the exact class (the order
+    no longer matters; a subclass without a row is refused,
+    test_sem_c_exact_routes.py), so a second row would replace the first."""
     from sweep.sem.prop_c import SEMCudaPropagator, _C_ROUTES
     for kind, with_cpml, bare in _C_ROUTES:
         for name in (with_cpml, bare):
@@ -205,12 +208,8 @@ def test_every_cuda_route_names_a_method_that_exists():
                 assert callable(getattr(SEMCudaPropagator, name, None)), (
                     f"{kind.__name__} routes to {name!r}, which is not a "
                     "method of SEMCudaPropagator")
-    seen = []
-    for kind, _, _ in _C_ROUTES:
-        assert not any(issubclass(kind, e) for e in seen), (
-            f"{kind.__name__} is a subclass of an EARLIER row, so it can "
-            "never be reached; move it up")
-        seen.append(kind)
+    kinds = [kind for kind, _, _ in _C_ROUTES]
+    assert len(set(kinds)) == len(kinds), [k.__name__ for k in kinds]
 
 
 def test_more_than_the_three_acoustic_equations_are_routable():
@@ -265,7 +264,8 @@ def test_both_backends_produce_the_same_shape(cls):
     assert c.shape[-1] == ncomp
 
 
-_MULTI = [c for c in ROUTABLE if not _is_acoustic(c)]
+# an order to reverse takes two receiver fields: the acoustic forms and the SH form have one
+_MULTI = [c for c in ROUTABLE if len(_receiver_fields(c)) > 1]
 
 
 @pytest.mark.parametrize("cls", _MULTI, ids=[c.__name__ for c in _MULTI])
@@ -277,7 +277,7 @@ def test_receiver_type_selection_agrees_between_backends(cls):
     ndim = 3 if "3D" in cls.__name__ else 2
     shape = _grid(ndim)
     src, rec = _acq(ndim, shape)
-    names = [s.name for s in cls.field_specs if s.supports_receiver]
+    names = _receiver_fields(cls)
     reversed_names = list(reversed(names))
     assert reversed_names != names, cls.__name__
 

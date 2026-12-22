@@ -167,6 +167,8 @@ buffer, and the eager default `Ckpt()` is exact.
 
 ## 6. What is refused (raises rather than running the wrong physics)
 
+- A source or receiver outside the model, in the absorbing pad or beyond (any impl); with
+  `location_interp` the point itself, while its weights may reach into the pad.
 - Free surface on anisotropic equations, including via `topography=`.
 - Free surface on `DASZhao`/`DASElastic` and their 3-D forms (no free-surface condition in the
   step); `DASMu`/`DASMu3D` have one.

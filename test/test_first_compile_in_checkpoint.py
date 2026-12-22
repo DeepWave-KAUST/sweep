@@ -23,7 +23,7 @@ import textwrap
 import pytest
 import torch
 
-from conftest import SRC, requires_compile
+from conftest import SRC, requires_compile, requires_torch_compile
 
 _CHILD = textwrap.dedent(
     """
@@ -62,10 +62,10 @@ _CHILD = textwrap.dedent(
 )
 
 
-@requires_compile
 @pytest.mark.skipif(not torch.cuda.is_available(),
                     reason="without a visible GPU the trace leaves CUDA down")
-@pytest.mark.parametrize("rollout", ["fd", "sem"])
+@pytest.mark.parametrize("rollout", [pytest.param("fd", marks=requires_compile),
+                                     pytest.param("sem", marks=requires_torch_compile)])
 def test_first_compile_of_the_process_in_a_checkpointed_cpu_forward(rollout, tmp_path):
     env = dict(os.environ,
                PYTHONPATH=os.pathsep.join([str(SRC), os.environ.get("PYTHONPATH", "")]),

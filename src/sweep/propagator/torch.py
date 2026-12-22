@@ -537,6 +537,17 @@ def _warn_tf32_once(dev) -> None:
         "impl='c' is always FP32.", stacklevel=3)
 
 
+def _cuda_options_without_memory(cuda_options):
+    """The fields of ``cuda_options`` (a CUDAOptions or a dict) other than
+    ``memory``, as a dict: what survives when the memory request is rebuilt
+    from memory= (e.g. step_launch).  Unset (None) fields are left out."""
+    if cuda_options is None:
+        return {}
+    d = options_to_dict(cuda_options) if not isinstance(cuda_options, CUDAOptions) else {
+        f.name: getattr(cuda_options, f.name) for f in dataclasses.fields(CUDAOptions)}
+    return {k: v for k, v in d.items() if k != "memory" and v is not None}
+
+
 def _resolve_backend_init_kwargs(*, impl, kwargs, backend_options, eager_options, cuda_options, equation=None):
     if eager_options is not None and impl != "eager":
         raise ValueError("eager_options can only be used with impl='eager'.")
@@ -630,6 +641,11 @@ class PropTorch(torch.nn.Module):
             warn_deprecated_spelling(
                 "boundary_saving_config={...}",
                 "memory=BoundarySaving(...) / Full() / Ckpt(...)")
+        if kwargs.get("use_ckpt") is not None:
+            warn_deprecated_spelling(
+                "use_ckpt=",
+                "memory=Ckpt(...) for use_ckpt=True, memory=Full() (or "
+                "memory=BoundarySaving(...)) for use_ckpt=False")
 
         if memory is not None:
             # Full()/BoundarySaving()/Ckpt() are the current spelling; a legacy
@@ -645,10 +661,10 @@ class PropTorch(torch.nn.Module):
             # ClassVar that options_to_dict() drops, so handing them down as-is
             # left the layers below with no strategy: Ckpt()/Full() clashed
             # with the 'boundary' default, and BoundarySaving(storage='cpu')
-            # quietly became the default gpu ring. CUDAOptions carries nothing
-            # else, so it is rebuilt from the normalised request below.
+            # quietly became the default gpu ring. It is rebuilt from the
+            # normalised request below, keeping its other fields.
             memory = as_memory_strategy(cuda_options.memory)
-            cuda_options = None
+            cuda_options = _cuda_options_without_memory(cuda_options)
         _caller_request = memory
         if memory is not None and impl == "c":
             if cuda_options is not None and getattr(cuda_options, "memory", None) is not None:
@@ -658,7 +674,8 @@ class PropTorch(torch.nn.Module):
                 )
             # The layers below read the tagged wire format; convert once here
             # rather than teaching each of them the new types.
-            cuda_options = CUDAOptions(memory=to_legacy_memory_options(memory))
+            cuda_options = CUDAOptions(memory=to_legacy_memory_options(memory),
+                                       **_cuda_options_without_memory(cuda_options))
             memory = None
 
         if impl == "eager" and (cuda_options is not None or CUDA_OPTION_KEYS & set(kwargs)):
@@ -762,12 +779,28 @@ class PropTorch(torch.nn.Module):
         self._backend_impl = backend_impl
         self.__signature__ = _public_forward_signature(type(self).forward)
 
+    # Outputs only the compiled core computes (inside its kernels).  The eager
+    # backend has no such attribute, and a bare "'_PropTorchEager' object has
+    # no attribute 'source_illumination'" did not say why -- on a Mac, where
+    # eager is the only backend, every RTM/ADCIG script stopped on it.
+    _COMPILED_ONLY_OUTPUTS = ("source_illumination", "receiver_illumination", "adcig")
+
     def __getattr__(self, name):
         try:
             return super().__getattr__(name)
         except AttributeError:
             backend_impl = super().__getattr__("_backend_impl")
-            return getattr(backend_impl, name)
+            try:
+                return getattr(backend_impl, name)
+            except AttributeError:
+                if name in PropTorch._COMPILED_ONLY_OUTPUTS:
+                    raise AttributeError(
+                        f"solver.{name} is computed by the compiled core (impl='c'), and this "
+                        f"propagator runs impl={getattr(backend_impl, 'impl', 'eager')!r}. The compiled "
+                        "core needs a CUDA GPU, or the CPU host core (Linux with g++ >= 9 and OpenMP; "
+                        "not macOS). sweep.precompile() says why impl='c' is unavailable here."
+                    ) from None
+                raise
 
     # Illumination controls/outputs live on the backend; delegate writes so that
     # ``solver.compute_illumination = True`` (and the source/receiver illumination
@@ -811,15 +844,37 @@ class PropTorch(torch.nn.Module):
     def forward(self, wavelet, sources, receivers, models=None, adj=False, return_wavefield=False, **kwargs):
         # An equation with a known stability condition (the pure-qP pair) checks
         # this call's models against dt and the grid; it warns, it does not stop.
-        check = getattr(self._backend_impl.equation, "check_stability", None)
+        backend = self._backend_impl
+        check = getattr(backend.equation, "check_stability", None)
         if callable(check) and models is not None:
-            check(models, self._backend_impl._dt, self._backend_impl._grid_spacing)
-        return self._backend_impl(
-            wavelet,
-            sources,
-            receivers,
-            models=models,
-            adj=adj,
-            return_wavefield=return_wavefield,
-            **kwargs,
-        )
+            check(models, backend._dt, backend._grid_spacing)
+        # Off-grid points (location_interp): the backend runs the whole-index
+        # points they spread over, and the record is summed back to the
+        # original receivers.
+        plan, sources, receivers = backend._location_plan(sources, receivers)
+        if plan is None:
+            return backend(
+                wavelet,
+                sources,
+                receivers,
+                models=models,
+                adj=adj,
+                return_wavefield=return_wavefield,
+                **kwargs,
+            )
+        backend._multipoint_shots = True
+        try:
+            out = backend(
+                plan.grid_wavelet(wavelet),
+                plan.grid_sources(sources),
+                plan.grid_receivers(receivers),
+                models=models,
+                adj=adj,
+                return_wavefield=return_wavefield,
+                **kwargs,
+            )
+        finally:
+            backend._multipoint_shots = False
+        if isinstance(out, tuple):
+            return (plan.record(out[0]),) + tuple(out[1:])
+        return plan.record(out)

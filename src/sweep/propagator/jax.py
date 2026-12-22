@@ -95,6 +95,11 @@ class PropJax(PropBase):
             warn_deprecated_spelling(
                 "boundary_saving_config={...}",
                 "memory=BoundarySaving(...) / Full() / Ckpt(...)")
+        if kwargs.get("use_ckpt") is not None:
+            warn_deprecated_spelling(
+                "use_ckpt=",
+                "memory=Ckpt(...) for use_ckpt=True, memory=Full() (or "
+                "memory=BoundarySaving(...)) for use_ckpt=False")
         if memory is not None:
             # Full()/BoundarySaving()/Ckpt() are the current spelling; a legacy
             # MemoryOptions or dict is normalised (and warned about) once, on
@@ -113,6 +118,10 @@ class PropJax(PropBase):
         kwargs["use_ckpt"] = (strategy == "ckpt")
 
         super().__init__(*args, **kwargs)
+        if self.location_interp is not None:
+            raise NotImplementedError(
+                "location_interp is implemented for PropTorch (impl='c' and 'eager'), "
+                "not for PropJax.")
         self.backend = backend
         self._bs_options = None
         # lax.scan unroll factor for the time loop (forward and the

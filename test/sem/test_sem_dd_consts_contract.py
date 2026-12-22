@@ -48,8 +48,7 @@ ABC = 4
 
 # The exact consts `_parts3d` hands the 3-D acoustic kernels. Edit deliberately.
 CONSTS_3D = {
-    "a_x", "a_y", "a_z", "b_x", "b_y", "b_z", "band_idx",
-    "band_idx_x", "band_idx_y", "band_idx_z", "D", "dbx_dx",
+    "a_x", "a_y", "a_z", "b_x", "b_y", "b_z", "band_idx", "D", "dbx_dx",
     "dby_dy", "dbz_dz", "deformed", "dirichlet_idx", "dt", "ibool", "ihx",
     "ihy", "ihz", "inv_M", "n_elements", "n_global", "n_rec", "ngll", "nt",
     "rec_G", "rec_W", "src_pattern", "w_jac", "w_jx", "w_jy", "w_jz",
@@ -60,7 +59,6 @@ CONSTS_3D = {
     # 1 byte per node, 1 where any b_d or db_d is non-zero: the node kernels'
     # interior fast-path test, six fp32 loads replaced by one
     "band_node",
-    "ring_slot_x", "ring_slot_y", "ring_slot_z",
     "dir_slot_x", "dir_slot_y", "dir_slot_z",
 }
 
