@@ -147,6 +147,13 @@ and this project adheres to
   `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
+- `DASMu`, `DASMu3D`: the integrated strains (`exx`, `ezz`, `exz`; in 3-D also
+  `eyy`, `exy`, `eyz`) were accepted as `source_type`, but nothing in the step
+  reads them back, so the source excited no wave and the record was zero away
+  from it, without an error. They are now receivers only, and asking for one as
+  a source raises a `ValueError` that lists the source fields. Use the stresses
+  (`sxx`, `szz`, `sxz`, ...) for a strain or moment-tensor source. Every other
+  source field the FD equations declare does excite a wave.
 - SEM, `impl='c'`: a fluid-solid (`AcousticElasticSEM2D`) shot batch stored
   its boundary-saving rings in fp32 whatever `BoundarySaving(storage_dtype=...)`
   and `bs_store_dtype_elem` asked for, without an error: the batch handed the

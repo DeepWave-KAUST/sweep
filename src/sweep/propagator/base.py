@@ -797,20 +797,17 @@ class PropBase:
         output = []
         for name in resolved:
             spec = self._wavefield_spec_index.get(name)
+            role_name = f"{role}_type"
+            available = [s for s in self.wavefield_specs if getattr(s, attr, False)]
             if spec is None:
-                available = [
-                    spec for spec in self.wavefield_specs
-                    if getattr(spec, attr, False)
-                ]
-                role_name = f"{role}_type"
                 raise ValueError(
                     f"Unknown {role_name} entry '{name}'. Available {role_name} values:\n"
                     f"{format_field_specs(available)}"
                 )
             if not getattr(spec, attr, False):
-                role_name = f"{role}_type"
                 raise ValueError(
-                    f"Field '{name}' resolves to '{spec.name}', but `{spec.name}` is not valid for {role_name}."
+                    f"Field '{name}' resolves to '{spec.name}', but `{spec.name}` is not valid for {role_name}. "
+                    f"Available {role_name} values:\n{format_field_specs(available)}"
                 )
             output.append(spec.name)
         return output
