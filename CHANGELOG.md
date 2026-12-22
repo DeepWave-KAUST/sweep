@@ -23,7 +23,7 @@ and this project adheres to
   reads the mesh and the model and builds the equation with what the Par_file switches on
   (attenuation, transverse isotropy or full anisotropy, gravity, rotation, the ocean load,
   ellipticity, topography); `run.simulate(impl=)` runs it, `run.propagator()` gives its
-  `GlobeProp`, and `run.reference()` SPECFEM's seismograms on the same samples.
+  `GlobeProp`, and `run.specfem_seismograms()` SPECFEM's seismograms on the same samples.
   `conventions="specfem"` (the default) takes SPECFEM's side where the two codes choose
   differently, `"sweep"` sweep's own; `model="prem"` evaluates PREM instead of reading the
   stored values. `test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` is the

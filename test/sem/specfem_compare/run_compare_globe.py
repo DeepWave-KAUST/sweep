@@ -180,7 +180,7 @@ def main():
         return
 
     # sweep's record k is SPECFEM's sample k + 1
-    specfem = run.reference(nt)                                               # (nrec, nt, 3)
+    specfem = run.specfem_seismograms(nt)                                               # (nrec, nt, 3)
     sweep = rec.data
     t_ref = run.case.time
     assert np.allclose(rec.time, t_ref[1:nt + 1], atol=1e-9 * abs(t_ref).max()), "time axes differ"

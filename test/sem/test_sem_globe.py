@@ -1418,7 +1418,7 @@ def test_read_specfem_globe(tmp_path):
     """read_specfem_globe on a run directory written from a coarse Earth of sweep's own (one
     slice per region, PREM on its nodes): with sweep's conventions the records are those of
     the mesh it was written from; with SPECFEM's the stations come located its way; with
-    seismograms in OUTPUT_FILES the time step, the length and reference() follow them; a
+    seismograms in OUTPUT_FILES the time step, the length and specfem_seismograms() follow them; a
     Par_file sweep would not run as SPECFEM does is refused before the mesh is read."""
     from sweep.sem.globe import GlobeProp, SpecfemUnsupported, read_specfem_globe
     from sweep.sem.globe.constants import RHOAV
@@ -1494,7 +1494,7 @@ def test_read_specfem_globe(tmp_path):
     assert [s.key for s in run.stations] == ["XX.A"] and run.nt == nt
     assert run.dt == pytest.approx(dt, rel=1e-9)
     assert run.source_jacobian == "interpolated" and len(run.receivers_located[0]) == 1
-    assert np.allclose(run.reference(), rec.data[:1], rtol=1e-12, atol=0)
+    assert np.allclose(run.specfem_seismograms(), rec.data[:1], rtol=1e-12, atol=0)
     theirs = run.simulate(nt=5).data
     assert theirs.shape == (1, 5, 3) and np.isfinite(theirs).all()
     par = (tmp_path / "DATA" / "Par_file").read_text()

@@ -376,7 +376,7 @@ from sweep.sem.globe import read_specfem_globe
 case = read_specfem_globe("/path/to/the/run")    # the Par_file, the source, the stations
 run = case.to_sweep(device="cuda")               # the mesh and the model: a GlobeSEM3D
 rec = run.simulate(impl="c")      # the run's source, stations, time step and length
-theirs = run.reference()          # SPECFEM's seismograms (nrec, nt, 3) on rec.data's samples
+theirs = run.specfem_seismograms()          # SPECFEM's seismograms (nrec, nt, 3) on rec.data's samples
 ```
 
 `read_specfem_globe` reads the inputs only and refuses (`SpecfemUnsupported`, naming the

@@ -9,7 +9,7 @@ model of ``DATABASES_MPI/`` and builds the :class:`~sweep.sem.globe.solver.Globe
     case = read_specfem_globe("/path/to/the/run")
     run = case.to_sweep(device="cuda")
     rec = run.simulate(impl="c")          # the run's source, stations, time step and length
-    theirs = run.reference()              # SPECFEM's seismograms on rec's samples
+    theirs = run.specfem_seismograms()              # SPECFEM's seismograms on rec's samples
 """
 
 from __future__ import annotations
@@ -165,7 +165,7 @@ class SpecfemGlobeCase:
                 f"{''.join(', ' + w for w in what)}; {len(self.sources)} source(s), "
                 f"{len(self.stations)} station(s), {run})")
 
-    def reference(self, nt=None) -> np.ndarray:
+    def specfem_seismograms(self, nt=None) -> np.ndarray:
         """SPECFEM's seismograms ``(nrec, nt, 3)`` (North, East, up; m), station by station
         as ``stations`` and sample by sample as a record of sweep: sweep's sample ``k`` is
         SPECFEM's ``k + 1`` (sweep records after the step, SPECFEM writes the state before
@@ -227,10 +227,10 @@ class SpecfemGlobeRun:
             self.sources, self.stations, nt=nt, receivers_located=self.receivers_located,
             snapshot_times=snapshot_times, snapshot_field=snapshot_field)
 
-    def reference(self, nt=None) -> np.ndarray:
+    def specfem_seismograms(self, nt=None) -> np.ndarray:
         """SPECFEM's own seismograms on the samples of :meth:`simulate`'s record
-        (:meth:`SpecfemGlobeCase.reference`)."""
-        return self.case.reference(nt)
+        (:meth:`SpecfemGlobeCase.specfem_seismograms`)."""
+        return self.case.specfem_seismograms(nt)
 
 
 def _specfem_side(conventions) -> set:
