@@ -134,14 +134,17 @@ struct ElasticBornModels {
     const float* __restrict__ drho;
 };
 
-// At most 48 registers (five blocks of 256).  Since the staggered operator went
-// to a base pointer per field nvcc otherwise gives order 8 64, its PML cells
-// run much slower and a small-grid step (n=128, A100) loses 4%; at 48 order 8
-// is 7-8% faster than at 64 on every grid size.  The other orders get 48
-// either way (an explicit minimum of 1 block would give them 64-70).  Register
-// allocation only: the float operations, and the results, are the same.
+// Fixed orders: at most 48 registers (five blocks of 256).  Since the staggered
+// operator went to a base pointer per field nvcc otherwise gives order 8 64,
+// its PML cells run much slower and a small-grid step (n=128, A100) loses 4%;
+// at 48 order 8 is 7-8% faster than at 64 on every grid size.  The other fixed
+// orders get 48 either way (an explicit minimum of 1 block would give them
+// 64-70).  The run-time order runs the original operator code under the
+// original bound, (256): a minimum of 0 blocks is nvcc's "none given".
+// Register allocation only: the float operations, and the results, are the
+// same.
 template<int Order>
-__global__ void __launch_bounds__(256, 5) elastic_born_stress_kernel(
+__global__ void __launch_bounds__(256, (Order == -1) ? 0 : 5) elastic_born_stress_kernel(
     ElasticWavefieldPointer wf,
     ElasticWavefieldPointer sf,
     ElasticBornModels mdl,

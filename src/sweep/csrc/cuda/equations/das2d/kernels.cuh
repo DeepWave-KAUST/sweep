@@ -439,16 +439,24 @@ void das2d_first_derivatives_nopml_cell(
     float* tmp_txx_z_b = tmp_txx_z + b * spatial_size;
     float* tmp_tzz_x_b = tmp_tzz_x + b * spatial_size;
 
-    // All four derivatives before the first store: nvcc then issues every
-    // tap load up front instead of splitting them around a store.
-    const float sxx_x = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
-    const float szz_z = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
-    const float txx_z = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
-    const float tzz_x = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
-    tmp_sxx_x_b[idx] = sxx_x;
-    tmp_szz_z_b[idx] = szz_z;
-    tmp_txx_z_b[idx] = txx_z;
-    tmp_tzz_x_b[idx] = tzz_x;
+    if constexpr (Order == -1) {
+        // Run-time order: as before the base-pointer change (staggered.cuh).
+        tmp_sxx_x_b[idx] = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
+        tmp_szz_z_b[idx] = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
+        tmp_txx_z_b[idx] = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
+        tmp_tzz_x_b[idx] = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
+    } else {
+        // All four derivatives before the first store: nvcc then issues every
+        // tap load up front instead of splitting them around a store.
+        const float sxx_x = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
+        const float szz_z = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
+        const float txx_z = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
+        const float tzz_x = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
+        tmp_sxx_x_b[idx] = sxx_x;
+        tmp_szz_z_b[idx] = szz_z;
+        tmp_txx_z_b[idx] = txx_z;
+        tmp_tzz_x_b[idx] = tzz_x;
+    }
 }
 
 template<int Order>

@@ -31,25 +31,15 @@ struct SGradParam {
 #define SGRAD_SX(p) (p).sx
 #endif
 
-// How a cell's taps are addressed.
+// How a cell's taps are addressed (fixed orders; the run-time order always
+// runs the original code, see sgradient below).
 //   Base    -- one base pointer at the centre tap, every tap an offset from it,
 //              x stride the constant 1 on the GPU (SGRAD_SX).  The default.
 //   Indexed -- the operator's original form: u[idx + offset] with the int
 //              centre index and the run-time x stride.  Same loads, same float
 //              expressions; kept for the kernels nvcc schedules worse in the
-//              Base form (das2d, and the VTI run-time order: see their
-//              kernels.cuh).  At run-time order it is the original code
-//              verbatim (SGradGPURtIndexed, end of file).
+//              Base form (das2d: see its kernels.cuh).
 enum class SGradAddr { Base, Indexed };
-
-// Base for the fixed orders, the original code at run-time order (Order == -1).
-// For the kernels whose run-time-order build is slower in the Base form (A100,
-// order 10): the VTI equations (3-11%), the TTI-SG 3-D stress kernel (7%: nvcc
-// drops most of its read-only loads) and the TTI 2nd-order 2-D displacement
-// kernel (1%).  With it their run-time-order SASS is the same as before.
-template<int Order>
-inline constexpr SGradAddr kSGradAddrRtOriginal =
-    (Order == -1) ? SGradAddr::Indexed : SGradAddr::Base;
 
 template<SGradAddr A>
 struct SGradTaps;
@@ -87,9 +77,6 @@ SGradTaps<A> sgrad_taps(const float* __restrict__ u, int sx, int sy, int sz,
 template<int Order, int ND, int Direction, int Type>
 struct SGradGPU;
 
-template<int ND, int Direction, int Type>
-struct SGradGPURtIndexed;
-
 template<int ND, int Order, int Direction, int Type, SGradAddr A = SGradAddr::Base>
 __device__ __forceinline__
 float sgradient(
@@ -98,24 +85,18 @@ float sgradient(
     const SGradParam& p
 )
 {
-    const int sx = (A == SGradAddr::Base) ? SGRAD_SX(p) : p.sx;
-    if constexpr (Order == -1 && A == SGradAddr::Indexed)
+    // Run-time order (Order == -1, order 10 and up): the operator's original
+    // code for every kernel, whatever A says.  In the base-pointer form nvcc
+    // compiles the run-time-order kernels unevenly -- some faster, others up
+    // to 13% slower -- and which ones depends on the GPU (V100, A100 and H100
+    // differ).  With the original code every run-time-order kernel compiles
+    // as it did before the base-pointer change, on every GPU.
+    if constexpr (Order == -1)
     {
-        return SGradGPURtIndexed<ND, Direction, Type>::eval(
+        return SGradGPU<-1, ND, Direction, Type>::eval(
             u,
             p.coeff,
             p.sx, p.sy, p.sz,
-            ix, iy, iz,
-            p.M,
-            p.dx, p.dy, p.dz
-        );
-    }
-    else if constexpr (Order == -1)
-    {
-        return SGradGPU<-1, ND, Direction, Type>::template eval<A>(
-            u,
-            p.coeff,
-            sx, p.sy, p.sz,
             ix, iy, iz,
             p.M,
             p.dx, p.dy, p.dz
@@ -125,7 +106,7 @@ float sgradient(
     {
         return SGradGPU<Order, ND, Direction, Type>::template eval<A>(
             u,
-            sx, p.sy, p.sz,
+            (A == SGradAddr::Base) ? SGRAD_SX(p) : p.sx, p.sy, p.sz,
             ix, iy, iz,
             p.dx, p.dy, p.dz
         );
@@ -501,112 +482,6 @@ struct SGradGPU<8, ND, Direction, Type> {
 // ============================================================
 template<int ND, int Direction, int Type>
 struct SGradGPU<-1, ND, Direction, Type> {
-
-    template<SGradAddr A>
-    __device__ __forceinline__
-    static float eval(
-        const float* __restrict__ u,
-        const float* __restrict__ coeff,
-        int sx, int sy, int sz,
-        int ix, int iy, int iz, int M,
-        float dx, float dy, float dz
-    )
-    {
-        const SGradTaps<A> uc = sgrad_taps<ND, A>(u, sx, sy, sz, ix, iy, iz);
-
-        float grad = 0.f;
-
-        // ====================================================
-        // X direction
-        // ====================================================
-        if constexpr (Direction & X)
-        {
-            float inv_dx = 1.f / dx;
-            float gx = 0.f;
-
-            #pragma unroll
-            for (int m = 0; m < M; ++m)
-            {
-                int offset_f = (m + 1) * sx;
-                int offset_b = m * sx;
-
-                if constexpr (Type & DIFF_FORWARD)
-                    gx += coeff[m] * (uc[offset_f]
-                                     - uc[-offset_b]);
-
-                if constexpr (Type & DIFF_BACKWARD)
-                    gx += coeff[m] * (uc[offset_b]
-                                     - uc[-offset_f]);
-            }
-
-            grad += gx * inv_dx;
-        }
-
-        // ====================================================
-        // Y direction (3D only)
-        // ====================================================
-        if constexpr (ND == 3 && (Direction & Y))
-        {
-            float inv_dy = 1.f / dy;
-            float gy = 0.f;
-
-            #pragma unroll
-            for (int m = 0; m < M; ++m)
-            {
-                int offset_f = (m + 1) * sy;
-                int offset_b = m * sy;
-
-                if constexpr (Type & DIFF_FORWARD)
-                    gy += coeff[m] * (uc[offset_f]
-                                     - uc[-offset_b]);
-
-                if constexpr (Type & DIFF_BACKWARD)
-                    gy += coeff[m] * (uc[offset_b]
-                                     - uc[-offset_f]);
-            }
-
-            grad += gy * inv_dy;
-        }
-
-        // ====================================================
-        // Z direction
-        // ====================================================
-        if constexpr (Direction & Z)
-        {
-            float inv_dz = 1.f / dz;
-            float gz = 0.f;
-
-            #pragma unroll
-            for (int m = 0; m < M; ++m)
-            {
-                int offset_f = (m + 1) * sz;
-                int offset_b = m * sz;
-
-                if constexpr (Type & DIFF_FORWARD)
-                    gz += coeff[m] * (uc[offset_f]
-                                     - uc[-offset_b]);
-
-                if constexpr (Type & DIFF_BACKWARD)
-                    gz += coeff[m] * (uc[offset_b]
-                                     - uc[-offset_f]);
-            }
-
-            grad += gz * inv_dz;
-        }
-
-        return grad;
-    }
-};
-
-// ============================================================
-// Run-time order, Indexed: the operator's original code, verbatim
-// ============================================================
-// SGradGPU<-1>::eval<Indexed> does the same arithmetic, but nvcc compiles the
-// VTI run-time-order kernels differently from it (and they run 3-11% slower,
-// A100, order 10); with this copy their SASS is the same as before the
-// base-pointer change.
-template<int ND, int Direction, int Type>
-struct SGradGPURtIndexed {
 
     __device__ __forceinline__
     static float eval(

@@ -401,8 +401,23 @@ void evr_stress_cell(
     }
 }
 
+// sm_90 (H100) only: the fixed-order kernels bounded to 8 blocks of 256 (32
+// registers, no spills).  Since the staggered operator went to a base pointer
+// per field nvcc gives every fixed order 40 there and orders 2 and 8 run 9-12%
+// slower than before; at 32 all four are faster than before.  On sm_70/sm_80
+// the change lowered their count, so there is no bound (0, 0: nvcc's "none
+// given", the SASS of no __launch_bounds__), as before.  Register allocation
+// only: the float operations, and the results, are the same.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#define EVR_STRESS_LB_THREADS(Order)   ((Order) == -1 ? 0 : 256)
+#define EVR_STRESS_LB_MINBLOCKS(Order) ((Order) == -1 ? 0 : 8)
+#else
+#define EVR_STRESS_LB_THREADS(Order)   0
+#define EVR_STRESS_LB_MINBLOCKS(Order) 0
+#endif
 template<int Order>
-__global__ void evr_stress_kernel(
+__global__ void __launch_bounds__(EVR_STRESS_LB_THREADS(Order), EVR_STRESS_LB_MINBLOCKS(Order))
+evr_stress_kernel(
     ElasticWavefieldPointer wf,
     const float* __restrict__ vp,
     const float* __restrict__ vs,
