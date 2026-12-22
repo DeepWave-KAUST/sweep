@@ -2123,7 +2123,9 @@ own 3-D models through its databases). The notebooks [A whole Earth](../notebook
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
 its discretisation -- the cubed sphere, the coupling across the core boundaries, the
 attenuation, gravity, rotation and ocean terms -- is reproduced from the papers and from the
-code's behaviour, so that the two agree to rounding on the same mesh. The module reads a
+code's behaviour, so that the two agree on the same mesh: to rounding for the elastic,
+anisotropic, rotating and ocean-loaded Earth, and with gravity, ellipticity or attenuation to
+the accuracy of SPECFEM's own tables ([below](#against-specfem3d_globe)). The module reads a
 SPECFEM run's databases when asked to and otherwise builds its own mesh and models. A few
 numerical settings are SPECFEM's and are named
 as such where they appear (the point-location clamp, the tolerances at the coordinate planes,
@@ -2469,53 +2471,90 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 
 | Run | Median | Max |
 | --- | --- | --- |
-| elastic, eager fp64, SPECFEM's conventions (`compare_globe.py --mode compat`) | 3.8e-13 | 3.2e-12 |
+| elastic, eager fp64, SPECFEM's conventions (`compare_globe.py --mode compat`) | 2.4e-13 | 1.4e-12 |
 | elastic, eager fp64, sweep's own (`--mode native`) | 1.3e-4 | 1.5e-2 |
-| elastic, `impl='c'` (fp32), SPECFEM's conventions | 1.0e-5 | 7.9e-5 |
+| elastic, `impl='c'` (fp32), SPECFEM's conventions | 1.0e-5 | 7.0e-5 |
 | elastic, eager fp32, SPECFEM's conventions | 8.8e-6 | 1.0e-4 |
-| attenuation, dispersion only (`memory=False`), eager fp64 | 3.9e-13 | 3.4e-12 |
-| attenuation, memory variables, eager fp64 | 3.9e-13 | 2.8e-12 |
-| attenuation, dispersion only, `impl='c'` | 1.0e-5 | 8.4e-5 |
-| attenuation, memory variables, `impl='c'` | 1.0e-5 | 1.1e-4 |
-| transverse isotropy, eager fp64 | 2.5e-13 | 1.4e-12 |
-| transverse isotropy and attenuation, eager fp64 | 2.5e-13 | 1.7e-12 |
-| transverse isotropy, `impl='c'` | 1.0e-5 | 9.1e-5 |
-| transverse isotropy and attenuation, `impl='c'` | 9.9e-6 | 1.1e-4 |
+| attenuation, dispersion only (`memory=False`), eager fp64 | 5.6e-11 | 1.8e-10 |
+| attenuation, memory variables, eager fp64 | 5.1e-11 | 1.8e-10 |
+| attenuation, dispersion only, `impl='c'` | 1.0e-5 | 9.8e-5 |
+| attenuation, memory variables, `impl='c'` | 1.1e-5 | 9.0e-5 |
+| transverse isotropy, eager fp64 | 2.4e-13 | 1.4e-12 |
+| transverse isotropy and attenuation, eager fp64 | 5.1e-11 | 1.8e-10 |
+| transverse isotropy, `impl='c'` | 9.8e-6 | 8.6e-5 |
+| transverse isotropy and attenuation, `impl='c'` | 1.0e-5 | 9.3e-5 |
 | transverse isotropy, `impl='c'`, sweep's own (`--mode native`, PREM TI evaluated by sweep) | 1.3e-4 | 1.6e-2 |
-| gravity, eager fp64 | 1.8e-13 | 4.8e-13 |
-| gravity, `impl='c'` | 9.0e-6 | 6.5e-5 |
-| rotation, eager fp64 | 2.5e-13 | 1.2e-12 |
-| rotation, `impl='c'` | 1.0e-5 | 7.1e-5 |
-| rotation and gravity, eager fp64 | 1.8e-13 | 4.8e-13 |
-| rotation and gravity, `impl='c'` | 9.6e-6 | 5.9e-5 |
-| ellipticity, eager fp64 | 2.2e-13 | 1.4e-12 |
-| ellipticity, `impl='c'` | 9.2e-6 | 8.4e-5 |
+| gravity, eager fp64 | 1.6e-4 | 4.2e-4 |
+| gravity, `impl='c'` | 1.6e-4 | 4.2e-4 |
+| rotation, eager fp64 | 2.4e-13 | 1.2e-12 |
+| rotation, `impl='c'` | 1.0e-5 | 7.3e-5 |
+| rotation and gravity, eager fp64 | 1.6e-4 | 4.2e-4 |
+| rotation and gravity, `impl='c'` | 1.6e-4 | 4.2e-4 |
+| ellipticity, eager fp64 | 1.7e-5 | 6.9e-5 |
+| ellipticity, `impl='c'` | 2.0e-5 | 7.1e-5 |
 | ocean load (PREM's 3 km), eager fp64 | 2.5e-13 | 1.4e-12 |
 | ocean load (PREM's 3 km), `impl='c'` | 1.0e-5 | 8.2e-5 |
 | full anisotropy (`3D_anisotropic_AIC`: Montagner's mantle, Ishii's inner core), eager fp64 | 2.5e-13 | 1.2e-12 |
 | full anisotropy, `impl='c'` | 1.2e-5 | 7.7e-5 |
-| full anisotropy and attenuation, eager fp64 | 4.9e-13 | 4.9e-11 |
+| full anisotropy and attenuation, eager fp64 | 5.7e-11 | 1.9e-10 |
 | full anisotropy and attenuation, `impl='c'` | 1.2e-5 | 6.9e-5 |
-| 3-D model `s362ani_3dq` (TI mantle, 3-D crust, QRFSI12 Q), eager fp64 | 2.3e-13 | 1.3e-12 |
-| 3-D model `s362ani_3dq`, `impl='c'` | 9.8e-6 | 8.4e-5 |
+| 3-D model `s362ani_3dq` (TI mantle, 3-D crust, QRFSI12 Q), eager fp64 | 2.6e-10 | 9.5e-9 |
+| 3-D model `s362ani_3dq`, `impl='c'` | 9.7e-6 | 7.0e-5 |
 | point force (FORCESOLUTION, Gaussian, 100 km deep), eager fp64 | 1.8e-13 | 2.1e-12 |
 | point force, Ricker, eager fp64 | 3.4e-13 | 1.9e-12 |
 | point force, Gaussian / Ricker, `impl='c'` | 5.3e-6 / 2.8e-6 | 7.5e-5 / 1.8e-5 |
 
 ![sweep and SPECFEM3D_GLOBE records on the same mesh](../figures/sem_global_vs_specfem.png)
 
-The vertical record at II.BFO (95°) for five of the runs: SPECFEM, sweep eager and sweep on
-CUDA overlap; on the right their difference relative to the trace's peak, about 1e-13 for
-eager fp64 and 1e-5 for CUDA fp32. For scale, SPECFEM's own runs differ from each other by
+The vertical record at II.BFO (95°) for six of the runs: SPECFEM, sweep eager and sweep on
+CUDA overlap; on the right their difference relative to the trace's peak. For the elastic,
+transversely isotropic and rotating Earth it is about 1e-13 for eager fp64 and 1e-5 for CUDA
+fp32; with attenuation eager is at 1e-10, with ellipticity both are at 1e-5 and with gravity
+at 1e-4 (below). For scale, SPECFEM's own runs differ from each other by
 0.13 (with and without the memory variables) to 0.24 (elastic and dispersion only) in median,
 by 0.18 with and without gravity (0.67 at most) and by 0.037 with and without rotation (0.79 at
 most). The native TI run differs from
 SPECFEM's as much as the native isotropic one (the conventions below), so the TI itself adds
 nothing. SPECFEM also prints the
 largest displacement over the solid every 500 steps; ours matches it to 4e-13 at all 21.
-Before the records, the attenuation's inputs were checked one by one: the band, `tau_s`,
-`f_c` and the `tau_e` fitted for each of PREM's five `Q` equal SPECFEM's `attenuation.bin`
-bit for bit, and the solver's factors and step coefficients equal what its source computes.
+Before the records, the attenuation's inputs were checked one by one: the band, `tau_s`
+and `f_c` equal SPECFEM's `attenuation.bin` bit for bit and the memory variables' step
+coefficients equal what its formulas give; these runs take its `tau_e`
+(`specfem_attenuation`), since ours are a different fit (above).
+
+![the worst traces with gravity, ellipticity and attenuation, and the quantities behind them](../figures/sem_global_vs_specfem_worst.png)
+
+With gravity, ellipticity and attenuation the two are not at rounding. The figure shows the
+worst of the 387 traces of each: the records still overlap, and each difference traces back
+to one quantity that the two codes evaluate from the same formula in different ways.
+
+- **`g(r)`, with gravity** (1.6e-4 in median, 4.2e-4 at II.OBN). Both codes mean
+  `g(r) = 4πG/r² ∫₀ʳ ρ s² ds` of PREM (Dziewonski & Anderson 1981). sweep integrates the
+  density polynomials in closed form. SPECFEM (`make_gravity`) integrates cubics through 640
+  samples in which the radius of each discontinuity is listed twice, and its density function
+  returns the lower layer's value for both copies, so the first sample of the upper layer is
+  off by the jump `Δρ`. The integration is linear in the samples and its end cubic gives that
+  sample the weight `3h/8` (`h` the spacing), so each jump adds a mass `3/8 h Δρ r²` and, just
+  above it, `δg/g = 9/8 (h/r)(Δρ/ρ̄)` with `ρ̄` the mean density inside `r`: 6e-4 at the ICB
+  (`h` = 14.2 km, `Δρ` = 0.60 g/cm³) and 1.6e-3 at the CMB (12.5 km, 4.34 g/cm³), 7e-4 left at
+  the surface. That term is all of the difference (panel g): with the one sample per
+  discontinuity corrected, SPECFEM's integration agrees with the closed form to 3e-11.
+- **`ε(r)`, with ellipticity** (1.7e-5, 6.9e-5 at IU.QSPA). Both use Radau's approximation to
+  Clairaut's equation (Dahlen & Tromp 1998, §14.1): `ε(a) = 5q / (2(η(a) + 2))` with
+  `q = Ω²a/g(a)` and `η = 25/4 (1 − 3/2 ζ)² − 1`. SPECFEM's `ε(a)` is 8.0e-4 below the
+  formula's value, 7.0e-4 through `g(a)` and 1e-4 through `η(a)`, both from the samples above
+  (4e-11 with them corrected). Radau's approximation itself is 7e-5 from Clairaut's equation
+  at the surface and 6e-4 at depth (panel h).
+- **The modulus' scale factor, with attenuation** (5e-11, 1.8e-10 at most; 9.5e-9 with the
+  3-D `Q` of `s362ani_3dq`). With `z = a + ib` the modulus of the absorption band at its centre
+  frequency (Liu, Anderson & Kanamori 1976), the factor is `(|z| + a)/2`. SPECFEM
+  (`get_attenuation_scale_factor`) evaluates it as `b² / (2a(√(1 + b²/a²) − 1))`; `b/a ≈ 1/Q`,
+  so the subtraction cancels and the relative error grows as `Q²`, up to `2e-16 Q²`: 1e-13 at
+  `Q = 80`, 1e-11 at 600 and 8e-9 at its clamp of 9000 (panel i, against 50-digit
+  arithmetic). sweep takes `Re(√z)²`, the same number without the subtraction, to 1e-16.
+
+On CUDA (fp32, 1e-5) only the first two show.
+
 With topography SPECFEM needs `NEX ≥ 48`, and at 48 its own mesh distorts (a Jacobian
 eigenvalue ratio of 1e-3) and the run blows up, so these two run at `NEX = 64` on 24 slices,
 10 minutes (3600 steps):
@@ -2524,7 +2563,7 @@ eigenvalue ratio of 1e-3) and the run blows up, so these two run at `NEX = 64` o
 | --- | --- | --- |
 | topography (ETOPO4), eager fp64 | 4.3e-14 | 1.6e-3 (IU.QSPA; 3e-13 without it) |
 | topography, `impl='c'` | 1.7e-6 | 1.6e-3 (IU.QSPA) |
-| all of it: TI PREM, attenuation, ellipticity, topography, the oceans from ETOPO4, gravity and rotation, eager fp64 | 3.8e-14 | 7.0e-4 (IU.QSPA) |
+| all of it: TI PREM, attenuation, ellipticity, topography, the oceans from ETOPO4, gravity and rotation, eager fp64 | 5.4e-5 | 1.9e-4 (IU.SJG) |
 
 IU.QSPA sits at the South Pole, where four of the 24 slices meet: each slice's element reaches
 the station by extrapolation (`|ξ|` up to 1.08) to within 1e-9 m, so which of them SPECFEM
@@ -2545,18 +2584,14 @@ longitude 0 therefore differ by 1e-7 (4e-5 at one 11 km from the source) unless 
 asks for the same move (`reduce_angles(specfem_nudge=True)`); sweep itself leaves the point
 where it is asked for.
 
-The gravity tables follow SPECFEM's arithmetic to the quirk: at a discontinuity its spline
-gives both copies of the radius the lower layer's density, so its `g` departs from the exact
-integral of PREM by about 1e-3, and ours does the same. The ocean load needed one more: at a
+The ocean load needed one more: at a
 node two slices share, SPECFEM's normal is the sum of each slice's (that of the first top
 element holding it) over a norm it keeps in single precision; with a double-precision norm
 the records differed by 6e-12 in median, with SPECFEM's 2.5e-13. And the outer core's
 densities at the CMB and the ICB are its reference 1-D model's: `s362ani` is built on 1D_REF,
 whose 9903.48 and 12166.35 kg/m³ differ from PREM's by 4e-6 and 2e-5 (records 1e-6 apart until
 `specfem_interface_rho(MODEL)` gave them); its table of `d ln ρ / dr` stays PREM's whatever
-the model. With attenuation, full anisotropy costs a little more rounding (4.9e-11 at most):
-the tensor goes to each node's radial frame and back twice, in a different order of
-arithmetic than SPECFEM's.
+the model.
 
 The four places where the two codes may differ, each taken alone from SPECFEM's choice to ours:
 

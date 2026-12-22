@@ -442,7 +442,7 @@ and this project adheres to
   simplex search; the two `Q(ω)` agree within 0.4 %), `specfem_period_band(nex)` gives its band, `memory=False` is its
   `PARTIAL_PHYS_DISPERSION_ONLY`, `specfem_attenuation` reads a run's files. On
   SPECFEM's NEX = 32 mesh with its relaxation times the 30-minute records agree with its
-  double-precision run to 1e-10 (median) with and without the memory variables. Notebook
+  double-precision run to 2e-10 with and without the memory variables. Notebook
   `63_sem_global_attenuation`.
 - **Transverse isotropy of the whole Earth** (`sweep.sem.globe.anisotropy`):
   SPECFEM3D_GLOBE's radial-axis TI (the 21 `c_ij` of the Love parameters rotated
@@ -450,7 +450,7 @@ and this project adheres to
   differentiable in `kappa`, `mu`, `kappah`, `muh` and `eta`. `prem_ti_on_mesh`
   (PREM's TI upper mantle), `specfem_transverse` (a run's own arrays). On
   SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
-  run to 2e-12, with and without attenuation. Notebook
+  run to 2e-12, with attenuation to 2e-10. Notebook
   `64_sem_global_transverse_isotropy`.
 - **Gravity of the whole Earth** (`sweep.sem.globe.gravity`): SPECFEM3D_GLOBE's
   `GRAVITY` (Cowling: the background field of PREM's density acts on the solid,
@@ -458,13 +458,14 @@ and this project adheres to
   neglected), `g(r)` the exact integral of PREM's density polynomials, eager and CUDA, with attenuation and
   TI too. `GlobeSEM3D.build(..., gravity=True)`, `gravity_tables()`. On
   SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
-  run to 5e-13. Notebook `65_sem_global_gravity`.
+  run to 4e-4, the accuracy of SPECFEM's own `g(r)` (the integral of a spline through 640
+  samples of the density, up to 1.8e-3 off). Notebook `65_sem_global_gravity`.
 - **Rotation of the whole Earth**: SPECFEM3D_GLOBE's `ROTATION`, the Coriolis
   term in the solid (from the half-step velocity) and the outer core's memory
   arrays, eager and CUDA (its discrete adjoint too), with gravity, attenuation
   and TI. `GlobeSEM3D.build(..., rotation=True)` (`Ω = 2π / 24 h`, or a rate in
   rad/s). On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
-  double-precision run to 1.2e-12, with gravity to 5e-13. Notebook
+  double-precision run to 1.2e-12, with gravity to 4e-4. Notebook
   `66_sem_global_rotation`.
 - **Ellipticity, topography and the ocean load of the whole Earth**
   (`sweep.sem.globe.shape`, `sweep.sem.globe.ocean`): `EarthShape(ellipticity=,
@@ -473,7 +474,8 @@ and this project adheres to
   and places sources and stations on it; `ocean_load(mesh, topo)` is its `OCEANS`
   (eager and CUDA, with its adjoint). `specfem_shape` / `specfem_ocean_load` read a
   run's. On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
-  double-precision run to 1.4e-12 with ellipticity and with the ocean load.
+  double-precision run to 1.4e-12 with the ocean load and to 7e-5 with ellipticity (the
+  accuracy of SPECFEM's own `ε(r)`, 8e-4 off at the surface).
 - **Full anisotropy of the whole Earth**: `GlobeSEM3D.build(..., anisotropy=)` takes
   21 `c_ij` per GLL node (SPECFEM's `ANISOTROPIC_3D_MANTLE`; on the inner core its
   hexagonal `ANISOTROPIC_INNER_CORE`), with SPECFEM's attenuation shifts of the
