@@ -159,8 +159,9 @@ and this project adheres to
   and places sources and stations on it; `ocean_load(mesh, topo)` is its `OCEANS`
   (eager and CUDA, with its adjoint). `specfem_shape` / `specfem_ocean_load` read a
   run's. On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
-  double-precision run to 1.4e-12 with the ocean load and to 7e-5 with ellipticity (the
-  accuracy of SPECFEM's own `ε(r)`, 8e-4 off at the surface).
+  double-precision run to 1.4e-12 with the ocean load and to 7e-5 with ellipticity
+  (SPECFEM's own `ε(r)` is 8e-4 off at the surface, and on its mesh sweep's stations and
+  sources sit up to 11 m in radius from its own).
 - **Full anisotropy of the whole Earth**: `GlobeSEM3D.build(..., anisotropy=)` takes
   21 `c_ij` per GLL node (SPECFEM's `ANISOTROPIC_3D_MANTLE`; on the inner core its
   hexagonal `ANISOTROPIC_INNER_CORE`), with SPECFEM's attenuation shifts of the

@@ -420,7 +420,10 @@ def specfem_one_crust(model: str, *, suppress_crustal_mesh: bool = False) -> boo
 def specfem_shape(run_dir: str):
     """The :class:`~sweep.sem.globe.shape.EarthShape` of a SPECFEM run (its Par_file's
     ``ELLIPTICITY`` and ``TOPOGRAPHY``; the topography from its ETOPO4 file; ``one_crust``
-    from its ``MODEL``, :func:`specfem_one_crust`)."""
+    from its ``MODEL``, :func:`specfem_one_crust`). The ellipticity is sweep's own ``ε(r)``
+    (:func:`~sweep.sem.globe.shape.ellipticity`), not the profile SPECFEM moved the mesh's
+    nodes with (flattening 1/301.53 against 1/301.77): the stations and sources placed on
+    this shape are up to 11 m lower than SPECFEM's at the poles and 6 m higher at the equator."""
     from .shape import EarthShape, read_topography
     par = read_par_file(os.path.join(run_dir, "DATA", "Par_file"))
     on = lambda k: par.get(k, ".false.").lower().startswith(".t")

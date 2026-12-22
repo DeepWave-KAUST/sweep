@@ -6,7 +6,7 @@ displacement; the perturbation of the gravitational potential is neglected.
 polynomials (:func:`gravity_nd`; SPECFEM integrates a spline through 640 samples of the
 same density, which is up to 1.8e-3 of ``g`` from this just above the CMB and 7e-4 at the
 surface). The solver reads it from 70 000 tabulated radii at the nearest entry, as SPECFEM
-does (:func:`gravity_tables`; an entry is within 6e-6 of ``g`` at a radius of the mantle):
+does (:func:`gravity_tables`; an entry is within 7e-6 of ``g`` at a radius of the mantle):
 
 * solid nodes: ``ρ_t (−g) r̂`` and the 6 entries of ``ρ_t H``, ``H`` the gradient of
   ``−g r̂`` (``−dg/dr`` along ``r̂``, ``−g/r`` across), ``ρ_t`` the table's density;

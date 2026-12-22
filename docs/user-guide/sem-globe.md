@@ -120,7 +120,9 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   background field `g` of PREM's density acts on the motion, the perturbation of the potential
   is neglected. `g(r)` is the exact integral of PREM's density polynomials (SPECFEM integrates
   a spline through 640 samples of it, up to 1.8e-3 off just above the CMB, 7e-4 at the surface),
-  tabulated at 70 000 radii and read at the nearest entry, as SPECFEM;
+  tabulated at 70 000 radii and read at the nearest entry, as SPECFEM (an entry every 91 m:
+  within 7e-6 of `g` in the mantle, 4e-5 in the outer core and 5e-4 in the inner core
+  more than 100 km from the centre);
   `gravity_tables()` returns the tables. In the solid the stress gains the non-symmetric
   `ρ (u·g) I − ρ u gᵀ` and the force `ρ (∇g) u`, `g` pointing down; in the outer core the
   `χ ∇ln ρ` term gives way to `∫ w ∇χ · g / vp²` (within 3 km of the CMB and ICB the value 3 km
@@ -150,7 +152,9 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   surface: `ellipticity=True` is its `ELLIPTICITY` (`ε(r)` of PREM's density by Radau's
   approximation to Clairaut's equation, integrated exactly where SPECFEM integrates a spline:
   surface flattening 1/301.53 against its 1/301.77, radii within 11 m; a point moves to
-  `r (1 − 2/3 ε(r) P2(cos θ))`),
+  `r (1 − 2/3 ε(r) P2(cos θ))`; on a mesh read from SPECFEM, which its own `ε` moved, the
+  stations and sources that sweep places are therefore 11 m lower than SPECFEM's at the
+  poles and 6 m higher at the equator),
   `topography=read_topography(path)` its `TOPOGRAPHY` (an ETOPO grid; above 220 km depth a
   node moves out by the fraction `(r − R220)/(R − R220)` of the elevation, as its
   `add_topography`), `internal_topography=InternalTopography.transition_zone(subtopo)` its
@@ -451,6 +455,8 @@ to one quantity that the two codes evaluate from the same formula in different w
   `Q = 80`, 1e-11 at 600 and 8e-9 at its clamp of 9000 (panel i, against 50-digit
   arithmetic). sweep takes `Re(√z)²`, the same number without the subtraction, to 1e-16.
 
+With SPECFEM's value of each in sweep's place, one at a time, the three runs agree with it
+to 2e-13 in median (4e-13, 1.4e-12 and 1.7e-12 at most), as the elastic run does.
 On CUDA (fp32, 1e-5) only the first two show.
 
 With topography SPECFEM needs `NEX ≥ 48`, and at 48 its own mesh distorts (a Jacobian
