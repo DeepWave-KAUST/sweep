@@ -10,14 +10,23 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **`GlobeProp`, the whole-Earth solver built once** (`sweep.sem.globe`):
+  `prop = GlobeProp(eq, dt=, impl=)` then `prop(cmts, stations, nt=)` per run, with the
+  stations' elements and weights and the sources' loads kept between calls, and `eq=` for
+  another model on the same mesh. `impl=None` takes the CUDA kernels for an fp32 equation on
+  CUDA, eager otherwise. `simulate` is one call of it and is unchanged.
 - **A SPECFEM3D_GLOBE run directory as it is** (`sweep.sem.globe`):
-  `run = read_specfem_run(run_dir)` reads a run's mesh, model, source, stations and
-  seismograms and switches on what its Par_file switches on (attenuation, transverse isotropy
-  or full anisotropy, gravity, rotation, the ocean load, ellipticity, topography);
-  `run.simulate(impl=)` then runs it and `run.reference()` gives SPECFEM's seismograms on the
-  same samples. `conventions="specfem"` (the default) takes SPECFEM's side where the two codes
-  choose differently, `"sweep"` sweep's own; `model="prem"` evaluates PREM instead of reading
-  the stored values. `test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` is the
+  `case = read_specfem_globe(run_dir)` reads a run's Par_file, source, stations and the time
+  axis of its seismograms, and refuses (`SpecfemUnsupported`) a Par_file sweep would not run
+  as SPECFEM does: a parameter that must keep its default set to another (`USE_LDDRK`,
+  absorbing boundaries, a movie run, ...) or one it does not know. `run = case.to_sweep()`
+  reads the mesh and the model and builds the equation with what the Par_file switches on
+  (attenuation, transverse isotropy or full anisotropy, gravity, rotation, the ocean load,
+  ellipticity, topography); `run.simulate(impl=)` runs it, `run.propagator()` gives its
+  `GlobeProp`, and `run.reference()` SPECFEM's seismograms on the same samples.
+  `conventions="specfem"` (the default) takes SPECFEM's side where the two codes choose
+  differently, `"sweep"` sweep's own; `model="prem"` evaluates PREM instead of reading the
+  stored values. `test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` is the
   script behind the user guide's comparison tables, built on it. `read_par_file`,
   `read_solver_output`, `read_attenuation_bin` and `SpecfemMesh` are now exported from
   `sweep.sem.globe`, and the user guide's "From a SPECFEM3D_GLOBE run" says where each

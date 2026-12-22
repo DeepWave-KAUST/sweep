@@ -29,9 +29,9 @@ the absorption band, the table sizes), kept so that the comparisons below are li
 
 ```python
 import torch
-from sweep.sem.globe import (GlobeSEM3D, cubed_sphere_mesh, prem_on_mesh, prem_ti_on_mesh,
-                             q_attenuation, read_cmtsolution, read_stations, simulate,
-                             specfem_period_band, time_step)
+from sweep.sem.globe import (GlobeProp, GlobeSEM3D, cubed_sphere_mesh, prem_on_mesh,
+                             prem_ti_on_mesh, q_attenuation, read_cmtsolution, read_stations,
+                             simulate, specfem_period_band, time_step)
 
 mesh, region = cubed_sphere_mesh(24, device="cuda")      # region 2 = the outer core
 model = prem_on_mesh(mesh)                               # rho, kappa, mu on every GLL node
@@ -41,6 +41,11 @@ rec = simulate(eq, read_cmtsolution("CMTSOLUTION"), read_stations("STATIONS"),
                dt=time_step(mesh, vp), nt=20000, impl="c")
 rec.data          # (nrec, nt, 3) North, East, up displacement in m, numpy
 rec.seis          # the same as a tensor with the graph back to rho, kappa, mu
+
+# simulate is one call of a GlobeProp: built once, it keeps the stations' elements and the
+# sources' loads from run to run (eq= for the next model of an inversion on the same mesh)
+prop = GlobeProp(eq, dt=time_step(mesh, vp), impl="c")
+rec = prop(read_cmtsolution("CMTSOLUTION"), read_stations("STATIONS"), nt=20000)
 
 # the whole Earth's velocity after steps 4000 and 8000 (eager, one device), at the nodes
 # mesh.xyz_global: (2, 3, mesh.n_global), the outer core's from its potential
@@ -366,17 +371,23 @@ is: the mesh with all its slices merged, the model its mesher stored on the GLL 
 its Par_file switches on, the source, the stations and the seismograms.
 
 ```python
-from sweep.sem.globe import read_specfem_run
+from sweep.sem.globe import read_specfem_globe
 
-run = read_specfem_run("/path/to/the/run", device="cuda")
+case = read_specfem_globe("/path/to/the/run")    # the Par_file, the source, the stations
+run = case.to_sweep(device="cuda")               # the mesh and the model: a GlobeSEM3D
 rec = run.simulate(impl="c")      # the run's source, stations, time step and length
 theirs = run.reference()          # SPECFEM's seismograms (nrec, nt, 3) on rec.data's samples
 ```
 
-`run.eq` is the `GlobeSEM3D`, `run.sources` and `run.stations` what `simulate` takes, and
-`run.specfem_mesh` the mesh with SPECFEM's arrays on it. `run.simulate` passes its arguments
-on to `simulate` (`nt=` for a shorter record, `devices=` for several GPUs); without
-seismograms in `OUTPUT_FILES` it needs `dt=` and `nt=`.
+`read_specfem_globe` reads the inputs only and refuses (`SpecfemUnsupported`, naming the
+parameter) a Par_file sweep would not run as SPECFEM does: every parameter is one it acts
+on, one that does not change the records of a forward run, or one that must keep its default
+(`USE_LDDRK`, `ABSORBING_CONDITIONS`, `NTSTEP_BETWEEN_OUTPUT_SAMPLE`, a movie run, ...), and
+one it does not know is refused too. `to_sweep` then reads the databases. `run.eq` is the
+`GlobeSEM3D`, `run.sources` and `run.stations` the case's, `run.specfem_mesh` the mesh with
+SPECFEM's arrays on it, and `run.propagator(impl=...)` the `GlobeProp` that `run.simulate`
+calls (`nt=` for a shorter record, `devices=` for several GPUs); without seismograms in
+`OUTPUT_FILES` they need `dt=` and `nt=`.
 
 The two codes choose differently in four places on one mesh (the element a station is
 recorded in, the source's Jacobian, the density on the CMB and the ICB, the outer core's
@@ -429,7 +440,7 @@ What a Par_file sets, and where it goes:
 
 | SPECFEM3D_GLOBE | sweep |
 |---|---|
-| the whole run directory | `read_specfem_run(run_dir)` |
+| the whole run directory | `read_specfem_globe(run_dir).to_sweep()` |
 | the mesh (`NEX_XI`, `NPROC_XI`, six chunks) | `read_specfem_mesh(DATABASES_MPI)`, or `cubed_sphere_mesh(nex)` for sweep's own |
 | `MODEL` | the values the mesher stored, `sm.specfem["rho" / "kappa" / "mu"]`; on sweep's mesh `prem_on_mesh`, `prem_ti_on_mesh`, or any values on the GLL nodes |
 | `ATTENUATION`, `PARTIAL_PHYS_DISPERSION_ONLY` | `attenuation=specfem_attenuation(sm, memory=)`, or `q_attenuation(qmu, band)` |
@@ -445,11 +456,13 @@ What a Par_file sets, and where it goes:
 | `SIMULATION_TYPE = 3` with `SAVE_FORWARD` | `backward()` of a loss of `rec.seis` ([gradients](#gradients-against-specfems-adjoint-kernels)) |
 | `*.sem.ascii`, `output_solver.txt` | `read_seismograms`, `read_solver_output` |
 
-Not read: a run with `EXACT_MASS_MATRIX_FOR_ROTATION`, and a mesh of fewer than six chunks
-(the solver has no absorbing boundary). The readers take the databases of a single- or a
+Refused: `EXACT_MASS_MATRIX_FOR_ROTATION` with rotation, fewer than six chunks or a regional
+cut-off (the solver has no absorbing boundary), `USE_LDDRK`, a movie run (it lengthens the
+source's half duration), seismograms written every few steps or rotated to R and T, runs in
+several parts, ADIOS databases, and `SIMULATION_TYPE` other than 1. The readers take the databases of a single- or a
 double-precision build; the comparisons below are with a double-precision one.
 
-`test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` runs `read_specfem_run` on a
+`test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` runs `read_specfem_globe` on a
 directory and writes both sets of records with their differences: `--mode compat` with
 SPECFEM's conventions and the stored model, `--mode native` with sweep's and PREM evaluated
 by sweep. The numbers of the next section come from it.

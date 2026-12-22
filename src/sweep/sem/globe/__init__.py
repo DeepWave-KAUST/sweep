@@ -27,16 +27,16 @@ from .shape import EarthShape, InternalTopography, MohoStretching, Topography, r
 from .mesher import (SPECFEM_DOUBLINGS, cubed_sphere_mesh, doubling_template, radial_layers,
                      time_step)
 from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
-from .simulate import GlobeRecord, simulate
+from .simulate import GlobeProp, GlobeRecord, simulate
 from .solver import GlobeSEM3D, specfem_grad_ln_rho
 from .sources import (CMTSolution, ForceSolution, Station, cmt_source_array,
                       force_source_array, heaviside_stf, read_cmtsolution, read_forcesolution,
                       read_stations, source_time_function, source_timing)
-from .specfem import (SpecfemMesh, read_attenuation_bin, read_par_file, read_seismograms,
+from .specfem import (SpecfemMesh, SpecfemUnsupported, read_attenuation_bin, read_par_file, read_seismograms,
                       read_solver_output, read_specfem_mesh, specfem_attenuation,
                       specfem_interface_radii, specfem_interface_rho, specfem_locate,
                       specfem_ocean_load, specfem_one_crust, specfem_shape, specfem_transverse)
-from .specfem_run import SpecfemRun, read_specfem_run
+from .specfem_run import SpecfemGlobeCase, SpecfemGlobeRun, read_specfem_globe
 
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
@@ -51,5 +51,5 @@ __all__ = [
     "specfem_interface_rho",
     "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
     "SpecfemMesh", "read_par_file", "read_solver_output", "read_attenuation_bin",
-    "SpecfemRun", "read_specfem_run",
+    "SpecfemGlobeCase", "SpecfemGlobeRun", "read_specfem_globe", "SpecfemUnsupported", "GlobeProp",
 ]

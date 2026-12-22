@@ -1414,12 +1414,13 @@ def test_specfem_reader_merges_slices(tmp_path):
     assert float(sm.mesh.z_global.max()) == pytest.approx((0.2 + 0.3) * EARTH_R)
 
 
-def test_read_specfem_run(tmp_path):
-    """read_specfem_run on a run directory written from a coarse Earth of sweep's own (one
+def test_read_specfem_globe(tmp_path):
+    """read_specfem_globe on a run directory written from a coarse Earth of sweep's own (one
     slice per region, PREM on its nodes): with sweep's conventions the records are those of
     the mesh it was written from; with SPECFEM's the stations come located its way; with
-    seismograms in OUTPUT_FILES the time step, the length and reference() follow them."""
-    from sweep.sem.globe import read_specfem_run
+    seismograms in OUTPUT_FILES the time step, the length and reference() follow them; a
+    Par_file sweep would not run as SPECFEM does is refused before the mesh is read."""
+    from sweep.sem.globe import GlobeProp, SpecfemUnsupported, read_specfem_globe
     from sweep.sem.globe.constants import RHOAV
     from sweep.sem.globe.specfem import SCALE_MODULUS
     mesh, region = cubed_sphere_mesh(4)
@@ -1452,7 +1453,9 @@ def test_read_specfem_run(tmp_path):
     (tmp_path / "DATA" / "STATIONS").write_text("A XX -30.0 -60.0 0.0 0.0\nB XX 20.0 30.0 0.0 0.0\n")
 
     dt, nt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])), 20
-    run = read_specfem_run(str(tmp_path), conventions="sweep")
+    case = read_specfem_globe(str(tmp_path))
+    assert case.dt is None and case.on("ROTATION") and "rotation" in repr(case)
+    run = case.to_sweep(conventions="sweep")
     assert run.dt is None and run.info["rotation"] and not run.info["gravity"]
     assert run.receivers_located is None and run.source_jacobian == "exact"
     with pytest.raises(ValueError, match="dt= and nt="):
@@ -1463,19 +1466,44 @@ def test_read_specfem_run(tmp_path):
     want = simulate(eq, run.sources, run.stations, dt=dt, nt=nt).data
     assert np.abs(rec.data - want).max() < 1e-9 * np.abs(want).max()
 
+    # one GlobeProp called twice gives the record again (the stations' and the sources'
+    # set-up kept), and with eq= another model's on the same mesh
+    prop = run.propagator(dt=dt)
+    assert isinstance(prop, GlobeProp)
+    first = prop(run.sources, run.stations, nt=nt).data
+    kept = prop._receivers
+    assert np.array_equal(prop(run.sources, run.stations, nt=nt).data, first)
+    assert prop._receivers is kept and np.array_equal(first, rec.data)
+    sm = run.specfem_mesh
+    rho, kappa, mu = (torch.as_tensor(sm.specfem[k]) for k in ("rho", "kappa", "mu"))
+    slow = GlobeSEM3D.build(sm.mesh, sm.fluid, rho, kappa, 0.9 * mu, rotation=True,
+                            interface_radii=(RCMB, RICB))
+    other = prop(run.sources, run.stations, nt=nt, eq=slow).data
+    with pytest.raises(ValueError, match="same elements"):       # the mesh it was written from
+        prop(run.sources, run.stations, nt=nt, eq=eq)
+    assert np.array_equal(other, simulate(slow, run.sources, run.stations, dt=dt, nt=nt).data)
+    assert not np.array_equal(other, first)
+
     # SPECFEM's seismograms: sample k + 1 is sweep's record k
     t = np.concatenate([[rec.time[0] - dt], rec.time])
     for r, s in enumerate(run.stations[:1]):                     # station A only has files
         for c, comp in enumerate("NEZ"):
             np.savetxt(tmp_path / "OUTPUT_FILES" / f"{s.network}.{s.name}.MX{comp}.sem.ascii",
                        np.stack([t, np.concatenate([[0.0], rec.data[r, :, c]])], -1))
-    run = read_specfem_run(str(tmp_path))
+    run = read_specfem_globe(str(tmp_path)).to_sweep()
     assert [s.key for s in run.stations] == ["XX.A"] and run.nt == nt
     assert run.dt == pytest.approx(dt, rel=1e-9)
     assert run.source_jacobian == "interpolated" and len(run.receivers_located[0]) == 1
     assert np.allclose(run.reference(), rec.data[:1], rtol=1e-12, atol=0)
     theirs = run.simulate(nt=5).data
     assert theirs.shape == (1, 5, 3) and np.isfinite(theirs).all()
+    par = (tmp_path / "DATA" / "Par_file").read_text()
+    for line, word in (("USE_LDDRK = .true.\n", "USE_LDDRK"), ("NCHUNKS = 2\n", "NCHUNKS"),
+                       ("NTSTEP_BETWEEN_OUTPUT_SAMPLE = 5\n", "NTSTEP_BETWEEN_OUTPUT_SAMPLE"),
+                       ("A_NEW_SWITCH = 1\n", "unknown")):
+        (tmp_path / "DATA" / "Par_file").write_text(par.replace("NCHUNKS = 6\n", "") + line)
+        with pytest.raises(SpecfemUnsupported, match=word):
+            read_specfem_globe(str(tmp_path))
+    (tmp_path / "DATA" / "Par_file").write_text(par.replace("1D_isotropic_prem", "s362ani"))
     with pytest.raises(ValueError, match="MODEL"):
-        (tmp_path / "DATA" / "Par_file").write_text("MODEL = s362ani\n")
-        read_specfem_run(str(tmp_path), model="prem")
+        read_specfem_globe(str(tmp_path)).to_sweep(model="prem")

@@ -27,6 +27,10 @@ import torch
 from ..mesh.hexn import HexMesh, hex_mesh_from_nodes, merge_coincident_points
 from .constants import EARTH_R, GRAV, RHOAV
 
+class SpecfemUnsupported(NotImplementedError):
+    """A SPECFEM input that asks for something sweep does not run as SPECFEM does."""
+
+
 #: SPECFEM's region codes and the inner core's fictitious-element flag
 IREGION_CRUST_MANTLE, IREGION_OUTER_CORE, IREGION_INNER_CORE = 1, 2, 3
 IFLAG_IN_FICTITIOUS_CUBE = 11

@@ -86,6 +86,8 @@ is built on it.
 
 ::: sweep.sem.globe.simulate
 
+::: sweep.sem.globe.GlobeProp
+
 ::: sweep.sem.globe.GlobeAttenuation
 
 ::: sweep.sem.globe.q_attenuation
@@ -118,9 +120,17 @@ is built on it.
 
 ::: sweep.sem.globe.specfem_ocean_load
 
-::: sweep.sem.globe.read_specfem_run
+::: sweep.sem.globe.read_specfem_globe
 
-::: sweep.sem.globe.specfem_run.SpecfemRun
+::: sweep.sem.globe.SpecfemGlobeCase
+
+::: sweep.sem.globe.specfem_run.to_sweep
+
+::: sweep.sem.globe.SpecfemGlobeRun
+
+::: sweep.sem.globe.specfem_run.check_par_file
+
+::: sweep.sem.globe.SpecfemUnsupported
 
 ::: sweep.sem.globe.specfem.SpecfemMesh
 

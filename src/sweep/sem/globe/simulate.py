@@ -110,6 +110,158 @@ def _world_size():
     return dist.get_world_size()
 
 
+class GlobeProp:
+    """The whole-Earth solver on one equation, built once and called per run::
+
+        prop = GlobeProp(eq, dt=dt, impl="c")
+        rec = prop(cmts, stations, nt=nt)             # a GlobeRecord
+
+    The arguments are :func:`simulate`'s, split between what belongs to the solver (here:
+    ``dt``, ``impl``, ``source_jacobian``, ``extrapolate``, ``eager_options``,
+    ``checkpoint_chunk``, ``devices``) and what belongs to a run (the call: the sources, the
+    stations, ``nt``, ``sources_located``, ``receivers_located``, ``snapshot_times``,
+    ``snapshot_field``). ``impl=None`` takes the CUDA kernels for an fp32 equation on a CUDA
+    device and a run without snapshots, eager otherwise.
+
+    The stations' elements and interpolation weights and the sources' loads depend on the
+    mesh alone and are kept from one call to the next while the stations (the sources) are
+    the same. ``prop(..., eq=other)`` runs another equation on the same mesh -- the next
+    model of an inversion -- with them."""
+
+    def __init__(self, eq: GlobeSEM3D, *, dt: float, impl: str | None = None,
+                 source_jacobian: str = "exact", extrapolate: float = 1.1, eager_options=None,
+                 checkpoint_chunk=None, devices=None):
+        if impl not in (None, "eager", "c"):
+            raise ValueError(f"impl must be 'eager', 'c' or None, not {impl!r}")
+        if isinstance(devices, str) and devices != "dist":
+            raise ValueError(f"devices must be a list of devices or 'dist', not {devices!r}")
+        self.eq, self.dt, self.impl = eq, float(dt), impl
+        self.source_jacobian, self.extrapolate = source_jacobian, extrapolate
+        self.eager_options, self.checkpoint_chunk, self.devices = eager_options, checkpoint_chunk, devices
+        self._sources = self._receivers = None         # (key, located, value) of the last call
+
+    def _same_mesh(self, mesh):
+        mine = self.eq.mesh
+        return (mesh.ibool.shape == mine.ibool.shape
+                and torch.equal(mesh.ibool.to(mine.ibool.device), mine.ibool)
+                and torch.equal(mesh.x_e.to(mine.x_e), mine.x_e))
+
+    def _source_arrays(self, cmts, located):
+        key = tuple(repr(c) for c in cmts)
+        if self._sources is None or self._sources[0] != key or self._sources[1] is not located:
+            arrays, info = [], []
+            for k, c in enumerate(cmts):
+                at = None if located is None else located[k]
+                if isinstance(c, ForceSolution):
+                    e, F, inf = force_source_array(self.eq.mesh, c, located=at)
+                else:
+                    e, F, inf = cmt_source_array(self.eq.mesh, c, jacobian=self.source_jacobian,
+                                                 located=at)
+                arrays.append((e, F))
+                info.append(inf)
+            self._sources = (key, located, (arrays, info))
+        return self._sources[2]
+
+    def _station_receivers(self, stations, located):
+        key = tuple((s.latitude, s.longitude, s.elevation, s.burial) for s in stations)
+        if self._receivers is None or self._receivers[0] != key or self._receivers[1] is not located:
+            self._receivers = (key, located, station_receivers(
+                self.eq.mesh, stations, extrapolate=self.extrapolate, located=located))
+        return self._receivers[2]
+
+    def __call__(self, cmts, stations, *, nt: int, sources_located=None, receivers_located=None,
+                 snapshot_times=None, snapshot_field=None, eq: GlobeSEM3D | None = None):
+        """Run ``nt`` steps from rest and return the :class:`GlobeRecord` (with
+        ``snapshot_times`` also the snapshots), as :func:`simulate`."""
+        if snapshot_field is not None and snapshot_times is None:
+            raise ValueError("snapshot_field needs snapshot_times")
+        if snapshot_field not in (None, "displacement", "velocity"):
+            raise ValueError(f"snapshot_field must be 'displacement' or 'velocity', not {snapshot_field!r}")
+        if eq is None:
+            eq = self.eq
+        elif eq is not self.eq and not self._same_mesh(eq.mesh):
+            raise ValueError("eq= must be an equation on the mesh this GlobeProp was built on "
+                             "(the same elements, node numbers and node positions)")
+        dt, devices = self.dt, self.devices
+        eager_options, checkpoint_chunk = self.eager_options, self.checkpoint_chunk
+        ref = eq.mass
+        impl = self.impl
+        if impl is None:
+            impl = ("c" if ref.device.type == "cuda" and ref.dtype == torch.float32
+                    and snapshot_times is None and eager_options is None else "eager")
+        arrays, src_info = self._source_arrays(cmts, sources_located)
+        stamps, nez, rec_info = self._station_receivers(stations, receivers_located)
+        t0, hdur, tshift = source_timing(cmts, dt)
+        t = np.arange(nt) * dt - t0
+        stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
+        wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
+                                  device=ref.device)
+        prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=list(range(len(cmts))),
+                                receivers=stamps, source_kinds=["array"] * len(cmts),
+                                source_payloads=[None] * len(cmts),
+                                receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays,
+                                snapshot_field=snapshot_field or "displacement")
+        snaps = None
+        ranks = isinstance(devices, str)
+        many = ranks or (devices is not None and len(devices) > 1)
+        if impl == "c":
+            from .cdriver import run_globe_c
+            if snapshot_times is not None:
+                raise ValueError("snapshot_times needs impl='eager'")
+            if eager_options is not None:
+                raise ValueError("eager_options can only be used with impl='eager'")
+            if len(cmts) > 1 and not np.allclose(stf, stf[0]):
+                raise NotImplementedError("impl='c' takes one source time function; these sources "
+                                          "have different ones")
+            pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
+            w1 = wavelet if wavelet.dim() == 1 else wavelet[0]
+            if many:
+                from .dd import column_parts, run_dd, run_dd_ranks
+                kw = dict(checkpoint_chunk=checkpoint_chunk, impl="c", patterns=pats)
+                if ranks:
+                    ps, pf = column_parts(eq, _world_size())
+                    seis = run_dd_ranks(eq, ps, pf, arrays, stamps, w1, dt, nt, **kw)
+                else:
+                    ps, pf = column_parts(eq, len(devices))
+                    seis = run_dd(eq, devices, ps, pf, arrays, stamps, w1, dt, nt, **kw)
+                seis = seis.to(ref.device)
+            else:
+                sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk)
+                seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
+        elif impl == "eager" and many:
+            from .dd import column_parts, rank_device, run_dd, run_dd_ranks
+            if snapshot_times is not None:
+                raise ValueError("snapshot_times needs one device")
+            if ranks:
+                world = _world_size()
+                opts = _resolve_eager_options(eager_options, checkpoint_chunk, rank_device())
+                ps, pf = column_parts(eq, world)
+                seis = run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt,
+                                    compile_options=opts if opts.use_compile else None,
+                                    checkpoint_chunk=checkpoint_chunk)
+            else:
+                opts = _resolve_eager_options(eager_options, checkpoint_chunk, devices[0])
+                ps, pf = column_parts(eq, len(devices))
+                seis = run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt,
+                              compile_options=opts if opts.use_compile else None,
+                              checkpoint_chunk=checkpoint_chunk)
+            seis = seis.to(ref.device)
+        elif impl == "eager":
+            opts = _resolve_eager_options(eager_options, checkpoint_chunk, wavelet.device)
+            out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
+                               checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times)
+            seis, snaps = (out if snapshot_times is not None else (out, None))
+        else:
+            raise ValueError(f"impl must be 'eager' or 'c', not {impl!r}")
+        nez_t = torch.as_tensor(nez, dtype=seis.dtype, device=seis.device)
+        seis_nez = torch.einsum("rij,trj->rti", nez_t, seis)              # (nrec, nt, 3)
+        data = seis_nez.detach().cpu().double().numpy()
+        record = GlobeRecord(time=(np.arange(nt) + 1) * dt - t0, data=data, stations=list(stations),
+                             t0=t0, seis=seis_nez,
+                             info={"sources": src_info, "receivers": rec_info, "hdur": hdur})
+        return (record, snaps) if snapshot_times is not None else record
+
+
 def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
              sources_located=None,
@@ -153,93 +305,12 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``"displacement"`` (the default) or ``"velocity"``, at the nodes of the mesh ``eq`` was
     built on (:meth:`GlobeSEM3D.whole_earth`: the outer core's from its potential).
 
-    Returns a :class:`GlobeRecord`, and with ``snapshot_times`` also the snapshots
+    One call of a :class:`GlobeProp`, which keeps the stations' and the sources' set-up for
+    further runs. Returns a :class:`GlobeRecord`, and with ``snapshot_times`` also the snapshots
     ``(nsnap, 3, n)``.
     """
-    if snapshot_field is not None and snapshot_times is None:
-        raise ValueError("snapshot_field needs snapshot_times")
-    if snapshot_field not in (None, "displacement", "velocity"):
-        raise ValueError(f"snapshot_field must be 'displacement' or 'velocity', not {snapshot_field!r}")
-    t0, hdur, tshift = source_timing(cmts, dt)
-    arrays, src_info = [], []
-    for k, c in enumerate(cmts):
-        at = None if sources_located is None else sources_located[k]
-        if isinstance(c, ForceSolution):
-            e, F, inf = force_source_array(eq.mesh, c, located=at)
-        else:
-            e, F, inf = cmt_source_array(eq.mesh, c, jacobian=source_jacobian, located=at)
-        arrays.append((e, F))
-        src_info.append(inf)
-    t = np.arange(nt) * dt - t0
-    stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
-    ref = eq.mass
-    wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
-                              device=ref.device)
-    stamps, nez, rec_info = station_receivers(eq.mesh, stations, extrapolate=extrapolate,
-                                              located=receivers_located)
-    prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=list(range(len(cmts))),
-                            receivers=stamps, source_kinds=["array"] * len(cmts),
-                            source_payloads=[None] * len(cmts),
-                            receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays,
-                            snapshot_field=snapshot_field or "displacement")
-    snaps = None
-    ranks = isinstance(devices, str)
-    if ranks and devices != "dist":
-        raise ValueError(f"devices must be a list of devices or 'dist', not {devices!r}")
-    many = ranks or (devices is not None and len(devices) > 1)
-    if impl == "c":
-        from .cdriver import run_globe_c
-        if snapshot_times is not None:
-            raise ValueError("snapshot_times needs impl='eager'")
-        if eager_options is not None:
-            raise ValueError("eager_options can only be used with impl='eager'")
-        if len(cmts) > 1 and not np.allclose(stf, stf[0]):
-            raise NotImplementedError("impl='c' takes one source time function; these sources "
-                                      "have different ones")
-        pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
-        w1 = wavelet if wavelet.dim() == 1 else wavelet[0]
-        if many:
-            from .dd import column_parts, run_dd, run_dd_ranks
-            kw = dict(checkpoint_chunk=checkpoint_chunk, impl="c", patterns=pats)
-            if ranks:
-                ps, pf = column_parts(eq, _world_size())
-                seis = run_dd_ranks(eq, ps, pf, arrays, stamps, w1, dt, nt, **kw)
-            else:
-                ps, pf = column_parts(eq, len(devices))
-                seis = run_dd(eq, devices, ps, pf, arrays, stamps, w1, dt, nt, **kw)
-            seis = seis.to(ref.device)
-        else:
-            sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk)
-            seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
-    elif impl == "eager" and many:
-        from .dd import column_parts, rank_device, run_dd, run_dd_ranks
-        if snapshot_times is not None:
-            raise ValueError("snapshot_times needs one device")
-        if ranks:
-            world = _world_size()
-            opts = _resolve_eager_options(eager_options, checkpoint_chunk, rank_device())
-            ps, pf = column_parts(eq, world)
-            seis = run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt,
-                                compile_options=opts if opts.use_compile else None,
-                                checkpoint_chunk=checkpoint_chunk)
-        else:
-            opts = _resolve_eager_options(eager_options, checkpoint_chunk, devices[0])
-            ps, pf = column_parts(eq, len(devices))
-            seis = run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt,
-                          compile_options=opts if opts.use_compile else None,
-                          checkpoint_chunk=checkpoint_chunk)
-        seis = seis.to(ref.device)
-    elif impl == "eager":
-        opts = _resolve_eager_options(eager_options, checkpoint_chunk, wavelet.device)
-        out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
-                           checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times)
-        seis, snaps = (out if snapshot_times is not None else (out, None))
-    else:
-        raise ValueError(f"impl must be 'eager' or 'c', not {impl!r}")
-    nez_t = torch.as_tensor(nez, dtype=seis.dtype, device=seis.device)
-    seis_nez = torch.einsum("rij,trj->rti", nez_t, seis)              # (nrec, nt, 3)
-    data = seis_nez.detach().cpu().double().numpy()
-    record = GlobeRecord(time=(np.arange(nt) + 1) * dt - t0, data=data, stations=list(stations),
-                         t0=t0, seis=seis_nez,
-                         info={"sources": src_info, "receivers": rec_info, "hdur": hdur})
-    return (record, snaps) if snapshot_times is not None else record
+    prop = GlobeProp(eq, dt=dt, impl=impl, source_jacobian=source_jacobian, extrapolate=extrapolate,
+                     eager_options=eager_options, checkpoint_chunk=checkpoint_chunk, devices=devices)
+    return prop(cmts, stations, nt=nt, sources_located=sources_located,
+                receivers_located=receivers_located, snapshot_times=snapshot_times,
+                snapshot_field=snapshot_field)

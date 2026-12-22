@@ -8,7 +8,7 @@ its stations, and the seismograms of the two compared.
         RUN_DIR OUT.npz --dist ...         # one part per rank; rank 0 writes OUT.npz
 
 ``RUN_DIR`` is the directory SPECFEM3D_GLOBE ran in, with its databases
-(``sweep.sem.globe.read_specfem_run`` reads it):
+(``sweep.sem.globe.read_specfem_globe`` reads it):
 ``DATA/{Par_file, CMTSOLUTION or FORCESOLUTION, STATIONS}`` (and ``DATA/topo_bathy/`` with
 topography or oceans), ``DATABASES_MPI/proc*_reg{1,2,3}_solver_data.bin`` (with attenuation
 the ``*_attenuation.bin`` files too, with oceans ``*_reg1_boundary.bin``),
@@ -58,18 +58,18 @@ import numpy as np
 import torch
 
 from sweep.propagator.options import EagerOptions
-from sweep.sem.globe import read_solver_output, read_specfem_run
+from sweep.sem.globe import read_solver_output, read_specfem_globe
 from sweep.sem.globe.specfem_run import SPECFEM_CONVENTIONS
 
 SWAPS = ("prem", "att", "src", "gl", "ifc", "rec")
 
 
-#: --swap's names and the conventions of read_specfem_run they make native
+#: --swap's names and the conventions of to_sweep they make native
 SWAPPED = {"src": "source_jacobian", "gl": "grad_ln_rho", "ifc": "interface_rho", "rec": "receivers"}
 
 
 def load_run(run, mode="compat", device="cuda", swap=(), attenuation=True, log=print):
-    """``read_specfem_run`` for a mode of this script (the module docstring): compat is
+    """``read_specfem_globe(run).to_sweep(...)`` for a mode of this script (the module docstring): compat is
     SPECFEM's conventions and the stored model, less what ``swap`` names; native sweep's
     conventions and PREM evaluated by sweep."""
     swap = set(swap)
@@ -79,8 +79,10 @@ def load_run(run, mode="compat", device="cuda", swap=(), attenuation=True, log=p
         att = "prem" if "att" in swap else "stored"
     else:
         conventions, model, att = "sweep", "prem", "prem"
-    run = read_specfem_run(run, conventions=conventions, model=model,
-                           attenuation=att if attenuation else False, device=device)
+    case = read_specfem_globe(run)
+    log(repr(case))
+    run = case.to_sweep(conventions=conventions, model=model,
+                        attenuation=att if attenuation else False, device=device)
     for key in ("ellipticity", "topography", "gravity", "rotation", "ocean", "attenuation",
                 "transverse", "anisotropy", "receivers_extrapolated"):
         if run.info.get(key):
@@ -180,7 +182,7 @@ def main():
     # sweep's record k is SPECFEM's sample k + 1
     specfem = run.reference(nt)                                               # (nrec, nt, 3)
     sweep = rec.data
-    t_ref = next(iter(run.seismograms.values()))[0]
+    t_ref = run.case.time
     assert np.allclose(rec.time, t_ref[1:nt + 1], atol=1e-9 * abs(t_ref).max()), "time axes differ"
     norm = np.sqrt((specfem ** 2).sum(1))
     rel = np.sqrt(((sweep - specfem) ** 2).sum(1)) / np.where(norm > 0, norm, 1.0)   # (nrec, 3)
