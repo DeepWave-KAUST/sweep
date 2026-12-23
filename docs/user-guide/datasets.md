@@ -60,7 +60,7 @@ full = datasets.load("overthrust", "3d-acoustic")   # downloads on first call
 
 The minimum you can rely on for any model is `vp` and `dh`. The data sets
 `chevron-fwi-2014` and `viking` return `vp_init` and no `vp`; `utah-forge`,
-`poland-line-001` and `subridge` return neither (see below).
+`poland-line-001` and `subridge` return neither (see their pages).
 
 !!! note "`variant` is optional"
     With a single variant it is inferred (`load("bp-2004")`). A multi-variant
@@ -69,169 +69,157 @@ The minimum you can rely on for any model is `vp` and `dh`. The data sets
     variants and no default, omitting `variant` raises and lists the choices
     rather than guessing.
 
+### See what a data set contains
+
+`load` returns a plain `dict`, so list its keys, types and shapes with:
+
+```python
+d = datasets.load("marmousi2")
+for key, value in d.items():
+    print(key, type(value).__name__, getattr(value, "shape", value))
+```
+
+`geometry`, `well_log` and `vrms` are dicts themselves: list them the same way. To see the keys without
+downloading, open the page of the data set in the [catalog](#catalog) and go to **All keys**.
+
+### Positions of the shots and receivers
+
+The data sets keep the positions in the nested dict `geometry`. `shots=` selects the gathers and the positions together, so
+the same index gives a gather and its positions:
+
+```python
+d = datasets.load("viking", shots=[0, 500])
+g = d["geometry"]
+gather = d["data"][1]              # (nt, nrec) of shot 500; trace j belongs to receiver j
+sx = g["source_x"][1]              # position of the shot, m
+rx = g["receiver_x"][1]            # positions of its receivers, m
+```
+
+The page of each data set shows how to turn these positions into the grid indices of a propagator.
+
 ## Catalog
+
+Each name links to a page that says what the data set contains, how to load it and how to cite it.
 
 | name | kind | grid | license |
 |---|---|---|---|
-| `marmousi` | embedded | 281×1361 @ 12.5 m | CC-BY src (demo) |
-| `overthrust` | embedded | 187×801 @ 25 m | CC-BY src (demo) |
-| `marmousi` | download | 2801×13601 @ 1.25 m | **CC-BY-4.0** |
-| `overthrust` | download | 187×801×801 @ 25 m | **CC-BY-4.0** |
-| `seg-eage-salt` | download | 210×676×676 @ 20 m | **CC-BY-4.0** |
-| `marmousi2` | download | 2801×13601 @ 1.25 m | **CC-BY-4.0** |
-| `bp-2004` | download | 1911×5395 | free + attribution |
-| `bp-2007-tti` | download | 1801×12596 @ 6.25 m | courtesy of BP |
-| `hess-vti` | download | 1500×3617 @ ~7.62 m | Hess "AS IS" |
-| `chevron-fwi-2014` | download (data) | 1600 shots; `vp_init` 1200×3820, dz 5 / dx 12.5 m | Chevron DLA |
-| `viking` | download (field data) | 1001 shots; `vp_init` 320×2285 @ 12.5 m | public domain; `vp_init` **CC-BY-4.0** |
-| `utah-forge` | download (field data) | land: 166 shots 2-D, 1106 shots 3-D; RMS velocity | **CC-BY-4.0** |
-| `poland-line-001` | download (field data) | land: 251 shots 2-D | public domain |
-| `subridge` | download (model, data) | 71×401×801, 21 elastic constants; 40 events | **CC-BY-4.0** |
+| [`marmousi`](datasets/marmousi.md) | embedded | 281×1361 @ 12.5 m | CC-BY src (demo) |
+| [`overthrust`](datasets/overthrust.md) | embedded | 187×801 @ 25 m | CC-BY src (demo) |
+| [`marmousi`](datasets/marmousi.md) | download | 2801×13601 @ 1.25 m | **CC-BY-4.0** |
+| [`overthrust`](datasets/overthrust.md) | download | 187×801×801 @ 25 m | **CC-BY-4.0** |
+| [`seg-eage-salt`](datasets/seg-eage-salt.md) | download | 210×676×676 @ 20 m | **CC-BY-4.0** |
+| [`marmousi2`](datasets/marmousi2.md) | download | 2801×13601 @ 1.25 m | **CC-BY-4.0** |
+| [`bp-2004`](datasets/bp-2004.md) | download | 1911×5395 | free + attribution |
+| [`bp-2007-tti`](datasets/bp-2007-tti.md) | download | 1801×12596 @ 6.25 m | courtesy of BP |
+| [`hess-vti`](datasets/hess-vti.md) | download | 1500×3617 @ ~7.62 m | Hess "AS IS" |
+| [`chevron-fwi-2014`](datasets/chevron-fwi-2014.md) | download (data) | 1600 shots; `vp_init` 1200×3820, dz 5 / dx 12.5 m | Chevron DLA |
+| [`viking`](datasets/viking.md) | download (field data) | 1001 shots; `vp_init` 320×2285 @ 12.5 m | public domain; `vp_init` **CC-BY-4.0** |
+| [`utah-forge`](datasets/utah-forge.md) | download (field data) | land: 166 shots 2-D, 1106 shots 3-D; RMS velocity | **CC-BY-4.0** |
+| [`poland-line-001`](datasets/poland-line-001.md) | download (field data) | land: 251 shots 2-D | public domain |
+| [`subridge`](datasets/subridge.md) | download (model, data) | 71×401×801, 21 elastic constants; 40 events | **CC-BY-4.0** |
 
 Multi-parameter models return every field: `marmousi2` → `vp`/`vs`/`rho`,
 `bp-2007-tti` → `vp`/`epsilon`/`delta`/`theta`, `hess-vti` → `vp`/`epsilon`/`delta`.
 Every download entry was byte-verified against a real fetch (grid shape, value
 range, and slice image confirmed).
 
-## The Chevron 2014 FWI data set
+### Gallery
 
-`chevron-fwi-2014` is the synthetic Chevron distributed for the SEG 2014 FWI
-workshop: pressure shot gathers computed in a 2-D isotropic elastic marine
-model, with free-surface multiples. Chevron never released that model, so the
-entry returns what was distributed instead of `vp`:
+Drawn from the loaded arrays, thinned for display; click a card to open the page of the data set. Each trace of a gather is
+scaled by its RMS amplitude. `hess-vti` has no figure, because it has no public copy to
+draw from.
 
-| key | content |
-|---|---|
-| `data` | `(nshots, 2001, 321)` float32 gathers, 4 ms, 8 s |
-| `vp_init` | smooth starting vp, `(1200, 3820)`, `dh = (5.0, 12.5)`, x from 0 m |
-| `wavelet`, `wavelet_dt` | far-field source wavelet without ghost, sampled at 1/1500 s |
-| `well_log` | `{"x": 39375.0, "depth": ..., "vp": ...}`, 1000–2450 m every 5 m |
-| `geometry` | `source_x` `(nshots,)`, `receiver_x` `(nshots, 321)` in metres, `source_depth` = `receiver_depth` = 15 m, `dt`, `nt` |
+<div class="grid cards" markdown>
 
-Shot `i` is at x = 1000 + 25 i m with its receivers at offsets 0–8000 m on the
-+x side, so the receivers of the last shots reach x = 48975 m, beyond the
-starting model (47737.5 m): extend the model before modelling those shots.
-The water velocity is 1510 m/s.
+-   [![marmousi](../figures/datasets/marmousi.png){ loading=lazy }](datasets/marmousi.md)
 
-```python
-d = datasets.load("chevron-fwi-2014")                       # 3.8 GB download, 4.1 GB of gathers
-d = datasets.load("chevron-fwi-2014", shots=slice(0, 1600, 100))   # 16 shots
-d = datasets.load("chevron-fwi-2014", fields=("vp_init", "wavelet"))  # 19 MB, no gathers
-```
+    **[`marmousi`](datasets/marmousi.md)**
 
-`fields` picks any of `vp_init`, `data`, `wavelet`, `well_log` (default all);
-the 3.8 GB file is fetched only when `data` is asked for. `shots` (0-based
-indices: int, sequence or slice) selects the gathers and the geometry. Each
-gather's trace headers are checked against this geometry when it is read.
-The entry takes no `downsample`.
+    P velocity of the elastic Marmousi model, 17 km × 3.5 km. The embedded demo is the same model at 12.5 m.
 
-## The Viking Graben field data
+    <small>AGL, University of Houston (Martin et al., 2006), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
 
-`viking` is Mobil AVO Viking Graben Line 12, a 2-D marine streamer line from the
-North Sea released for a 1994 SEG workshop. These are field records, so there
-is no true model; the entry returns:
+-   [![marmousi2](../figures/datasets/marmousi2.png){ loading=lazy }](datasets/marmousi2.md)
 
-| key | content |
-|---|---|
-| `data` | `(nshots, 1500, 120)` float32 raw gathers, 4 ms, 6 s |
-| `vp_init` | FWI starting vp, `(320, 2285)`, `dh = (12.5, 12.5)`, x from 0 m |
-| `wavelet`, `wavelet_dt` | far-field source signature of the release, 500 samples at 4 ms |
-| `geometry` | `source_x` `(nshots,)`, `receiver_x` `(nshots, 120)` in metres, `source_depth` = 6 m, `receiver_depth` = 10 m, `dt`, `nt` |
+    **[`marmousi2`](datasets/marmousi2.md)**
 
-Shots run from x = 3237 to 28512 m, 25 m apart except for four steps of
-75–100 m. The streamer trails on the −x side at offsets 3237 to 262 m, so
-channel 0 is the farthest. `vp_init` is not part of the original release: it is
-a first-arrival tomogram above 1.2 km blended into a well-velocity trend below
-1.7 km, under 1485.6 m/s water. The far-field signature starts about 0.1 s into
-its trace, while the direct arrival in the gathers starts at offset / water
-velocity: remove that delay before modelling with it.
+    S velocity and density of the same model; `vp` is the figure of `marmousi`.
 
-```python
-d = datasets.load("viking")                                  # 750 MB download, 0.7 GB of gathers
-d = datasets.load("viking", shots=slice(0, 1001, 100))       # 11 shots
-d = datasets.load("viking", fields=("vp_init", "wavelet"))   # 6 MB, no gathers
-```
+    <small>AGL, University of Houston (Martin et al., 2006), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
 
-`fields` and `shots` work as for `chevron-fwi-2014`, the trace headers are
-checked the same way, and there is no `downsample`. The well logs of the
-release (LIS format) are not loaded; they are in the
-[Zenodo record](https://doi.org/10.5281/zenodo.23481108). For an inversion of
-this line from the SEG-Y file to a velocity model, see the
-[Viking walkthrough](https://sweepx.deepwave.group/tasks/datasets/viking/) of
-`sweepx`.
+-   [![overthrust](../figures/datasets/overthrust.png){ loading=lazy }](datasets/overthrust.md)
 
-## Land field data: Utah FORGE and Poland Line 001
+    **[`overthrust`](datasets/overthrust.md)**
 
-Two vibroseis surveys, correlated with the sweep. Neither has a true model or a
-starting model: build one before inverting (from the first arrivals, or from the
-FORGE RMS velocity). Ground roll is strong in both.
+    3-D onshore thrust belt, 20 km × 20 km × 4.7 km. The embedded demo is a 2-D section.
 
-| | `utah-forge` (`2d-land-data`) | `utah-forge`, `"3d-land-data"` | `poland-line-001` |
-|---|---|---|---|
-| `data` | `(166, 4001, 161)` @ 1 ms | `(1106, 4001, 1741)` @ 1 ms | `(251, 1501, 282)` @ 2 ms |
-| layout | two fixed spreads, 25 m channels | one fixed spread | rolling split spread, 25 m channels, 50 m shots |
-| largest offset | 3.95 km | about 6 km | 3.5 km |
-| elevation | 1513–2045 m | 1580–1801 m | 41–73 m |
-| download | 0.4 GB | 26 MB per shot | 0.4 GB |
+    <small>SEG/EAGE (Aminzadeh et al., 1997), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
 
-```python
-d = datasets.load("utah-forge")                                    # the 2-D lines
-d = datasets.load("utah-forge", "3d-land-data", shots=[0, 500])    # 3-D: shots= is required
-d = datasets.load("poland-line-001", shots=slice(0, 251, 10))
-g = d["geometry"]
-offset = np.hypot(g["receiver_x"] - g["source_x"][:, None], g["receiver_y"] - g["source_y"][:, None])
-```
+-   [![seg-eage-salt](../figures/datasets/seg-eage-salt.png){ loading=lazy }](datasets/seg-eage-salt.md)
 
-`geometry` holds the surveyed positions in metres (`source_x`, `source_y`,
-`source_elevation`: `(nshots,)`; `receiver_*`: `(nshots, nrec)`), `dt` and `nt`.
-The lines are not straight, so project them on a line for a 2-D solver.
+    **[`seg-eage-salt`](datasets/seg-eage-salt.md)**
 
-- **FORGE** gathers are sorted by `line` and `station` (`record` is the field
-  record number). In the 2-D set, lines 30100 and 30200 are the two
-  spreads. Channels that were dead in a shot are zero, `False` in `live`, and have NaN positions.
-  `vrms` is the RMS velocity of the 3-D survey: `vrms` `(17, 22, 201)` over `inline`,
-  `crossline` and two-way `time`, with `x` and `y`; `fields=("data",)` skips it, and
-  `fields=("vrms",)` loads only it. Only the shots asked for are fetched from the
-  archives. The 3-D set loads from Python only: `sweep-datasets download` cannot
-  pass `shots=`. The 3-D archives use a compression (Deflate64) that Python cannot
-  read: the `unzip` program must be installed. The 2-D data carry 60 Hz mains noise.
-- **Poland** also returns `source_static` and `receiver_static` (seconds, from the
-  SPS files, not applied), the station numbers, and the `sweep_hz` range. Many
-  shots are offset sideways from the line, by up to 214 m, so use the
-  positions rather than the station numbers. The archive comes from
-  Zenodo ([10.5281/zenodo.25550039](https://doi.org/10.5281/zenodo.25550039)), else from
-  Hugging Face (folder `poland_line_001/`), else from the owner's server.
+    3-D salt body in sediments, 13.5 km × 13.5 km × 4.2 km.
 
-## SubRidge
+    <small>SEG/EAGE (Aminzadeh et al., 1997), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
 
-`subridge` is a synthetic for global-scale anisotropic imaging: a mid-ocean ridge
-between two subduction zones, 80° × 40° and 660 km deep, with SPECFEM3D_GLOBE seismograms.
+-   [![bp-2004](../figures/datasets/bp-2004.png){ loading=lazy }](datasets/bp-2004.md)
 
-```python
-m = datasets.load("subridge")                       # 1 GB download, 2 GB in memory
-m = datasets.load("subridge", resolution="low")     # 14 MB
-d = datasets.load("subridge", "3d-global-data", events=33, stations=["10142"], components="Z")
-```
+    **[`bp-2004`](datasets/bp-2004.md)**
 
-| key | content |
-|---|---|
-| `c`, `c_names` | `(21, ndepth, nlat, nlon)` elastic constants C11, C12, … C66 in Pa |
-| `rho` | `(ndepth, nlat, nlon)` density in kg/m³ |
-| `depth`, `lat`, `lon` | axes, increasing; metres and degrees |
+    P velocity with complex salt bodies, 67 km × 12 km.
 
-The grids are `full` (71×401×801, 0.1°) and `low` (67×51×101, 0.8°). **`low` is not a decimation of
-`full`**: the two differ at mid-mantle depths, and `low` is on
-longitudes −40…40° where `full`, the events and the stations use 40…120°. `low` has 306 shallow nodes of
-zero density, `full` has none.
-There is no `vp`: the model is anisotropic, on a spherical grid.
+    <small>Provided courtesy of BP and Frederic Billette (Billette and Brandsberg-Dahl, 2005).</small>
 
-`"3d-global-data"` returns `data` `(nevents, 213100, nstations, ncomponents)` at
-0.0169057 s from `t0` = −0.1268 s, about an hour. `events` is required, so it
-loads from Python only (`sweep-datasets download` cannot pass it); one
-event with all 1302 stations is 3 GB. `geometry` has the source and station
-positions and `moment_tensor` (N·m; rr, tt, pp, rt, rp, tp). Low-pass the
-seismograms above about 10 s period before use: shorter periods are numerical noise.
-The first call reads the 43 MB index of the archive.
+-   [![bp-2007-tti](../figures/datasets/bp-2007-tti.png){ loading=lazy }](datasets/bp-2007-tti.md)
+
+    **[`bp-2007-tti`](datasets/bp-2007-tti.md)**
+
+    P velocity and tilt of a TTI model, 79 km × 11 km; `epsilon` and `delta` are not shown.
+
+    <small>Created by Hemang Shah and provided courtesy of BP Exploration Operation Company Limited.</small>
+
+-   [![chevron-fwi-2014](../figures/datasets/chevron-fwi-2014.png){ loading=lazy }](datasets/chevron-fwi-2014.md)
+
+    **[`chevron-fwi-2014`](datasets/chevron-fwi-2014.md)**
+
+    Starting model and one synthetic marine gather. The true model was never released.
+
+    <small>Data courtesy of Chevron.</small>
+
+-   [![viking](../figures/datasets/viking.png){ loading=lazy }](datasets/viking.md)
+
+    **[`viking`](datasets/viking.md)**
+
+    Starting model and one marine field gather from the North Sea.
+
+    <small>Data: Mobil (Keys and Foster, 1998), public domain. Starting model: CC BY 4.0.</small>
+
+-   [![utah-forge](../figures/datasets/utah-forge.png){ loading=lazy }](datasets/utah-forge.md)
+
+    **[`utah-forge`](datasets/utah-forge.md)**
+
+    One 2-D land gather, and a section of the RMS velocity of the 3-D survey.
+
+    <small>Miller (2018), [doi:10.15121/1452746](https://doi.org/10.15121/1452746), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
+
+-   [![poland-line-001](../figures/datasets/poland-line-001.png){ loading=lazy }](datasets/poland-line-001.md)
+
+    **[`poland-line-001`](datasets/poland-line-001.md)**
+
+    One land gather, and the surveyed shot and receiver positions.
+
+    <small>Geofizyka Toruń, public domain.</small>
+
+-   [![subridge](../figures/datasets/subridge.png){ loading=lazy }](datasets/subridge.md)
+
+    **[`subridge`](datasets/subridge.md)**
+
+    Elastic constant C11 of the `full` grid, in a section and at 198 km depth.
+
+    <small>Rappisi et al. (2024), [doi:10.5281/zenodo.16634304](https://doi.org/10.5281/zenodo.16634304), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
+
+</div>
 
 ## Downsampling
 
