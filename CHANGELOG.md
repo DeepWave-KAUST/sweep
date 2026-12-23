@@ -382,6 +382,15 @@ and this project adheres to
   2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
   CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
   a 3-D one about 1%.
+- `impl="c"`, `Acoustic` and `Acoustic3D`, `compute_adcig`: the
+  subsurface-offset cube paired the adjoint field with the forward field two
+  time steps earlier (the level the reconstruction had just written, which in
+  3-D also lacked that step's source), a `2 dt` time lag in the imaging
+  condition. It now takes the forward field of the adjoint's own time sample,
+  the one the record's sample was read off. The cube moves by 0.24 (2-D
+  Marmousi, 2 shots) and 0.18 (3-D, 64^3), relative, and equals gathers summed
+  on the eager backend to 1e-5. Gradients and illumination are bit-identical,
+  with the cube on or off.
 - Eager `register_gradient(...)` and `imaging()` with more than one shot in a
   call raised a `RuntimeError` in the backward (the per-shot images did not
   reshape to the model). A model the shots share now gets the sum over the
