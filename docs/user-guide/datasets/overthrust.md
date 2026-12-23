@@ -26,7 +26,7 @@ The demo is one vertical section; its `smooth` preset serves as a starting model
 from sweep import datasets
 
 true = datasets.load("overthrust")["vp"]                              # the demo, no download
-init = datasets.load_overthrust_2d("smooth")                          # a preset of the demo
+init = datasets.load("overthrust", preset="smooth")["vp"]             # a preset of the demo
 cube = datasets.load("overthrust", "3d-acoustic", downsample=2)       # 50 m grid
 ```
 
@@ -41,7 +41,7 @@ cube = datasets.load("overthrust", "3d-acoustic", downsample=2)       # 50 m gri
 | `vp` | float32 `(187, 801)` | P velocity, m/s |
 | `dh` | tuple | `(dz, dx)` in metres |
 | `units` | str | `"m/s"` |
-| `presets` | list | names that `load_overthrust_2d` accepts |
+| `presets` | list | names that `preset=` accepts, `true` by default |
 
 `3d-acoustic`:
 

@@ -58,6 +58,30 @@ def test_embedded_overthrust2d_loads_offline():
     assert prob["dh"] == (25.0, 25.0)
 
 
+def test_load_selects_an_embedded_preset():
+    """``preset=`` reaches the demo loaders; the field is keyed by what it is."""
+    d = datasets.load("marmousi", "2d-demo", preset="vp_smooth")
+    np.testing.assert_array_equal(d["vp"], datasets.load_marmousi("vp_smooth"))
+    assert d["name"] == "marmousi"
+
+    d = datasets.load("marmousi", preset="smooth")        # alias, default variant
+    np.testing.assert_array_equal(d["vp"], datasets.load_marmousi("vp_smooth"))
+
+    for field in ("vs", "rho"):
+        d = datasets.load("marmousi", preset=f"{field}_true")
+        np.testing.assert_array_equal(d[field], datasets.load_marmousi(f"{field}_true"))
+        assert "vp" not in d
+
+    d = datasets.load("overthrust", preset="smooth")
+    np.testing.assert_array_equal(d["vp"], datasets.load_overthrust_2d("smooth"))
+
+    for name in ("marmousi", "overthrust"):
+        for preset in datasets.load(name)["presets"]:
+            datasets.load(name, preset=preset)
+        with pytest.raises(KeyError, match="available"):
+            datasets.load(name, preset="nope")
+
+
 def test_backcompat_helpers():
     assert datasets.load_marmousi("vp_true").shape == (281, 1361)
     assert datasets.load_marmousi("vs_smooth").shape == (281, 1361)

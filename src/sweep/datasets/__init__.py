@@ -65,14 +65,18 @@ def load_marmousi(name: str = "vp_true"):
 # ---------------------------------------------------------------- embedded
 # Register the embedded demos as first-class registry entries so a single
 # ``load(...)`` covers both demo blobs and downloadable benchmarks.
-def _embedded_marmousi(*, name: str = "vp_true") -> dict[str, Any]:
-    vp = load_marmousi(name)
+# The model is chosen with ``preset``: ``load`` itself has a ``name`` parameter,
+# so a loader argument of that name could never be passed through it.
+def _embedded_marmousi(*, preset: str = "vp_true") -> dict[str, Any]:
+    preset = _MARMOUSI_ALIASES.get(preset, preset)
+    model = load_marmousi(preset)
+    field = preset.split("_")[0]          # "vp", "vs" or "rho"
     dh = (MARMOUSI_DH, MARMOUSI_DH)
-    return {"vp": vp, "dh": dh, "units": MARMOUSI_UNITS, "presets": available_marmousi()}
+    return {field: model, "dh": dh, "units": MARMOUSI_UNITS, "presets": available_marmousi()}
 
 
-def _embedded_overthrust2d(*, name: str = "true") -> dict[str, Any]:
-    vp = load_overthrust_2d(name)
+def _embedded_overthrust2d(*, preset: str = "true") -> dict[str, Any]:
+    vp = load_overthrust_2d(preset)
     dh = (OVERTHRUST_2D_DH, OVERTHRUST_2D_DH)
     return {"vp": vp, "dh": dh, "units": OVERTHRUST_2D_UNITS, "presets": available_overthrust_2d()}
 
