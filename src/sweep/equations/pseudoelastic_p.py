@@ -60,7 +60,7 @@ class PseudoelasticP(Elastic):
     supports_image_topography = False
     supports_boundary_saving_eager = False        # the projection reads the whole grid
     supports_boundary_saving_c = False
-    supports_batched_models = False
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     HALO_WALL_IN_STEP = False   # eager-only: no compiled kernel whose halo the step has to match
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch'):

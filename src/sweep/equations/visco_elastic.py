@@ -338,6 +338,10 @@ class ViscoElastic(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    # prepare_models computes the step coefficients once, from the first shot's
+    # models, and repeats them: shots with their own models would all run in
+    # shot 0's.
+    supports_batched_models = False
     traits = dict(physics="elastic", symmetry="iso", attenuation="gsls", formulation="velocity-stress",
                   grid="sg", purpose="forward", parameterization=None, ndim=2)
     MODEL_SPECS = (

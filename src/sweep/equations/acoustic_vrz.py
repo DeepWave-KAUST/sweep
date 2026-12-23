@@ -189,6 +189,7 @@ class AcousticVRZ(SecondOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
                   grid="node", purpose="forward", parameterization="impedance", ndim=2)
     C_NAME = "acoustic_vrz2d"
@@ -332,6 +333,7 @@ class AcousticVRZ3D(SecondOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="acoustic", symmetry="iso", attenuation=None, formulation="pressure",
                   grid="node", purpose="forward", parameterization="impedance", ndim=3)
     C_NAME = "acoustic_vrz3d"

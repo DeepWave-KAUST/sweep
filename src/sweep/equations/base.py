@@ -106,10 +106,10 @@ class WaveEquation:
     # velocity model — one model per shot in the batch, shape ``(B, *spatial)``
     # — in addition to a single shared ``(*spatial)`` model broadcast across
     # the batch.  Requires every model-reading kernel (forward, adjoint and
-    # gradient) to stride the model buffer per batch index ``b`` (which the
-    # 2-D Acoustic and Elastic kernels already do).  Defaults to False;
-    # equations whose CUDA kernels are known to be per-batch-correct override
-    # to True.
+    # gradient) to stride the model buffer per batch index ``b``, and
+    # ``prepare_models`` to keep the batch axis.  Defaults to False; an
+    # equation turns it on once test_batched_models_all_equations.py passes
+    # for it (ViscoElastic and the Born equations do not).
     supports_batched_models = False
 
     # Whether ``func`` takes ``invariants``: the dict an uncompiled eager rollout

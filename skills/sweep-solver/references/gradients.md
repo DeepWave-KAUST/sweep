@@ -270,7 +270,7 @@ is read with `solver.imaging(wavelet, sources, receivers, models=..., observed=o
   (uncompiled `Full`) / 0.95 s, 127 MiB (eager defaults) / 0.13 s (c).
 - Many directions: `hessian_vector_products(prop, w, src, rec, [vp], [dirs], loss, route=...,
   batch=B)` with `dirs` of shape `(K, *vp.shape)` returns the K products stacked. Where the
-  equation takes a model per shot (2-D Acoustic, Elastic, ElasticBorn, ViscoAcoustic, Biot) and
+  equation takes a model per shot (every FD equation but ViscoElastic and the Born classes other than ElasticBorn) and
   the models are shared, B directions run as copies of the survey in one call (one forward and
   one double backward; one dual forward for 'forward'; one gradient of 2B copies for
   'difference', any impl), else one call per direction; B bounds the memory. All 600 columns of
