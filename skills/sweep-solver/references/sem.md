@@ -34,6 +34,10 @@ GLL points, diagonal mass matrix. On a flat-topped box `PropTorch` is the simple
 Discretisation helper: `sweep.sem.suggest_discretization(x_max, z_max, v_min=..., v_max=...,
 f0=..., n_order=4, ppw=5.0, courant=0.3, record_length=None)` returns element counts and a
 stable `dt` (ppw 5 per shortest wavelength, Courant 0.3 on the smallest GLL spacing).
+`sweep.sem.suggest_grading(velocity, dh)` grades the element rows with the slowest wave speed
+(pass `**g.kwargs`, i.e. `interfaces=` and `interface_elements=`, to a Quad9/Hex27 class's
+PropSEM; fewer elements, same `dt`); `solver.check_discretization(models)` reports points per
+wavelength and the Courant number before a run and warns when either is out of bounds.
 
 ## 3. Example
 

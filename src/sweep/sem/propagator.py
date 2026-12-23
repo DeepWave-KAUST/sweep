@@ -41,6 +41,7 @@ from .mesh.quad4 import Quad4Mesh
 from .mesh.quad9 import Quad9Mesh
 from .mesh.hex8 import Hex8Mesh
 from .mesh.hex27 import Hex27Mesh
+from .mesh.conforming import is_conforming
 from .basis.quad9 import q2_basis_at, q2_basis_deriv_at
 from .._compile import SettledSteps, compile_or_fallback
 from ._assembly import element_mean, scatter_point_sources
@@ -284,7 +285,7 @@ def _locate_geometry(mesh):
     coordinate over half the smallest element, 8 times over."""
     geo = mesh.__dict__.get("_locate_geometry")
     if geo is None:
-        control = mesh.control_xy if isinstance(mesh, Quad9Mesh) else mesh.control_xyz
+        control = mesh.control_xyz if mesh.ibool.dim() == 4 else mesh.control_xy
         cz = mesh.z_e.mean(dim=tuple(range(1, mesh.z_e.dim())))
         c = control.detach().cpu().double().numpy()
         d = c.shape[-1]
@@ -348,6 +349,33 @@ def _take_high_side(mesh, coords, elem, loc):
         move = ok & (over(got) <= over(loc[p]) + tol)
         elem[p[move]], loc[p[move]] = e[move], got[move]
     return elem, np.where(np.abs(loc) >= 1.0 - tol, np.sign(loc), loc)
+def _conforming_candidates(mesh, coords, k=16):
+    """``(P, k)`` candidate elements of each point on a mesh with explicit
+    connectivity (no columns to search): the elements with the nearest centres
+    whose control nodes' box, widened by a quarter of the element (a curved
+    edge bows past its control nodes), holds the point; ``-1`` past the last.
+    A point held by none of its ``k`` nearest tries every element."""
+    from scipy.spatial import cKDTree
+    geo = _locate_geometry(mesh)
+    if "tree" not in geo:
+        c = geo["control"].reshape(len(geo["control"]), -1, geo["control"].shape[-1])
+        lo, hi = c.min(1), c.max(1)
+        pad = 0.25 * (hi - lo)
+        geo["box"] = (lo - pad, hi + pad)
+        geo["tree"] = cKDTree(c.mean(1))
+    lo, hi = geo["box"]
+    n_el = len(lo)
+    k = min(k, n_el)
+    _, near = geo["tree"].query(coords, k=k)
+    near = np.asarray(near).reshape(len(coords), k)
+    held = ((coords[:, None, :] >= lo[near]) & (coords[:, None, :] <= hi[near])).all(-1)
+    cand = np.where(held, near, -1)
+    for p in np.flatnonzero(~held.any(1)):            # far from every near centre
+        every = np.flatnonzero(((coords[p] >= lo) & (coords[p] <= hi)).all(-1))[:k]
+        cand[p, :every.size] = every
+    # held ones first, nearest first
+    order = np.argsort(cand < 0, axis=1, kind="stable")
+    return np.take_along_axis(cand, order, 1)
 
 
 def _locate_many(mesh, coords, cols, n_rows, elem_of_row):
@@ -359,10 +387,21 @@ def _locate_many(mesh, coords, cols, n_rows, elem_of_row):
     (:func:`_take_high_side`); local coordinates come back clamped to
     [-1, 1]."""
     geo = _locate_geometry(mesh)
-    P, d = coords.shape
     cz = geo["cz"][elem_of_row(np.arange(n_rows)[None, :], cols[:, None])]       # (P, n_rows)
     z = coords[:, -1].astype(cz.dtype)
     order = np.argsort(np.abs(cz - z[:, None]), axis=1, kind="stable")[:, :min(8, n_rows)]
+    elem, loc, failed, best = _locate_candidates(geo, coords, elem_of_row(order, cols[:, None]))
+    elem, loc = _take_high_side(mesh, coords, elem, loc)
+    return elem, np.clip(loc, -1.0, 1.0), failed, best
+
+
+def _locate_candidates(geo, coords, cand):
+    """The search loop of :func:`_locate_many`: point ``p`` tries the elements
+    ``cand[p]`` (``-1``: none left) in order, takes the first whose reference
+    cube holds it (overshoot <= 1e-6), else the least overshoot below 0.05.
+    Local coordinates come back unclamped, for :func:`_take_high_side`; the
+    callers clamp them to [-1, 1]."""
+    P, d = coords.shape
     tol = _newton_tol(coords)
     elem = np.full(P, -1, dtype=np.int64)
     loc = np.zeros((P, d))
@@ -370,23 +409,28 @@ def _locate_many(mesh, coords, cols, n_rows, elem_of_row):
     best_elem = np.full(P, -1, dtype=np.int64)
     best_loc = np.zeros((P, d))
     pending = np.arange(P)
-    for k in range(order.shape[1]):
+    for k in range(cand.shape[1]):
         if pending.size == 0:
             break
-        e = elem_of_row(order[pending, k], cols[pending])
-        got, ok = _newton_q2(geo["control"][e], coords[pending], tol[pending], np.zeros((pending.size, d)))
+        has = cand[pending, k] >= 0                  # all of them on a structured mesh
+        if not has.any():
+            break
+        cur = pending[has]
+        e = cand[cur, k]
+        got, ok = _newton_q2(geo["control"][e], coords[cur], tol[cur], np.zeros((cur.size, d)))
         over = np.maximum((np.abs(got) - 1.0).max(-1), 0.0)
         inside = ok & (over <= 1e-6)
-        elem[pending[inside]] = e[inside]
-        loc[pending[inside]] = got[inside]
-        closer = ok & ~inside & (over < best[pending])
-        upd = pending[closer]
+        elem[cur[inside]] = e[inside]
+        loc[cur[inside]] = got[inside]
+        closer = ok & ~inside & (over < best[cur])
+        upd = cur[closer]
         best[upd], best_elem[upd], best_loc[upd] = over[closer], e[closer], got[closer]
-        pending = pending[~inside]
+        found = np.zeros(pending.size, dtype=bool)
+        found[np.flatnonzero(has)[inside]] = True
+        pending = pending[~found]
     near = pending[best[pending] < 0.05]
     elem[near], loc[near] = best_elem[near], best_loc[near]
-    elem, loc = _take_high_side(mesh, coords, elem, loc)
-    return elem, np.clip(loc, -1.0, 1.0), pending[best[pending] >= 0.05], best
+    return elem, loc, pending[best[pending] >= 0.05], best
 
 
 def _locate_in_quad9_many(mesh: Quad9Mesh, xz):
@@ -416,6 +460,23 @@ def _locate_in_quad9(mesh: Quad9Mesh, x: float, z: float
     """``(elem_id, ξ, η)`` of one point -- :func:`_locate_in_quad9_many`."""
     e, xi, eta = _locate_in_quad9_many(mesh, [[x, z]])
     return int(e[0]), float(xi[0]), float(eta[0])
+
+
+def _locate_in_conforming_many(mesh, xz):
+    """``(elem_id, ξ, η)`` (each ``(P,)``) of ``P`` points ``(x, z)`` in a mesh
+    with explicit connectivity (:mod:`sweep.sem.mesh.conforming`): the
+    candidates are the elements around each point
+    (:func:`_conforming_candidates`), nearest first."""
+    xz = np.asarray(xz, dtype=np.float64).reshape(-1, 2)
+    geo = _locate_geometry(mesh)
+    elem, loc, failed, best = _locate_candidates(geo, xz, _conforming_candidates(mesh, xz))
+    loc = np.clip(loc, -1.0, 1.0)
+    if failed.size:
+        i = failed[0]
+        raise RuntimeError(
+            f"could not locate (x={xz[i, 0]}, z={xz[i, 1]}) in any element of the mesh "
+            f"(nearest overshoot {best[i]:.2e})")
+    return elem, loc[:, 0], loc[:, 1]
 
 
 def _locate_in_hex27_many(mesh: Hex27Mesh, xyz):
@@ -499,7 +560,10 @@ def locate_points(mesh, points):
             found[k] = hit
     todo = [k for k in dict.fromkeys(keys) if k not in found]
     if todo:
-        cols = (_locate_in_quad9_many if isinstance(mesh, Quad9Mesh) else _locate_in_hex27_many)(mesh, todo)
+        locate = (_locate_in_conforming_many if is_conforming(mesh)
+                  else _locate_in_quad9_many if isinstance(mesh, Quad9Mesh)
+                  else _locate_in_hex27_many)
+        cols = locate(mesh, todo)
         for k, *row in zip(todo, *cols):
             found[k] = (int(row[0]),) + tuple(float(v) for v in row[1:])
             rec.put(k, found[k])
@@ -784,7 +848,7 @@ def _locate_quad(mesh, x, z):
         ex, xi_s = _axis_cell(x, mesh.dx_e, mesh.nex)
         ez, eta_s = _axis_cell(z, mesh.dz_e, mesh.nez)
         return ez * mesh.nex + ex, xi_s, eta_s
-    if isinstance(mesh, Quad9Mesh):
+    if isinstance(mesh, Quad9Mesh) or is_conforming(mesh):
         return _located(mesh, (x, z))
     raise TypeError(f"unsupported mesh type {type(mesh).__name__}")
 
@@ -978,7 +1042,8 @@ def _build_moment_stamp3(mesh, x, y, z):
 def _build_moment_stamp(mesh, *coords):
     if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
         return _build_moment_stamp3(mesh, *coords)
-    if not isinstance(mesh, (Quad4Mesh, Quad9Mesh)):
+    conforming = is_conforming(mesh)
+    if not (conforming or isinstance(mesh, (Quad4Mesh, Quad9Mesh))):
         return build_point_stamp(mesh, *coords)
     x, z = coords
     e0, xi0, eta0 = _locate_quad(mesh, x, z)
@@ -989,8 +1054,22 @@ def _build_moment_stamp(mesh, *coords):
     if not (on_x or on_z):
         return stamp
     snap = lambda v: max(-1.0, min(1.0, v)) if abs(v) < 1 - tol else (1.0 if v > 0 else -1.0)
-    ex0, ez0 = e0 % mesh.nex, e0 // mesh.nex
     found = []
+    if conforming:
+        # no columns: every candidate element around the point that holds it
+        cand = _conforming_candidates(mesh, np.array([[x, z]], dtype=np.float64))[0]
+        for e in cand[cand >= 0]:
+            got = _local_in(mesh, int(e), x, z, 0.0, 0.0)
+            if got is None or max(abs(got[0]), abs(got[1])) > 1 + 10 * tol:
+                continue
+            found.append((int(e), snap(got[0]), snap(got[1])))
+        if len(found) < 2:                 # on the outer boundary, one element
+            return stamp
+        angles = [_sector_angle(mesh, e, xi, eta) for e, xi, eta in found]
+        total = sum(angles)
+        return EdgeStamp(parts=[_quad_stamp(mesh, e, xi, eta) for e, xi, eta in found],
+                         weights=[a / total for a in angles])
+    ex0, ez0 = e0 % mesh.nex, e0 // mesh.nex
     for dz in ((-1, 0, 1) if on_z else (0,)):
         for dx in ((-1, 0, 1) if on_x else (0,)):
             ex, ez = ex0 + dx, ez0 + dz
