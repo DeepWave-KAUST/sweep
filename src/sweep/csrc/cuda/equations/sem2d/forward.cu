@@ -2,8 +2,8 @@
 //
 // Drives the full NSTEP Newmark loop on device over Python-allocated buffers,
 // reproducing AcousticPotentialSEM2D's eager `step` (bare, no CPML) in fp32.
-// Ported from SPECFEM2D's device kernels but hosted in sweep.sem's native
-// (E, ngll, ngll) / (a=eta, b=xi) layout; see kernels.cuh.
+// The kernels work on sweep.sem's (E, ngll, ngll) / (a=eta, b=xi) layout; see
+// kernels.cuh.
 #include "../../../core/device.h"
 #include "../../launch/launch.h"   // SWEEP_LAUNCH
 #include "../../../core/sem_input_core.h"
@@ -12,6 +12,7 @@
 
 #include "sem2d.h"
 #include "kernels.cuh"
+#include "src_refresh.h"
 
 namespace sem2d {
 
@@ -62,8 +63,10 @@ void acoustic_forward(const SemForwardInputCore& in) {
     const int dir_blocks = kdir > 0 ? (kdir + TPB - 1) / TPB : 0;
     const int rec_blocks = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, ng, &in.src_pattern);
     for (int n = 0; n < nt; ++n) {
-        cudaMemsetAsync(K, 0, static_cast<size_t>(ng) * sizeof(float), stream);
+        // K = 0, and with per-source wavelets this step's pattern, one launch
+        src.zero(n, true, stream, {{K, static_cast<size_t>(ng) * sizeof(float)}});
         SWEEP_LAUNCH_ON(sem2d_acoustic_stiffness, E, m, shmem, stream,
             chi_now, ibool, D, inv_rho, wJ, ixx, ixz, iex, iez, mask_e, K, ngll, E);
         SWEEP_LAUNCH_ON(sem2d_acoustic_newmark, nm_blocks, TPB, 0, stream,
@@ -134,9 +137,9 @@ void elastic_forward(const SemElasticForwardInputCore& in) {
     const int rb = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
     const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, ng, &in.pat_x, &in.pat_z);
     for (int n = 0; n < nt; ++n) {
-        cudaMemsetAsync(Kux, 0, ngb, stream);
-        cudaMemsetAsync(Kuz, 0, ngb, stream);
+        src.zero(n, true, stream, {{Kux, ngb}, {Kuz, ngb}});   // + this step's patterns
         SWEEP_LAUNCH_ON(sem2d_elastic_stiffness, E, m, shmem, stream,
             ux, uz, ibool, D, lam, mu, lam2mu, wJ, ixx, ixz, iex, iez, mask_e, Kux, Kuz, ngll, E);
         SWEEP_LAUNCH_ON(sem2d_elastic_newmark, nb, TPB, 0, stream,
@@ -183,8 +186,9 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
                    == static_cast<int64_t>(in.nt) * B * in.band_idx.numel(),
                 "acoustic_cpml_forward: band histories must be (nt, B, nband)");
     SWEEP_CHECK(in.bs == 0 || in.band_kind != 2
-                || in.band_scale.numel() == static_cast<int64_t>(5) * in.nt * B,
-                "acoustic_cpml_forward: int8 band_scale must be (5, nt, B)");
+                || in.band_scale.numel() == static_cast<int64_t>(in.nt) * B,
+                "acoustic_cpml_forward: int8 band_scale must be (nt, B)");
+    if (in.bs != 0) sem2d_check_no_memory_rings(in, "acoustic_cpml_forward");
     const int msn = Bm > 1 ? ng : 0;            // node materials
     const int msr = Bm > 1 ? m * E : 0;         // element materials (inv_rho)
     const int ws = in.wavelet.numel() == nt ? 0 : nt;
@@ -243,17 +247,27 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
     const int nband = bs ? static_cast<int>(in.band_idx.numel()) : 0;
     const long* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
     const int bkind = bs ? in.band_kind : SEM_BAND_F32;
-    const bool bsplit = bs && in.band_split != 0;
-    const SemBandIdx bi_x = sem_band_idx(bsplit, in.band_idx_x, band_g, nband);
-    const SemBandIdx bi_z = sem_band_idx(bsplit, in.band_idx_z, band_g, nband);
     const SemBandHist h_chi = bs ? sem_hist(in.band_chi, in.band_scale, bkind, 0, nt, B) : SemBandHist();
-    const SemBandHist h_px = bs ? sem_hist(in.band_psi_x, in.band_scale, bkind, 1, nt, B) : SemBandHist();
-    const SemBandHist h_pz = bs ? sem_hist(in.band_psi_z, in.band_scale, bkind, 2, nt, B) : SemBandHist();
-    const SemBandHist h_zx = bs ? sem_hist(in.band_zeta_x, in.band_scale, bkind, 3, nt, B) : SemBandHist();
-    const SemBandHist h_zz = bs ? sem_hist(in.band_zeta_z, in.band_scale, bkind, 4, nt, B) : SemBandHist();
+    const SemBandEdge e_chi = sem_edge(bs, in.band_edge_idx, in.band_edge, bkind, nt, B,
+                                       "acoustic_cpml_forward");
     const int bb = nband > 0 ? (nband + 255) / 256 : 0;
+    // cpml_form="element" (sem_types.h): psi on the band elements, in place
+    const bool elem = in.elem_row.numel() > 0;
+    const int nbe = elem ? static_cast<int>(in.elem_ab.numel() / (4 * m)) : 0;
+    const int* erow = elem ? in.elem_row.data_ptr<int32_t>() : nullptr;
+    const float* eab = elem ? in.elem_ab.data_ptr<float>() : nullptr;
+    float* epsi = (elem && nbe > 0) ? in.elem_psi.data_ptr<float>() : nullptr;
+    if (elem) {
+        SWEEP_CHECK(in.elem_row.numel() == E && in.elem_ab.numel() == 4LL * nbe * m
+                    && in.elem_psi.numel() == 2LL * B * nbe * m,
+                    "acoustic_cpml_forward: element form needs elem_row (E,), "
+                    "elem_ab (4, nbe, m) and elem_psi (2, B, nbe, m)");
+        SWEEP_CHECK(!ssave, "acoustic_cpml_forward: the element form saves the "
+                    "w_sum tape, not the psi/zeta tapes");
+    }
 
     const size_t shmem = static_cast<size_t>(7 * m) * sizeof(float);
+    const size_t eshmem = static_cast<size_t>(5 * m) * sizeof(float);
     const int TPB = 256;
     const int nb = (ng + TPB - 1) / TPB;
     const int rb = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
@@ -267,13 +281,47 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
                           && gax == gx + 4 * ngB && gaz == gx + 5 * ngB);
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
-    for (int n = 0; n < nt; ++n) {
-        if (contig6) {
-            cudaMemsetAsync(gx, 0, 6 * ngb, stream);
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.src_pattern);
+    for (int n = 0; elem && n < nt; ++n) {
+        // kx = kz = 0, and with per-source wavelets this step's pattern
+        if (kz == kx + ngB) {
+            src.zero(n, true, stream, {{kx, 2 * ngb}});
         } else {
-            cudaMemsetAsync(gx, 0, ngb, stream);  cudaMemsetAsync(gz, 0, ngb, stream);
-            cudaMemsetAsync(kx, 0, ngb, stream);  cudaMemsetAsync(kz, 0, ngb, stream);
-            cudaMemsetAsync(gax, 0, ngb, stream); cudaMemsetAsync(gaz, 0, ngb, stream);
+            src.zero(n, true, stream, {{kx, ngb}, {kz, ngb}});
+        }
+        SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_elem_div_f, gE, m, eshmem, stream,
+            chi, epsi, erow, eab, nbe, ibool, D, inv_rho, w1d, ixx, ixz, iex, iez,
+            mask_e, kx, kz, ngll, E, ng, msr);
+        const size_t o = static_cast<size_t>(n) * ngB;
+        SEM2D_LAUNCH_WS(wsave, sem2d_acoustic_cpml_elem_newmark_f,
+            gN, TPB, 0, stream,
+            kx, kz, inv_Mg, ax, bx, az, bz, zeta_x, zeta_z, chi, chi_prev,
+            kappa, inv_M, pattern, wavelet, n, dt2,
+            chi_next, zeta_x_n, zeta_z_n,
+            save ? save_wf + o : nullptr, wsave ? save_ws + o : nullptr,
+            ng, msn, ws);
+        if (kdir > 0)   // psi lives on elements: dirichlet pins chi and zeta
+            SWEEP_LAUNCH_ON(sem2d_dirichlet_fill5, gD, TPB, 0, stream,
+                chi_next, zeta_x_n, zeta_z_n, zeta_x_n, zeta_z_n,
+                save ? save_wf + o : nullptr, nullptr, nullptr, nullptr, nullptr,
+                didx, kdir, ng);
+        if (illum)
+            SWEEP_LAUNCH_ON(sem2d_illum_src, gN, TPB, 0, stream, chi_next, chi, chi_prev, 1.f / dt2, illum, ng);
+        if (nrec > 0)
+            SWEEP_LAUNCH_ON(sem2d_record, gR, TPB, 0, stream, chi_next, rec_G, rec_W, seis, n, nt, nrec, m, ng);
+        if (bs && nband > 0)
+            sem2d_band_save(chi_next, band_g, h_chi, n, nband, TPB, stream, B, ng,
+                            e_chi);
+        float* t = chi_prev; chi_prev = chi; chi = chi_next; chi_next = t;
+        float* a; a = zeta_x; zeta_x = zeta_x_n; zeta_x_n = a;
+        a = zeta_z; zeta_z = zeta_z_n; zeta_z_n = a;
+    }
+    for (int n = 0; !elem && n < nt; ++n) {
+        if (contig6) {   // + this step's pattern with per-source wavelets
+            src.zero(n, true, stream, {{gx, 6 * ngb}});
+        } else {
+            src.zero(n, true, stream, {{gx, ngb}, {gz, ngb}, {kx, ngb}, {kz, ngb},
+                                       {gax, ngb}, {gaz, ngb}});
         }
         SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_grads_f, gE, m, shmem, stream,
             chi, psi_x, psi_z, ax, az, ibool, D, inv_rho, w1d, ixx, ixz, iex, iez,
@@ -300,13 +348,9 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
             SWEEP_LAUNCH_ON(sem2d_illum_src, gN, TPB, 0, stream, chi_next, chi, chi_prev, 1.f / dt2, illum, ng);
         if (nrec > 0)
             SWEEP_LAUNCH_ON(sem2d_record, gR, TPB, 0, stream, chi_next, rec_G, rec_W, seis, n, nt, nrec, m, ng);
-        if (bs && nband > 0) {
-            sem2d_band_save(chi_next, band_g, h_chi, n, nband, TPB, stream, B, ng);
-            sem2d_band_save(psi_x_n, bi_x.idx, h_px, n, bi_x.n, TPB, stream, B, ng);
-            sem2d_band_save(psi_z_n, bi_z.idx, h_pz, n, bi_z.n, TPB, stream, B, ng);
-            sem2d_band_save(zeta_x_n, bi_x.idx, h_zx, n, bi_x.n, TPB, stream, B, ng);
-            sem2d_band_save(zeta_z_n, bi_z.idx, h_zz, n, bi_z.n, TPB, stream, B, ng);
-        }
+        if (bs && nband > 0)
+            sem2d_band_save(chi_next, band_g, h_chi, n, nband, TPB, stream, B, ng,
+                            e_chi);
         // rotate chi (3-way) and swap psi/zeta (2-way)
         float* t = chi_prev; chi_prev = chi; chi = chi_next; chi_next = t;
         float* a; a = psi_x; psi_x = psi_x_n; psi_x_n = a;
@@ -333,6 +377,7 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
 // the struct fields are re-pointed between calls. B == 1, no boundary saving
 // (DD phase 1 keeps the save-all tape per rank).
 void acoustic_cpml_dd_grads(const SemAcousticCpmlForwardInputCore& in) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_grads: no DD kernels for cpml_form=\"element\"");
     sweep::DeviceGuard guard(in.chi.device_index());
     cudaStream_t stream = sweep::current_stream();
     const int E = in.n_elements, ng = in.n_global, ngll = in.ngll;
@@ -364,6 +409,7 @@ void acoustic_cpml_dd_grads(const SemAcousticCpmlForwardInputCore& in) {
 }
 
 void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_step: no DD kernels for cpml_form=\"element\"");
     sweep::DeviceGuard guard(in.chi.device_index());
     cudaStream_t stream = sweep::current_stream();
     const int E = in.n_elements, ng = in.n_global, ngll = in.ngll;
@@ -372,6 +418,9 @@ void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n)
     const float dt2 = static_cast<float>(in.dt * in.dt);
     const int kdir = static_cast<int>(in.dirichlet_idx.numel());
     SWEEP_CHECK(in.B == 1, "acoustic_cpml_dd_step: DD is single-shot");
+    if (in.bs != 0) sem2d_check_no_memory_rings(in, "acoustic_cpml_dd_step");
+    const SemBandEdge e_chi = sem_edge(in.bs != 0, in.band_edge_idx, in.band_edge,
+                                       in.band_kind, nt, 1, "acoustic_cpml_dd_step");
     const bool save = in.save_wavefield.numel() > 0;
     const bool ssave = save && in.save_psi_x.numel() > 0;
     const bool wsave = in.save_w_sum.numel() > 0;
@@ -422,33 +471,17 @@ void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n)
             static_cast<int>(n), nt, nrec, m, ng);
     }
     if (in.bs != 0) {
-        // Boundary saving under DD: the ring is this STRIP's C-PML band
-        // (internal cut columns carry no PML, so they are outside it and
-        // the interior reverse march recomputes them exactly -- the same
-        // property the single-domain path relies on).
+        // Boundary saving under DD: the ring is this STRIP's C-PML band, and
+        // it holds chi alone (see sem2d_check_no_memory_rings). The two
+        // strips sharing a cut column give it the same band membership (the
+        // profile is a slice of one global build, dd._band_nodes), so both
+        // reconstruct it the same way.
         const int nband = static_cast<int>(in.band_idx.numel());
-        if (nband > 0) {
-            const long* bg = in.band_idx.data_ptr<int64_t>();
-            const int bkind = in.band_kind;
-            sem2d_band_save(in.chi_next.data_ptr<float>(), bg,
-                            sem_hist(in.band_chi, in.band_scale, bkind, 0, nt),
-                            n, nband, TPB, stream);
-            const bool bsplit = in.band_split != 0;
-            const SemBandIdx bi_x = sem_band_idx(bsplit, in.band_idx_x, bg, nband);
-            const SemBandIdx bi_z = sem_band_idx(bsplit, in.band_idx_z, bg, nband);
-            sem2d_band_save(in.psi_x_n.data_ptr<float>(), bi_x.idx,
-                            sem_hist(in.band_psi_x, in.band_scale, bkind, 1, nt),
-                            n, bi_x.n, TPB, stream);
-            sem2d_band_save(in.psi_z_n.data_ptr<float>(), bi_z.idx,
-                            sem_hist(in.band_psi_z, in.band_scale, bkind, 2, nt),
-                            n, bi_z.n, TPB, stream);
-            sem2d_band_save(in.zeta_x_n.data_ptr<float>(), bi_x.idx,
-                            sem_hist(in.band_zeta_x, in.band_scale, bkind, 3, nt),
-                            n, bi_x.n, TPB, stream);
-            sem2d_band_save(in.zeta_z_n.data_ptr<float>(), bi_z.idx,
-                            sem_hist(in.band_zeta_z, in.band_scale, bkind, 4, nt),
-                            n, bi_z.n, TPB, stream);
-        }
+        if (nband > 0)
+            sem2d_band_save(in.chi_next.data_ptr<float>(),
+                            in.band_idx.data_ptr<int64_t>(),
+                            sem_hist(in.band_chi, in.band_scale, in.band_kind, 0, nt),
+                            n, nband, TPB, stream, 1, 0, e_chi);
         if (n == nt - 1) {   // seed the backward's reverse march
             const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
             cudaMemcpyAsync(in.fin_chi.data_ptr<float>(),
@@ -462,7 +495,7 @@ void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n)
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
 
-// ---- elastic forward WITH SPECFEM2D-style 2nd-order C-PML (P3e) -------------
+// ---- elastic forward WITH the 2nd-order displacement C-PML (P3e) ------------
 void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
     sweep::DeviceGuard guard(in.ux.device_index());
     cudaStream_t stream = sweep::current_stream();
@@ -555,9 +588,9 @@ void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
     const dim3 gE(E, B), gN(nb, B), gR(rb, B), gP(pb, B);
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.pat_x, &in.pat_z);
     for (int n = 0; n < nt; ++n) {
-        cudaMemsetAsync(Acc_x, 0, ngb, stream);
-        cudaMemsetAsync(Acc_z, 0, ngb, stream);
+        src.zero(n, true, stream, {{Acc_x, ngb}, {Acc_z, ngb}});   // + this step's patterns
         SWEEP_LAUNCH_ON(sem2d_elastic_cpml_element, gE, m, shmem, stream,
             ux, uz, ux_prev, uz_prev, ibool, D, lam, mu, lam2mu, wJ, wrhoJ,
             ixx, ixz, iex, iez, mask_e, cf,
@@ -849,31 +882,24 @@ void fluid_solid_dd_step(const SemFluidSolidForwardInputCore& in, int64_t n) {
     }
     if (in.bs != 0) {
         // Boundary saving under DD: each strip rings its OWN band -- the
-        // acoustic node band (chi + 4 memories), the elastic node band (u)
-        // and the elastic ELEMENT band (six memory/history buffers, written
-        // this step into the sd_scr_*/ap_scr_* scratch by dd_mid). fp32
-        // rings only, like the fused coupled driver.
+        // acoustic node band (chi; its C-PML memories are not ringed, the
+        // backward pins w_sum to it), the elastic node band (u) and the
+        // elastic ELEMENT band (six memory/history buffers, written this
+        // step into the sd_scr_*/ap_scr_* scratch by dd_mid).
         //
         // Called BEFORE the caller rotates, so chi_next == chi^{n+1} and
         // chi == chi^n; the fused driver takes its checkpoints and finals
         // after rotating, which is the same pair.
         const int bk = in.band_kind;
+        if (n == 0) sem2d_fs_check_no_memory_rings(in, "fluid_solid_dd_step");
         const int nband = static_cast<int>(in.band_idx.numel());
-        if (nband > 0) {
-            const long* bg = in.band_idx.data_ptr<int64_t>();
-            float* f[5] = {in.chi_next.data_ptr<float>(),
-                           in.psi_x_n.data_ptr<float>(),
-                           in.psi_z_n.data_ptr<float>(),
-                           in.zeta_x_n.data_ptr<float>(),
-                           in.zeta_z_n.data_ptr<float>()};
-            const Buf* rg[5] = {&in.band_chi, &in.band_psi_x,
-                                          &in.band_psi_z, &in.band_zeta_x,
-                                          &in.band_zeta_z};
-            for (int j = 0; j < 5; ++j)   // fluid node rings, slots 0..4
-                sem2d_band_save(f[j], bg,
-                                sem_hist(*rg[j], in.band_scale, bk, j, nt),
-                                n, nband, TPB, stream);
-        }
+        if (nband > 0)                    // fluid node ring, slot 0
+            sem2d_band_save(in.chi_next.data_ptr<float>(),
+                            in.band_idx.data_ptr<int64_t>(),
+                            sem_hist(in.band_chi, in.band_scale, bk, 0, nt),
+                            n, nband, TPB, stream, 1, 0,
+                            sem_edge(true, in.band_edge_idx, in.band_edge, bk, nt, 1,
+                                     "fluid_solid_dd_step"));
         const int nbn = static_cast<int>(in.band_node_idx.numel());
         const int nbe = static_cast<int>(in.band_elem_idx.numel());
         if (nbn > 0) {                    // solid node rings, slots 5..6
@@ -1246,10 +1272,9 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     const long* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
     const int bkind = in.band_kind;
     const SemBandHist h_chi = bs ? sem_hist(in.band_chi, in.band_scale, bkind, 0, nt, B) : SemBandHist();
-    const SemBandHist h_px = bs ? sem_hist(in.band_psi_x, in.band_scale, bkind, 1, nt, B) : SemBandHist();
-    const SemBandHist h_pz = bs ? sem_hist(in.band_psi_z, in.band_scale, bkind, 2, nt, B) : SemBandHist();
-    const SemBandHist h_zx = bs ? sem_hist(in.band_zeta_x, in.band_scale, bkind, 3, nt, B) : SemBandHist();
-    const SemBandHist h_zz = bs ? sem_hist(in.band_zeta_z, in.band_scale, bkind, 4, nt, B) : SemBandHist();
+    const SemBandEdge e_chi = sem_edge(bs, in.band_edge_idx, in.band_edge, bkind, nt, B,
+                                       "fluid_solid_forward");
+    if (bs) sem2d_fs_check_no_memory_rings(in, "fluid_solid_forward");
     const int nbn = bs ? static_cast<int>(in.band_node_idx.numel()) : 0;
     const int nbe = bs ? static_cast<int>(in.band_elem_idx.numel()) : 0;
     const long* bnode = bs ? in.band_node_idx.data_ptr<int64_t>() : nullptr;
@@ -1274,6 +1299,7 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     const dim3 gPP(npp > 0 ? (npp + TPB - 1) / TPB : 0, B);
     double* fs_illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.pat_chi, &in.pat_x, &in.pat_z);
     for (int n = 0; n < nt; ++n) {
         float* pml_tn = pml_tape ? pml_tape + static_cast<size_t>(n) * B * npp * 3 : nullptr;
         // 1. fluid residual: stretched (CPML) or bare stiffness, + S^ac
@@ -1295,7 +1321,9 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
             SWEEP_LAUNCH_ON(sem2d_acoustic_stiffness, E, m, sh_ac, stream,
                 chi, ibool, D, ac_ir, wJ, ixx, ixz, iex, iez, ac_me, Kchi, ngll, E);
         }
-        cudaMemsetAsync(s_ac, 0, ngb, stream);
+        // S^ac = 0, and with per-source wavelets this step's patterns (read
+        // from 2-3 on)
+        src.zero(n, true, stream, {{s_ac, ngb}});
         if (nifc > 0)
             SWEEP_LAUNCH_ON(sem2d_ifc_ac, gI, TPB, 0, stream, ux, uz, ifc_g, ifc_w, ifc_nx, ifc_nz, s_ac, nifc, ng);
         if (npp > 0)
@@ -1373,14 +1401,13 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
             }
         }
         if (bs) {
-            // acoustic ring: state^{n+1}; elastic ring: u^{n+1} on band nodes
-            // + this step's element histories on band elements. All rings are
-            // (nt, B, nband)-shaped: host offset n*B*row, kernel adds bat*row.
-            sem2d_band_save(chi_next, band_g, h_chi, n, nband, TPB, stream, B, ng);
-            sem2d_band_save(psi_x_n, band_g, h_px, n, nband, TPB, stream, B, ng);
-            sem2d_band_save(psi_z_n, band_g, h_pz, n, nband, TPB, stream, B, ng);
-            sem2d_band_save(zeta_x_n, band_g, h_zx, n, nband, TPB, stream, B, ng);
-            sem2d_band_save(zeta_z_n, band_g, h_zz, n, nband, TPB, stream, B, ng);
+            // fluid ring: chi^{n+1} (its C-PML memories are not ringed -- the
+            // backward pins w_sum to the chi ring); elastic ring: u^{n+1} on
+            // band nodes + this step's element histories on band elements.
+            // All rings are (nt, B, nband)-shaped: host offset n*B*row,
+            // kernel adds bat*row.
+            sem2d_band_save(chi_next, band_g, h_chi, n, nband, TPB, stream, B, ng,
+                            e_chi);
             const dim3 gBN((nbn + TPB - 1) / TPB, B);
             const dim3 gBE((nbe * m + TPB - 1) / TPB, B);
             const size_t no = static_cast<size_t>(n) * B * nbn;

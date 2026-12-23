@@ -34,8 +34,8 @@ __device__ __forceinline__ bool das_mu2d_stress_in_pml(DasMu2dCellIndex cell, in
 {
     const int ix = cell.ix, iz = cell.iz;
     int top_pml = solver.free_surface ? (halo + 1) : (solver.abcn + halo);
-    return (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo) ||
-           (iz < top_pml) || (iz >= solver.nz - solver.abcn - halo);
+    return (ix < solver.abcn + halo) || (ix >= solver.nx - solver.abcn - halo - solver.sg_hi(2)) ||
+           (iz < top_pml) || (iz >= solver.nz - solver.abcn - halo - solver.sg_hi(0));
 }
 
 // One cell of das_mu2d_stress_strain_kernel: everything after the kernel's
@@ -250,7 +250,7 @@ void das_mu2d_stress_strain_adjoint_prepare_cell(
     // the four m_v* writes become 0 -> 0.
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_pml_2d(ix, iz, halo);
+        in_pml = solver.in_sg_pml_2d(ix, iz, halo);
     if (!in_pml) {
         qxx_b[idx] = bar_dvx_dx;
         qzz_b[idx] = bar_dvz_dz;

@@ -30,13 +30,19 @@ import pytest
 import torch
 
 from sweep.equations import Acoustic
-from sweep.propagator.options import BoundarySaving
+from sweep.propagator.options import BoundarySaving, Full
 from sweep.propagator.torch import PropTorch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(),
                                 reason="boundary disk staging is a CUDA path")
 
 DH, DT, NT, N, ABCN = 10.0, 6e-4, 300, 90, 12
+
+# Bound on the relative L2 error of the recovered disk gradient against the save-all
+# tape of impl='c' (boundary saving reconstructs the wavefield backwards in float32):
+# about 3x the 5.3e-7 measured on an RTX 6000 Ada and an A100 alike (bit-reproducible
+# run to run, and bit-equal to gpu-direct storage).
+FULL_TOL = 2e-6
 
 
 def _wavelet(dev):
@@ -63,6 +69,12 @@ def _grad(prop, vp, dev):
     leaf = torch.tensor(vp, device=dev, requires_grad=True)
     (prop(wav, src, rec, models=[leaf]).double() ** 2).sum().backward()
     return leaf.grad.detach().clone()
+
+
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm())
 
 
 def _chmod_boundary_files(root, mode):
@@ -112,10 +124,13 @@ def test_boundary_disk_write_error_does_not_leak_into_the_next_run(tmp_path):
     finally:
         _chmod_boundary_files(root, stat.S_IRUSR | stat.S_IWUSR)
 
-    # writable again: the same propagator must now work, and agree bit-for-bit
-    # with gpu-direct storage on the same problem.
+    # writable again: the same propagator must now work, agree bit-for-bit
+    # with gpu-direct storage on the same problem, and with the save-all tape
+    # to the float32 reconstruction error.
     got = _grad(prop, vp_b, dev)
     want = _grad(_prop(dev, BoundarySaving(storage="gpu")), vp_b, dev)
     assert torch.equal(got, want), (
         f"disk gradient differs from gpu-direct after a recovered write failure; "
-        f"max|d|={float((got - want).abs().max()):.3e}")
+        f"rel {_rel(got, want):.2e}")
+    full = _grad(_prop(dev, Full()), vp_b, dev)
+    assert _rel(got, full) <= FULL_TOL, f"disk gradient vs full tape rel {_rel(got, full):.2e}"

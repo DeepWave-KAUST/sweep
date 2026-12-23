@@ -15,7 +15,7 @@
 //   * validate_forward checks 6 checkpoint tensors and a 1-D checkpoint_steps; validate_backward checks u_last_two (bs) or a (nt, 5, B, 1, nz, nx) u_forward (full);
 //   * setup_ctx and init_aux_slabs are empty: no per-edge free surface, no topography, legacy full-grid CPML aux;
 //   * allt_shape = (nt, 6, B, 1, nz, nx) (u, psix, psiz, zetax, zetaz, second time difference), filled by capture_allt before the swap (rotate_buffers); the in-kernel u_thist stays disabled (false, nullptr);
-//   * save_width = M + 1 regardless of abcn; boundary save/restore offset -M instead of 0 (the imaging reach beyond that is covered by the Python-side sigma=0 buffer);
+//   * save_width = 2M - 1 regardless of abcn; boundary save/restore offset -(M-1) instead of 0: the physical cells [0, M-1] the fused CPML term reaches plus the M-1 pad cells the imaging reads (its reach beyond that is covered by the Python-side sigma=0 buffer); the reconstruction box starts at M;
 //   * launch_step_range refuses sub-ranges (the kernels ignore ctx.x_base / x_limit), so there are no phase-split strips and no air-clear prepass;
 //   * grads = the two model gradients {grad_vp, grad_z} (grads_out slot 0, the wavelet, is unused): no grad_wavelet (accumulate_source_grad is empty), no illumination/ADCIG (rtm_out_full / rtm_out_bs return nullptr, fused_grad_ptr is nullptr, bs_rtm_tap is empty, pack_outputs sets grads only);
 //   * u_forward_ptr = the u slice u_forward.select(0, it)[0];
@@ -291,11 +291,16 @@ struct Driver {
         return {nt, 6, d.B, 1, d.nz, d.nx};
     }
 
-    // M+1 at offset -M: what the reverse step needs.  The imaging stencil
-    // (a divergence of a gradient) reaches 2M, one M past the shell -- the
-    // propagator's sigma=0 boundary buffer (BOUNDARY_BUFFER_REACH) keeps that
-    // reach inside reconstructed cells.
-    static int save_width(int /*abcn*/, int M) { return M + 1; }
+    // The shell: cells [1-M, M-1] of every saved face (offset -(M-1), 2M-1
+    // wide).  [0, M-1] are the physical cells whose forward update the fused
+    // CPML term d(a psi) reaches -- the reverse step cannot rebuild them, so
+    // they are restored (the reconstruction box starts at M); [1-M, -1] are
+    // pad cells the imaging stencil (a divergence of a gradient, reach 2M)
+    // reads from the first cell past the Python-side sigma=0 buffer of M+1
+    // (BOUNDARY_BUFFER_REACH).  Python sizes the store from
+    // cuda_layout.boundary_save_width.
+    static int save_width(int /*abcn*/, int M) { return 2 * M - 1; }
+    static int save_offset(int M) { return -(M - 1); }
 
     // ===================================================================== //
     // [2] FORWARD — generic_forward, per it in [it_begin, it_end):
@@ -350,7 +355,7 @@ struct Driver {
             s.launch_config.block,
             bs,
             save_width,
-            -s.M, // offset: strips sit M inside the pad
+            save_offset(s.M), // offset: the shell starts M-1 cells inside the pad
             ctx
         );
     }
@@ -651,7 +656,7 @@ struct Driver {
                 s.launch_config.block,
                 bs,
                 save_width,
-                -s.M, // offset
+                save_offset(s.M), // offset
                 ctx
             );
             launch_acoustic_vrz2d_recon_grad(
@@ -689,7 +694,7 @@ struct Driver {
             s.launch_config.block,
             bs,
             save_width,
-            -s.M, // offset
+            save_offset(s.M), // offset
             ctx
         );
         // Image at it BEFORE the swap, where the three time levels are

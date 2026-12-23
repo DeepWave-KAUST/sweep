@@ -37,13 +37,14 @@ CellBox evr_halo_box(const SolverContext& s)
 }
 
 // The interior of evr_momentum_kernel's and evr_stress_kernel's
-// solver.in_pml_2d(ix, iz, halo) test (the physical box at halo == M),
+// solver.in_sg_pml_2d(ix, iz, halo) test (the physical box at halo == M,
+// one cell less on a high face with a pad),
 // inside the halo box.
 template<int Order>
 CellBox evr_pml_box(const SolverContext& s)
 {
     const int h = evr_half<Order>(s);
-    return CellBox{s.phys_x0(h), s.phys_x1(h), s.phys_z0(h), s.phys_z1(h)}
+    return CellBox{s.phys_x0(h), s.phys_x1(h) - s.sg_hi(2), s.phys_z0(h), s.phys_z1(h) - s.sg_hi(0)}
         .intersect(evr_halo_box<Order>(s));
 }
 
@@ -53,7 +54,7 @@ template<int Order>
 CellBox evr_sym_pml_box(const SolverContext& s)
 {
     const int w = s.abcn + evr_half<Order>(s);
-    return {w, s.nx - w, w, s.nz - w};
+    return {w, s.nx - w - s.sg_hi(2), w, s.nz - w - s.sg_hi(0)};
 }
 
 // The nopml kernels' guard box: abcn + M + 1 from every edge, M at the top

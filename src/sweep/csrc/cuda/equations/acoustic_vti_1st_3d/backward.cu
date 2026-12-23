@@ -190,14 +190,14 @@ struct AdjWavefieldTensor3D {
 // Host row launchers of the two pre-multiply kernels (launch/cell_path.h), for
 // SWEEP_LAUNCH_ROWS below.  The kernels are launched here, outside the by-order
 // tables, so their launchers live next to the launch.  Pointwise with no guard
-// past the grid's own; the interior box is in_pml_3d's interior at halo M,
+// past the grid's own; the interior box is in_sg_pml_3d's interior at halo M,
 // where the CPML transpose leaves p and q as they are (kernels.cuh), as Wave3D
 // row spans (common/host_rows.h wave3d_rows).  The cell lambdas capture BY
 // VALUE (see acoustic2d).
 inline CellBox3 vti3d_premultiply_box(const SolverContext& s)
 {
-    return CellBox3{s.phys_x0(s.M), s.phys_x1(s.M), s.phys_y0(s.M), s.phys_y1(s.M),
-                    s.phys_z0(s.M), s.phys_z1(s.M)}
+    return CellBox3{s.phys_x0(s.M), s.phys_x1(s.M) - s.sg_hi(2), s.phys_y0(s.M), s.phys_y1(s.M) - s.sg_hi(1),
+                    s.phys_z0(s.M), s.phys_z1(s.M) - s.sg_hi(0)}
         .intersect({0, s.nx, 0, s.ny, 0, s.nz});
 }
 

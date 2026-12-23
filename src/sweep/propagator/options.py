@@ -416,6 +416,9 @@ class MemoryOptions:
 @dataclass
 class CUDAOptions:
     memory: MemoryOptions | None = None
+    # Acoustic (2-D and 3-D) only: 'split' (default; interior + CPML band launches) or
+    # 'fused' (one launch per step). See sweep.propagator._c._resolve_step_launch.
+    step_launch: str | None = None
 
 
 EAGER_OPTION_KEYS = {field.name for field in fields(EagerOptions)}

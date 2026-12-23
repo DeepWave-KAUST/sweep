@@ -214,16 +214,14 @@ __global__ void __launch_bounds__(256) vrz3d_adj_shell(
             float tp = VRZ_GTMP_X(np, nixp), tm = VRZ_GTMP_X(nm, nixm);
             float bp = cpml.bx[nixp], bm = cpml.bx[nixm];
             float dbp = Pp ? cpml.dbxdx[nixp] : 0.0f, dbm = Pm ? cpml.dbxdx[nixm] : 0.0f;
-            float ap  = Pp ? cpml.ax[nixp]    : 0.0f, am  = Pm ? cpml.ax[nixm]    : 0.0f;
             Lx_gl += lc[k] * (tap_diff((1.0f + bp) * tp, lx0) + tap_diff((1.0f + bm) * tm, lx0));
             Dx_gg += gc[k] * ((bp * f.psix[np] + dbp * tp + (1.0f + bp) * Cx_b[np] * dt2 * lam[np])
                             - (bm * f.psix[nm] + dbm * tm + (1.0f + bm) * Cx_b[nm] * dt2 * lam[nm]));
-            Dx_gq += gc[k] * (ap * tp - am * tm);
+            Dx_gq += gc[k] * (tp - tm);   // d(gtmp)/dx: every tap ran the fused term
         }
         Lx_gl *= invdx2; Dx_gg *= invdx; Dx_gq *= invdx;
         if (own_pml) {
-            const float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
-            psix_out[oidx]  = ax_ * (f.psix[idx] + Cx_b[idx] * dt2 * lam[idx]) + daxdx * gtmpx0 - Dx_gq;
+            psix_out[oidx]  = ax_ * (f.psix[idx] + Cx_b[idx] * dt2 * lam[idx] - Dx_gq);
             zetax_out[oidx] = ax_ * (f.zetax[idx] + gw0);
         }
     } else {
@@ -252,16 +250,14 @@ __global__ void __launch_bounds__(256) vrz3d_adj_shell(
             float tp = VRZ_GTMP_Y(np, niyp), tm = VRZ_GTMP_Y(nm, niym);
             float bp = cpml.by[niyp], bm = cpml.by[niym];
             float dbp = Pp ? cpml.dbydy[niyp] : 0.0f, dbm = Pm ? cpml.dbydy[niym] : 0.0f;
-            float ap  = Pp ? cpml.ay[niyp]    : 0.0f, am  = Pm ? cpml.ay[niym]    : 0.0f;
             Ly_gl += lc[k] * (tap_diff((1.0f + bp) * tp, ly0) + tap_diff((1.0f + bm) * tm, ly0));
             Dy_gg += gc[k] * ((bp * f.psiy[np] + dbp * tp + (1.0f + bp) * Cy_b[np] * dt2 * lam[np])
                             - (bm * f.psiy[nm] + dbm * tm + (1.0f + bm) * Cy_b[nm] * dt2 * lam[nm]));
-            Dy_gq += gc[k] * (ap * tp - am * tm);
+            Dy_gq += gc[k] * (tp - tm);   // d(gtmp)/dy: every tap ran the fused term
         }
         Ly_gl *= invdy2; Dy_gg *= invdy; Dy_gq *= invdy;
         if (own_pml) {
-            const float daydy = gradient<2, Order, X>(cpml.ay, iy, 0, 0, grad_ctx_y);
-            psiy_out[oidx]  = ay_ * (f.psiy[idx] + Cy_b[idx] * dt2 * lam[idx]) + daydy * gtmpy0 - Dy_gq;
+            psiy_out[oidx]  = ay_ * (f.psiy[idx] + Cy_b[idx] * dt2 * lam[idx] - Dy_gq);
             zetay_out[oidx] = ay_ * (f.zetay[idx] + gw0);
         }
     } else {
@@ -291,16 +287,14 @@ __global__ void __launch_bounds__(256) vrz3d_adj_shell(
             float tp = VRZ_GTMP_Z(np, nizp), tm = VRZ_GTMP_Z(nm, nizm);
             float bp = cpml.bz[nizp], bm = cpml.bz[nizm];
             float dbp = Pp ? cpml.dbzdz[nizp] : 0.0f, dbm = Pm ? cpml.dbzdz[nizm] : 0.0f;
-            float ap  = Pp ? cpml.az[nizp]    : 0.0f, am  = Pm ? cpml.az[nizm]    : 0.0f;
             Lz_gl += lc[k] * (tap_diff((1.0f + bp) * tp, lz0) + tap_diff((1.0f + bm) * tm, lz0));
             Dz_gg += gc[k] * ((bp * f.psiz[np] + dbp * tp + (1.0f + bp) * Cz_b[np] * dt2 * lam[np])
                             - (bm * f.psiz[nm] + dbm * tm + (1.0f + bm) * Cz_b[nm] * dt2 * lam[nm]));
-            Dz_gq += gc[k] * (ap * tp - am * tm);
+            Dz_gq += gc[k] * (tp - tm);   // d(gtmp)/dz: every tap ran the fused term
         }
         Lz_gl *= invdz2; Dz_gg *= invdz; Dz_gq *= invdz;
         if (own_pml) {
-            const float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
-            psiz_out[oidx]  = az_ * (f.psiz[idx] + Cz_b[idx] * dt2 * lam[idx]) + dazdz * gtmpz0 - Dz_gq;
+            psiz_out[oidx]  = az_ * (f.psiz[idx] + Cz_b[idx] * dt2 * lam[idx] - Dz_gq);
             zetaz_out[oidx] = az_ * (f.zetaz[idx] + gw0);
         }
     } else {

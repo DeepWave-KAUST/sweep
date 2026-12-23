@@ -45,7 +45,7 @@ struct AcousticBorn2dCellIndex {
     int ix, iz, b;
 };
 
-// ``Path`` (launch/cell_path.h): an interior path answers the in_cpml_2d test
+// ``Path`` (launch/cell_path.h): an interior path answers the in_cpml_fused_2d test
 // -- the caller's box is that test's interior at ``halo`` -- so only the
 // laplacians are left.
 template <int Order, CellPath Path = CellPath::Any>
@@ -67,11 +67,11 @@ __device__ inline float acoustic_cpml_update_2d(
 
     // Interior fast-path: ax/bx/dbxdx vanish, so w_sum reduces to lap_x+lap_z
     // and the aux fields psix/psiz/zetax/zetaz stay zero. Skip the loads/stores.
-    // in_cpml: the band AND the cell past it, where dbxdx = np.gradient(bx)
-    // is still nonzero (dropping it there reflected off the CPML).
+    // in_cpml_fused: the band AND halo cells past it, where the fused
+    // d(a psi) taps still reach the band (and dbxdx = np.gradient(bx) leaks one).
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
-        in_pml = solver.in_cpml_2d(ix, iz, halo);
+        in_pml = solver.in_cpml_fused_2d(ix, iz, halo);
     if (!in_pml) return lap_x + lap_z;
 
     float ax_ = cpml.ax[ix];
@@ -83,12 +83,8 @@ __device__ inline float acoustic_cpml_update_2d(
 
     float dudz = gradient<2, Order, Z>(f.u_now, ix, 0, iz, grad_ctx);
     float dudx = gradient<2, Order, X>(f.u_now, ix, 0, iz, grad_ctx);
-    float dpsizdz = gradient<2, Order, Z>(f.psiz, ix, 0, iz, grad_ctx);
-    float dpsixdx = gradient<2, Order, X>(f.psix, ix, 0, iz, grad_ctx);
-    float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
-    float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
-    float daipsiz_dz = az_ * dpsizdz + dazdz * f.psiz[idx];
-    float daipxix_dx = ax_ * dpsixdx + daxdx * f.psix[idx];
+    float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, idx, grad_ctx.sz, halo, grad_ctx.coeff, grad_ctx.dz);
+    float daipxix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, idx, grad_ctx.sx, halo, grad_ctx.coeff, grad_ctx.dx);
 
     float w_sum = 0.0f;
 
@@ -106,7 +102,7 @@ __device__ inline float acoustic_cpml_update_2d(
 }
 
 // One cell of acoustic2d_single: everything after the kernel's bounds guards
-// (launch/cell_path.h).  Interior box: the interior of the in_cpml_2d test of
+// (launch/cell_path.h).  Interior box: the interior of the in_cpml_fused_2d test of
 // acoustic_cpml_update_2d inside the halo guard (kernels.cu
 // born2d_cpml_interior_box); optional output: u_this, which the kernel stores
 // only under save_all_wavefields as well (the host launcher folds the two
@@ -344,7 +340,6 @@ __device__ __forceinline__ void acoustic_born2nd_adjoint_exact_cell(
     float Lx, Dx_gg = 0.0f;
     if (xfull) {
         const float ax_ = cpml.ax[ix];
-        const float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
         const float gtmpx0 = BORN_GTMP_X(idx, ix);
         const float lx0 = (1.0f + cpml.bx[ix]) * gtmpx0;   // centre tap, difference form
         Lx = 0.0f;
@@ -358,10 +353,10 @@ __device__ __forceinline__ void acoustic_born2nd_adjoint_exact_cell(
                          + tap_diff((1.0f + cpml.bx[nixm]) * tm, lx0));
             Dx_gg += gc[k] * ((cpml.bx[nixp] * f.psix[np] + cpml.dbxdx[nixp] * tp)
                             - (cpml.bx[nixm] * f.psix[nm] + cpml.dbxdx[nixm] * tm));
-            Dx_gq += gc[k] * (cpml.ax[nixp] * tp - cpml.ax[nixm] * tm);
+            Dx_gq += gc[k] * (tp - tm);   // d(gtmp)/dx (ax applied below)
         }
         Lx *= invdx2; Dx_gg *= invdx; Dx_gq *= invdx;
-        f.psixn[idx] = ax_ * f.psix[idx] + daxdx * gtmpx0 - Dx_gq;
+        f.psixn[idx] = ax_ * (f.psix[idx] - Dx_gq);   // transpose of the fused d(a psi)
         f.zetaxn[idx] = ax_ * (f.zetax[idx] + BORN_GW(idx));
     } else {
         Lx = dt2 * laplace_diff<2, Order, X>(g_b, ix, 0, iz, lap_ctx);
@@ -370,7 +365,6 @@ __device__ __forceinline__ void acoustic_born2nd_adjoint_exact_cell(
     float Lz, Dz_gg = 0.0f;
     if (zfull) {
         const float az_ = cpml.az[iz];
-        const float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
         const float gtmpz0 = BORN_GTMP_Z(idx, iz);
         const float lz0 = (1.0f + cpml.bz[iz]) * gtmpz0;   // centre tap, difference form
         Lz = 0.0f;
@@ -384,10 +378,10 @@ __device__ __forceinline__ void acoustic_born2nd_adjoint_exact_cell(
                          + tap_diff((1.0f + cpml.bz[nizm]) * tm, lz0));
             Dz_gg += gc[k] * ((cpml.bz[nizp] * f.psiz[np] + cpml.dbzdz[nizp] * tp)
                             - (cpml.bz[nizm] * f.psiz[nm] + cpml.dbzdz[nizm] * tm));
-            Dz_gq += gc[k] * (cpml.az[nizp] * tp - cpml.az[nizm] * tm);
+            Dz_gq += gc[k] * (tp - tm);   // d(gtmp)/dz (az applied below)
         }
         Lz *= invdz2; Dz_gg *= invdz; Dz_gq *= invdz;
-        f.psizn[idx] = az_ * f.psiz[idx] + dazdz * gtmpz0 - Dz_gq;
+        f.psizn[idx] = az_ * (f.psiz[idx] - Dz_gq);   // transpose of the fused d(a psi)
         f.zetazn[idx] = az_ * (f.zetaz[idx] + BORN_GW(idx));
     } else {
         Lz = dt2 * laplace_diff<2, Order, Z>(g_b, ix, 0, iz, lap_ctx);
@@ -429,7 +423,7 @@ using acoustic_born2nd_adjoint_exact_fn = void (*)(AcousticWavefieldPointer, con
 SWEEP_BY_ORDER_DECL(acoustic_born2nd_adjoint_exact_fn, acoustic_born2nd_adjoint_exact_by_order);
 
 // One cell of acoustic_born2nd: everything after the kernel's bounds guards
-// (launch/cell_path.h).  Interior box: the interior of the in_cpml_2d test of
+// (launch/cell_path.h).  Interior box: the interior of the in_cpml_fused_2d test of
 // acoustic_cpml_update_2d (the same for both fields) inside the halo guard
 // (kernels.cu born2d_cpml_interior_box); optional outputs: bg_utt (0) and
 // sc_utt (1), which the kernel stores only under save_all_wavefields as well

@@ -51,7 +51,7 @@ def zeros_for(spec: FieldSpec, mesh, *, device, dtype, n_band=None):
     layout needs ``n_band``, the number of C-PML band elements."""
     if spec.layout == "global":
         return torch.zeros(mesh.n_global, dtype=dtype, device=device)
-    dim = 3 if hasattr(mesh, "ney") else 2
+    dim = mesh.ibool.dim() - 1
     if spec.layout in BAND_LAYOUTS:
         if n_band is None:
             raise ValueError(f"field {spec.name!r} lives on the C-PML band; "

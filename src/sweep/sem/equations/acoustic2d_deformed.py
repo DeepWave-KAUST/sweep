@@ -225,6 +225,7 @@ class AcousticSEM2DDeformed(DerivedInitState, DirichletNodes):
     # The ring holds u only (the band's C-PML memories come back zeroed): the
     # per-step VJP pins u's update to it, as in AcousticSEM2D (see there).
     bs_pin_fields: ClassVar[tuple] = (0,)
+    bs_exact_edge: ClassVar[bool] = True     # as in AcousticSEM2D
 
     def reverse_step(self, fields, src, dt):
         u_ip1, u_i = fields[0], fields[1]

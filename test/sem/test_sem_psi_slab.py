@@ -10,17 +10,17 @@ What the change rests on, and how each piece is held here:
    Flat and deformed meshes, single domain and DD strips.
 2. The slot arithmetic: the Python reference of the device formula is a
    bijection between the slab's nodes and [0, slab length), -1 elsewhere,
-   the support {b_d != 0} lies on the slab, the ring and Dirichlet index
-   sets land on it, and the tables invert each other.
+   the support {b_d != 0} lies on the slab, the Dirichlet index set lands
+   on it, and the tables invert each other.
 3. Both layouts in one process (the `_PSI_SLAB` module switch): records
    and gradients agree to the forward's run-to-run floor. There is no
    bitwise criterion on this path (the assembly is a float atomicAdd), so
    the bar is ten times the measured floor plus a cosine gap.
 4. The account: the fifteen forward arrays shrink by the slab fraction.
 5. The fallbacks: a save-all tape forces the full layout; rim mode rings
-   only the band's first element layer while the slabs still carry the
-   fields; a middle strip with no
-   x slab runs with empty psi_x / zeta_x buffers.
+   u on the band's first element layer only while the slabs still carry
+   the memory fields; a middle strip with no x slab runs with empty
+   psi_x / zeta_x buffers.
 """
 from __future__ import annotations
 
@@ -258,9 +258,6 @@ def test_slot_map_is_a_bijection_onto_the_slab(deformed):
          "dirichlet_idx": eq.dirichlet_idx.to(dev),
          "b_x": cp.b_x, "b_y": cp.b_y, "b_z": cp.b_z,
          "dbx_dx": cp.dbx_dx, "dby_dy": cp.dby_dy, "dbz_dz": cp.dbz_dz}
-    band = torch.arange(eq.mesh.n_global, device=dev)
-    for ax in AXES:                                    # every node "rings"
-        c[f"band_idx_{ax}"] = band[getattr(cp, f"b_{ax}") != 0]
     t = cpml_slab_tables(c)
     assert (t["nx"], t["ny"], t["nz"]) == dims
     g = torch.arange(eq.mesh.n_global, device=dev)
@@ -286,10 +283,7 @@ def test_slot_map_is_a_bijection_onto_the_slab(deformed):
         # the tables invert each other
         planes = t[f"planes_{ax}"]
         assert torch.equal(tab[planes.long()], torch.arange(ns, dtype=torch.int32, device=dev))
-        # ring and Dirichlet index sets land on the slab, injectively
-        ring = t[f"ring_slot_{ax}"]
-        assert bool((ring >= 0).all()) and ring.unique().numel() == ring.numel()
-        assert torch.equal(ring, s[c[f"band_idx_{ax}"]])
+        # the Dirichlet index set lands on the slab, injectively
         ds = t[f"dir_slot_{ax}"]
         assert ds.unique().numel() == ds.numel()
         want = s[c["dirichlet_idx"]]
@@ -386,8 +380,8 @@ def test_fused_boundary_saving_matches_the_full_layout(deformed, store):
 
 @needs_c
 def test_rim_mode_runs_on_the_slab_layout():
-    # rim: band_idx_d and ring_slot_d cover only the band's first element
-    # layer; the fields still live on their slabs and the backward reconstructs
+    # rim: the u ring covers only the band's first element layer; the memory
+    # fields still live on their slabs and the backward reconstructs
     full = _fused_run(False, False, True, None, "rim", nex=10, abcn=2)
     slab = _fused_run(False, True, True, None, "rim", nex=10, abcn=2)
     _check(full, slab)

@@ -700,19 +700,26 @@ __device__ __forceinline__ float sem2d_block_max(float v) {
     return v;   // meaningful on threadIdx.x == 0
 }
 
-// One block (per shot: gridDim.y = B), strided over the band: max |field| at
-// the band nodes -> scale[shot]. The int8 scale is PER SHOT -- one shot's
-// amplitude must not set another's quantisation step.
+// max |field| at the band nodes -> scale[shot] (gridDim.y = B). The int8 scale
+// is PER SHOT -- one shot's amplitude must not set another's quantisation
+// step. Each block takes a grid-strided slice of the band and folds its
+// maximum into scale[shot] with an integer atomicMax: a non-negative float
+// orders as its bit pattern does, so scale[shot] ends as the largest |field|
+// bit for bit, in whatever order the blocks land. scale must hold 0 when the
+// step's save starts: every int8 scale table is allocated zeroed for its
+// forward call (prop_c._band_alloc and the drivers) and each (field, step,
+// shot) entry is saved once.
 __global__ void sem2d_band_amax(
     const float* __restrict__ field, const long* __restrict__ band_idx,
     float* __restrict__ scale, int nband, int ng) {
     field += static_cast<size_t>(blockIdx.y) * ng;
-    scale += blockIdx.y;
     float v = 0.0f;
-    for (int j = threadIdx.x; j < nband; j += blockDim.x)
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nband;
+         j += gridDim.x * blockDim.x)
         v = fmaxf(v, fabsf(field[band_idx[j]]));
     const float m = sem2d_block_max(v);
-    if (threadIdx.x == 0) *scale = m;
+    if (threadIdx.x == 0)
+        atomicMax(reinterpret_cast<int*>(scale + blockIdx.y), __float_as_int(m));
 }
 
 // bf16 has no implicit conversions in device code; keep the casts in one place.
@@ -732,55 +739,87 @@ __device__ __forceinline__ float sem_band_get(signed char v) {
     return static_cast<float>(v);
 }
 
+// The quantised ring and, for its first nedge entries, their exact copy
+// (SemBandEdge): ring is the order the ring is stored in (band_edge_idx with a
+// copy, band_idx without), edge the step's (B, nedge) fp32 row, column j for
+// ring entry j. One thread owns ring entry j in both directions, so the load
+// picks the copy over the stored value without a second launch, a column map
+// or a race between the two writes.
 template <typename T>
 __global__ void sem2d_band_gather_q(
-    const float* __restrict__ field, const long* __restrict__ band_idx,
-    T* __restrict__ out, const float* __restrict__ scale, int nband, int ng) {
+    const float* __restrict__ field, const long* __restrict__ ring,
+    T* __restrict__ out, const float* __restrict__ scale, int nband, int ng,
+    float* __restrict__ edge, int nedge) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     field += static_cast<size_t>(blockIdx.y) * ng;
     out += static_cast<size_t>(blockIdx.y) * nband;
     if (scale) scale += blockIdx.y;                 // per-shot int8 scale
     if (j >= nband) return;
-    const float v = field[band_idx[j]];
+    const float v = field[ring[j]];
     sem_band_put(out[j], scale ? v * (127.0f / (*scale + 1e-30f)) : v);
+    if (j < nedge) edge[static_cast<size_t>(blockIdx.y) * nedge + j] = v;
 }
 
 template <typename T>
 __global__ void sem2d_band_scatter_q(
-    const T* __restrict__ vals, const long* __restrict__ band_idx,
+    const T* __restrict__ vals, const long* __restrict__ ring,
     float* __restrict__ field, const float* __restrict__ scale, int nband,
-    int ng) {
+    int ng, const float* __restrict__ edge, int nedge) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     vals += static_cast<size_t>(blockIdx.y) * nband;
     field += static_cast<size_t>(blockIdx.y) * ng;
     if (scale) scale += blockIdx.y;                 // per-shot int8 scale
     if (j >= nband) return;
+    if (j < nedge) {                                // the exact copy
+        field[ring[j]] = edge[static_cast<size_t>(blockIdx.y) * nedge + j];
+        return;
+    }
     const float v = sem_band_get(vals[j]);
-    field[band_idx[j]] = scale ? v * ((*scale + 1e-30f) / 127.0f) : v;
+    field[ring[j]] = scale ? v * ((*scale + 1e-30f) / 127.0f) : v;
+}
+
+// The copy's step row (nullptr for none), after checking that it rides on a
+// quantised ring and that its order lists the ring's nband nodes.
+static float* sem2d_band_edge_row(const SemBandHist& h, const SemBandEdge& e,
+                                  long step, int nband, int B) {
+    if (e.n == 0) return nullptr;
+    SWEEP_CHECK(h.kind != SEM_BAND_F32,
+                "sem2d_band_save/load: an exact copy next to an fp32 ring");
+    SWEEP_CHECK(e.nring == nband, "sem2d_band_save/load: band_edge_idx orders ",
+                e.nring, " nodes, the ring has ", nband);
+    SWEEP_CHECK(e.n <= nband, "sem2d_band_save/load: band_edge holds ", e.n,
+                " ring entries, the ring has ", nband);
+    return e.data + static_cast<size_t>(step) * B * e.n;
 }
 
 void sem2d_band_save(const float* field, const long* band_idx,
                      SemBandHist h, long step, int nband,
                      int tpb, cudaStream_t stream,
-                     int B, int ng) {
+                     int B, int ng, SemBandEdge e) {
     if (!h.data || nband <= 0) return;
     const int nb = (nband + tpb - 1) / tpb;
     const dim3 g(nb, B);
     const size_t off = static_cast<size_t>(step) * nband * B;
+    float* erow = sem2d_band_edge_row(h, e, step, nband, B);
+    const long* ring = erow ? e.ring : band_idx;    // the ring's stored order
     float* sc = nullptr;
     if (h.kind == SEM_BAND_I8) {
         sc = h.scale + static_cast<size_t>(step) * B;
-        SWEEP_LAUNCH_ON(sem2d_band_amax, dim3(1, B), 256, 0, stream, field, band_idx, sc, nband, ng);
+        // a block per 2048 ring nodes (8 per thread), at most 1024 per shot
+        const int per = (nband + 2047) / 2048;
+        const int na = per < 1024 ? per : 1024;
+        SWEEP_LAUNCH_ON(sem2d_band_amax, dim3(na, B), 256, 0, stream, field, band_idx, sc, nband, ng);
     }
     switch (h.kind) {
     case SEM_BAND_BF16:
         SWEEP_LAUNCH_ON((sem2d_band_gather_q<__nv_bfloat16>), g, tpb, 0, stream,
-            field, band_idx, static_cast<__nv_bfloat16*>(h.data) + off,
-            nullptr, nband, ng);
+            field, ring, static_cast<__nv_bfloat16*>(h.data) + off,
+            nullptr, nband, ng, erow, erow ? e.n : 0);
         break;
     case SEM_BAND_I8:
         SWEEP_LAUNCH_ON((sem2d_band_gather_q<signed char>), g, tpb, 0, stream,
-            field, band_idx, static_cast<signed char*>(h.data) + off, sc, nband, ng);
+            field, ring, static_cast<signed char*>(h.data) + off, sc, nband, ng,
+            erow, erow ? e.n : 0);
         break;
     default:
         SWEEP_LAUNCH_ON(sem2d_band_gather, g, tpb, 0, stream,
@@ -790,21 +829,24 @@ void sem2d_band_save(const float* field, const long* band_idx,
 
 void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
                      float* field, int nband, int tpb,
-                     cudaStream_t stream, int B, int ng) {
+                     cudaStream_t stream, int B, int ng, SemBandEdge e) {
     if (!h.data || nband <= 0) return;
     const int nb = (nband + tpb - 1) / tpb;
     const dim3 g(nb, B);
     const size_t off = static_cast<size_t>(step) * nband * B;
+    const float* erow = sem2d_band_edge_row(h, e, step, nband, B);
+    const long* ring = erow ? e.ring : band_idx;    // the ring's stored order
     switch (h.kind) {
     case SEM_BAND_BF16:
         SWEEP_LAUNCH_ON((sem2d_band_scatter_q<__nv_bfloat16>), g, tpb, 0, stream,
-            static_cast<const __nv_bfloat16*>(h.data) + off, band_idx, field,
-            nullptr, nband, ng);
+            static_cast<const __nv_bfloat16*>(h.data) + off, ring, field,
+            nullptr, nband, ng, erow, erow ? e.n : 0);
         break;
     case SEM_BAND_I8:
         SWEEP_LAUNCH_ON((sem2d_band_scatter_q<signed char>), g, tpb, 0, stream,
-            static_cast<const signed char*>(h.data) + off, band_idx, field,
-            h.scale + static_cast<size_t>(step) * B, nband, ng);
+            static_cast<const signed char*>(h.data) + off, ring, field,
+            h.scale + static_cast<size_t>(step) * B, nband, ng,
+            erow, erow ? e.n : 0);
         break;
     default:
         SWEEP_LAUNCH_ON(sem2d_band_scatter, g, tpb, 0, stream,
@@ -1032,6 +1074,30 @@ __global__ void sem2d_acoustic_cpml_newmark(
                 + dt2 * (kappa_node[i]*w_sum[i] + inv_M[i]*pattern[i]*wavelet[n]);
 }
 
+__global__ void sem2d_acoustic_cpml_pin_wsum(
+    const float* __restrict__ chi_hi, const float* __restrict__ chi_lo,
+    const float* __restrict__ chi_km1, const float* __restrict__ kappa_node,
+    const float* __restrict__ inv_M, const float* __restrict__ pattern,
+    const float* __restrict__ wavelet, int k, const float* __restrict__ s_ac,
+    float dt2, const long* __restrict__ band_idx, int nband,
+    float* __restrict__ w_sum, int ng, int msn, int wst) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= nband) return;
+    const int bat = blockIdx.y;
+    const size_t fo = static_cast<size_t>(bat) * ng;
+    chi_hi += fo; chi_lo += fo; chi_km1 += fo; pattern += fo; w_sum += fo;
+    const size_t mo = static_cast<size_t>(bat) * msn;
+    kappa_node += mo; inv_M += mo;
+    wavelet += static_cast<size_t>(bat) * wst;
+    const long i = band_idx[j];
+    const float kap = kappa_node[i];
+    if (kap == 0.f) return;
+    const float acc = (chi_hi[i] - 2.f*chi_lo[i] + chi_km1[i]) / dt2;
+    float src = pattern[i]*wavelet[k];
+    if (s_ac != nullptr) src += s_ac[fo + i];
+    w_sum[i] = (acc - inv_M[i]*src) / kap;
+}
+
 template <bool WTAPE>
 __global__ void sem2d_acoustic_cpml_step_T(
     const float* __restrict__ gx, const float* __restrict__ gz,
@@ -1188,6 +1254,218 @@ __global__ void sem2d_acoustic_cpml_grads_T(
     atomicAdd(&lapz[g0], la_pz);
 }
 
+// ---- acoustic C-PML, element form (see kernels.cuh) ---------------------------
+__global__ void sem2d_acoustic_cpml_elem_div_f(
+    const float* __restrict__ chi, float* __restrict__ psi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ kx, float* __restrict__ kz, int ngll, int E, int ng, int ms) {
+    const int e = blockIdx.x;
+    if (e >= E) return;
+    const int m = ngll * ngll, tid = threadIdx.x;
+    if (tid >= m) return;
+    const int bat = blockIdx.y;
+    {
+        const size_t fo = static_cast<size_t>(bat) * ng;
+        chi += fo; kx += fo; kz += fo;
+        inv_rho += static_cast<size_t>(bat) * ms;
+    }
+    const int a = tid / ngll, b = tid % ngll, off = e * m + tid;
+    extern __shared__ float sh[];
+    float* s_c  = sh;
+    float* s_xb = sh + m;      float* s_xa = sh + 2 * m;
+    float* s_zb = sh + 3 * m;  float* s_za = sh + 4 * m;
+    const int g0 = ibool[off];
+    s_c[tid] = chi[g0];
+    __syncthreads();
+    float cxi = 0.f, cet = 0.f;
+    for (int gi = 0; gi < ngll; ++gi) {
+        cxi += D[b*ngll+gi] * s_c[a*ngll+gi];
+        cet += D[a*ngll+gi] * s_c[gi*ngll+b];
+    }
+    const float ex=ixx[off], ez=ixz[off], nx=iex[off], nz=iez[off], ir=inv_rho[off];
+    const float w = w1d[a] * w1d[b] / (ex*nz - ez*nx);   // = w_J[off]
+    float gxv = ir * (ex*cxi + nx*cet);                   // q_x
+    float gzv = ir * (ez*cxi + nz*cet);                   // q_z
+    const int r = row[e];
+    if (psi != nullptr && r >= 0) {
+        const size_t pe = static_cast<size_t>(nbe) * m;          // one (nbe, m) plane
+        const size_t pb = static_cast<size_t>(gridDim.y) * pe;   // x -> z
+        const size_t i = static_cast<size_t>(bat) * pe + static_cast<size_t>(r) * m + tid;
+        const size_t j = static_cast<size_t>(r) * m + tid;
+        const float pxn = ab[j] * psi[i] + ab[pe + j] * gxv;
+        const float pzn = ab[2*pe + j] * psi[pb + i] + ab[3*pe + j] * gzv;
+        psi[i] = pxn;
+        psi[pb + i] = pzn;
+        gxv += pxn;
+        gzv += pzn;
+    }
+    s_xb[tid] = w * ex * gxv;  s_xa[tid] = w * nx * gxv;
+    s_zb[tid] = w * ez * gzv;  s_za[tid] = w * nz * gzv;
+    __syncthreads();
+    float rkx = 0.f, rkz = 0.f;
+    for (int gi = 0; gi < ngll; ++gi) {
+        const float dgb = D[gi*ngll+b], dga = D[gi*ngll+a];
+        rkx += dgb * s_xb[a*ngll+gi] + dga * s_xa[gi*ngll+b];
+        rkz += dgb * s_zb[a*ngll+gi] + dga * s_za[gi*ngll+b];
+    }
+    const float mk = mask_e[e];
+    atomicAdd(&kx[g0], mk * rkx);
+    atomicAdd(&kz[g0], mk * rkz);
+}
+
+template <bool WSAVE>
+__global__ void sem2d_acoustic_cpml_elem_newmark_f(
+    const float* __restrict__ kx, const float* __restrict__ kz,
+    const float* __restrict__ inv_Mg,
+    const float* __restrict__ a_x, const float* __restrict__ b_x,
+    const float* __restrict__ a_z, const float* __restrict__ b_z,
+    const float* __restrict__ zeta_x, const float* __restrict__ zeta_z,
+    const float* __restrict__ chi, const float* __restrict__ chi_prev,
+    const float* __restrict__ kappa_node, const float* __restrict__ inv_M,
+    const float* __restrict__ pattern, const float* __restrict__ wavelet,
+    int n, float dt2,
+    float* __restrict__ chi_next,
+    float* __restrict__ zeta_x_n, float* __restrict__ zeta_z_n,
+    float* __restrict__ s_chi, float* __restrict__ s_ws,   // save rows, may be null
+    int ng, int msn, int wst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    {   // offsets as in sem2d_acoustic_cpml_step_newmark_f
+        const int bat = blockIdx.y;
+        const size_t fo = static_cast<size_t>(bat) * ng;
+        kx += fo; kz += fo; zeta_x += fo; zeta_z += fo;
+        chi += fo; chi_prev += fo; pattern += fo;
+        chi_next += fo; zeta_x_n += fo; zeta_z_n += fo;
+        if (s_chi) s_chi += fo;
+        if (WSAVE && s_ws) s_ws += fo;
+        const size_t mo = static_cast<size_t>(bat) * msn;
+        kappa_node += mo; inv_M += mo;
+        wavelet += static_cast<size_t>(bat) * wst;
+    }
+    const float im = inv_Mg[i];
+    const float tx = -kx[i] * im, tz = -kz[i] * im;
+    const float bxv = b_x[i], bzv = b_z[i];
+    float ws;
+    if (bxv == 0.f && bzv == 0.f) {
+        // zeta is fed by b t alone and starts at zero: it is zero here for
+        // all time, and both rotation buffers keep the zero unwritten
+        ws = tx + tz;
+    } else {
+        const float zx = zeta_x[i], zz = zeta_z[i];
+        const float axv = a_x[i], azv = a_z[i];
+        ws = (1.f + bxv) * tx + axv * zx + (1.f + bzv) * tz + azv * zz;
+        zeta_x_n[i] = bxv * tx + axv * zx;
+        zeta_z_n[i] = bzv * tz + azv * zz;
+    }
+    const float cn = 2.f*chi[i] - chi_prev[i]
+                   + dt2 * (kappa_node[i]*ws + inv_M[i]*pattern[i]*wavelet[n]);
+    chi_next[i] = cn;
+    if (s_chi) s_chi[i] = cn;
+    if (WSAVE && s_ws) s_ws[i] = ws;
+}
+sem2d_acoustic_cpml_elem_newmark_f_fn const sem2d_acoustic_cpml_elem_newmark_f_by_flag[2] = {
+    &sem2d_acoustic_cpml_elem_newmark_f<false>, &sem2d_acoustic_cpml_elem_newmark_f<true>};
+
+__global__ void sem2d_acoustic_cpml_elem_wsum(
+    const float* __restrict__ kx, const float* __restrict__ kz,
+    const float* __restrict__ inv_Mg, const float* __restrict__ b_x,
+    const float* __restrict__ b_z, float* __restrict__ w_sum, int ng) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const size_t fo = static_cast<size_t>(blockIdx.y) * ng;
+    const float im = inv_Mg[i];
+    w_sum[fo + i] = -im * ((1.f + b_x[i]) * kx[fo + i] + (1.f + b_z[i]) * kz[fo + i]);
+}
+
+__global__ void sem2d_acoustic_cpml_elem_step_T(
+    const float* __restrict__ gw, const float* __restrict__ lzeta_x,
+    const float* __restrict__ lzeta_z, const float* __restrict__ inv_Mg,
+    const float* __restrict__ b_x, const float* __restrict__ b_z,
+    float* __restrict__ lkx, float* __restrict__ lkz, int ng) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const size_t fo = static_cast<size_t>(blockIdx.y) * ng;
+    const float im = inv_Mg[i], g = gw[fo + i];
+    const float bxv = b_x[i], bzv = b_z[i];
+    lkx[fo + i] = -im * ((1.f + bxv) * g + bxv * lzeta_x[fo + i]);
+    lkz[fo + i] = -im * ((1.f + bzv) * g + bzv * lzeta_z[fo + i]);
+}
+
+__global__ void sem2d_acoustic_cpml_elem_T(
+    const float* __restrict__ chi, const float* __restrict__ lkx,
+    const float* __restrict__ lkz, float* __restrict__ lpsi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ lchi, float* __restrict__ grad_inv_rho,
+    int ngll, int E, int ng, int ms) {
+    const int e = blockIdx.x;
+    if (e >= E) return;
+    const int m = ngll * ngll, tid = threadIdx.x;
+    if (tid >= m) return;
+    const int bat = blockIdx.y;
+    {
+        const size_t fo = static_cast<size_t>(bat) * ng;
+        chi += fo; lkx += fo; lkz += fo; lchi += fo;
+        inv_rho += static_cast<size_t>(bat) * ms;
+        grad_inv_rho += static_cast<size_t>(bat) * m * E;
+    }
+    const int a = tid / ngll, b = tid % ngll, off = e * m + tid;
+    const int g0 = ibool[off];
+    const float mk = mask_e[e];
+    extern __shared__ float sh[];
+    float* s_c  = sh;          float* s_lx = sh + m;   float* s_lz = sh + 2 * m;
+    float* s_pxi = sh + 3 * m; float* s_pet = sh + 4 * m;
+    s_c[tid]  = chi[g0];
+    s_lx[tid] = mk * lkx[g0];
+    s_lz[tid] = mk * lkz[g0];
+    __syncthreads();
+    float lx_xi = 0.f, lx_et = 0.f, lz_xi = 0.f, lz_et = 0.f, cxi = 0.f, cet = 0.f;
+    for (int gi = 0; gi < ngll; ++gi) {
+        const float db = D[b*ngll+gi], da = D[a*ngll+gi];
+        lx_xi += db * s_lx[a*ngll+gi]; lx_et += da * s_lx[gi*ngll+b];
+        lz_xi += db * s_lz[a*ngll+gi]; lz_et += da * s_lz[gi*ngll+b];
+        cxi   += db * s_c[a*ngll+gi];  cet   += da * s_c[gi*ngll+b];
+    }
+    const float ex=ixx[off], ez=ixz[off], nx=iex[off], nz=iez[off], ir=inv_rho[off];
+    const float w = w1d[a] * w1d[b] / (ex*nz - ez*nx);   // = w_J[off]
+    // adjoint of g = q + psi (the weak divergence's transpose)
+    float lqx = w * (ex*lx_xi + nx*lx_et);
+    float lqz = w * (ez*lz_xi + nz*lz_et);
+    const int r = row[e];
+    if (r >= 0) {
+        // psi^n = a psi^{n-1} + b q: its adjoint is the carry plus lg; it
+        // passes a of it back to psi^{n-1} and b of it to q
+        const size_t pe = static_cast<size_t>(nbe) * m;
+        const size_t pb = static_cast<size_t>(gridDim.y) * pe;
+        const size_t i = static_cast<size_t>(bat) * pe + static_cast<size_t>(r) * m + tid;
+        const size_t j = static_cast<size_t>(r) * m + tid;
+        const float tx = lpsi[i] + lqx, tz = lpsi[pb + i] + lqz;
+        lpsi[i] = ab[j] * tx;
+        lpsi[pb + i] = ab[2*pe + j] * tz;
+        lqx += ab[pe + j] * tx;
+        lqz += ab[3*pe + j] * tz;
+    }
+    // q = inv_rho grad chi^k
+    const float dchidx = ex*cxi + nx*cet, dchidz = ez*cxi + nz*cet;
+    grad_inv_rho[off] += dchidx*lqx + dchidz*lqz;
+    s_pxi[tid] = ir * (ex*lqx + ez*lqz);
+    s_pet[tid] = ir * (nx*lqx + nz*lqz);
+    __syncthreads();
+    float lc = 0.f;
+    for (int gi = 0; gi < ngll; ++gi)
+        lc += D[gi*ngll+b] * s_pxi[a*ngll+gi] + D[gi*ngll+a] * s_pet[gi*ngll+b];
+    atomicAdd(&lchi[g0], lc);
+}
+
 // combine (node): Newmark^T grads + finalise chi/memory adjoints.
 __global__ void sem2d_acoustic_cpml_combine(
     const float* __restrict__ gA, const float* __restrict__ gB, const float* __restrict__ lchi_G,
@@ -1211,6 +1489,39 @@ __global__ void sem2d_acoustic_cpml_combine(
     lpsi_z_n[i] = a_z[i] * (lpsi_z[i] + lapz[i]);
     lzeta_x_n[i] = a_x[i] * (lzeta_x[i] + gw[i]);
     lzeta_z_n[i] = a_z[i] * (lzeta_z[i] + gw[i]);
+}
+
+// The displacement C-PML on one element node (Xie, Komatitsch, Martin & Matzen
+// 2014). For the derivatives along one axis a (b the other axis): the three
+// coefficients of the stretch ratio s_b / s_a and, for each of its two poles,
+// the three weights of that pole's memory (kept, the derivative now, a step back).
+struct ElCpmlAxis {
+    const float *q_now, *q_first, *q_second;
+    const float *first_keep, *first_now, *first_old;
+    const float *second_keep, *second_now, *second_old;
+};
+
+// (s_b / s_a) d for a derivative d along the axis: d plus its two memories, each a
+// recursive convolution over d now and a step back; the memories (2 floats at the
+// node) are stepped in place and the stepped ones used. Each thread owns its node.
+static __device__ __forceinline__ float el_cpml_ratio_on(
+    const ElCpmlAxis ax, float* __restrict__ mem, int off, float d, float d_old) {
+    const float first  = ax.first_keep[off]  * mem[2 * off]     + ax.first_now[off]  * d + ax.first_old[off]  * d_old;
+    const float second = ax.second_keep[off] * mem[2 * off + 1] + ax.second_now[off] * d + ax.second_old[off] * d_old;
+    mem[2 * off] = first;  mem[2 * off + 1] = second;
+    return ax.q_now[off] * d + ax.q_first[off] * first + ax.q_second[off] * second;
+}
+
+// What s_x s_z leaves on the inertia of one component beside the acceleration: a
+// velocity term, a displacement term and two memories of the displacement (stepped
+// in place, as above).
+static __device__ __forceinline__ float el_cpml_inertia(
+    const ElCpmlCoefs cf, float* __restrict__ mem, int off, float u, float u_old, float inv_dt) {
+    const float first  = cf.l1_0[off] * mem[2 * off]     + cf.l1_1[off] * u + cf.l1_2[off] * u_old;
+    const float second = cf.l2_0[off] * mem[2 * off + 1] + cf.l2_1[off] * u + cf.l2_2[off] * u_old;
+    mem[2 * off] = first;  mem[2 * off + 1] = second;
+    return cf.La1[off] * (u - u_old) * inv_dt + cf.La2[off] * u
+         + cf.La3[off] * first + cf.La4[off] * second;
 }
 
 __global__ void sem2d_elastic_cpml_element(
@@ -1252,7 +1563,6 @@ __global__ void sem2d_elastic_cpml_element(
                         save_sd_xz += eo1; save_sd_zz += eo1;
                         save_apx += eo1; save_apz += eo1; } }
     const int a = tid / ngll, b = tid % ngll, off = e * m + tid;
-    const int o2 = off * 2;
     // Does this element carry any C-PML node? One block is one element, so the
     // branch below is uniform across the block -- no divergence at all. Off
     // the band every C-PML coefficient is exactly 0 and the stretch exactly 1
@@ -1271,97 +1581,71 @@ __global__ void sem2d_elastic_cpml_element(
     if (pml) { s_uxo[tid] = ux_prev[g];  s_uzo[tid] = uz_prev[g]; }
     __syncthreads();
 
-    // 1) reference-grads of all 4 fields, then physical derivatives.
-    float dux_dxi = 0.f, dux_deta = 0.f, duz_dxi = 0.f, duz_deta = 0.f;
-    float duxo_dxi = 0.f, duxo_deta = 0.f, duzo_dxi = 0.f, duzo_deta = 0.f;
+    // 1) the displacement gradient G_ca = d u_c / d x_a, now and (on the band,
+    //    where the recursions need it) a step back: reference derivatives of
+    //    the gathered fields, then the chain rule.
+    float ux_xi = 0.f, ux_eta = 0.f, uz_xi = 0.f, uz_eta = 0.f;
+    float uxo_xi = 0.f, uxo_eta = 0.f, uzo_xi = 0.f, uzo_eta = 0.f;
     for (int q = 0; q < ngll; ++q) {
         const float db = D[b * ngll + q], da = D[a * ngll + q];
-        dux_dxi   += db * s_ux [a * ngll + q];  dux_deta  += da * s_ux [q * ngll + b];
-        duz_dxi   += db * s_uz [a * ngll + q];  duz_deta  += da * s_uz [q * ngll + b];
-        if (pml) {   // the previous step's derivatives feed the recursion ONLY
-        duxo_dxi  += db * s_uxo[a * ngll + q];  duxo_deta += da * s_uxo[q * ngll + b];
-        duzo_dxi  += db * s_uzo[a * ngll + q];  duzo_deta += da * s_uzo[q * ngll + b];
+        ux_xi += db * s_ux[a * ngll + q];  ux_eta += da * s_ux[q * ngll + b];
+        uz_xi += db * s_uz[a * ngll + q];  uz_eta += da * s_uz[q * ngll + b];
+        if (pml) {
+            uxo_xi += db * s_uxo[a * ngll + q];  uxo_eta += da * s_uxo[q * ngll + b];
+            uzo_xi += db * s_uzo[a * ngll + q];  uzo_eta += da * s_uzo[q * ngll + b];
         }
     }
     const float ex = ixx[off], ez = ixz[off], nx = iex[off], nz = iez[off];
-    const float dux_dx = ex * dux_dxi + nx * dux_deta;
-    const float dux_dz = ez * dux_dxi + nz * dux_deta;
-    const float duz_dx = ex * duz_dxi + nx * duz_deta;
-    const float duz_dz = ez * duz_dxi + nz * duz_deta;
-    const float dux_dx_o = ex * duxo_dxi + nx * duxo_deta;
-    const float dux_dz_o = ez * duxo_dxi + nz * duxo_deta;
-    const float duz_dx_o = ex * duzo_dxi + nx * duzo_deta;
-    const float duz_dz_o = ez * duzo_dxi + nz * duzo_deta;
+    const float G_xx = ex * ux_xi + nx * ux_eta, G_xz = ez * ux_xi + nz * ux_eta;
+    const float G_zx = ex * uz_xi + nx * uz_eta, G_zz = ez * uz_xi + nz * uz_eta;
 
-    // 2) strain-memory recursion (two branches each; updated value is used).
-    //    x-derivatives use the zx coefficient set, z-derivatives the xz set.
-    // Interior: every coefficient here is exactly 0, so r_* would be written
-    // the zeros they already hold and the stretch is the identity. The four
-    // memory buffers are 2 floats PER ELEMENT-NODE each -- 6 arrays x 2, which
-    // at nex=160 is 30.7 MB read and 30.7 MB written per step against 1.6 MB
-    // of field. Not touching them is where the interior path's saving is.
-    float dux_dx_s = dux_dx, duz_dx_s = duz_dx;
-    float dux_dz_s = dux_dz, duz_dz_s = duz_dz;
+    // 2) Q_ca = (s_b / s_a) G_ca, b the other axis (el_cpml_ratio_on).
+    // Interior: every coefficient here is exactly 0 and the ratio exactly 1, so
+    // the memories would be written the zeros they already hold and Q is G. The
+    // four memory buffers are 2 floats PER ELEMENT-NODE each -- 6 arrays x 2,
+    // which at nex=160 is 30.7 MB read and 30.7 MB written per step against
+    // 1.6 MB of field. Not touching them is where the interior path's saving is.
+    float Q_xx = G_xx, Q_xz = G_xz, Q_zx = G_zx, Q_zz = G_zz;
+    // 4) what s_x s_z leaves on the inertia (el_cpml_inertia; element-local, no D).
+    // Interior: La1..La4 are exactly 0, so the term is exactly +0.0 -- checked
+    // on the forward's own tape (16 800 interior entries, not one non-+0.0 bit
+    // pattern).
+    float inertia_x = 0.f, inertia_z = 0.f;
     if (pml) {
-    float rxx1 = cf.zx1_0[off] * r_dux_dx[o2]     + cf.zx1_1[off] * dux_dx + cf.zx1_2[off] * dux_dx_o;
-    float rxx2 = cf.zx2_0[off] * r_dux_dx[o2 + 1] + cf.zx2_1[off] * dux_dx + cf.zx2_2[off] * dux_dx_o;
-    float rzx1 = cf.zx1_0[off] * r_duz_dx[o2]     + cf.zx1_1[off] * duz_dx + cf.zx1_2[off] * duz_dx_o;
-    float rzx2 = cf.zx2_0[off] * r_duz_dx[o2 + 1] + cf.zx2_1[off] * duz_dx + cf.zx2_2[off] * duz_dx_o;
-    float rxz1 = cf.xz1_0[off] * r_dux_dz[o2]     + cf.xz1_1[off] * dux_dz + cf.xz1_2[off] * dux_dz_o;
-    float rxz2 = cf.xz2_0[off] * r_dux_dz[o2 + 1] + cf.xz2_1[off] * dux_dz + cf.xz2_2[off] * dux_dz_o;
-    float rzz1 = cf.xz1_0[off] * r_duz_dz[o2]     + cf.xz1_1[off] * duz_dz + cf.xz1_2[off] * duz_dz_o;
-    float rzz2 = cf.xz2_0[off] * r_duz_dz[o2 + 1] + cf.xz2_1[off] * duz_dz + cf.xz2_2[off] * duz_dz_o;
-    r_dux_dx[o2] = rxx1;  r_dux_dx[o2 + 1] = rxx2;
-    r_duz_dx[o2] = rzx1;  r_duz_dx[o2 + 1] = rzx2;
-    r_dux_dz[o2] = rxz1;  r_dux_dz[o2 + 1] = rxz2;
-    r_duz_dz[o2] = rzz1;  r_duz_dz[o2 + 1] = rzz2;
-
-    // 3) asymmetrically stretched derivatives  d~ = S0 d + S1 r1 + S2 r2.
-    dux_dx_s = cf.Sx0[off] * dux_dx + cf.Sx1[off] * rxx1 + cf.Sx2[off] * rxx2;
-    duz_dx_s = cf.Sx0[off] * duz_dx + cf.Sx1[off] * rzx1 + cf.Sx2[off] * rzx2;
-    dux_dz_s = cf.Sz0[off] * dux_dz + cf.Sz1[off] * rxz1 + cf.Sz2[off] * rxz2;
-    duz_dz_s = cf.Sz0[off] * duz_dz + cf.Sz1[off] * rzz1 + cf.Sz2[off] * rzz2;
+        const ElCpmlAxis along_x = {cf.Sx0, cf.Sx1, cf.Sx2, cf.zx1_0, cf.zx1_1, cf.zx1_2,
+                                    cf.zx2_0, cf.zx2_1, cf.zx2_2};
+        const ElCpmlAxis along_z = {cf.Sz0, cf.Sz1, cf.Sz2, cf.xz1_0, cf.xz1_1, cf.xz1_2,
+                                    cf.xz2_0, cf.xz2_1, cf.xz2_2};
+        Q_xx = el_cpml_ratio_on(along_x, r_dux_dx, off, G_xx, ex * uxo_xi + nx * uxo_eta);
+        Q_zx = el_cpml_ratio_on(along_x, r_duz_dx, off, G_zx, ex * uzo_xi + nx * uzo_eta);
+        Q_xz = el_cpml_ratio_on(along_z, r_dux_dz, off, G_xz, ez * uxo_xi + nz * uxo_eta);
+        Q_zz = el_cpml_ratio_on(along_z, r_duz_dz, off, G_zz, ez * uzo_xi + nz * uzo_eta);
+        inertia_x = el_cpml_inertia(cf, r_displ_x, off, s_ux[tid], s_uxo[tid], inv_dt);
+        inertia_z = el_cpml_inertia(cf, r_displ_z, off, s_uz[tid], s_uzo[tid], inv_dt);
     }
 
-    // 4) non-symmetric PML stress (raw = unstretched gradient).
-    const float sxx = lam2mu[off] * dux_dx_s + lam[off] * duz_dz;
-    const float szz = lam2mu[off] * duz_dz_s + lam[off] * dux_dx;
-    const float szx = mu[off] * (duz_dx + dux_dz_s);      // -> accel_x
-    const float sxz = mu[off] * (dux_dz + duz_dx_s);      // -> accel_z
+    // 3) the flux P_ca = s_b sigma_ca of the equation multiplied by s_x s_z:
+    //    Hooke's law on the stretched strains. Not symmetric: P_xz loads u_x,
+    //    P_zx loads u_z.
+    const float P_xx = lam2mu[off] * Q_xx + lam[off] * G_zz;
+    const float P_zz = lam2mu[off] * Q_zz + lam[off] * G_xx;
+    const float P_xz = mu[off] * (G_zx + Q_xz);
+    const float P_zx = mu[off] * (G_xz + Q_zx);
 
-    // 6) displ-memory recursion + PML acceleration (element-local, no D).
-    // Interior: La1..La4 are exactly 0, so ap_* is exactly +0.0 -- checked on
-    // the forward's own tape (16 800 interior entries, not one non-+0.0 bit
-    // pattern). The four sd_* stores stay: the deviatoric stress is live in
-    // the interior and the backward reads it there.
-    float ap_x = 0.f, ap_z = 0.f;
-    if (pml) {
-    const float ue_x = s_ux[tid], ue_z = s_uz[tid];
-    const float uo_x = s_uxo[tid], uo_z = s_uzo[tid];
-    float rdx1 = cf.l1_0[off] * r_displ_x[o2]     + cf.l1_1[off] * ue_x + cf.l1_2[off] * uo_x;
-    float rdx2 = cf.l2_0[off] * r_displ_x[o2 + 1] + cf.l2_1[off] * ue_x + cf.l2_2[off] * uo_x;
-    float rdz1 = cf.l1_0[off] * r_displ_z[o2]     + cf.l1_1[off] * ue_z + cf.l1_2[off] * uo_z;
-    float rdz2 = cf.l2_0[off] * r_displ_z[o2 + 1] + cf.l2_1[off] * ue_z + cf.l2_2[off] * uo_z;
-    r_displ_x[o2] = rdx1;  r_displ_x[o2 + 1] = rdx2;
-    r_displ_z[o2] = rdz1;  r_displ_z[o2 + 1] = rdz2;
-    ap_x = cf.La1[off] * (ue_x - uo_x) * inv_dt + cf.La2[off] * ue_x
-         + cf.La3[off] * rdx1 + cf.La4[off] * rdx2;
-    ap_z = cf.La1[off] * (ue_z - uo_z) * inv_dt + cf.La2[off] * ue_z
-         + cf.La3[off] * rdz1 + cf.La4[off] * rdz2;
-    }
-
+    // The four stores of Q stay in the interior too: the deviatoric stress is
+    // live there and the backward reads it.
     if (save_sd_xx) {
-        save_sd_xx[save_off + off] = dux_dx_s;  save_sd_zx[save_off + off] = duz_dx_s;
-        save_sd_xz[save_off + off] = dux_dz_s;  save_sd_zz[save_off + off] = duz_dz_s;
-        save_apx[save_off + off] = ap_x;        save_apz[save_off + off] = ap_z;
+        save_sd_xx[save_off + off] = Q_xx;  save_sd_zx[save_off + off] = Q_zx;
+        save_sd_xz[save_off + off] = Q_xz;  save_sd_zz[save_off + off] = Q_zz;
+        save_apx[save_off + off] = inertia_x;  save_apz[save_off + off] = inertia_z;
     }
 
-    // 5) non-symmetric weak-form divergence (matches _assemble_stress).
+    // 5) the weak-form divergence of P (matches _assemble_stress).
     const float w = wJ[off];
-    s_Fxb[tid] = w * (sxx * ex + szx * ez);
-    s_Fxa[tid] = w * (sxx * nx + szx * nz);
-    s_Fzb[tid] = w * (sxz * ex + szz * ez);
-    s_Fza[tid] = w * (sxz * nx + szz * nz);
+    s_Fxb[tid] = w * (P_xx * ex + P_xz * ez);
+    s_Fxa[tid] = w * (P_xx * nx + P_xz * nz);
+    s_Fzb[tid] = w * (P_zx * ex + P_zz * ez);
+    s_Fza[tid] = w * (P_zx * nx + P_zz * nz);
     __syncthreads();
 
     float rx = 0.f, rz = 0.f;
@@ -1370,15 +1654,13 @@ __global__ void sem2d_elastic_cpml_element(
         rx += dgb * s_Fxb[a * ngll + q] + dga * s_Fxa[q * ngll + b];
         rz += dgb * s_Fzb[a * ngll + q] + dga * s_Fza[q * ngll + b];
     }
-    // Newmark consumes -R - aPML; accumulate  mask*R + wrhoJ*ap  (R masked like
-    // the eager _assemble_stress; the aPML assembly is unmasked, matching eager).
+    // The update consumes -R - (inertia term); accumulate  mask*R + wrhoJ*inertia
+    // (R masked like the eager _assemble_stress; the inertia term unmasked, as eager).
     const float mk = mask_e[e];
-    // The band expression is kept textually as it was so its FMA contraction
-    // is too; the interior one drops a term that is exactly +0.0 (and with it
-    // the wrhoJ read).
+    // The interior drops a term that is exactly +0.0 (and with it the wrhoJ read).
     if (pml) {
-    atomicAdd(&Acc_x[g], mk * rx + wrhoJ[off] * ap_x);
-    atomicAdd(&Acc_z[g], mk * rz + wrhoJ[off] * ap_z);
+    atomicAdd(&Acc_x[g], mk * rx + wrhoJ[off] * inertia_x);
+    atomicAdd(&Acc_z[g], mk * rz + wrhoJ[off] * inertia_z);
     } else {
         atomicAdd(&Acc_x[g], mk * rx);
         atomicAdd(&Acc_z[g], mk * rz);
@@ -1853,6 +2135,56 @@ __global__ void sem2d_elastic_newmark_force(
     const float im = inv_M[i];
     ux_next[i] = 2.f * ux[i] - ux_prev[i] + dt2 * im * (f_x[i] - Acc_x[i]);
     uz_next[i] = 2.f * uz[i] - uz_prev[i] + dt2 * im * (f_z[i] - Acc_z[i]);
+}
+
+__global__ void sem2d_src_refresh(
+    const int64_t* __restrict__ dst, const int64_t* __restrict__ ptr,
+    const float* __restrict__ w, const int32_t* __restrict__ k,
+    const float* __restrict__ ws,
+    float* __restrict__ p0, float* __restrict__ p1, float* __restrict__ p2,
+    int64_t span, int U, SemZeroList z, int zblocks)
+{
+    if (static_cast<int>(blockIdx.x) < zblocks) {
+        // unrolled over the ranges: a runtime index into the by-value list
+        // would copy it to every thread's local memory (and through L2)
+        const int64_t stride = static_cast<int64_t>(zblocks) * blockDim.x;
+        const int64_t t = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+#pragma unroll
+        for (int r = 0; r < 6; ++r) {
+            if (r >= z.count) break;
+            float* __restrict__ q = z.p[r];
+            const int64_t nr = z.n[r];
+            int64_t head = 0;
+            if ((reinterpret_cast<uintptr_t>(q) & 15) == 0) {   // float4 body
+                float4* __restrict__ q4 = reinterpret_cast<float4*>(q);
+                const int64_t n4 = nr >> 2;
+                for (int64_t i = t; i < n4; i += stride)
+                    q4[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+                head = n4 << 2;
+            }
+            for (int64_t i = head + t; i < nr; i += stride) q[i] = 0.f;
+        }
+        return;
+    }
+    const int u = (blockIdx.x - zblocks) * blockDim.x + threadIdx.x;
+    if (u >= U) return;
+    float s = 0.f;
+    for (int64_t j = ptr[u]; j < ptr[u + 1]; ++j)
+        s += w[j] * ws[k[j]];
+    const int64_t d = dst[u], f = d / span, o = d - f * span;
+    float* p = f == 0 ? p0 : (f == 1 ? p1 : p2);
+    p[o] = s;
+}
+
+__global__ void sem2d_src_block(
+    const float* __restrict__ wav, float* __restrict__ blk,
+    int S, int nt, int t0, int T)
+{
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= S) return;
+    const float* __restrict__ row = wav + static_cast<int64_t>(s) * nt + t0;
+    const int m = nt - t0 < T ? nt - t0 : T;
+    for (int t = 0; t < m; ++t) blk[static_cast<int64_t>(t) * S + s] = row[t];
 }
 
 __global__ void sem2d_fs_pat_wav(

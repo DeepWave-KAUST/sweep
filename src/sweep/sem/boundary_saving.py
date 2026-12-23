@@ -53,6 +53,35 @@ from ._assembly import scatter_point_sources
 from .fields import BAND_LAYOUTS
 
 
+def _guard_create_graph(tensors):
+    """``tensors`` (the model leaves, the wavelet) with those that require grad
+    routed through a ``CreateGraphGuard`` that refuses ``create_graph=True``.
+
+    Each step's backward re-runs the step on detached copies and returns its
+    gradients off the tape, so a second derivative came back wrong without an
+    error. The refusal sits on the input side, which a backward reaches last:
+    raising in one of the per-step nodes instead leaves the rest of the
+    engine's work queued (see ``sweep.propagator._second_order``)."""
+    if not torch.is_grad_enabled():
+        return list(tensors)
+    idx = [i for i, t in enumerate(tensors) if t.requires_grad]
+    if not idx:
+        return list(tensors)
+    from sweep.propagator._second_order import (SEM_HESSIAN_ALTERNATIVES, CreateGraphGuard,
+                                                refuse_create_graph)
+
+    def check(ctx):
+        refuse_create_graph(
+            "PropSEM impl='eager' with memory=BoundarySaving()",
+            "its backward reconstructs each step's input from the saved boundary and "
+            "re-runs the step on detached copies", instead=SEM_HESSIAN_ALTERNATIVES)
+
+    out = list(tensors)
+    for i, t in zip(idx, CreateGraphGuard.apply(check, *[tensors[i] for i in idx])):
+        out[i] = t
+    return out
+
+
 # Per-step source assembly shared by the BS forward / reverse / VJP. ``wav`` is
 # the differentiable per-step source arg(s): a list of ``n_src`` field scalars in
 # the shared-wavelet mode (one summed ``(n_global,)`` pattern per source field),
@@ -135,6 +164,15 @@ def model_node_mask(coefs, ibool, n_global):
     return model
 
 
+def model_nodes(eq):
+    """``(n_global,)`` bool: :func:`model_node_mask` of ``eq``'s strict C-PML
+    profile, the mask :func:`cpml_node_masks` builds the rim with."""
+    cp = eq.cpml
+    coefs = [v for v in (getattr(cp, nm, None) for nm in STRICT_PROFILE_NAMES)
+             if v is not None]
+    return model_node_mask(coefs, eq.mesh.ibool, eq.mesh.n_global)
+
+
 def cpml_node_masks(eq) -> tuple[torch.Tensor, torch.Tensor]:
     """``(cpml_zero_idx, interface_save_idx)`` Long index tensors over global
     nodes. Active = any of the CPML *input* coefficients ``b_{x,y,z}`` /
@@ -202,13 +240,18 @@ def band_from_active(active, elem_nodes, mode="full", model=None):
 
     ``'rim'`` is every node of the band's FIRST element layer: the elements
     holding both a ``model`` node (:func:`model_node_mask`) and a node that is
-    not one. That is what the model gradient needs and no more. The model's own nodes are rebuilt by the reverse march once the
-    edge line is restored, and the edge line is in the layer. The layer's
-    other nodes are needed because the edge nodes' material is shared with
-    those band elements: their stiffness, and the C-PML memories that enter
-    the edge nodes' update, read every node of the element. Deeper band
-    elements hold no model node and stay out of the gradient
-    (``PropSEM._interp_to_gll``).
+    not one. Its inner edge is the model's edge line, and the reverse march
+    rebuilds the model's own nodes once that is restored; on the acoustic
+    paths the ring pins the force on those nodes from the field it holds
+    there, and for the acoustic ``vp`` gradient the edge line alone already
+    gives the full tape (a ring without the layer's other nodes matches it to
+    the run-to-run floor, one without the edge line does not; see
+    ``test_sem_bs_rim.py``). The rest of the layer is for what reads the band
+    elements touching the model inside the element: the elastic path, which
+    does not pin and takes the force on the edge line from the layer's fields
+    and element memories, and the stiffness-type gradients (``rho`` on the
+    coupled path, ``vs`` on SH). Deeper band elements hold no model node and
+    stay out of the gradient (``PropSEM._interp_to_gll``).
 
     ``model`` cannot be read off ``active``: the ``np.gradient`` derivative
     profiles mark the model's edge line too. The old rim (the nodes of
@@ -288,36 +331,40 @@ def cpml_band_elements(eq) -> torch.Tensor:
     return torch.nonzero(has, as_tuple=False).reshape(-1)
 
 
-def band_support_idx(band_idx, coef):
-    """The nodes of ``band_idx`` where the C-PML coefficient ``coef`` is
-    non-zero: the ring index of the memory field that coefficient drives.
+def cpml_ring_elements(eq) -> torch.Tensor:
+    """The band elements whose element-local C-PML memories the ring holds.
 
-    ``psi_d`` / ``zeta_d`` are updated as ``b_d * (...) + a_d * psi_d`` from a
-    zero start, so they are exactly ``0.0`` wherever ``b_d == 0``, for all
-    time. Storing them on the union band kept those zeros: the union of the
-    three axis slabs is ~2.4x any one slab at production sizes, so the ring
-    was 2.2-2.5x larger than its information. Same ordering as ``band_idx``
-    (a filter, not a re-sort), which is what lets a stored ring be compared
-    against the old one position by position."""
-    coef = coef.reshape(-1).to(band_idx.device)
-    return band_idx[coef[band_idx] != 0]
+    ``bs_band_mode='full'``: every band element (:func:`cpml_band_elements`).
+    ``'rim'``: the band's first element layer only, the elements all of whose
+    nodes the node ring holds (:func:`cpml_node_masks`). The step is linear in
+    the fields, so the adjoint never reads the memories' values; the model
+    gradient does, through the force on the nodes of the elements that hold
+    them. On the model's edge line that is the first layer; a deeper element
+    holds no model node, and its gradient is not reconstructed in rim mode
+    anyway (its displacement is not ringed). Zeroing every deeper element's
+    memories left the eager float64 gradient bit-for-bit unchanged, ringing
+    the first layer only the impl='c' one within its run-to-run noise, at a
+    ninth of the element ring on a 201x401 grid with a 40-node band."""
+    elems = cpml_band_elements(eq)
+    if getattr(eq, "bs_band_mode", "full") != "rim" or not elems.numel():
+        return elems
+    mesh = eq.mesh
+    return ring_held_elements(elems, cpml_node_masks(eq)[1],
+                              mesh.ibool.reshape(mesh.n_elements, -1),
+                              mesh.n_global)
 
 
-def cpml_ring_masks(eq, save_idx):
-    """``{field_index: ring index}`` for the fields whose ring can live on one
-    axis's support -- declared by the equation as ``bs_ring_support =
-    {field: coefficient name}``. Fields not declared (and equations that
-    declare nothing) ring on ``save_idx`` as before. In rim mode that is the
-    band's first element layer, whose memories the model's edge nodes read."""
-    out = {}
-    sup = getattr(eq, "bs_ring_support", None) or {}
-    cp = getattr(eq, "cpml", None)
-    for f, name in sup.items():
-        coef = getattr(cp, name, None) if cp is not None else None
-        if coef is None or not save_idx.numel():
-            continue
-        out[f] = band_support_idx(save_idx, coef)
-    return out
+def ring_held_elements(elems, ring_idx, elem_nodes, n_global):
+    """The elements of ``elems`` all of whose nodes are in the node ring
+    ``ring_idx`` (node indices; ``elem_nodes`` the ``(E, m)`` element-to-node
+    table of the same numbering, ``n_global`` its node count). Under
+    ``bs_band_mode='rim'`` that is the band's first element layer -- what
+    :func:`cpml_ring_elements` rings, and what the C drivers' element rings
+    hold (single domain and per strip)."""
+    dev = elems.device
+    ring = torch.zeros(int(n_global), dtype=torch.bool, device=dev)
+    ring[ring_idx.to(dev)] = True
+    return elems[ring[elem_nodes.to(dev)[elems]].all(1)]
 
 
 # --------------------------------------------------------------------------- #
@@ -344,6 +391,44 @@ def _store_dtype(store):
         f"{sorted(_STORE_DTYPES)}; got {store!r}")
 
 
+# A ring stored narrower than the march keeps an exact copy of its nodes on
+# the model (ring_exact_positions). A module switch rather than a user knob:
+# it exists so a test can build both in one process; the impl='c' drivers
+# read it too (prop_c._band_edge).
+_EXACT_EDGE = True
+
+
+def ring_exact_positions(eq, save_idx, store_dtype, dtype):
+    """Positions in ``save_idx`` whose values a ring stored as ``store_dtype``
+    also keeps exact, in the march ``dtype``; ``None`` for none.
+
+    They are the ring's nodes on the model (:func:`model_nodes`): the model's
+    edge line in rim mode, its outermost element layer in full mode. There
+    the reverse march writes the ring over the model, and the kappa gradient
+    reads the pinned update (:func:`pin_to_ring`), whose target is the
+    ring's second time difference: a rounding error on these nodes reaches
+    the gradient amplified by the difference instead of averaged by the time
+    sum. On a 49x65 acoustic-potential grid (eager float64 against its own
+    save-all tape) a rim ring in int8 moves the vp gradient by 8.2e-4 and in
+    bf16 by 1.6e-4; with these nodes exact both move it by 8.7e-15. The
+    ring's other nodes do not reach the vp gradient: restored as zero they
+    give the same 8.7e-15.
+
+    Only for an equation that sets ``bs_exact_edge``: the acoustic forms
+    (ElasticSHSEM2DDeformed inherits it with the potential form's kernels,
+    where it cuts the error of the element-wise vs and rho gradients without
+    reaching the floor). The velocity-stress forms pin too but do not set
+    it: there the copy took an int8 ring's vp, vs and rho error to 1/3 to
+    1/12 of itself (eager float64), what was left lying in the model's
+    outermost element layer. And only when the store is narrower than the
+    march (bf16, int8; fp32 under float64)."""
+    sd = _store_dtype(store_dtype)
+    if (not _EXACT_EDGE or not getattr(eq, "bs_exact_edge", False)
+            or sd is None or sd == dtype or not save_idx.numel()):
+        return None
+    return torch.nonzero(model_nodes(eq).to(save_idx.device)[save_idx]).reshape(-1)
+
+
 class SEMReconState:
     """Pre-allocated per-step ring buffer ``[nt+1, n_save, |ring|]`` + the current
     reconstructed frame (the equation's positional field tuple).
@@ -360,21 +445,19 @@ class SEMReconState:
     # ring's "_eslot" twin IS read, which is what made them look load-bearing)
     __slots__ = ("save_fields", "save_idx", "idx", "cpml_zero_idx",
                  "ring", "scale", "_int8", "frame", "frames", "_ax",
-                 "elem_fields", "_eslot", "elem_idx", "elem_ring", "_masks")
+                 "elem_fields", "_eslot", "elem_idx", "elem_ring", "_masks",
+                 "exact_pos", "exact")
 
     def __init__(self, nt, save_fields, save_idx, cpml_zero_idx, device, dtype,
                  store_dtype=None, elem_fields=(), elem_idx=None,
-                 elem_trail=None, field_idx=None, batch=None):
+                 elem_trail=None, batch=None, exact_pos=None):
         """``store_dtype`` controls the ring's storage precision (the dominant BS
         memory, ``O(nt · |interface|)``): ``None`` keeps the compute ``dtype``;
         ``torch.bfloat16`` halves it (cast on save, up-cast on restore; float16 is
         refused, see ``_STORE_DTYPES``); ``torch.int8`` quarters it via per-(step, field) symmetric
         quantization (a small fp32 ``scale`` table is kept alongside).
 
-        ``field_idx`` maps a field index to ITS ring index (see
-        :func:`cpml_ring_masks`); fields absent from it ring on ``save_idx``.
-        The ring is therefore one ``(nt+1, |idx_f|)`` tensor per saved field
-        rather than one ``(nt+1, n_save, |save_idx|)`` block.
+        The ring is one ``(nt+1, |save_idx|)`` tensor per saved field.
 
         ``batch=B`` is the multi-shot rollout: every node field carries a
         leading shot axis, so the ring becomes ``(nt+1, B, |idx_f|)`` and the
@@ -385,7 +468,11 @@ class SEMReconState:
         element rings. Element rings ARE refused with ``batch`` -- they are a
         constructor argument, so they can be. ``frames`` is not: nothing passes
         it in, the single-shot rollout fills it after construction and the
-        batched one simply never does, so there is nothing here to reject."""
+        batched one simply never does, so there is nothing here to reject.
+
+        ``exact_pos`` (:func:`ring_exact_positions`) are positions in the ring
+        kept in the march ``dtype`` as well: saved next to the rounded ring
+        and written over it on restore."""
         self.save_fields = list(save_fields)              # field indices to ring
         self.save_idx = save_idx
         self.cpml_zero_idx = cpml_zero_idx
@@ -394,8 +481,7 @@ class SEMReconState:
             raise NotImplementedError(
                 "the batched rollout has no element-local CPML memory ring; "
                 "loop the shots through run_boundary_saved instead")
-        field_idx = field_idx or {}
-        self.idx = [field_idx.get(f, save_idx) for f in self.save_fields]
+        self.idx = [save_idx for _ in self.save_fields]
         n_save = len(self.save_fields)
         store_dtype = _store_dtype(store_dtype)
         self._int8 = store_dtype is torch.int8
@@ -409,12 +495,17 @@ class SEMReconState:
         # amax over the whole batch would quantise the quiet shots to nothing
         self.scale = (torch.zeros(nt + 1, n_save, *lead, dtype=dtype,
                                   device=device) if self._int8 else None)
+        self.exact_pos = exact_pos
+        self.exact = (None if exact_pos is None else
+                      [torch.zeros(nt + 1, *lead, int(exact_pos.numel()),
+                                   dtype=dtype, device=device)
+                       for _ in self.idx])
         self.frame = None
         self.frames = {}
         # Element-local CPML memory ring (elastic 2nd-order): the band elements
-        # of each memory field. Needed for long records — once the PML band is
-        # strongly excited (surface waves) the zeroed memories corrupt the
-        # adjoint entering the interior, not just the band gradient.
+        # of each memory field (cpml_ring_elements: the whole band, or in rim
+        # mode its first layer). The memories enter the model gradient through
+        # the force on those elements' nodes; the adjoint never reads them.
         self.elem_fields = list(elem_fields)
         self._eslot = {f: i for i, f in enumerate(self.elem_fields)}
         self.elem_idx = (elem_idx if elem_idx is not None
@@ -458,6 +549,8 @@ class SEMReconState:
                 self.scale[step, slot] = s.squeeze(-1)
             else:
                 self.ring[slot][step] = band              # cast to ring dtype
+            if self.exact is not None:
+                self.exact[slot][step] = band[..., self.exact_pos]
         if self.elem_ring is not None:
             for f in self.elem_fields:
                 self.elem_ring[step, self._eslot[f]] = fields[f][self.elem_idx]
@@ -481,6 +574,9 @@ class SEMReconState:
                 band = self.ring[slot][k].to(u.dtype)
                 if self._int8:
                     band = band * self.scale[k, slot].unsqueeze(-1)
+                if self.exact is not None:
+                    band = band.index_copy(band.dim() - 1, self.exact_pos,
+                                           self.exact[slot][k].to(u.dtype))
                 # nodes of the union band outside this field's support are
                 # not written: they are absorbing nodes (zeroed just above)
                 # or rim nodes, where the reverse step already put the exact
@@ -712,13 +808,14 @@ def run_boundary_saved(eq, source_spec, wavelet, rec_G, rec_W, dt, nt,
             # the fields ARE the band rows (sweep.sem.cpml.band): ring them whole
             elem_idx = torch.arange(state0[elem_fields[0]].shape[0], device=device)
         else:
-            elem_idx = cpml_band_elements(eq)
+            elem_idx = cpml_ring_elements(eq)
         elem_trail = tuple(state0[elem_fields[0]].shape[1:])
     recon = SEMReconState(nt, eq.bs_ring_save, save_idx, cpml_zero_idx,
                           device, dtype, store_dtype=store_dtype,
                           elem_fields=elem_fields, elem_idx=elem_idx,
                           elem_trail=elem_trail,
-                          field_idx=cpml_ring_masks(eq, save_idx))
+                          exact_pos=ring_exact_positions(eq, save_idx,
+                                                         store_dtype, dtype))
 
     fields = list(eq.init_state(dt, device, dtype))
     recon.save(0, fields)
@@ -726,6 +823,7 @@ def run_boundary_saved(eq, source_spec, wavelet, rec_G, rec_W, dt, nt,
     model_tensors = eq.bs_model_tensors()
     model_names = list(model_tensors.keys())
     need_wav = bool(wavelet.requires_grad)
+    *model_args, wavelet = _guard_create_graph([*model_tensors.values(), wavelet])
     # Source assembly: shared one summed pattern per field × scalar/step; per-source
     # keeps the P sources separate and scatters Σ_k stamp_k·s_k(t) each step.
     per_source = wavelet.dim() == 2
@@ -749,7 +847,7 @@ def run_boundary_saved(eq, source_spec, wavelet, rec_G, rec_W, dt, nt,
         step_cfg = {**cfg, "step": i}
         wav_i = [wavelet[:, i]] if per_source else [wavelet[i]] * n_src
         fields = list(_SEMBoundarySaveStep.apply(
-            step_cfg, *model_tensors.values(), *wav_i, *fields))
+            step_cfg, *model_args, *wav_i, *fields))
         # full-state checkpoint at level i+1 (the input of backward step i+1)
         if frame_every and (i + 1) % frame_every == 0:
             recon.frames[i + 1] = tuple(f.detach().clone() for f in fields)
@@ -857,8 +955,9 @@ def run_boundary_saved_batched(eq, src_patterns, wavelet, rec_G, rec_W, dt, nt,
 
     cpml_zero_idx, save_idx = cpml_node_masks(eq)
     recon = SEMReconState(nt, eq.bs_ring_save, save_idx, cpml_zero_idx,
-                          device, dtype, store_dtype=store_dtype,
-                          field_idx=cpml_ring_masks(eq, save_idx), batch=B)
+                          device, dtype, store_dtype=store_dtype, batch=B,
+                          exact_pos=ring_exact_positions(eq, save_idx,
+                                                         store_dtype, dtype))
 
     st0 = eq.init_state(dt, device, dtype)
     fields = [f.unsqueeze(0).repeat(B, *([1] * f.dim())).contiguous() for f in st0]
@@ -870,6 +969,7 @@ def run_boundary_saved_batched(eq, src_patterns, wavelet, rec_G, rec_W, dt, nt,
     model_tensors = eq.bs_model_tensors()
     model_names = list(model_tensors.keys())
     need_wav = bool(wavelet.requires_grad)
+    *model_args, wavelet = _guard_create_graph([*model_tensors.values(), wavelet])
     ar = torch.arange(B, device=device)[:, None, None]
     cfg = {
         "eq": eq, "dt": dt, "recon": recon, "src_patterns": src_patterns,
@@ -882,7 +982,7 @@ def run_boundary_saved_batched(eq, src_patterns, wavelet, rec_G, rec_W, dt, nt,
         step_cfg = {**cfg, "step": i}
         wav_i = [wavelet[:, i]] * n_src                    # each (B,)
         fields = list(_SEMBoundarySaveStepBatched.apply(
-            step_cfg, *model_tensors.values(), *wav_i, *fields))
+            step_cfg, *model_args, *wav_i, *fields))
         for j in recv_idx:
             seis[j].append((fields[j][ar, rec_G] * rec_W).sum(-1))   # (B, nrec)
     recon.frame = tuple(f.detach() for f in fields)

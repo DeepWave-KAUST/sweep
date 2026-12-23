@@ -58,7 +58,8 @@ def test_memory_fields_are_exactly_zero_wherever_b_vanishes():
     rho = torch.full(shp, 2000.0, dtype=torch.float64, device="cuda")
     cpml = build_cpml(mesh, dt=DT, sides=("left", "right", "bottom", "top"),
                       pml_thickness_elements=4, c_max=VP0 * 1.5, f_dominant=F0)
-    eq = AcousticPotentialSEM2D.build(mesh, vp, rho, cpml=cpml)
+    # the memories at the nodes: the element form keeps psi on the band only
+    eq = AcousticPotentialSEM2D.build(mesh, vp, rho, cpml=cpml, cpml_form="nodal")
 
     zero_b = (cpml.b_x == 0) & (cpml.b_z == 0)
     # the band is a rim, so on a small mesh it can dominate; make sure this one

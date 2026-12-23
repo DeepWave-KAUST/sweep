@@ -164,6 +164,13 @@ def refuse_c_grads(equation, wavelet_grad):
             "Detach the wavelet, or use impl='eager', whose autograd returns every gradient.")
 
 
+def _vrz_shell_width(M):
+    """Cells per saved face of the VRZ boundary-saving shell (offset -(M-1)):
+    the physical cells [0, M-1] the fused CPML term d(a psi) reaches, which a
+    reverse step cannot rebuild, and the pad cells [1-M, -1] the imaging reads."""
+    return 2 * M - 1
+
+
 @register_equation()
 class AcousticVRZ(SecondOrderEquation):
     """Second-order 2-D acoustic wave equation in variable-density VRZ form.
@@ -256,6 +263,10 @@ class AcousticVRZ(SecondOrderEquation):
     @property
     def cuda_layout(self):
         return CUDALayoutSpec(
+            # The saved shell (driver save_width): 2M - 1 cells per face, the
+            # physical cells the fused CPML term reaches plus the pad cells the
+            # imaging reads.
+            boundary_save_width=_vrz_shell_width,
             supports_boundary_compress=True,
             record_shape=record_single(),
             # chunk_forward, (steps + 2, B, 1, grid): U_{start-1}, the replayed
@@ -406,6 +417,10 @@ class AcousticVRZ3D(SecondOrderEquation):
     @property
     def cuda_layout(self):
         return CUDALayoutSpec(
+            # The saved shell (driver save_width): 2M - 1 cells per face, the
+            # physical cells the fused CPML term reaches plus the pad cells the
+            # imaging reads.
+            boundary_save_width=_vrz_shell_width,
             record_shape=record_single(),
             # chunk_forward, (steps + 2, B, 1, grid): U_{start-1}, the replayed
             # segment's pressure, U_end -- the p_tt imaging reads neighbours.

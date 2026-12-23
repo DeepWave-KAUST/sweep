@@ -12,7 +12,8 @@ import torch
 
 from ..cdrive import (METRIC_NAMES, Alloc, check_filled, dims, fill, give,
                       grads_or_none,
-                      memory_mode, need_backward, put, take)
+                      memory_mode, need_backward, put, refuse_c_create_graph,
+                      src_series, take)
 from .vs_chunks import backward_chunks, chunk_of, forward_chunks
 
 
@@ -36,6 +37,7 @@ class _SEMAcousticC(torch.autograd.Function):
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
         s = _C.SemForwardInput()
         fill(s, c, _AC2D_BARE)
+        src_series(s, c)
         s.inv_rho, s.inv_M, s.wavelet = inv_rho, inv_M, wavelet
         put(s, ("chi", "chi_prev", "chi_next", "K"), A.zeros)
         give(s, _record(A, c, "seis"))
@@ -49,12 +51,14 @@ class _SEMAcousticC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         inv_M, inv_rho, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
         b = _C.SemBackwardInput()
         fill(b, c, _AC2D_BARE)
+        src_series(b, c)
         b.inv_rho, b.inv_M, b.wavelet = inv_rho, inv_M, wavelet
         give(b, ctx.carry)
         b.grad_syn = grad_seis.contiguous().float()
@@ -83,6 +87,7 @@ class _SEMElasticC(torch.autograd.Function):
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
         s = _C.SemElasticForwardInput()
         fill(s, c, _EL2D_BARE)
+        src_series(s, c)
         s.lam, s.mu, s.lam2mu, s.inv_M, s.wavelet = lam, mu, lam2mu, inv_M, wavelet
         put(s, ("ux", "uz", "ux_prev", "uz_prev", "ux_next", "uz_next", "Kux", "Kuz"),
             A.zeros)
@@ -97,12 +102,14 @@ class _SEMElasticC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_sx, grad_sz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
         b = _C.SemElasticBackwardInput()
         fill(b, c, _EL2D_BARE)
+        src_series(b, c)
         b.lam, b.mu, b.lam2mu, b.inv_M = mats
         b.wavelet = wavelet
         give(b, ctx.carry)
@@ -149,6 +156,7 @@ def _ac3d_bare_forward_input(c, c2_node, inv_M, wavelet, mode):
     A = Alloc(wavelet.device, c["n_global"], c["nt"])
     s = _C.Sem3dForwardInput()
     fill(s, c, _AC3D_BARE)
+    src_series(s, c)
     _ac3d_geometry(s, c, A)
     s.c2_node, s.inv_M, s.wavelet = c2_node, inv_M, wavelet
     put(s, ("u", "u_prev", "u_next", "K"), A.zeros)
@@ -165,6 +173,7 @@ def _ac3d_bare_backward_input(c, c2_node, inv_M, wavelet, carry, grad_syn):
     A = Alloc(wavelet.device, c["n_global"], c["nt"])
     b = _C.Sem3dBackwardInput()
     fill(b, c, _AC3D_BARE)
+    src_series(b, c)
     _ac3d_geometry(b, c, A)
     b.c2_node, b.inv_M, b.wavelet = c2_node, inv_M, wavelet
     b.grad_c2_jx = torch.zeros_like(c2_node)
@@ -196,6 +205,7 @@ class _SEMAcoustic3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         c2_node, inv_M, wavelet = ctx.saved_tensors
         b = _ac3d_bare_backward_input(ctx.c, c2_node, inv_M, wavelet, ctx.carry,
@@ -236,6 +246,7 @@ class _SEMElastic3DC(torch.autograd.Function):
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
         s = _C.Sem3dElasticForwardInput()
         fill(s, c, _EL3D_BARE)
+        src_series(s, c)
         _el3d_geometry(s, c, A)
         s.lam, s.mu, s.lam2mu, s.inv_M, s.wavelet = lam, mu, lam2mu, inv_M, wavelet
         put(s, ("ux", "uy", "uz", "ux_prev", "uy_prev", "uz_prev",
@@ -251,12 +262,14 @@ class _SEMElastic3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
         b = _C.Sem3dElasticBackwardInput()
         fill(b, c, _EL3D_BARE)
+        src_series(b, c)
         _el3d_geometry(b, c, A)
         b.lam, b.mu, b.lam2mu, b.inv_M = mats
         b.wavelet = wavelet
@@ -302,6 +315,9 @@ def _vs3d_forward_input(c, A, hist):
     E, m, ng = c["n_elements"], c["ngll"] ** 3, c["n_global"]
     s = _C.Sem3dVsForwardInput()
     fill(s, c, _VS3D_BARE)
+    # a wavelet per source: the forward rewrites the patterns per step; the
+    # backward reads them only for the wavelet gradient, not returned then
+    src_series(s, c)
     _vs3d_geometry(s, c, A)
     if c["has_cpml"]:
         fill(s, c, _VS3D_CPML + ("a_n",))
@@ -410,6 +426,7 @@ class _SEMElasticVS3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         *mats, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
@@ -442,6 +459,7 @@ class _SEMElasticVS3DAnisoC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         cij, inv_M, wavelet = ctx.saved_tensors
         c = ctx.c
         A = Alloc(wavelet.device, c["n_global"], c["nt"])
@@ -478,6 +496,7 @@ class _SEMViscoElasticVS3DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gsx, gsy, gsz):
+        refuse_c_create_graph()
         lam, mu, lam2mu, ptau, mtau, inv_M, wavelet = ctx.saved_tensors
         c = ctx.c
         E, m = c["n_elements"], c["ngll"] ** 3

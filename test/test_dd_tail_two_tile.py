@@ -12,8 +12,8 @@ test_dd_backward_two_tile.py:
      the DD memory win is real, not just a skipped loop.
   3. int8 storage smoke: the tail-shrunk uint8 ring + per-block scale ring
      save/restore without shape errors and the gradient stays close to the
-     fp32 DD(tail) gradient (int8 has its own quantization floor, so no
-     bitwise/rel gate here — fp32 carries the numerical criteria).
+     fp32 DD(tail) gradient, by the relative L2 error over the model (int8 has
+     its own quantization floor; ``INT8_TOL``).
   4. ModelParallel world=1 inherits tail_steps from the wrapped prop's
      config and reproduces the single-domain truncated gradient (the
      config-plumbing + reverse-loop-stop path of dd_propagator, minus NCCL;
@@ -50,6 +50,12 @@ DEV = torch.device("cuda")
 TAIL = 60                       # bs_it0 = 60, reverse loop stops at 61
 BS_IT0 = NT - TAIL
 BS_STOP = BS_IT0 + 1
+
+# Bound on the relative L2 error of the int8-ring DD(tail) gradient against the fp32
+# one, over the model (both tiles' own columns): about 3x the 1.2e-2 measured on an
+# RTX 6000 Ada and an A100 alike (bit-reproducible run to run; 1.25e-2 and 1.19e-2 on
+# the two tiles' columns alone).
+INT8_TOL = 0.04
 
 
 def make_prop_tail(shape, topo=None, tail=None, storage_dtype="fp32"):
@@ -221,16 +227,25 @@ def test_dd_tail_ring_is_shrunk():
         f"boundary ring not tail-shrunk: {n_tail} vs {n_full} (K={TAIL}, nt={NT})"
 
 
+def _model_grad(tiles):
+    """grad_vp over the model: the tiles' own columns, side by side."""
+    return torch.cat([t.gbufs[1][..., t.lo:t.lo + NXP].double() for t in tiles], -1)
+
+
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm())
+
+
 @cuda_only
 def test_dd_tail_int8_smoke():
     tiles8, _ = _run_dd_tail(TAIL, BS_STOP, storage_dtype="int8")
     tiles32, _ = _run_dd_tail(TAIL, BS_STOP, storage_dtype="fp32")
-    for t8, t32 in zip(tiles8, tiles32):
-        g8 = t8.gbufs[1][..., t8.lo:t8.lo + NXP].double().flatten()
-        g32 = t32.gbufs[1][..., t32.lo:t32.lo + NXP].double().flatten()
-        assert torch.isfinite(g8).all()
-        cos = torch.nn.functional.cosine_similarity(g8, g32, dim=0).item()
-        assert cos > 0.999, f"int8 tail gradient drifted: cos={cos}"
+    g8, g32 = _model_grad(tiles8), _model_grad(tiles32)
+    assert torch.isfinite(g8).all()
+    r = _rel(g8, g32)
+    assert r <= INT8_TOL, f"int8 tail gradient drifted: rel {r:.2e}"
 
 
 @cuda_only

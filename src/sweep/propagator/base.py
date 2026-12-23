@@ -797,20 +797,17 @@ class PropBase:
         output = []
         for name in resolved:
             spec = self._wavefield_spec_index.get(name)
+            role_name = f"{role}_type"
+            available = [s for s in self.wavefield_specs if getattr(s, attr, False)]
             if spec is None:
-                available = [
-                    spec for spec in self.wavefield_specs
-                    if getattr(spec, attr, False)
-                ]
-                role_name = f"{role}_type"
                 raise ValueError(
                     f"Unknown {role_name} entry '{name}'. Available {role_name} values:\n"
                     f"{format_field_specs(available)}"
                 )
             if not getattr(spec, attr, False):
-                role_name = f"{role}_type"
                 raise ValueError(
-                    f"Field '{name}' resolves to '{spec.name}', but `{spec.name}` is not valid for {role_name}."
+                    f"Field '{name}' resolves to '{spec.name}', but `{spec.name}` is not valid for {role_name}. "
+                    f"Available {role_name} values:\n{format_field_specs(available)}"
                 )
             output.append(spec.name)
         return output
@@ -1072,7 +1069,7 @@ class PropBase:
             config["enabled"] = bool(use_boundary_saving)
         return config
 
-    _INIT_ABC_KEYS = frozenset({"fd_pad", "shape", "max_vel", "pml_freq"})
+    _INIT_ABC_KEYS = frozenset({"fd_pad", "shape", "max_vel", "pml_freq", "pml_r_val"})
 
     # Call-time defaults of the absorbing-boundary profiles.  They are fixed
     # numbers, not derived from the model: the damping amplitude scales with
@@ -1080,6 +1077,9 @@ class PropBase:
     # profile was designed for.
     _PML_DEFAULT_MAX_VEL = 4500.0   # m/s
     _PML_DEFAULT_FREQ = 25.0        # Hz
+    # ``pml_r_val`` (target reflection coefficient of the C-PML profiles)
+    # defaults to ``sweep.equations.pml.PML_R_VAL_DEFAULT`` (1e-3); see
+    # ``suggested_r_val`` for wide layers with max_vel = the model maximum.
     # Warn when the fastest velocity model exceeds the default ``max_vel`` by
     # this factor (5625 m/s) and the caller did not pass ``max_vel``.
     _PML_MAX_VEL_WARN_RATIO = 1.25
@@ -1158,6 +1158,10 @@ class PropBase:
             raise TypeError(
                 f"forward() got unexpected keyword arguments: {sorted(unknown)}; "
                 f"recognised extras are {sorted(self._INIT_ABC_KEYS)}")
+        if kwargs.get('pml_r_val') is not None and self.pml_type == 'spml':
+            raise ValueError(
+                "pml_r_val sets the target reflection of the C-PML profiles; the "
+                "'spml' layer has its own fixed coefficient and would ignore it.")
         _padding = [self.equation.so // 2, self.equation.so // 2] * self.ndim
         fd_pad = tuple(kwargs.get('fd_pad', _padding))
         shape = tuple(kwargs.get('shape', self.shape))
@@ -1184,6 +1188,7 @@ class PropBase:
             tuple(self._grid_spacing),
             kwargs.get('max_vel', self._PML_DEFAULT_MAX_VEL),
             kwargs.get('pml_freq', self._PML_DEFAULT_FREQ),
+            kwargs.get('pml_r_val'),
             shape,
             rank_coord,
         )
@@ -1199,6 +1204,8 @@ class PropBase:
         # a second propagator over the wrapped one's equation), and a free
         # surface changes the pad, so this fires in ordinary use: notebook 02
         # builds ``solver``, then ``solver_fs``, then runs ``solver`` again.
+        pml_r_val = ({'r_val': kwargs['pml_r_val']}
+                     if kwargs.get('pml_r_val') is not None else {})
         if abc_key != getattr(self.equation, "_abc_cache_key", None):
             self.equation.init_abc(
                     type=self.pml_type,
@@ -1210,7 +1217,8 @@ class PropBase:
                     max_vel=kwargs.get('max_vel', self._PML_DEFAULT_MAX_VEL),
                     dtype=np.float32,
                     pml_freq=kwargs.get('pml_freq', self._PML_DEFAULT_FREQ),
-                    shape=shape
+                    shape=shape,
+                    **pml_r_val,
             )
             self.equation._abc_cache_key = abc_key
         

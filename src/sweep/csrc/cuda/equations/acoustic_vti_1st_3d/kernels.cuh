@@ -118,7 +118,7 @@ CellBox3 vti3d_halo_box(const SolverContext& solver)
 }
 
 // Where velocity_kernel_3d_cell / stress_kernel_3d_cell may run off their own
-// path: past the halo guard and outside the PML band (in_pml_3d false).
+// path: past the halo guard and outside the PML band (in_sg_pml_3d false).
 template<int Order>
 __device__ __forceinline__
 CellBox3 vti3d_pml_interior_box(const SolverContext& solver)
@@ -126,9 +126,9 @@ CellBox3 vti3d_pml_interior_box(const SolverContext& solver)
     constexpr bool is_runtime = (Order == -1);
     constexpr int  M_static   = is_runtime ? 0 : (Order / 2);
     int halo = is_runtime ? solver.M : M_static;
-    return CellBox3{solver.phys_x0(halo), solver.phys_x1(halo),
-                    solver.phys_y0(halo), solver.phys_y1(halo),
-                    solver.phys_z0(halo), solver.phys_z1(halo)}
+    return CellBox3{solver.phys_x0(halo), solver.phys_x1(halo) - solver.sg_hi(2),
+                    solver.phys_y0(halo), solver.phys_y1(halo) - solver.sg_hi(1),
+                    solver.phys_z0(halo), solver.phys_z1(halo) - solver.sg_hi(0)}
         .intersect(vti3d_halo_box<Order>(solver));
 }
 
@@ -178,7 +178,7 @@ void velocity_kernel_3d_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml =
-            solver.in_pml_3d(ix, iy, iz, halo);
+            solver.in_sg_pml_3d(ix, iy, iz, halo);
 
     if (!in_pml) {
         f.vx[idx] += solver.dt * inv_rho_val * dsH_dx;
@@ -302,7 +302,7 @@ void stress_kernel_3d_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml =
-            solver.in_pml_3d(ix, iy, iz, halo);
+            solver.in_sg_pml_3d(ix, iy, iz, halo);
 
     if (!in_pml) {
         float dh = dvx_dx + dvy_dy;       // horizontal divergence
@@ -591,7 +591,7 @@ SWEEP_BY_ORDER_DECL(stress_kernel_3d_nopml_fn, stress_kernel_3d_nopml_by_order);
 // m_vzz, so off the band px = py = ph and pz = pv bit for bit.
 //
 // One cell of adjoint_premultiply_stress_kernel_3d.  Pointwise with no guard
-// past the grid's own; the interior box is in_pml_3d's interior at halo M
+// past the grid's own; the interior box is in_sg_pml_3d's interior at halo M
 // (backward.cu vti3d_premultiply_box), where the band's transpose is dead
 // code, and the band and the grid's edge run through the kernel itself.
 // The pointer structs and the context are taken by value, as the kernels take
@@ -629,7 +629,7 @@ void adjoint_premultiply_stress_3d_cell(
         if (ix >= halo && ix < solver.nx - halo &&
             iy >= halo && iy < solver.ny - halo &&
             iz >= halo && iz < solver.nz - halo &&
-            solver.in_pml_3d(ix, iy, iz, halo)) {
+            solver.in_sg_pml_3d(ix, iy, iz, halo)) {
             const float tx = a.m_vxx[idx] + p_x;
             const float ty = a.m_vyy[idx] + p_y;
             const float tz = a.m_vzz[idx] + p_z;
@@ -707,7 +707,7 @@ void adjoint_premultiply_vel_3d_cell(
         if (ix >= halo && ix < solver.nx - halo &&
             iy >= halo && iy < solver.ny - halo &&
             iz >= halo && iz < solver.nz - halo &&
-            solver.in_pml_3d(ix, iy, iz, halo)) {
+            solver.in_sg_pml_3d(ix, iy, iz, halo)) {
             const float tx = a.m_sHx[idx] + q_x;
             const float ty = a.m_sHy[idx] + q_y;
             const float tz = a.m_sVz[idx] + q_z;

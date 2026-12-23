@@ -2,12 +2,12 @@
 //
 // These reproduce, on the GPU and in the SAME FLOP order, the eager
 // AcousticPotentialSEM2D arithmetic (see sweep/sem/equations/acoustic_potential2d.py
-// and sweep/sem/_assembly.py). Ported — NOT copied — from SPECFEM2D's
-// Kernel_2_acoustic_impl / update kernels: the arithmetic (GLL contraction via the
-// derivative matrix, the (1/rho) flux, the weak-form D^T contraction, the Newmark
-// update) is faithful to SPECFEM, but the indexing follows sweep.sem's native
-// contiguous (E, ngll, ngll), 0-based, (a=eta, b=xi) layout — copying SPECFEM's
-// (i=xi, j=eta) order would silently transpose the differentiation.
+// and sweep/sem/_assembly.py). One block per element and one thread per GLL node,
+// the organisation of SPECFEM's GPU kernels (Komatitsch, Michea & Erlebacher 2009,
+// J. Parallel Distrib. Comput. 69): the gathered field in shared memory, the GLL contraction
+// with the derivative matrix, the (1/rho) flux, the weak-form D^T contraction and
+// the scatter to the global nodes. The code is written for sweep.sem's contiguous
+// (E, ngll, ngll), 0-based, (a=eta, b=xi) layout.
 //
 // Axis convention (must match _assembly.py exactly):
 //   ibool[e,a,b] laid out row-major -> ibool[e*m + a*ngll + b], a = eta, b = xi.
@@ -372,33 +372,98 @@ static inline SemBandHist sem_hist(const Buf& t, const Buf& sc,
     return h;
 }
 
+// The exact copy of a bf16 / int8 ring's nodes on the model (band_edge_idx /
+// band_edge, see SemAcousticCpmlForwardInput), saved and loaded by the same
+// kernels as the ring itself -- no launch of its own. With a copy the ring is
+// stored in the order of band_edge_idx, a permutation of band_idx that lists
+// the ring's n nodes on the model first, so ring entry j < n has column j in
+// the copy and the kernels need no map; band_idx keeps its own order for every
+// other kernel (the w_sum pin, the int8 amax). data is (nt, B, n) fp32. The
+// save writes both the stored value and, for j < n, the fp32 one; the load
+// writes the fp32 one for j < n and the stored one elsewhere. n == 0 is no
+// copy -- an fp32 ring, or a strip whose ring holds no model node.
+struct SemBandEdge {
+    float* data = nullptr;      // (nt, B, n) fp32
+    const long* ring = nullptr; // (nring,) int64, the ring's stored order
+    int64_t nring = 0;          // checked against nband
+    int n = 0;                  // the ring's leading entries the copy holds
+};
+
+// idx: the ring's stored order (its length checked against nband when the
+// ring is saved or loaded); copy: the copy, whose size gives n.
+static inline SemBandEdge sem_edge(bool bs, const Buf& idx, const Buf& copy,
+                                   int kind, long nt, int B, const char* who) {
+    SemBandEdge e;
+    if (idx.numel() == 0) {
+        SWEEP_CHECK(copy.numel() == 0, who, ": band_edge without band_edge_idx");
+        return e;
+    }
+    SWEEP_CHECK(bs, who, ": band_edge_idx without boundary saving");
+    SWEEP_CHECK(kind != SEM_BAND_F32, who,
+                ": band_edge next to an fp32 ring, which is exact already");
+    const int64_t per = static_cast<int64_t>(nt) * B;
+    SWEEP_CHECK(copy.numel() > 0 && copy.numel() % per == 0, who,
+                ": band_edge must be (nt, B, n_edge) with nt = ", nt, ", B = ", B,
+                ", got ", copy.numel(), " values");
+    e.data = const_cast<float*>(copy.data_ptr<float>());
+    e.ring = idx.data_ptr<int64_t>();
+    e.nring = idx.numel();
+    e.n = static_cast<int>(copy.numel() / per);
+    return e;
+}
+
+// ``e`` (default: none) is the exact copy of the ring's entries on the
+// model (SemBandEdge), written / read in the same launch.
 void sem2d_band_save(const float* field, const long* band_idx,
                      SemBandHist h, long step, int nband,
                      int tpb, cudaStream_t stream,
-                     int B = 1, int ng = 0);
+                     int B = 1, int ng = 0, SemBandEdge e = SemBandEdge());
 
 void sem2d_band_load(SemBandHist h, long step, const long* band_idx,
                      float* field, int nband, int tpb,
-                     cudaStream_t stream, int B = 1, int ng = 0);
+                     cudaStream_t stream, int B = 1, int ng = 0,
+                     SemBandEdge e = SemBandEdge());
 
-// A field's ring index. With ``band_split`` the driver stores each C-PML
-// memory field on ITS OWN axis's support (psi_x / zeta_x where b_x != 0, ...)
-// instead of on the union band: the update is psi_d' = b_d * q + a_d * psi_d
-// from a zero start, so psi_d is exactly 0.0 wherever b_d == 0, for all time,
-// and storing those zeros bought nothing -- measured 2.2-2.5x of the ring at
-// production sizes (the union of three slabs is ~2.4x any one of them). An
-// EMPTY support is a legitimate answer: in rim mode the rim carries no b at
-// all, so six of the seven rings vanish. Without band_split every field keeps
-// the union index, which is what every driver did before.
-struct SemBandIdx { const long* idx = nullptr; int n = 0; };
-
-static inline SemBandIdx sem_band_idx(bool split, const Buf& own,
-                                      const long* union_idx, int union_n) {
-    SemBandIdx b;
-    if (!split) { b.idx = union_idx; b.n = union_n; return b; }
-    b.n = static_cast<int>(own.numel());
-    b.idx = b.n > 0 ? own.data_ptr<int64_t>() : nullptr;
-    return b;
+// The acoustic C-PML entries ring chi (u in 3-D) alone: the C-PML memory
+// rings are retired, and the reverse step pins w_sum to the ring instead
+// (sem2d_acoustic_cpml_pin_wsum). A caller that still hands one over -- or
+// the per-axis ring indices that used to address them -- was written for the
+// old contract, and would have its rings silently ignored: refuse it.
+template <class In>
+static inline void sem2d_check_no_memory_rings(const In& in, const char* who) {
+    SWEEP_CHECK(in.band_psi_x.numel() == 0 && in.band_psi_z.numel() == 0
+                && in.band_zeta_x.numel() == 0 && in.band_zeta_z.numel() == 0
+                && in.band_split == 0 && in.band_idx_x.numel() == 0
+                && in.band_idx_z.numel() == 0,
+                who, ": the C-PML memory rings are retired -- boundary saving rings "
+                "the field alone and the backward pins w_sum to it; band_psi_* / "
+                "band_zeta_* / band_idx_x / band_idx_z must be empty and band_split 0");
+}
+// ... and its 3-D twin (sem3d/sem3d_types.h), which also had the y axis and
+// the slab coordinates of the memory rings (ring_slot_d).
+template <class In>
+static inline void sem3d_check_no_memory_rings(const In& in, const char* who) {
+    SWEEP_CHECK(in.band_psi_x.numel() == 0 && in.band_psi_y.numel() == 0
+                && in.band_psi_z.numel() == 0 && in.band_zeta_x.numel() == 0
+                && in.band_zeta_y.numel() == 0 && in.band_zeta_z.numel() == 0
+                && in.band_split == 0 && in.band_idx_x.numel() == 0
+                && in.band_idx_y.numel() == 0 && in.band_idx_z.numel() == 0
+                && in.ring_slot_x.numel() == 0 && in.ring_slot_y.numel() == 0
+                && in.ring_slot_z.numel() == 0,
+                who, ": the C-PML memory rings are retired -- boundary saving rings "
+                "u alone and the backward pins w_sum to it; band_psi_* / band_zeta_* / "
+                "band_idx_{x,y,z} / ring_slot_{x,y,z} must be empty and band_split 0");
+}
+// ... and the coupled fluid-solid entries' fluid side (they never had the
+// per-axis indices): the fluid ring is chi alone. The solid's rings (u on
+// nodes, the six element histories) are unchanged.
+template <class In>
+static inline void sem2d_fs_check_no_memory_rings(const In& in, const char* who) {
+    SWEEP_CHECK(in.band_psi_x.numel() == 0 && in.band_psi_z.numel() == 0
+                && in.band_zeta_x.numel() == 0 && in.band_zeta_z.numel() == 0,
+                who, ": the fluid C-PML memory rings are retired -- boundary saving "
+                "rings chi alone on the fluid band and the backward pins w_sum to it; "
+                "band_psi_* / band_zeta_* must be empty");
 }
 
 // Adjoint carry + pin + accel scale, fused. The reverse loop used to spend six
@@ -446,6 +511,28 @@ __global__ void sem2d_acoustic_cpml_newmark(
     const float* __restrict__ inv_M, const float* __restrict__ pattern,
     const float* __restrict__ wavelet, int n, float dt2,
     float* __restrict__ chi_next, int ng, int msn, int wst);
+
+// Boundary saving: w_sum^k on the ring nodes from the three chi levels the
+// ring holds there (the Newmark update above, solved for w_sum):
+//   w_sum^k = ((chi^{k+1} - 2 chi^k + chi^{k-1}) / dt2 - inv_M (pat wav[k] + s_ac^k)) / kappa
+// s_ac: the coupled path's interface load ((B, ng), sem2d_fs_chidd's), or
+// nullptr where there is none (the standalone acoustic entries).
+// The reverse step reads the C-PML memories as zero (they are not ringed), so
+// the w_sum it rebuilds is wrong wherever an element with band memories
+// touches the node -- on the model's edge line, through the band element next
+// door. The adjoint never reads w_sum (the step is linear in the fields);
+// the kappa / vp^2 gradient does (combine: dt2 w_sum gA), and with this
+// overwrite it reads the increment the forward applied. A node with kappa == 0
+// has no such term and is left alone. grid (ceil(nband / TPB), B); the
+// offsets are those of the Newmark kernel. Call it after chi^{k-1} has been
+// restored from the ring and before combine; band_idx = the chi ring's index.
+__global__ void sem2d_acoustic_cpml_pin_wsum(
+    const float* __restrict__ chi_hi, const float* __restrict__ chi_lo,
+    const float* __restrict__ chi_km1, const float* __restrict__ kappa_node,
+    const float* __restrict__ inv_M, const float* __restrict__ pattern,
+    const float* __restrict__ wavelet, int k, const float* __restrict__ s_ac,
+    float dt2, const long* __restrict__ band_idx, int nband,
+    float* __restrict__ w_sum, int ng, int msn, int wst);
 
 // ================== acoustic CPML backward kernels ===========================
 
@@ -510,17 +597,85 @@ __global__ void sem2d_acoustic_cpml_grads_T(
     float* __restrict__ lchi, float* __restrict__ lapx, float* __restrict__ lapz,
     float* __restrict__ grad_inv_rho, int ngll, int E, int ng, int ms);
 
+// ================== acoustic C-PML, element form ==============================
+// cpml_form="element" (AcousticPotentialSEM2D.step_cpml): the inner memories
+// psi live at the GLL points of the band elements, (2, B, nbe, m) -- x then z
+// -- and are updated from the element's own flux q = inv_rho grad chi:
+//   psi_e <- a psi_e + b q_e;   k = assemble(mask * weak_div(q_e + psi_e)).
+// The outer memories zeta stay at the nodes:
+//   t = -k inv_Mg;  w_sum = (1+b_x) t_x + a_x zeta_x + (1+b_z) t_z + a_z zeta_z;
+//   zeta <- b t + a zeta;  chi_next = 2 chi - chi_prev + dt2 (kappa w_sum + ...).
+// row: (E,) int32, the element's row in psi or -1; ab: (4, nbe, m) = a_x, b_x,
+// a_z, b_z at the band elements' GLL points. psi == nullptr reads psi as zero
+// (the boundary-saving reverse step rebuilds w_sum that way) and writes nothing.
+
+// One block per element (m threads), gridDim.y = B; psi is updated in place.
+// kx, kz: (B, ng), zeroed by the caller, atomically assembled.
+__global__ void sem2d_acoustic_cpml_elem_div_f(
+    const float* __restrict__ chi, float* __restrict__ psi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ kx, float* __restrict__ kz, int ngll, int E, int ng, int ms);
+
+// The node step of the element form (w_sum, zeta, Newmark), with the
+// save-all rows: s_chi (the chi tape) and, under WSAVE, s_ws (the w_sum tape).
+using sem2d_acoustic_cpml_elem_newmark_f_fn = void (*)(const float*, const float*,
+    const float*, const float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, const float*, const float*,
+    const float*, const float*, const float*, int, float, float*, float*, float*,
+    float*, float*, int, int, int);
+extern sem2d_acoustic_cpml_elem_newmark_f_fn const sem2d_acoustic_cpml_elem_newmark_f_by_flag[2];
+
+// Boundary saving's reverse step: w_sum with every memory read as zero, from
+// the k the element kernel assembled with psi == nullptr. Pinned on the ring
+// afterwards (sem2d_acoustic_cpml_pin_wsum), as on the nodal form.
+__global__ void sem2d_acoustic_cpml_elem_wsum(
+    const float* __restrict__ kx, const float* __restrict__ kz,
+    const float* __restrict__ inv_Mg, const float* __restrict__ b_x,
+    const float* __restrict__ b_z, float* __restrict__ w_sum, int ng);
+
+// Adjoint, node part: from gw = dt2 kappa lambda(chi^{k+1}) and the zeta
+// adjoints lzeta (after the dirichlet fill), the adjoint of k:
+//   lk = -inv_Mg ((1+b) gw + b lzeta).
+// combine_f finishes zeta's adjoint (a (lzeta + gw)) and chi's.
+__global__ void sem2d_acoustic_cpml_elem_step_T(
+    const float* __restrict__ gw, const float* __restrict__ lzeta_x,
+    const float* __restrict__ lzeta_z, const float* __restrict__ inv_Mg,
+    const float* __restrict__ b_x, const float* __restrict__ b_z,
+    float* __restrict__ lkx, float* __restrict__ lkz, int ng);
+
+// Adjoint, element part (one block per element, gridDim.y = B): the transpose
+// of elem_div_f at chi^k. From lk it forms the adjoint of g = q + psi, carries
+// the psi adjoint lpsi (2, B, nbe, m) one step back in place
+// (lpsi <- a (lpsi + lg)), adds the flux adjoint's G^T inv_rho to lchi
+// (atomic) and its product with grad chi^k to grad_inv_rho (per shot, (B, E m)).
+__global__ void sem2d_acoustic_cpml_elem_T(
+    const float* __restrict__ chi, const float* __restrict__ lkx,
+    const float* __restrict__ lkz, float* __restrict__ lpsi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ lchi, float* __restrict__ grad_inv_rho,
+    int ngll, int E, int ng, int ms);
+
 // ================== elastic C-PML forward kernels (P3e) =====================
-// SPECFEM2D-style 2nd-order displacement C-PML — the CUDA port of
-// ElasticSEM2DDeformed._step_cpml. All coefficient fields are element-local
+// The second-order displacement C-PML of Xie, Komatitsch, Martin & Matzen (2014),
+// as ElasticSEM2DDeformed._step_cpml runs it. All coefficient fields are element-local
 // (E, ngll, ngll); the 6 memory fields are (E, ngll, ngll, 2) updated in place
 // (each thread owns its node, no races). Passed as one POD struct by value to
 // keep the launch signature sane.
 struct ElCpmlCoefs {
-    // strain stretch of d/dx derivatives [SPECFEM A5-A7] + 2 conv branches (zx)
+    // s_z / s_x on the d/dx derivatives: its 3 coefficients + 2 memories' weights (zx)
     const float *Sx0, *Sx1, *Sx2;
     const float *zx1_0, *zx1_1, *zx1_2, *zx2_0, *zx2_1, *zx2_2;
-    // strain stretch of d/dz derivatives [A8-A10] + 2 conv branches (xz)
+    // s_x / s_z on the d/dz derivatives: its 3 coefficients + 2 memories' weights (xz)
     const float *Sz0, *Sz1, *Sz2;
     const float *xz1_0, *xz1_1, *xz1_2, *xz2_0, *xz2_1, *xz2_2;
     // acceleration / mass contribution [A1-A4] + 2 displ-memory branches
@@ -767,6 +922,35 @@ __global__ void sem2d_elastic_newmark_force(
     const float* __restrict__ f_x, const float* __restrict__ f_z,
     const float* __restrict__ inv_M, float dt2,
     float* __restrict__ ux_next, float* __restrict__ uz_next, int ng);
+
+// Up to six float ranges sem2d_src_refresh zeroes in the same launch: the
+// step's own cudaMemsetAsync calls, folded in when the pattern is rewritten.
+struct SemZeroList {
+    float* p[6];
+    int64_t n[6];
+    int count;
+};
+
+// Per-source wavelets (sem_types.h, SemForwardInput): row u of the source
+// table rewrites one pattern node with this step's superposition,
+//   p_f[o] = sum_{j in [ptr[u], ptr[u+1])} w[j] * ws[k[j]],
+// f, o = divmod(dst[u], span), ``ws`` the step's S samples side by side (a row
+// of the block below). One thread per row, so no atomics: the sum runs in the
+// table's order (fixed on the host), the result is deterministic. The first
+// ``zblocks`` blocks instead zero the ranges of ``z`` (grid-stride), so a step
+// that clears its scratch anyway pays no launch for the rewrite.
+__global__ void sem2d_src_refresh(
+    const int64_t* __restrict__ dst, const int64_t* __restrict__ ptr,
+    const float* __restrict__ w, const int32_t* __restrict__ k,
+    const float* __restrict__ ws,
+    float* __restrict__ p0, float* __restrict__ p1, float* __restrict__ p2,
+    int64_t span, int U, SemZeroList z, int zblocks);
+
+// The refresh's block of samples, time-major: blk[t * S + s] = wav[s * nt + t0 + t]
+// for t < T (up to nt), from the (S, nt) wavelets. A thread a source.
+__global__ void sem2d_src_block(
+    const float* __restrict__ wav, float* __restrict__ blk,
+    int S, int nt, int t0, int T);
 
 // f = pattern * wav[n]   (force-field initialisation before the interface adds)
 __global__ void sem2d_fs_pat_wav(

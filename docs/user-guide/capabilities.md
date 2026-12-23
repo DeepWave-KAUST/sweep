@@ -56,7 +56,8 @@ Not in the tables:
 | Equation | Models | Compiled | Free surface | Topography |
 | --- | --- | --- | --- | --- |
 | <code style="white-space: nowrap">Acoustic</code> | `vp` | ✅ | ✅ | ✅ |
-| <code style="white-space: nowrap">Acoustic1st</code> | `vp`, `rho` | ❌ | ❌ | ❌ |
+| <code style="white-space: nowrap">Acoustic1st</code> | `vp`, `rho` | ✅ | ❌ | ❌ |
+| <code style="white-space: nowrap">Acoustic1st3D</code> | `vp`, `rho` | ✅ | ❌ | ❌ |
 | <code style="white-space: nowrap">Acoustic3D</code> | `vp` | ✅ | ✅ | ✅ |
 | <code style="white-space: nowrap">AcousticBorn</code> | `vp`, `mp` | ✅ | ✅ | ❌ |
 | <code style="white-space: nowrap">AcousticBorn3D</code> | `vp`, `mp` | ✅ | ✅ | ❌ |
@@ -122,6 +123,8 @@ How the forward wavefield is kept for the gradient.
 | Equation | Boundary saving | Compress | Tail steps | Ckpt | Wavelet gradient |
 | --- | --- | --- | --- | --- | --- |
 | <code style="white-space: nowrap">Acoustic</code> | ✅ | ✅ | ✅ | ✅ | ✅ |
+| <code style="white-space: nowrap">Acoustic1st</code> | ✅ | ❌ | ❌ | ⚠️ chunk only | ❌ |
+| <code style="white-space: nowrap">Acoustic1st3D</code> | ✅ | ❌ | ❌ | ⚠️ chunk only | ❌ |
 | <code style="white-space: nowrap">Acoustic3D</code> | ✅ | ✅ | ✅ | ✅ | ✅ |
 | <code style="white-space: nowrap">AcousticBorn</code> | ✅ | ❌ | ❌ | ✅ | ❌ |
 | <code style="white-space: nowrap">AcousticBorn3D</code> | ✅ | ❌ | ❌ | ✅ | ❌ |
@@ -173,7 +176,8 @@ One model split over several GPUs with `ModelParallel(prop, topo)`
 | Equation | Compiled | Eager |
 | --- | --- | --- |
 | <code style="white-space: nowrap">Acoustic</code> | ✅ | ✅ |
-| <code style="white-space: nowrap">Acoustic1st</code> | – | ✅ |
+| <code style="white-space: nowrap">Acoustic1st</code> | ❌ | ✅ |
+| <code style="white-space: nowrap">Acoustic1st3D</code> | ❌ | ✅ |
 | <code style="white-space: nowrap">Acoustic3D</code> | ✅ | ✅ |
 | <code style="white-space: nowrap">AcousticBorn</code> | ✅ | ✅ |
 | <code style="white-space: nowrap">AcousticBorn3D</code> | ✅ | ✅ |

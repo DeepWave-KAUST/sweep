@@ -163,15 +163,16 @@ def test_constant_density_matches_acoustic():
 
 
 def test_constant_density_matches_acoustic3d():
-    # In 3-D both take torch.gradient, which gives exactly 0 on a constant
-    # model: bit for bit.
+    # As in 2-D: rho.dx of a constant model is round-off of the FD-order
+    # stencil, not 0, so not bit for bit. Measured: record 4e-22, vp gradient 5e-11.
     shape = (18, 20, 22)
     v = 2000 + 500 * torch.rand(shape, generator=torch.Generator().manual_seed(1))
     d_ref, (g_ref,) = _run(Acoustic3D(4, device=DEV), [v], shape=shape, nt=60, src=(9, 10))
     d_gen, (g_gen, _) = _run(var_density_3d_pde().build(3)(4, device=DEV), [v, 0 * v + 2000.0],
                              shape=shape, nt=60, src=(9, 10))
-    assert torch.equal(d_gen, d_ref)
-    assert torch.equal(g_gen, g_ref)
+    print(f"\n3-D record rel {_rel(d_gen, d_ref):.2e}  vp gradient rel {_rel(g_gen, g_ref):.2e}")
+    assert _rel(d_gen, d_ref) <= 5e-6
+    assert _rel(g_gen, g_ref) <= 5e-6
 
 
 # ---- a manufactured solution -----------------------------------------------------

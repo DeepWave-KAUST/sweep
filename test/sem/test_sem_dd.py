@@ -486,8 +486,8 @@ def test_dd_low_precision_ring(store):
         for k in _AC2D_RINGS:
             assert cr[k].dtype == want, f"ring is {cr[k].dtype}, wanted {want}"
         scale = cr["band_scale"]
-        if store == "int8":            # one amax per (field, step), 5 fields
-            assert tuple(scale.shape) == (5, RING["nt"])
+        if store == "int8":            # one amax per step: chi is the only ring
+            assert tuple(scale.shape) == (1, RING["nt"])
             assert float(scale.max()) > 0
         else:
             assert scale.numel() == 0

@@ -106,6 +106,80 @@ def test_configuration_is_validated():
         v("hicks", 11)
 
 
+def _spread_point_by_point(plan, points, role):
+    """The plan's ``_spread`` as it was written before it worked on whole
+    arrays: one point at a time through :func:`offgrid.point_taps`."""
+    B, n, _ = points.shape
+    shot_cells, shot_taps = [], []
+    for b in range(B):
+        seen, cells, taps = {}, [], []
+        for i in range(n):
+            c, w = offgrid.point_taps(points[b, i], plan.method, plan.halfwidth)
+            plan._check(c, role, b, i, points[b, i])
+            idx = []
+            for cell in map(tuple, c):
+                j = seen.get(cell)
+                if j is None:
+                    j = seen[cell] = len(cells)
+                    cells.append(cell)
+                idx.append(j)
+            taps.append((np.asarray(idx, np.int64), w))
+        shot_cells.append(cells)
+        shot_taps.append(taps)
+    n_grid = max(len(c) for c in shot_cells)
+    kmax = max(len(t[0]) for taps in shot_taps for t in taps)
+    grid = np.empty((B, n_grid, plan.ndim), np.int64)
+    index = np.zeros((B, n, kmax), np.int64)
+    weight = np.zeros((B, n, kmax))
+    for b in range(B):
+        cells = np.asarray(shot_cells[b], np.int64)
+        grid[b, :len(cells)] = cells
+        grid[b, len(cells):] = cells[0]
+        for i, (idx, w) in enumerate(shot_taps[b]):
+            index[b, i, :len(idx)] = b * n_grid + idx
+            index[b, i, len(idx):] = b * n_grid
+            weight[b, i, :len(w)] = w
+    return grid, index, weight
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("method,r", [("linear", None), ("hicks", 1), ("hicks", 4), ("hicks", 10)])
+def test_the_plan_matches_the_point_by_point_spread_bit_for_bit(ndim, method, r):
+    """Points on and off the grid along each axis, near-integer floats, and
+    points sharing taps: the same grid points in the same order, and the same
+    weights to the bit, as spreading one point at a time."""
+    rng = np.random.default_rng(ndim * 100 + (r or 0))
+    B, nsrc, nrec = 3, 4, 9
+    pts = rng.uniform(15, 25, size=(B, nsrc + nrec, ndim))
+    pts[:, ::3, 0] = np.round(pts[:, ::3, 0])                 # x on the grid
+    pts[:, 1::4, -1] = np.round(pts[:, 1::4, -1]) + 1e-9      # z within EPS of it
+    pts[:, 2::5] = np.round(pts[:, 2::5])                     # wholly on the grid
+    pts[:, 5] = pts[:, 4] + 0.5                               # shares taps with point 4
+    pts[1] = pts[0]                                           # two identical shots
+    src, rec = pts[:, :nsrc], pts[:, nsrc:]
+    lo, hi = [0] * ndim, [40] * ndim
+    plan = offgrid.LocationPlan(src, rec, method, r, lo, hi)
+    for role, given, mine in (("source", src, (plan.src_cells, plan._src_index, plan._src_weight)),
+                              ("receiver", rec, (plan.rec_cells, plan._rec_index, plan._rec_weight))):
+        ref = _spread_point_by_point(plan, given, role)
+        for a, b in zip(mine, ref):
+            assert a.dtype == b.dtype and a.shape == b.shape
+            np.testing.assert_array_equal(a, b)
+
+
+def test_the_plan_names_the_first_bad_point_as_before():
+    """The refusal names the same point and tap as the point-by-point check."""
+    rec = np.array([[[10.5, 10.5], [1.5, 10.5]], [[0.5, 10.5], [10.5, 10.5]]])
+    src = np.array([[10.5, 10.5], [10.5, 10.5]])
+    with pytest.raises(ValueError) as new:
+        offgrid.LocationPlan(src, rec, "hicks", 4, [0, 0], [40, 40])
+    plan = offgrid.LocationPlan(src, src[:, None], "hicks", 4, [0, 0], [40, 40])
+    with pytest.raises(ValueError) as old:
+        _spread_point_by_point(plan, rec, "receiver")
+    assert str(new.value) == str(old.value)
+    assert "receiver 1 of shot 0" in str(new.value)
+
+
 # ---------------------------------------------------------------- phase 0
 def test_fractional_coordinate_without_interp_raises():
     p = _prop("eager")

@@ -180,7 +180,7 @@ def test_cli_find_reads_none_true_and_integers(capsys):
                  "attenuation=none", "c=true", "purpose=forward",
                  "symmetry=iso", "parameterization=none"]) == 0
     rows = [l.split()[0] for l in capsys.readouterr().out.splitlines()[4:] if l.strip()]
-    assert rows == ["Acoustic"]
+    assert rows == ["Acoustic", "Acoustic1st"]
 
 
 def test_cli_find_fails_on_a_query_nothing_can_run(capsys):

@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include "context.h"
+#include "../launch/config.h"   // LaunchConfig (source_record_launch)
 #include "../../core/buf.h"
 
 // Body-force (velocity-component) sources are injected RAW into the
@@ -68,6 +69,53 @@ __global__ void record_kernel(
     int nrec,
     SolverContext solver
 );
+
+// add_source then record_kernel (2-D) as one launch, for a step whose receivers
+// read the wavefield the sources were just added to.  A block per shot adds its
+// sources, then samples its receivers: on a receiver that sits on a source cell
+// it reads the sum, as record_kernel after add_source did.  Launch with
+// source_record_launch.
+__global__ void add_source_record(
+    float* u,                                // (B, nz, nx)
+    const float* __restrict__ source,        // (B, nsrc, nt)
+    const int* __restrict__ sources_loc,     // (B, nsrc, 2)
+    int nsrc,
+    float* __restrict__ record,              // (B, nrec, nt)
+    const int* __restrict__ receivers_loc,   // (B, nrec, 2)
+    int nrec,
+    int it,
+    SolverContext solver
+);
+
+// The adjoint twin: add_source of the adjoint source, then
+// accumulate_source_grad_2d's sampling of the same field at the forward
+// sources (grad_source += u there), one block per shot.
+__global__ void add_source_sample_grad(
+    float* u,                                // (B, nz, nx)
+    const float* __restrict__ source,        // (B, nsrc, nt): the adjoint source
+    const int* __restrict__ sources_loc,     // (B, nsrc, 2)
+    int nsrc,
+    float* __restrict__ grad_source,         // (B, nsamp, nt)
+    const int* __restrict__ sample_loc,      // (B, nsamp, 2): the forward sources
+    int nsamp,
+    int it,
+    SolverContext solver
+);
+
+// One block per shot; on the device as many threads as the larger of the two
+// lists needs (32..256), on the host core one (it has no __syncthreads).
+inline fdtd::LaunchConfig source_record_launch(int B, int n_first, int n_second)
+{
+#if defined(SWEEP_HOST_CORE)
+    (void)n_first; (void)n_second;
+    return {dim3(1), dim3(B)};
+#else
+    const int n = n_first > n_second ? n_first : n_second;
+    int t = ((n + 31) / 32) * 32;
+    t = t < 32 ? 32 : (t > 256 ? 256 : t);
+    return {dim3(t), dim3(B)};
+#endif
+}
 
 __global__ void add_source_3d(
     float* __restrict__ u,                 // (B, nz, ny, nx)

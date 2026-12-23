@@ -2,14 +2,13 @@
 forward, CPML band included (impl='c', 2-D).
 
 Reference: eager autograd, which differentiates the eager forward exactly.
-The eager forward differs from the CUDA one in one detail: the CPML memory
-update takes D(a*psi) fused where CUDA takes the product rule
-(D a)*psi + a*(D psi).  (Both apply the db*du profile term wherever db is
-nonzero: db = np.gradient(b) leaks one cell past the band edge, and the CUDA
-CPML branch covers that cell too -- solver.in_cpml_*.)  With the eager step
-patched to the CUDA form the two forwards agree to fp32 rounding (the record
-rel below is the floor), so the gradients must too -- unless the compiled
-adjoint is not the transpose of the compiled forward.
+Both forwards take the CPML memory term D(a*psi) fused, with the stencil of the
+FD order, and apply the db*du profile term wherever db is nonzero (db =
+np.gradient(b) leaks one cell past the band edge; the CUDA CPML branch runs on
+the band plus the stencil halo, which covers it -- solver.in_cpml_fused_*).  The
+two forwards agree to fp32 rounding (the record rel below is the floor), so the
+gradients must too -- unless the compiled adjoint is not the transpose of the
+compiled forward.
 
 The previous CUDA adjoint applied the FORWARD CPML operator to lambda inside
 the band (a discretisation of the continuous adjoint, not a transpose).  Its
@@ -53,7 +52,8 @@ torch.backends.cuda.matmul.allow_tf32 = False
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_vrz_boundary_imaging import DH, DT, SO, _binding_ready, _ricker, _setup  # noqa: E402
 
-# c (exact transpose) vs eager with the CUDA CPML form, TF32 off.  Measured
+# c (exact transpose) vs eager, TF32 off; measured before the CPML term was fused
+# on both sides, with eager patched to the then-CUDA product form:  Measured
 # 2-D 1.7e-7 / 5.1e-7, 3-D 8.3e-7 / 3.1e-7 (interior / edge) against record
 # floors of 8.5e-7 / 2.4e-7 / 4.5e-7 / 2.1e-7; the old adjoint gave 2-D
 # 5.5e-5 / 3.0e-2 and 3-D 3.7e-3 / 1.1e-2.
@@ -89,9 +89,8 @@ def _edge_geometry(ndim):
     return shape, abcn, nt, src, rec, vp, z
 
 
-def _run(impl, ndim, geometry, product_rule_pml=False, vp_override=None, want_grad=True):
+def _run(impl, ndim, geometry, vp_override=None, want_grad=True):
     from sweep.equations import AcousticVRZ, AcousticVRZ3D
-    import sweep.equations.acoustic_vrz as vrz_mod
     from sweep.propagator.torch import PropTorch
     from sweep.propagator.options import CUDAOptions, EagerOptions, MemoryOptions
 
@@ -112,29 +111,10 @@ def _run(impl, ndim, geometry, product_rule_pml=False, vp_override=None, want_gr
     m = [torch.tensor(vp, device=dev, requires_grad=want_grad),
          torch.tensor(z, device=dev, requires_grad=want_grad)]
 
-    orig = vrz_mod.cpml_axis_update
-
-    def cuda_form(lap_axis, du, psi, zeta, a, b, dbd, h, axis, grad_op, kernels=None):
-        # (D a)*psi + a*(D psi): the product-rule form of the CUDA forward.
-        # Differentiate the profile on the full grid: grad_op zeroes the
-        # stencil halo of its output, which on a 1-row/1-column broadcast
-        # profile is the whole profile (da == 0 -> a*D(psi) only, 1e-3 off).
-        da = grad_op(a.expand_as(psi).contiguous(), h, axis, kernels=kernels)
-        tmp = ((1 + b) * lap_axis + dbd * du) + (da * psi + a * grad_op(psi, h, axis, kernels=kernels))
-        contrib = (1 + b) * tmp + a * zeta
-        psi_next = b * du + a * psi
-        zeta_next = b * tmp + a * zeta
-        return contrib, psi_next, zeta_next
-
-    if product_rule_pml:
-        vrz_mod.cpml_axis_update = cuda_form
-    try:
-        out = prop(wav, src.copy(), rec.copy(), models=m)
-        J = out.double().pow(2).sum()
-        if want_grad:
-            J.backward()
-    finally:
-        vrz_mod.cpml_axis_update = orig
+    out = prop(wav, src.copy(), rec.copy(), models=m)
+    J = out.double().pow(2).sum()
+    if want_grad:
+        J.backward()
     if not want_grad:
         return float(J)
     return (out.detach().double(), m[0].grad.detach().double(), m[1].grad.detach().double())
@@ -165,12 +145,12 @@ def _fd_direction(shape, seed=0):
 @pytest.mark.parametrize("geometry", [_setup, _edge_geometry], ids=["interior", "edge"])
 def test_vrz_compiled_adjoint_is_the_transpose_of_the_compiled_forward(ndim, geometry):
     rec_c, gvp_c, gz_c = _run("c", ndim, geometry)
-    rec_e, gvp_e, gz_e = _run("eager", ndim, geometry, product_rule_pml=True)
+    rec_e, gvp_e, gz_e = _run("eager", ndim, geometry)
     floor = _rel(rec_c, rec_e)
-    print(f"\n[{ndim}D {geometry.__name__}] record c-vs-eager(cuda form) rel {floor:.3e}")
+    print(f"\n[{ndim}D {geometry.__name__}] record c-vs-eager rel {floor:.3e}")
     for name, gc, ge in (("vp", gvp_c, gvp_e), ("z", gz_c, gz_e)):
         rel, cos = _rel(gc, ge), _cos(gc, ge)
-        print(f"  grad_{name}: c-vs-eager(cuda form) rel {rel:.3e} cos {cos:.6f}")
+        print(f"  grad_{name}: c-vs-eager rel {rel:.3e} cos {cos:.6f}")
         assert rel < REL_TOL and cos > 0.9999, f"grad_{name}: rel {rel:.3e} cos {cos:.5f}"
         assert rel < FLOOR_FACTOR * max(floor, 1e-6), \
             f"grad_{name}: rel {rel:.3e} is {rel / max(floor, 1e-30):.0f}x the forward floor {floor:.2e}"

@@ -76,9 +76,9 @@ __global__ void __launch_bounds__(256) elastic_born_velocity_kernel(
 
     // elastic2d's PML / interior split (see elastic_velocity_kernel).
     bool in_pml = (!solver.cut_x_lo() && ix < solver.padLo(2) + halo) ||
-                  (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo) ||
+                  (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo - solver.sg_hi(2)) ||
                   (!solver.cut_z_lo() && iz < solver.padLo(0) + halo) ||
-                  (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo);
+                  (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
 
     if (in_pml) {
         float az = cpml.az[iz];
@@ -190,11 +190,11 @@ __global__ void __launch_bounds__(256) elastic_born_stress_kernel(
     // elastic2d's PML / interior split, free-surface rows kept on the full path.
     int z_lo = solver.fsLo(0) ? (solver.phys_z0() + 1) : (solver.padLo(0) + halo);
     int z_hi = solver.fsHi(0) ? elastic_z_bottom_surface_row(solver)
-                              : (solver.nz - solver.padHi(0) - halo);
+                              : (solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
     int x_lo = solver.fsLo(2) ? (elastic_x_left_surface_col(solver) + 1)
                               : (solver.padLo(2) + halo);
     int x_hi = solver.fsHi(2) ? elastic_x_right_surface_col(solver)
-                              : (solver.nx - solver.padHi(2) - halo);
+                              : (solver.nx - solver.padHi(2) - halo - solver.sg_hi(2));
     bool in_pml = (!solver.cut_x_lo() && ix < x_lo) ||
                   (!solver.cut_x_hi() && ix >= x_hi) ||
                   (!solver.cut_z_lo() && iz < z_lo) ||

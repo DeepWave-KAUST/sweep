@@ -109,7 +109,6 @@ def test_flags_match_the_direct_per_node_test_on_an_asymmetric_fixture():
     c = {"ibool": ib, "ngll": no + 1, "n_global": nx * ny * nz,
          "b_x": prof(2, 5, nx - 5), "b_y": prof(1, 9, ny - 3),
          "b_z": prof(0, 4, nz), "dirichlet_idx": empty,
-         "band_idx_x": empty, "band_idx_y": empty, "band_idx_z": empty,
          # the storage slab is b's planes union db's; the FLAGS under test are
          # b's alone, so a zero db keeps this fixture about the flags
          "dbx_dx": torch.zeros(nx * ny * nz),

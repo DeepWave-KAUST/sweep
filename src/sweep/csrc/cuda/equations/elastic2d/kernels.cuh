@@ -85,9 +85,9 @@ void elastic_velocity_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml = (!solver.cut_x_lo() && ix < solver.padLo(2) + halo) ||
-                 (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo) ||
+                 (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo - solver.sg_hi(2)) ||
                  (!solver.cut_z_lo() && iz < solver.padLo(0) + halo) ||
-                 (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo);
+                 (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
 
     if (!in_pml) {
         f.vx[idx] += solver.dt * inv_rho * (dsxx_dx + dsxz_dz);
@@ -220,7 +220,7 @@ void elastic_stress_cell(
         // fires after the PML update.
         int z_lo = solver.fsLo(0) ? (solver.phys_z0() + 1) : (solver.padLo(0) + halo);
         int z_hi = solver.fsHi(0) ? elastic_z_bottom_surface_row(solver)
-                                  : (solver.nz - solver.padHi(0) - halo);
+                                  : (solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
         // Same treatment for the x (left/right) free-surface columns: keep the
         // surface column INSIDE the in_pml (full-path) zone so the x-face traction
         // BC (σxx=σxz=0, Robertsson σzz) fires.  Bit-identical to the old
@@ -228,7 +228,7 @@ void elastic_stress_cell(
         int x_lo = solver.fsLo(2) ? (elastic_x_left_surface_col(solver) + 1)
                                   : (solver.padLo(2) + halo);
         int x_hi = solver.fsHi(2) ? elastic_x_right_surface_col(solver)
-                                  : (solver.nx - solver.padHi(2) - halo);
+                                  : (solver.nx - solver.padHi(2) - halo - solver.sg_hi(2));
         // A DD cut face carries no PML and no free surface, so it drops out of the
         // test entirely; cut_mask == 0 leaves the per-edge bounds untouched.
         in_pml = (!solver.cut_x_lo() && ix < x_lo) ||
@@ -701,9 +701,9 @@ void elastic_stress_adjoint_prepare_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml = (!solver.cut_x_lo() && ix < solver.padLo(2) + halo) ||
-                 (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo) ||
+                 (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo - solver.sg_hi(2)) ||
                  (!solver.cut_z_lo() && iz < solver.padLo(0) + halo) ||
-                 (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo);
+                 (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
     if (!in_pml) {
         qxx_b[idx] = bar_dvx_dx;
         qzz_b[idx] = bar_dvz_dz;
@@ -913,9 +913,9 @@ void elastic_velocity_adjoint_prepare_cell(
     bool in_pml = false;
     if constexpr (!interior_path<Path>)
         in_pml = (!solver.cut_x_lo() && ix < solver.padLo(2) + halo) ||
-                 (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo) ||
+                 (!solver.cut_x_hi() && ix >= solver.nx - solver.padHi(2) - halo - solver.sg_hi(2)) ||
                  (!solver.cut_z_lo() && iz < solver.padLo(0) + halo) ||
-                 (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo);
+                 (!solver.cut_z_hi() && iz >= solver.nz - solver.padHi(0) - halo - solver.sg_hi(0));
     if (!in_pml) {
         pxx_b[idx] = bar_dsxx_dx;
         pxz_b[idx] = bar_dsxz_dz;

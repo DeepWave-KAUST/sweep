@@ -37,17 +37,18 @@ for element-wise-constant κ around a node; sources/coupling keep ``M_κ⁻¹``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar, Optional
 
 import torch
 
 from .._assembly import assemble, contract, phys_grads
+from ..boundary_saving import pin_to_ring
+from ..cpml.band import active_elements
 from ..cpml.acoustic import CPMLProfile
 from ..mesh.boundaries import free_surface_node_idx
 from ..fields import DerivedInitState, DirichletNodes, FieldSpec
 from ..mesh.domains import DomainMask, masked_inv_mass
-from ..mesh.nodes import node_field
 from ..mesh.quad9 import Quad9Mesh
 from ..receivers import fluid_receivers
 
@@ -99,7 +100,7 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     _mask_e: torch.Tensor         # (E, 1, 1) 0/1 — acoustic elements
     _alive: torch.Tensor          # (n_global,) bool — nodes carrying a live χ
 
-    kappa_node: torch.Tensor      # (n_global,) — κ scattered from FLUID elements
+    kappa_node: torch.Tensor      # (n_global,) — κ of the FLUID elements (M_geo / M where they differ)
     mass_geo: torch.Tensor        # (n_global,) — geometric ∫φφ (CPML projections)
     _inv_M_geo: torch.Tensor
 
@@ -111,18 +112,36 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     _iex: torch.Tensor
     _iez: torch.Tensor
 
+    # where the C-PML's flux memories psi live: "element", at each band element's
+    # own GLL points (SPECFEM2D's form; build()'s default), or "nodal", on the
+    # global nodes (the flux projected there; the fluid-solid and visco-acoustic
+    # forms, and SEM DD). Both have CUDA kernels. See step_cpml.
+    cpml_form: str = "nodal"
+    band_elements: Optional[torch.Tensor] = None   # "element": the rows of psi_x, psi_z
+    _band_ab: Optional[torch.Tensor] = None        # "element": a_x, b_x, a_z, b_z on them
+
+    def __post_init__(self):
+        if self.cpml_form == "element":     # psi_x, psi_z on the band rows
+            self.field_specs = [replace(s, layout="band") if s.name in ("psi_x", "psi_z")
+                                else s for s in type(self).field_specs]
+
     @classmethod
     def build(cls, mesh: Quad9Mesh, vp_e: torch.Tensor, rho_e: torch.Tensor, *,
               dirichlet: tuple[str, ...] = ("top",),
               domain: Optional[DomainMask] = None,
-              cpml: Optional[CPMLProfile] = None) -> "AcousticPotentialSEM2D":
+              cpml: Optional[CPMLProfile] = None,
+              cpml_form: str = "element") -> "AcousticPotentialSEM2D":
         """``domain`` restricts the fluid to its acoustic elements: the operators
         are assembled over those only, and χ on nodes outside them is a dead DOF
         pinned to exactly 0 (``inv_M = 0``). ``None`` = the whole mesh is fluid.
 
         ``cpml`` enables the double-convolution absorbing bands (potential
         flavor — the flux ``(1/ρ)∇χ`` rides inside the directional operators).
+        ``cpml_form`` places its flux memories: ``"element"`` (default) at the band
+        elements' own GLL points, ``"nodal"`` on the global nodes (see :meth:`step_cpml`).
         """
+        if cpml_form not in ("nodal", "element"):
+            raise ValueError(f"cpml_form must be 'nodal' or 'element', got {cpml_form!r}")
         shp = (mesh.n_elements, mesh.ngll, mesh.ngll)
         for name, t in (("vp_e", vp_e), ("rho_e", rho_e)):
             if tuple(t.shape) != shp:
@@ -145,13 +164,29 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
         mass_geo = torch.zeros(mesh.n_global, dtype=dtype, device=device)
         mass_geo.index_add_(0, mesh.ibool.reshape(-1),
                             (mesh.w_jac * mask_e).reshape(-1))
-        # κ at nodes, read from one FLUID copy: at an interface node the
-        # fluid side's κ must win (a copy in a solid element would pick an
-        # arbitrary side), and one copy keeps the gradient from being
-        # multiplied by the share count (see mesh/nodes.py).
-        kappa_e = rho_e * vp_e * vp_e
-        sel = (mask_e.expand(shp) > 0).reshape(-1)
-        kappa_node = node_field(mesh.ibool, mesh.n_global, kappa_e, sel)
+        # κ at nodes: M_geo / M, the harmonic mean over the node's FLUID
+        # elements that the lumped mass makes (their κ where they agree), so
+        # that the C-PML step's κ_node M_geo⁻¹ is the plain step's M⁻¹ also
+        # where a material boundary runs along an element edge. Reading one
+        # element's κ there ran another scheme inside the model; and the mean
+        # spreads a node's gradient over its copies by weights that sum to 1.
+        # Nodes of no fluid element: 0.
+        kappa_node = torch.where(alive & (mass > 0),
+                                 mass_geo / torch.where(mass > 0, mass, torch.ones_like(mass)),
+                                 torch.zeros_like(mass))
+        band = band_ab = None
+        if cpml_form == "element":
+            ib = mesh.ibool
+            E = mesh.n_elements
+            fluid = (mask_e.reshape(E) > 0)
+            if cpml is None:
+                band = torch.zeros(0, dtype=torch.long, device=device)
+            else:
+                act = active_elements([(cpml.b_x[ib], 0.0), (cpml.b_z[ib], 0.0)], E)
+                band = torch.nonzero(act & fluid, as_tuple=False).reshape(-1)
+                on = ib[band]
+                band_ab = torch.stack([t[on] for t in (cpml.a_x, cpml.b_x,
+                                                       cpml.a_z, cpml.b_z)])
         return cls(
             mesh=mesh, vp_e=vp_e, rho_e=rho_e, mass=mass,
             _inv_M=masked_inv_mass(mass, alive),
@@ -163,6 +198,7 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
             _D=mesh.deriv, _inv_rho=1.0 / rho_e, _w_J=mesh.w_jac,
             _ixx=mesh.inv_J[..., 0, 0], _ixz=mesh.inv_J[..., 0, 1],
             _iex=mesh.inv_J[..., 1, 0], _iez=mesh.inv_J[..., 1, 1],
+            cpml_form=cpml_form, band_elements=band, _band_ab=band_ab,
         )
 
     # ------------------------------------------------------------------ #
@@ -223,6 +259,21 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
         return assemble(stk * self._mask_e.unsqueeze(-1), ibool, chi_global)
 
     def step_cpml(self, chi_now, psi_x, psi_z, zeta_x, zeta_z):
+        """``(w_sum, psi_x, psi_z, zeta_x, zeta_z)``: the stretched divergence of the
+        flux ``q = (1/ρ)∇χ`` (``χ̈ = κ_node · w_sum``) and the updated memories.
+
+        ``cpml_form="nodal"`` keeps ``psi`` at the global nodes, updated from the flux
+        projected there, and forms ``tmp = (1+b) ∇·q + (∂b) q + ∂(a ψ)``: a weak
+        divergence, a product rule and a strong derivative. ``"element"`` keeps it at
+        each band element's GLL points, updated from that element's own flux
+        (``ψ_e ← a ψ_e + b q_e``), and forms ``tmp`` as the weak divergence of
+        ``q_e + ψ_e``, the interior's operator, as SPECFEM2D does. The outer memories
+        ``zeta`` are nodal in both. On SPECFEM2D's SH example Tape (2007) with a
+        3-element layer the element form is SPECFEM2D's to 9e-5 and the nodal one to
+        3.6e-3: the projection holds up the late tail, and the product rule adds echoes
+        that do not shrink as the order grows."""
+        if self.cpml_form == "element":
+            return self._step_cpml_element(chi_now, psi_x, psi_z, zeta_x, zeta_z)
         cp = self.cpml
         inv_Mg = self._inv_M_geo
         gx, gz, kx, kz, gax, gaz = self._cpml_grads(chi_now, cp.a_x * psi_x,
@@ -247,8 +298,38 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
         zeta_z_new = cp.b_z * tmp_z + cp.a_z * zeta_z
         return w_sum, psi_x_new, psi_z_new, zeta_x_new, zeta_z_new
 
+    def _step_cpml_element(self, chi_now, psi_x, psi_z, zeta_x, zeta_z):
+        """:meth:`step_cpml` with ``psi`` on the band elements, ``(E_band, ngll, ngll)``."""
+        cp, inv_Mg = self.cpml, self._inv_M_geo
+        dx, dz = self._phys_grad(chi_now)
+        q_x = self._inv_rho * dx
+        q_z = self._inv_rho * dz
+        band = self.band_elements
+        a_x, b_x, a_z, b_z = self._band_ab
+        psi_x = a_x * psi_x + b_x * q_x[band]
+        psi_z = a_z * psi_z + b_z * q_z[band]
+        g_x = q_x.index_add(0, band, psi_x)
+        g_z = q_z.index_add(0, band, psi_z)
+        D, wJ = self._D, self._w_J
+        kx_e = (contract("db,ead->eab", D, wJ * self._ixx * g_x)
+                + contract("ga,egb->eab", D, wJ * self._iex * g_x))
+        kz_e = (contract("db,ead->eab", D, wJ * self._ixz * g_z)
+                + contract("ga,egb->eab", D, wJ * self._iez * g_z))
+        kx, kz = assemble(torch.stack([kx_e, kz_e], dim=-1) * self._mask_e.unsqueeze(-1),
+                          self.mesh.ibool, chi_now)
+        tmp_x = -kx * inv_Mg
+        tmp_z = -kz * inv_Mg
+        w_sum = ((1.0 + cp.b_x) * tmp_x + cp.a_x * zeta_x
+                 + (1.0 + cp.b_z) * tmp_z + cp.a_z * zeta_z)
+        zeta_x = cp.b_x * tmp_x + cp.a_x * zeta_x
+        zeta_z = cp.b_z * tmp_z + cp.a_z * zeta_z
+        return w_sum, psi_x, psi_z, zeta_x, zeta_z
+
     # ------------------------------------------------------------------ #
-    def step(self, fields: tuple, src, dt: float) -> tuple:
+    def step(self, fields: tuple, src, dt: float, target=None) -> tuple:
+        """One leapfrog step. ``target``: the ring mask and the step's output
+        on it, for chi's update (boundary saving only; see
+        ``boundary_saving.pin_to_ring``)."""
         chi_now, chi_prev, psi_x, psi_z, zeta_x, zeta_z = fields
         dt2 = dt * dt
         if self.cpml is not None:
@@ -257,8 +338,13 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
             chi_next = (2.0 * chi_now - chi_prev
                         + dt2 * self.kappa_node * w_sum
                         + dt2 * self._inv_M * src[0])
-            chi_next, psi_x, psi_z, zeta_x, zeta_z = self._apply_dirichlet(
-                chi_next, psi_x, psi_z, zeta_x, zeta_z)
+            if self.cpml_form == "element":   # an element's psi is its own flux's
+                chi_next, zeta_x, zeta_z = self._apply_dirichlet(chi_next, zeta_x, zeta_z)
+            else:
+                chi_next, psi_x, psi_z, zeta_x, zeta_z = self._apply_dirichlet(
+                    chi_next, psi_x, psi_z, zeta_x, zeta_z)
+            if target is not None:
+                chi_next = pin_to_ring(chi_next, self.kappa_node, *target[0])
         else:
             K = self.stiffness_apply(chi_now)
             chi_next = (2.0 * chi_now - chi_prev
@@ -272,20 +358,25 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     # vanish, and the Dirichlet nodes are zero at every level); the CPML band
     # is ring-saved / restored by the BS framework (cpml_node_masks).
     # ================================================================== #
-    # Ring-save chi AND the four CPML memories on the full band, so the
-    # reverse reconstruction restores the exact step input everywhere and the
-    # BS gradient equals the full-tape gradient (the memories are exactly zero
-    # outside the band).
-    # The memories at offset 0, like chi: a step's input memories are the
-    # previous step's output. They read ring[i - 1] before, one step stale,
-    # which cost 7e-5 of the vp gradient on the model's edge line.
-    bs_ring_save: ClassVar[list] = [0, 2, 3, 4, 5]
-    bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1), (2, 1, 0),
-                                       (3, 2, 0), (4, 3, 0), (5, 4, 0)]
-    # Each memory field is exactly zero off ITS axis's support (psi_x' =
-    # b_x * q + a_x * psi_x from zero), so its ring lives on band & (b_x != 0)
-    # rather than on the whole band -- see boundary_saving.band_support_idx.
-    bs_ring_support: ClassVar[dict] = {2: "b_x", 3: "b_z", 4: "b_x", 5: "b_z"}
+    # The ring holds chi only. The band's C-PML memories come back zeroed, and
+    # the step is linear in the fields, so the adjoint never reads them; the
+    # model gradient does, at one place: kappa's factor in chi's update is
+    # w_sum, and on the model's edge line w_sum reads the memories of the band
+    # element next door. The ring holds chi^{n+1}, chi^n and chi^{n-1} on
+    # those nodes, so the per-step VJP pins chi's update to the ring
+    # (boundary_saving.pin_to_ring, kappa the factor) and the kappa gradient
+    # reads the true increment. inv_rho's factor reads chi only (exact on the
+    # ring) and inv_M's the source only. Ringing the four memories too gave
+    # the same gradient to round-off (rim and full) at 2.6x the ring, and a
+    # larger error with a bf16 / int8 ring, whose quantised memories reached
+    # the edge line (bf16 5.4e-4 -> 1.6e-4 against the full tape, int8 1.6e-3 ->
+    # 8.2e-4, 49x65 grid).
+    bs_ring_save: ClassVar[list] = [0]
+    bs_ring_restore: ClassVar[list] = [(0, 0, 0), (1, 0, -1)]
+    bs_pin_fields: ClassVar[tuple] = (0,)
+    # a bf16 / int8 ring keeps its nodes on the model exact: the pin reads
+    # their second time difference (boundary_saving.ring_exact_positions)
+    bs_exact_edge: ClassVar[bool] = True
     # (The C-PML memory adjoint is threaded by the framework default; it used to
     # be dropped, which cost cos 0.99972 against the full tape on Marmousi at
     # 6.3 s -- see boundary_saving.grad_idx.)
@@ -293,8 +384,10 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
     def reverse_step(self, fields, src, dt):
         chi_ip1, chi_i = fields[0], fields[1]
         z = torch.zeros_like(chi_i)
-        chi_im1 = self.step((chi_i, chi_ip1, z, z, z, z), src, dt)[0]
-        return (chi_i, chi_im1, z, z, z, z)
+        zp = z if self.cpml_form != "element" else torch.zeros_like(
+            chi_i[self.mesh.ibool[self.band_elements]])
+        chi_im1 = self.step((chi_i, chi_ip1, zp, zp, z, z), src, dt)[0]
+        return (chi_i, chi_im1, zp, zp, z, z)
 
     def bs_model_tensors(self) -> dict:
         """Every model-dependent tensor ``step`` reads: the kappa-mass inverse,
@@ -303,12 +396,16 @@ class AcousticPotentialSEM2D(DerivedInitState, DirichletNodes):
         return {"inv_M": self._inv_M, "inv_rho": self._inv_rho,
                 "kappa": self.kappa_node}
 
-    def bs_recompute(self, fields, src, dt, leaves):
+    def bs_recompute(self, fields, src, dt, leaves, target=None):
+        """One forward step with the model tensors replaced by their leaves
+        (the per-step VJP); ``target`` pins chi's update to the ring."""
         saved = (self._inv_M, self._inv_rho, self.kappa_node)
         self._inv_M, self._inv_rho = leaves["inv_M"], leaves["inv_rho"]
         self.kappa_node = leaves["kappa"]
         try:
-            return self.step(fields, src, dt)
+            if target is None:
+                return self.step(fields, src, dt)
+            return self.step(fields, src, dt, target=target)
         finally:
             self._inv_M, self._inv_rho, self.kappa_node = saved
 

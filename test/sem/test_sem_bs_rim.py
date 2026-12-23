@@ -3,10 +3,10 @@
 
 Boundary saving normally stores the whole C-PML band. Rim mode stores only
 the band's first element layer, the one touching the model: one element
-thick instead of ``abcn``. That is everything the model gradient reads -- the
-model's own nodes are rebuilt by the reverse march from the layer's edge
-line, and the edge nodes' material is shared with the layer's elements -- so
-the gradient must equal the full tape over the WHOLE model, edge included.
+thick instead of ``abcn``. The reverse march rebuilds the model's own nodes
+from the layer's inner edge, the model's edge line, where the ring pins the
+force from the field it holds, so the gradient must equal the full tape over
+the WHOLE model, edge included.
 
 It used to store the model's outermost element instead (the ``np.gradient``
 derivative profiles mark the model's edge line as absorbing, and the old rim
@@ -20,8 +20,8 @@ and even a broken rim agrees with the full tape to 1e-4 everywhere. So the
 agreement tests run a discriminating case: source at 15% of X so the wavefield
 hits the left band head-on, no free surface so the band is 4-sided, and a
 1500/4500 contrast to drive strong reflections back into it;
-``test_the_configuration_actually_discriminates`` checks that storing less
-than the layer is visibly wrong on it.
+``test_the_configuration_actually_discriminates`` checks that a ring without
+the layer's edge line is visibly wrong on it.
 
 ``dt`` comes from the SMALLEST GLL spacing inside an element (~0.172 x element),
 not from the nominal node spacing: an FD-style CFL diverges into all-NaN here.
@@ -48,6 +48,7 @@ pytestmark = pytest.mark.skipif(
 NZ, NX, DH, F0, ABCN, N_ORDER = 49, 65, 20.0, 8.0, 6, 4
 NT, VP_LO, VP_HI, SRC_X_FRAC = 900, 1500.0, 4500.0, 0.15
 DT = 0.30 * (0.172 * N_ORDER * DH) / VP_HI     # GLL-limited, with headroom
+COS_TOL = 1e-9     # the exactness tests' 1-cos bound; a broken ring misses it
 
 
 def _vp():
@@ -106,7 +107,7 @@ def test_rim_matches_full_tape_up_to_the_model_edge(impl):
     ref = _run(impl, Full(), "full")
     rim = _run(impl, BoundarySaving(), "rim")
     c = _cos(rim, ref)
-    assert c >= 1 - 1e-9, f"uncropped grad 1-cos={1 - c:.2e}"
+    assert c >= 1 - COS_TOL, f"uncropped grad 1-cos={1 - c:.2e}"
     rel = np.abs(rim - ref).max() / np.abs(ref).max()
     assert rel < 1e-4, f"max rel error {rel:.2e}"
 
@@ -116,29 +117,34 @@ def test_full_band_mode_is_still_exact_everywhere(impl):
     """The default must not have moved: exact including the model edge."""
     ref = _run(impl, Full(), "full")
     full = _run(impl, BoundarySaving(), "full")
-    assert _cos(full, ref) >= 1 - 1e-9, f"grad cos={_cos(full, ref):.10f}"
+    assert _cos(full, ref) >= 1 - COS_TOL, f"grad cos={_cos(full, ref):.10f}"
 
 
 def test_the_configuration_actually_discriminates(monkeypatch):
     """Without this the exactness test above would pass on a broken rim.
 
-    Store only the model's edge line -- enough to rebuild the interior, but
-    not the band elements the edge nodes share their material with. On a case
-    that drives energy into the band that must be visibly wrong."""
+    Store the layer without its edge line. The edge nodes are then marched
+    like the model's own, and the force on them needs the band's C-PML
+    memories, which the ring does not hold. On a case that drives energy into
+    the band that must miss the exactness bound: measured 1-cos 1.5e-8,
+    relative L2 1.9e-4 (RTX 6000 Ada). The edge line is the part a ring cannot
+    do without: storing it alone matches the full tape here (relative L2
+    4.4e-6, two full tapes 2.8e-6 apart)."""
     real = bsm.band_from_active
 
-    def edge_line_only(active, elem_nodes, mode="full", model=None):
+    def without_the_edge_line(active, elem_nodes, mode="full", model=None):
         band, has = real(active, elem_nodes, mode, model)
         if mode == "rim":
-            band &= model
+            band &= ~model
         return band, has
 
-    monkeypatch.setattr(bsm, "band_from_active", edge_line_only)
+    monkeypatch.setattr(bsm, "band_from_active", without_the_edge_line)
     ref = _run("c", Full(), "full")
     rim = _run("c", BoundarySaving(), "rim")
-    assert _cos(rim, ref) < 0.99, (
-        f"edge-line-only cos={_cos(rim, ref):.6f} -- the band sees too little "
-        "energy for the exactness test to discriminate")
+    c = _cos(rim, ref)
+    assert c < 1 - COS_TOL, (
+        f"ring without the edge line 1-cos={1 - c:.2e} -- the band sees too "
+        "little energy for the exactness test to discriminate")
 
 
 # ------------------------------ what is stored ----------------------------- #

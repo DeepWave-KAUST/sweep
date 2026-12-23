@@ -148,17 +148,18 @@ CellBox3 born3d_halo_box(const SolverContext& s)
 }
 
 // Where acoustic_cpml_update_3d takes its laplacian-only branch (single,
-// coupled): !in_cpml_3d(ix, iy, iz, halo), i.e. per axis
-// [phys_0(halo) + 1, phys_1(halo) - 1) -- the band and the db leak cell past
-// it are CPML cells -- and [phys_0(halo), phys_1(halo)) on a DD cut face,
-// which has neither; inside the halo guard.
+// coupled): !in_cpml_fused_3d(ix, iy, iz, halo), i.e. per axis
+// [phys_0(halo) + halo, phys_1(halo) - halo) -- the band and the halo cells
+// past it, which the fused d(a psi) taps reach, are CPML cells -- and
+// [phys_0(halo), phys_1(halo)) on a DD cut face, which has neither; inside
+// the halo guard.
 template <int Order>
 CellBox3 born3d_forward_box(const SolverContext& s)
 {
     const int h = born3d_halo<Order>(s);
-    return CellBox3{s.phys_x0(h) + (s.cut_x_lo() ? 0 : 1), s.phys_x1(h) - (s.cut_x_hi() ? 0 : 1),
-                    s.phys_y0(h) + (s.cut_y_lo() ? 0 : 1), s.phys_y1(h) - (s.cut_y_hi() ? 0 : 1),
-                    s.phys_z0(h) + (s.cut_z_lo() ? 0 : 1), s.phys_z1(h) - (s.cut_z_hi() ? 0 : 1)}
+    return CellBox3{s.phys_x0(h) + (s.cut_x_lo() ? 0 : h), s.phys_x1(h) - (s.cut_x_hi() ? 0 : h),
+                    s.phys_y0(h) + (s.cut_y_lo() ? 0 : h), s.phys_y1(h) - (s.cut_y_hi() ? 0 : h),
+                    s.phys_z0(h) + (s.cut_z_lo() ? 0 : h), s.phys_z1(h) - (s.cut_z_hi() ? 0 : h)}
         .intersect(born3d_halo_box<Order>(s));
 }
 

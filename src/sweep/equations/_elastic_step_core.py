@@ -15,10 +15,12 @@ zero-copy tensor reference assignments, no extra memory.
 from __future__ import annotations
 
 from ._cpml import cpml_update
+from ._halo_wall import halo_wall
 from ._invariants import once
 from ._free_surface import (
     FS_MOD_SXX,
     FS_NEARSURF_O2,
+    fs_tangential_modulus,
     overwrite_surface_row,
     get_o2_pd as _get_o2_pd,
     fs_deriv_edges as _fs_deriv_edges,
@@ -241,7 +243,7 @@ def elastic_stress_substep(
         # sigma_zz=0).  Top or bottom surface row (the image-method mirror alone
         # leaves the surface sigma_xx ~mu/lambda too big).
         _dt_coef = once(invariants, "dt*fs_coef",
-                        lambda: dt * (4.0 * lame_mu * (lame_lambda + lame_mu) / lame_lambda_2mu))
+                        lambda: dt * fs_tangential_modulus(lame_lambda, lame_mu, lame_lambda_2mu))
         _sxx_surf = sxx_pre_fs + _dt_coef * vx_x
         for side in z_sides:
             sxx = overwrite_surface_row(sxx, _sxx_surf, top_halo, axis=-2, side=side)
@@ -249,7 +251,7 @@ def elastic_stress_substep(
         # x-normal analogue (x<->z swap): at sigma_xx=0 the surface sigma_zz uses
         # the modified coefficient times d vz/dz.
         _dt_coef_x = once(invariants, "dt*fs_coef",
-                          lambda: dt * (4.0 * lame_mu * (lame_lambda + lame_mu) / lame_lambda_2mu))
+                          lambda: dt * fs_tangential_modulus(lame_lambda, lame_mu, lame_lambda_2mu))
         _szz_surf = szz_pre_fs + _dt_coef_x * vz_z
         for side in x_sides:
             szz = overwrite_surface_row(szz, _szz_surf, top_halo, axis=-1, side=side)
@@ -286,6 +288,7 @@ def elastic_step_core(
     fs_faces=None,
     lame_lambda_2mu=None,
     invariants=None,
+    halo_keep=None,
 ):
     """One leapfrog step on the 2-D first-order velocity-stress elastic
     equations: ``stress ∘ velocity``.  Pure stencil + CPML + state update; NO
@@ -300,7 +303,10 @@ def elastic_step_core(
     8-tuple ``(az, bz, azh, bzh, ax, bx, axh, bxh)``; ``free_surface``/
     ``fs_faces`` select the image-method derivatives; ``lame_lambda_2mu`` is
     an optional precomputed ``λ + 2 μ``; ``invariants`` the rollout's dict of
-    time-invariant coefficients (``sweep.equations._invariants``).
+    time-invariant coefficients (``sweep.equations._invariants``); ``halo_keep``
+    the grid-edge mask (``FirstOrderEquation.HALO_WALL_IN_STEP``): the
+    velocities are zeroed outside it after the velocity half step, the
+    stresses after the stress half step.
     """
     kw = dict(
         lame_lambda=lame_lambda, lame_mu=lame_mu, mu_xz=mu_xz,
@@ -308,10 +314,13 @@ def elastic_step_core(
         free_surface=free_surface, fs_faces=fs_faces,
         lame_lambda_2mu=lame_lambda_2mu, invariants=invariants,
     )
-    state = elastic_velocity_substep(
+    state = list(elastic_velocity_substep(
         vx, vz, sxx, szz, sxz,
         m_vxx, m_vxz, m_vzx, m_vzz,
         m_txxx, m_txxz, m_tzzx, m_tzzz,
         m_txzx, m_txzz, **kw,
-    )
-    return elastic_stress_substep(*state, **kw)
+    ))
+    state[0:2] = halo_wall(halo_keep, *state[0:2])
+    out = list(elastic_stress_substep(*state, **kw))
+    out[2:5] = halo_wall(halo_keep, *out[2:5])
+    return tuple(out)

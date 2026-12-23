@@ -235,6 +235,15 @@ void launch_acoustic2d_forward(
     LaplaceParam lap_ctx, GradParam grad_ctx, GradParam grad_ctx_x, GradParam grad_ctx_z,
     AcousticCPMLPointer cpml, SolverContext ctx)
 {
+    if (ctx.single_launch) {
+        // step_launch='fused': the single-launch kernel over [x_base, x_end)
+        // (it adds x_base itself).  Fewer launches; more registers per thread
+        // for the interior cells, which carry the CPML path too.
+        const auto L = fdtd::Wave2D::make(ctx.x_end() - ctx.x_base, ctx.nz, ctx.B);
+        ACOUSTIC2D(order, L.grid, L.block, wf, u_this != nullptr, u_this, vp,
+                   lap_ctx, grad_ctx, grad_ctx_x, grad_ctx_z, cpml, ctx);
+        return;
+    }
     const FwdArgs a{wf, u_this, vp, lap_ctx, grad_ctx, grad_ctx_x, grad_ctx_z, cpml};
     switch (order) {
         case 2:  launch_fwd<2>(a, ctx); break;

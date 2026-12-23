@@ -15,6 +15,7 @@
 
 #include "sem2d.h"
 #include "kernels.cuh"
+#include "src_refresh.h"
 
 namespace sem2d {
 
@@ -67,10 +68,12 @@ void acoustic_backward(const SemBackwardInputCore& in) {
     const int rj_b  = nrec > 0 ? (nrec * m + TPB - 1) / TPB : 0;
     const size_t ng_bytes = static_cast<size_t>(ng) * sizeof(float);
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, ng, &in.src_pattern);
     for (int mm = nt; mm >= 1; --mm) {
         // reverse leap-frog: a_m = 2 a_p1 - a_p2 - dt2 K(inv_M o a_p1) + R^T g[mm-1]
         SWEEP_LAUNCH_ON(sem2d_scale2, nb, TPB, 0, stream, a_p1, inv_M, 1.f, tmp, ng);      // tmp = inv_M o a_p1
-        cudaMemsetAsync(Ktmp, 0, ng_bytes, stream);
+        // Ktmp = 0, and with per-source wavelets the pattern of step mm-1
+        src.zero(mm - 1, true, stream, {{Ktmp, ng_bytes}});
         SWEEP_LAUNCH_ON(sem2d_acoustic_stiffness, E, m, sh_stiff, stream,
             tmp, ibool, D, inv_rho, wJ, ixx, ixz, iex, iez, mask_e, Ktmp, ngll, E);
         cudaMemsetAsync(adj, 0, ng_bytes, stream);
@@ -156,12 +159,13 @@ void elastic_backward(const SemElasticBackwardInputCore& in) {
     const int rj = nrec > 0 ? (nrec * m + TPB - 1) / TPB : 0;
     const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, ng, &in.pat_x, &in.pat_z);
     for (int mm = nt; mm >= 1; --mm) {
         // reverse leap-frog (2-component): a? = 2 a?1 - a?2 - dt2 K(inv_M o a1) + R^T g
         SWEEP_LAUNCH_ON(sem2d_scale2, nb, TPB, 0, stream, ax1, inv_M, 1.f, tmp_x, ng);
         SWEEP_LAUNCH_ON(sem2d_scale2, nb, TPB, 0, stream, az1, inv_M, 1.f, tmp_z, ng);
-        cudaMemsetAsync(Kx, 0, ngb, stream);
-        cudaMemsetAsync(Kz, 0, ngb, stream);
+        // Kx = Kz = 0, and with per-source wavelets the patterns of step mm-1
+        src.zero(mm - 1, true, stream, {{Kx, ngb}, {Kz, ngb}});
         SWEEP_LAUNCH_ON(sem2d_elastic_stiffness, E, m, sh_st, stream,
             tmp_x, tmp_z, ibool, D, lam, mu, lam2mu, wJ, ixx, ixz, iex, iez, mask_e, Kx, Kz, ngll, E);
         cudaMemsetAsync(adx, 0, ngb, stream);
@@ -220,8 +224,9 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
                    == static_cast<int64_t>(in.nt) * B * in.band_idx.numel(),
                 "acoustic_cpml_backward: band histories must be (nt, B, nband)");
     SWEEP_CHECK(in.bs == 0 || in.band_kind != 2
-                || in.band_scale.numel() == static_cast<int64_t>(5) * in.nt * B,
-                "acoustic_cpml_backward: int8 band_scale must be (5, nt, B)");
+                || in.band_scale.numel() == static_cast<int64_t>(in.nt) * B,
+                "acoustic_cpml_backward: int8 band_scale must be (nt, B)");
+    if (in.bs != 0) sem2d_check_no_memory_rings(in, "acoustic_cpml_backward");
     SWEEP_CHECK(in.gA.numel() == static_cast<int64_t>(B) * ng,
                 "acoustic_cpml_backward: gA holds ", in.gA.numel(),
                 " values, expected B*n_global = ", static_cast<int64_t>(B) * ng);
@@ -271,14 +276,9 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
     const int nband = bs ? static_cast<int>(in.band_idx.numel()) : 0;
     const long* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
     const int bkind = bs ? in.band_kind : SEM_BAND_F32;
-    const bool bsplit = bs && in.band_split != 0;
-    const SemBandIdx bi_x = sem_band_idx(bsplit, in.band_idx_x, band_g, nband);
-    const SemBandIdx bi_z = sem_band_idx(bsplit, in.band_idx_z, band_g, nband);
     const SemBandHist h_chi = bs ? sem_hist(in.band_chi, in.band_scale, bkind, 0, nt, B) : SemBandHist();
-    const SemBandHist h_px = bs ? sem_hist(in.band_psi_x, in.band_scale, bkind, 1, nt, B) : SemBandHist();
-    const SemBandHist h_pz = bs ? sem_hist(in.band_psi_z, in.band_scale, bkind, 2, nt, B) : SemBandHist();
-    const SemBandHist h_zx = bs ? sem_hist(in.band_zeta_x, in.band_scale, bkind, 3, nt, B) : SemBandHist();
-    const SemBandHist h_zz = bs ? sem_hist(in.band_zeta_z, in.band_scale, bkind, 4, nt, B) : SemBandHist();
+    const SemBandEdge e_chi = sem_edge(bs, in.band_edge_idx, in.band_edge, bkind, nt, B,
+                                       "acoustic_cpml_backward");
     float* chi_hi = bs ? in.chi_hi.data_ptr<float>() : nullptr;
     float* chi_lo = bs ? in.chi_lo.data_ptr<float>() : nullptr;
     float* chi_km1 = bs ? in.chi_km1.data_ptr<float>() : nullptr;
@@ -312,14 +312,28 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
 
     const size_t sh_g = static_cast<size_t>(7 * m) * sizeof(float);   // cpml_grads
     const size_t sh_t = static_cast<size_t>(9 * m) * sizeof(float);   // cpml_grads_T
+    const size_t sh_e = static_cast<size_t>(5 * m) * sizeof(float);   // elem_div_f / elem_T
+    // cpml_form="element" (sem_types.h): the psi adjoint is carried on the
+    // band elements in place; the nodal lpsi carries stay zero
+    const bool elem = in.elem_row.numel() > 0;
+    const int nbe = elem ? static_cast<int>(in.elem_ab.numel() / (4 * m)) : 0;
+    const int* erow = elem ? in.elem_row.data_ptr<int32_t>() : nullptr;
+    const float* eab = elem ? in.elem_ab.data_ptr<float>() : nullptr;
+    float* elpsi = (elem && nbe > 0) ? in.elem_lpsi.data_ptr<float>() : nullptr;
+    if (elem) {
+        SWEEP_CHECK(in.elem_row.numel() == E && in.elem_ab.numel() == 4LL * nbe * m
+                    && in.elem_lpsi.numel() == 2LL * B * nbe * m,
+                    "acoustic_cpml_backward: element form needs elem_row (E,), "
+                    "elem_ab (4, nbe, m) and elem_lpsi (2, B, nbe, m)");
+        SWEEP_CHECK(bs || wt, "acoustic_cpml_backward: the element form's "
+                    "save-all keeps the w_sum tape");
+    }
     // Per-step zeroing: collapse the runs Python hands over contiguously.
-    // lchi_G/lapx/lapz are re-zeroed TWICE per reverse step; the BS r_psi/r_zeta
-    // quartet once. None of them rotate -- the rotating carries are gA, lpsi*,
-    // lzeta* and chi_hi -- so a single sized memset stays valid every step.
+    // lchi_G/lapx/lapz are re-zeroed TWICE per reverse step. They do not
+    // rotate -- the rotating carries are gA, lpsi*, lzeta* and chi_hi -- so a
+    // single sized memset stays valid every step.
     const size_t ngB = static_cast<size_t>(B) * ng;      // per-buffer batch span
     const bool l3 = (lapx == lchi_G + ngB) && (lapz == lchi_G + 2 * ngB);
-    const bool r4c = bs && (r_pz == r_px + ngB) && (r_zx == r_px + 2 * ngB)
-                  && (r_zz == r_px + 3 * ngB);
     const int TPB = 256;
     const int nb = (ng + TPB - 1) / TPB;
     const int rj = nrec > 0 ? (nrec * m + TPB - 1) / TPB : 0;
@@ -335,10 +349,21 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
                         cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(chi_lo, in.fin_chi_prev.data_ptr<float>(), ngb,
                         cudaMemcpyDeviceToDevice, stream);
+        // The C-PML memories every reverse step reads: zero. They are exact
+        // (zero) outside the band; inside it they are not ringed, and the
+        // only quantity that would read them wrongly -- w_sum, on the nodes
+        // whose elements carry band memories -- is pinned to the ring below.
+        // Nothing writes these buffers, so once per call is enough.
+        cudaMemsetAsync(r_px, 0, ngb, stream);
+        cudaMemsetAsync(r_pz, 0, ngb, stream);
+        cudaMemsetAsync(r_zx, 0, ngb, stream);
+        cudaMemsetAsync(r_zz, 0, ngb, stream);
     }
 
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.src_pattern);
     for (int mm = nt; mm >= 1; --mm) {
+        src(mm - 1, stream);   // per-source wavelets: the pattern of step k
         const int k = mm - 1;
         // data + dirichlet^T on gA and the carried memory adjoints
         if (nrec > 0)
@@ -351,7 +376,53 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
             SWEEP_LAUNCH_ON(sem2d_illum_rec, gN, TPB, 0, stream, gA, inv_M, msn, illum, ng);
         SWEEP_LAUNCH_ON(sem2d_scale2_b, gN, TPB, 0, stream, kappa, gA, dt2, gw, ng, msn);   // gw = dt2 kappa gA
 
-        if (k >= 1) {
+        if (k >= 1 && elem) {
+            const float* chi_k = bs ? chi_lo : sch + static_cast<size_t>(k - 1) * ngB;
+            // the adjoint of k (into the gbkx / gbkz scratch), then the
+            // element transpose: psi carry, grad_inv_rho, G^T into lchi_G
+            SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_elem_step_T, gN, TPB, 0, stream,
+                gw, lzx, lzz, inv_Mg, bx, bz, gbkx, gbkz, ng);
+            if (l3) {
+                cudaMemsetAsync(lchi_G, 0, 3 * ngb, stream);
+            } else {
+                cudaMemsetAsync(lchi_G, 0, ngb, stream);
+                cudaMemsetAsync(lapx, 0, ngb, stream);
+                cudaMemsetAsync(lapz, 0, ngb, stream);
+            }
+            SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_elem_T, gE, m, sh_e, stream,
+                chi_k, gbkx, gbkz, elpsi, erow, eab, nbe, ibool, D, inv_rho, w1d,
+                ixx, ixz, iex, iez, mask_e, lchi_G, gInvRho, ngll, E, ng, msr);
+            if (bs) {
+                // w_sum^k with every memory read as zero (exact off the ring),
+                // then the reverse march and the ring pin as on the nodal form
+                if (kz == kx + ngB) {
+                    cudaMemsetAsync(kx, 0, 2 * ngb, stream);
+                } else {
+                    cudaMemsetAsync(kx, 0, ngb, stream); cudaMemsetAsync(kz, 0, ngb, stream);
+                }
+                SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_elem_div_f, gE, m, sh_e, stream,
+                    chi_k, nullptr, erow, eab, nbe, ibool, D, inv_rho, w1d, ixx, ixz,
+                    iex, iez, mask_e, kx, kz, ngll, E, ng, msr);
+                SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_elem_wsum, gN, TPB, 0, stream,
+                    kx, kz, inv_Mg, bx, bz, w_sum, ng);
+                if (k == 1) {
+                    cudaMemsetAsync(chi_km1, 0, ngb, stream);   // chi^0 = 0
+                } else {
+                    SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_newmark, gN, TPB, 0, stream,
+                        chi_lo, chi_hi, kappa, w_sum, inv_M, pattern, wavelet,
+                        k, dt2, chi_km1, ng, msn, ws);
+                    if (kdir > 0)
+                        SWEEP_LAUNCH_ON(sem2d_dirichlet_fill_b, gD, TPB, 0, stream, chi_km1, didx, kdir, ng);
+                    if (nband > 0)
+                        sem2d_band_load(h_chi, k - 2, band_g, chi_km1, nband, TPB, stream,
+                                        B, ng, e_chi);
+                }
+                if (nband > 0)
+                    SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_pin_wsum, dim3(bb, B), TPB, 0, stream,
+                        chi_hi, chi_lo, chi_km1, kappa, inv_M, pattern, wavelet,
+                        k, nullptr, dt2, band_g, nband, w_sum, ng, msn, ws);
+            }
+        } else if (k >= 1) {
             const size_t o = static_cast<size_t>(k - 1) * ngB;   // (nt, B, ng)
             // chi^k: the tape row (state after step k-1) or the marched level
             const float* chi_k = bs ? chi_lo : sch + o;
@@ -366,22 +437,7 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
                 const float* psx; const float* psz;
                 const float* zex; const float* zez;
                 if (bs) {
-                    // rebuild psi^{k-1}/zeta^{k-1}: zero outside the band (exact
-                    // there) + the saved band values.
-                    if (r4c) {
-                        cudaMemsetAsync(r_px, 0, 4 * ngb, stream);
-                    } else {
-                        cudaMemsetAsync(r_px, 0, ngb, stream);
-                        cudaMemsetAsync(r_pz, 0, ngb, stream);
-                        cudaMemsetAsync(r_zx, 0, ngb, stream);
-                        cudaMemsetAsync(r_zz, 0, ngb, stream);
-                    }
-                    if (nband > 0) {
-                        sem2d_band_load(h_px, k - 1, bi_x.idx, r_px, bi_x.n, TPB, stream, B, ng);
-                        sem2d_band_load(h_pz, k - 1, bi_z.idx, r_pz, bi_z.n, TPB, stream, B, ng);
-                        sem2d_band_load(h_zx, k - 1, bi_x.idx, r_zx, bi_x.n, TPB, stream, B, ng);
-                        sem2d_band_load(h_zz, k - 1, bi_z.idx, r_zz, bi_z.n, TPB, stream, B, ng);
-                    }
+                    // psi^{k-1} / zeta^{k-1}: the zeros (see the seed above)
                     psx = r_px; psz = r_pz; zex = r_zx; zez = r_zz;
                 } else {
                     psx = spx + o; psz = spz + o;
@@ -427,8 +483,15 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
                     if (kdir > 0)
                         SWEEP_LAUNCH_ON(sem2d_dirichlet_fill_b, gD, TPB, 0, stream, chi_km1, didx, kdir, ng);
                     if (nband > 0)
-                        sem2d_band_load(h_chi, k - 2, band_g, chi_km1, nband, TPB, stream, B, ng);
+                        sem2d_band_load(h_chi, k - 2, band_g, chi_km1, nband, TPB, stream,
+                                        B, ng, e_chi);
                 }
+                // w_sum^k on the band from chi^{k+1}, chi^k, chi^{k-1}, all
+                // exact there: what combine's kappa gradient reads
+                if (nband > 0)
+                    SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_pin_wsum, dim3(bb, B), TPB, 0, stream,
+                        chi_hi, chi_lo, chi_km1, kappa, inv_M, pattern, wavelet,
+                        k, nullptr, dt2, band_g, nband, w_sum, ng, msn, ws);
             }
         } else {
             cudaMemsetAsync(w_sum, 0, ngb, stream);
@@ -478,6 +541,7 @@ void acoustic_cpml_backward(const SemAcousticCpmlBackwardInputCore& in) {
 // gA<->gchi_k and the lpsi/lzeta pair rotation are the caller's, done by
 // re-pointing struct fields between steps. B == 1, save-all only.
 void acoustic_cpml_dd_bwd_pre(const SemAcousticCpmlBackwardInputCore& in, int64_t k) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_bwd_pre: no DD kernels for cpml_form=\"element\"");
     sweep::DeviceGuard guard(in.inv_M.device_index());
     cudaStream_t stream = sweep::current_stream();
     const int E = in.n_elements, ng = in.n_global, ngll = in.ngll;
@@ -486,6 +550,7 @@ void acoustic_cpml_dd_bwd_pre(const SemAcousticCpmlBackwardInputCore& in, int64_
     const int kdir = static_cast<int>(in.dirichlet_idx.numel());
     SWEEP_CHECK(in.B == 1, "acoustic_cpml_dd_bwd: DD is single-shot");
     const bool bs = in.bs != 0;
+    if (bs) sem2d_check_no_memory_rings(in, "acoustic_cpml_dd_bwd_pre");
     // the w_sum tape: nothing to rebuild at k >= 1 (bwd_mid runs step_T<true>,
     // the adjoint algebra alone, and bwd_end reads the row); no g6 to exchange
     const bool wt = !bs && in.save_w_sum.numel() > 0;
@@ -527,44 +592,21 @@ void acoustic_cpml_dd_bwd_pre(const SemAcousticCpmlBackwardInputCore& in, int64_
             cudaMemsetAsync(gax, 0, ngb, stream); cudaMemsetAsync(gaz, 0, ngb, stream);
         }
         // state^k: from the save-all tape, or -- under boundary saving --
-        // reconstructed (chi_lo carries the reverse march, the memories are
-        // zero outside the band and restored from the ring inside it)
+        // reconstructed: chi_lo carries the reverse march, and the memories
+        // are read as zero (r_*: exact outside the band, not ringed inside
+        // it; the w_sum they spoil there is pinned in bwd_mid)
         const float* chi_k = in.save_chi.data_ptr<float>() + o;
         const float* psx = in.save_psi_x.data_ptr<float>() + o;
         const float* psz = in.save_psi_z.data_ptr<float>() + o;
         if (bs) {
-            float* r_px = in.r_psi_x.data_ptr<float>();
-            float* r_pz = in.r_psi_z.data_ptr<float>();
-            float* r_zx = in.r_zeta_x.data_ptr<float>();
-            float* r_zz = in.r_zeta_z.data_ptr<float>();
-            const bool r4 = (r_pz == r_px + ng) && (r_zx == r_px + 2L * ng)
-                         && (r_zz == r_px + 3L * ng);
-            if (r4) {
-                cudaMemsetAsync(r_px, 0, 4 * ngb, stream);
-            } else {
-                cudaMemsetAsync(r_px, 0, ngb, stream);
-                cudaMemsetAsync(r_pz, 0, ngb, stream);
-                cudaMemsetAsync(r_zx, 0, ngb, stream);
-                cudaMemsetAsync(r_zz, 0, ngb, stream);
-            }
-            const int nband = static_cast<int>(in.band_idx.numel());
-            if (nband > 0) {
-                const long* bg = in.band_idx.data_ptr<int64_t>();
-                const int bk = in.band_kind;
-                const bool bsplit = in.band_split != 0;
-                const SemBandIdx bi_x = sem_band_idx(bsplit, in.band_idx_x, bg, nband);
-                const SemBandIdx bi_z = sem_band_idx(bsplit, in.band_idx_z, bg, nband);
-                sem2d_band_load(sem_hist(in.band_psi_x, in.band_scale, bk, 1, nt),
-                                k - 1, bi_x.idx, r_px, bi_x.n, TPB, stream);
-                sem2d_band_load(sem_hist(in.band_psi_z, in.band_scale, bk, 2, nt),
-                                k - 1, bi_z.idx, r_pz, bi_z.n, TPB, stream);
-                sem2d_band_load(sem_hist(in.band_zeta_x, in.band_scale, bk, 3, nt),
-                                k - 1, bi_x.idx, r_zx, bi_x.n, TPB, stream);
-                sem2d_band_load(sem_hist(in.band_zeta_z, in.band_scale, bk, 4, nt),
-                                k - 1, bi_z.idx, r_zz, bi_z.n, TPB, stream);
+            if (k == nt - 1) {      // nothing writes them: once per march
+                cudaMemsetAsync(in.r_psi_x.data_ptr<float>(), 0, ngb, stream);
+                cudaMemsetAsync(in.r_psi_z.data_ptr<float>(), 0, ngb, stream);
+                cudaMemsetAsync(in.r_zeta_x.data_ptr<float>(), 0, ngb, stream);
+                cudaMemsetAsync(in.r_zeta_z.data_ptr<float>(), 0, ngb, stream);
             }
             chi_k = in.chi_lo.data_ptr<float>();
-            psx = r_px; psz = r_pz;
+            psx = in.r_psi_x.data_ptr<float>(); psz = in.r_psi_z.data_ptr<float>();
         }
         const size_t sh_g = static_cast<size_t>(7 * m) * sizeof(float);
         SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_grads_f, E, m, sh_g, stream,
@@ -589,6 +631,7 @@ void acoustic_cpml_dd_bwd_pre(const SemAcousticCpmlBackwardInputCore& in, int64_
 }
 
 void acoustic_cpml_dd_bwd_mid(const SemAcousticCpmlBackwardInputCore& in, int64_t k) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_bwd_mid: no DD kernels for cpml_form=\"element\"");
     if (k < 1) return;
     sweep::DeviceGuard guard(in.inv_M.device_index());
     cudaStream_t stream = sweep::current_stream();
@@ -604,8 +647,8 @@ void acoustic_cpml_dd_bwd_mid(const SemAcousticCpmlBackwardInputCore& in, int64_
     float* lapx = in.lapx.data_ptr<float>(); float* lapz = in.lapz.data_ptr<float>();
     const float* chi_k = bs ? in.chi_lo.data_ptr<float>()
                             : in.save_chi.data_ptr<float>() + o;
-    // zeta^k: the tape, or the ring copies bwd_pre restored this step -- unread
-    // under the w_sum tape, where bwd_pre rebuilt nothing
+    // zeta^k: the tape, or the zeros of boundary saving (see bwd_pre) --
+    // unread under the w_sum tape, where bwd_pre rebuilt nothing
     const float* zex = wt ? nullptr
                           : bs ? in.r_zeta_x.data_ptr<float>()
                                : in.save_zeta_x.data_ptr<float>() + o;
@@ -650,11 +693,14 @@ void acoustic_cpml_dd_bwd_mid(const SemAcousticCpmlBackwardInputCore& in, int64_
     if (bs) {
         // Reverse-march chi one level: chi^{k-1} = 2 chi^k - chi^{k+1}
         // + dt2 (kappa w_sum^k + invM pat wav[k]), then dirichlet + the
-        // exact band restore. Every operation is POINTWISE, and w_sum came
-        // out of the already-exchanged assembly, so the march needs no
-        // extra interface exchange: both copies of a cut column carry the
-        // same inputs and therefore reproduce the same value. The caller
-        // rotates chi_hi/chi_lo/chi_km1 after this call.
+        // exact band restore, then w_sum^k pinned on the band to the three
+        // chi levels (sem2d_acoustic_cpml_pin_wsum; bwd_end's kappa gradient
+        // reads it). Every operation is POINTWISE, and w_sum came out of the
+        // already-exchanged assembly, so the march needs no extra interface
+        // exchange: both copies of a cut column carry the same inputs and
+        // the same band membership (dd._band_nodes), and therefore reproduce
+        // the same value. The caller rotates chi_hi/chi_lo/chi_km1 after
+        // this call.
         const float dt2m = static_cast<float>(in.dt * in.dt);
         float* chi_km1 = in.chi_km1.data_ptr<float>();
         const size_t ngbm = static_cast<size_t>(ng) * sizeof(float);
@@ -678,13 +724,24 @@ void acoustic_cpml_dd_bwd_mid(const SemAcousticCpmlBackwardInputCore& in, int64_
                 sem2d_band_load(
                     sem_hist(in.band_chi, in.band_scale, in.band_kind, 0, nt),
                     k - 2, in.band_idx.data_ptr<int64_t>(), chi_km1,
-                    nbandm, TPB, stream);
+                    nbandm, TPB, stream, 1, 0,
+                    sem_edge(true, in.band_edge_idx, in.band_edge, in.band_kind, nt, 1,
+                             "acoustic_cpml_dd_bwd_mid"));
         }
+        const int nbandp = static_cast<int>(in.band_idx.numel());
+        if (nbandp > 0)
+            SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_pin_wsum, (nbandp + TPB - 1) / TPB, TPB, 0, stream,
+                in.chi_hi.data_ptr<float>(), in.chi_lo.data_ptr<float>(), chi_km1,
+                in.kappa_node.data_ptr<float>(), in.inv_M.data_ptr<float>(),
+                in.src_pattern.data_ptr<float>(), in.wavelet.data_ptr<float>(),
+                static_cast<int>(k), nullptr, dt2m, in.band_idx.data_ptr<int64_t>(),
+                nbandp, in.w_sum.data_ptr<float>(), ng, 0, 0);
     }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
 
 void acoustic_cpml_dd_bwd_end(const SemAcousticCpmlBackwardInputCore& in, int64_t k) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_bwd_end: no DD kernels for cpml_form=\"element\"");
     sweep::DeviceGuard guard(in.inv_M.device_index());
     cudaStream_t stream = sweep::current_stream();
     const int ng = in.n_global, nt = in.nt;
@@ -872,7 +929,11 @@ void elastic_cpml_backward(const SemElasticCpmlBackwardInputCore& in) {
     }
 
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.pat_x, &in.pat_z);
     for (int n = nt - 1; n >= 0; --n) {
+        // per-source wavelets: the patterns of step n are rewritten with the
+        // first memset of the step that precedes their reads (r_Acc under
+        // boundary saving, sc_now otherwise)
         if (illum) {    // lam1 is the whole adjoint of u^{n+1}
             SWEEP_LAUNCH_ON(sem2d_illum_rec, gN, TPB, 0, stream, lam1_x, inv_M, 0, illum, ng);
             SWEEP_LAUNCH_ON(sem2d_illum_rec, gN, TPB, 0, stream, lam1_z, inv_M, 0, illum, ng);
@@ -897,10 +958,9 @@ void elastic_cpml_backward(const SemElasticCpmlBackwardInputCore& in) {
                 cudaMemsetAsync(r_rdz, 0, em2b, stream);
             }
             if (r_Acc_z == r_Acc_x + ngB) {
-                cudaMemsetAsync(r_Acc_x, 0, 2 * ngb, stream);
+                src.zero(n, true, stream, {{r_Acc_x, 2 * ngb}});
             } else {
-                cudaMemsetAsync(r_Acc_x, 0, ngb, stream);
-                cudaMemsetAsync(r_Acc_z, 0, ngb, stream);
+                src.zero(n, true, stream, {{r_Acc_x, ngb}, {r_Acc_z, ngb}});
             }
             SWEEP_LAUNCH_ON(sem2d_elastic_cpml_element, gE, m, shmem, stream,
                 u_lo_x, u_lo_z, u_hi_x, u_hi_z, ibool, D, lam, muv, lam2mu,
@@ -942,10 +1002,9 @@ void elastic_cpml_backward(const SemElasticCpmlBackwardInputCore& in) {
         const float* uxn = n >= 1 ? (bs ? u_lo_x : sux + static_cast<size_t>(n - 1) * ngB) : nullptr;
         const float* uzn = n >= 1 ? (bs ? u_lo_z : suz + static_cast<size_t>(n - 1) * ngB) : nullptr;
         if (z4) {                       // clears sc_now_{x,z} AND adj_{x,z}
-            cudaMemsetAsync(sc_now_x, 0, 4 * ngb, stream);
+            src.zero(n, !bs, stream, {{sc_now_x, 4 * ngb}});
         } else {
-            cudaMemsetAsync(sc_now_x, 0, ngb, stream);
-            cudaMemsetAsync(sc_now_z, 0, ngb, stream);
+            src.zero(n, !bs, stream, {{sc_now_x, ngb}, {sc_now_z, ngb}});
         }
         if (scp_a_z == scp_a_x + ngB) {  // holds in both rotation states
             cudaMemsetAsync(scp_a_x, 0, 2 * ngb, stream);
@@ -1220,6 +1279,35 @@ void fluid_solid_dd_bwd_c(const SemFluidSolidBackwardInputCore& in, int64_t k) {
         SWEEP_LAUNCH_ON(sem2d_ifc_pml_scr_add, (npp + TPB - 1) / TPB, TPB, 0, stream,
             in.ifc_pml_scr.data_ptr<float>(), in.ifc_pml_g.data_ptr<int64_t>(),
             in.lchi_G.data_ptr<float>(), npp, ng);
+    const int nband = bs ? static_cast<int>(in.band_idx.numel()) : 0;
+    if (nband > 0) {
+        // w_sum^k on the fluid ring from chi^{k+1}, chi^k, chi^{k-1} and
+        // s_ac^k (sem2d_acoustic_cpml_pin_wsum; see fluid_solid_backward):
+        // step_T above read the memories as zero. Here, before march_asm's
+        // chi_dd and bwd_d's kappa gradient read it. chi_km1 is free until
+        // march_fin rewrites it. Pointwise on inputs that are already summed
+        // (w_sum from the exchanged gathers, s_ac exchanged after bwd_a), and
+        // the ring is sliced from the global one, so both copies of a cut
+        // node agree.
+        const int nt = in.nt;
+        const float dt2 = static_cast<float>(in.dt * in.dt);
+        const long* bg = in.band_idx.data_ptr<int64_t>();
+        float* chi_km1 = in.chi_km1.data_ptr<float>();
+        if (k == 1) {
+            cudaMemsetAsync(chi_km1, 0, ngb, stream);   // chi^0 = 0
+        } else {
+            sem2d_band_load(sem_hist(in.band_chi, in.band_scale, in.band_kind, 0, nt),
+                            k - 2, bg, chi_km1, nband, TPB, stream, 1, 0,
+                            sem_edge(true, in.band_edge_idx, in.band_edge, in.band_kind,
+                                     nt, 1, "fluid_solid_dd_bwd_c"));
+        }
+        SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_pin_wsum, (nband + TPB - 1) / TPB, TPB, 0, stream,
+            in.chi_hi.data_ptr<float>(), in.chi_lo.data_ptr<float>(), chi_km1,
+            in.ac_kappa.data_ptr<float>(), in.ac_inv_M.data_ptr<float>(),
+            in.pat_chi.data_ptr<float>(), in.wavelet.data_ptr<float>(),
+            static_cast<int>(k), in.s_ac.data_ptr<float>(), dt2, bg, nband,
+            in.w_sum.data_ptr<float>(), ng, 0, 0);
+    }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1379,8 +1467,10 @@ void fluid_solid_dd_bwd_e(const SemFluidSolidBackwardInputCore& in, int64_t k) {
 // Three extra entries wrap the reverse step when bs != 0:
 //   recon     : re-anchor on the forward's checkpoint (the coupled reverse
 //               march accumulates error the acoustic/elastic ones do not --
-//               see AcousticElasticSEM2D) and restore the C-PML memories
-//               of step k-1 from the rings. Purely local -- no exchange.
+//               see AcousticElasticSEM2D); on the first reverse step, zero
+//               the fluid C-PML memories the reverse step reads (they are
+//               not ringed: bwd_c pins the band's w_sum to the chi ring).
+//               Purely local -- no exchange.
 //   march_asm : recompute chi_dd^k, the solid force and this step's element
 //               histories + Acc. Acc is an ASSEMBLY and ifc_el writes the
 //               interface nodes, so this is the one place boundary saving
@@ -1395,7 +1485,6 @@ void fluid_solid_dd_bwd_recon(const SemFluidSolidBackwardInputCore& in, int64_t 
     cudaStream_t stream = sweep::current_stream();
     const int E = in.n_elements, ng = in.n_global, ngll = in.ngll;
     const int m = ngll * ngll, nt = in.nt;
-    const int TPB = 256;
     const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
     const int Kck = in.ckpt_every;
     if (Kck > 0 && (k + 1) % Kck == 0) {
@@ -1419,24 +1508,12 @@ void fluid_solid_dd_bwd_recon(const SemFluidSolidBackwardInputCore& in, int64_t 
                                 cudaMemcpyDeviceToDevice, stream);
         }
     }
-    float* r[4] = {in.r_psi_x.data_ptr<float>(), in.r_psi_z.data_ptr<float>(),
-                   in.r_zeta_x.data_ptr<float>(), in.r_zeta_z.data_ptr<float>()};
-    const bool r4 = (r[1] == r[0] + ng) && (r[2] == r[0] + 2L * ng)
-                 && (r[3] == r[0] + 3L * ng);
-    if (r4) {
-        cudaMemsetAsync(r[0], 0, 4 * ngb, stream);
-    } else {
+    if (k == nt - 1) {
+        sem2d_fs_check_no_memory_rings(in, "fluid_solid_dd_bwd");
+        // zero once: nothing in the reverse step writes them
+        float* r[4] = {in.r_psi_x.data_ptr<float>(), in.r_psi_z.data_ptr<float>(),
+                       in.r_zeta_x.data_ptr<float>(), in.r_zeta_z.data_ptr<float>()};
         for (int j = 0; j < 4; ++j) cudaMemsetAsync(r[j], 0, ngb, stream);
-    }
-    const int nband = static_cast<int>(in.band_idx.numel());
-    if (k >= 1 && nband > 0) {
-        const long* bg = in.band_idx.data_ptr<int64_t>();
-        const Buf* rg[4] = {&in.band_psi_x, &in.band_psi_z,
-                                      &in.band_zeta_x, &in.band_zeta_z};
-        for (int j = 0; j < 4; ++j)   // ring slots 1..4 (0 is chi)
-            sem2d_band_load(
-                sem_hist(*rg[j], in.band_scale, in.band_kind, j + 1, nt),
-                k - 1, bg, r[j], nband, TPB, stream);
     }
     if (k == 0) {
         // step 0's element histories are identically zero (u starts at rest)
@@ -1611,7 +1688,9 @@ void fluid_solid_dd_bwd_march_fin(const SemFluidSolidBackwardInputCore& in,
             sem2d_band_load(
                 sem_hist(in.band_chi, in.band_scale, bk, 0, nt),
                 k - 2, in.band_idx.data_ptr<int64_t>(),
-                in.chi_km1.data_ptr<float>(), nband, TPB, stream);
+                in.chi_km1.data_ptr<float>(), nband, TPB, stream, 1, 0,
+                sem_edge(true, in.band_edge_idx, in.band_edge, bk, nt, 1,
+                         "fluid_solid_dd_bwd_march_fin"));
     }
     SWEEP_CUDA_CHECK(cudaGetLastError());
 }
@@ -2010,10 +2089,9 @@ void fluid_solid_backward(const SemFluidSolidBackwardInputCore& in) {
     const long* band_g = nband > 0 ? in.band_idx.data_ptr<int64_t>() : nullptr;
     const int bkind = in.band_kind;
     const SemBandHist h_chi = bs ? sem_hist(in.band_chi, in.band_scale, bkind, 0, nt, B) : SemBandHist();
-    const SemBandHist h_px = bs ? sem_hist(in.band_psi_x, in.band_scale, bkind, 1, nt, B) : SemBandHist();
-    const SemBandHist h_pz = bs ? sem_hist(in.band_psi_z, in.band_scale, bkind, 2, nt, B) : SemBandHist();
-    const SemBandHist h_zx = bs ? sem_hist(in.band_zeta_x, in.band_scale, bkind, 3, nt, B) : SemBandHist();
-    const SemBandHist h_zz = bs ? sem_hist(in.band_zeta_z, in.band_scale, bkind, 4, nt, B) : SemBandHist();
+    const SemBandEdge e_chi = sem_edge(bs, in.band_edge_idx, in.band_edge, bkind, nt, B,
+                                       "fluid_solid_backward");
+    if (bs) sem2d_fs_check_no_memory_rings(in, "fluid_solid_backward");
     const int nbn = bs ? static_cast<int>(in.band_node_idx.numel()) : 0;
     const int nbe = bs ? static_cast<int>(in.band_elem_idx.numel()) : 0;
     const long* bnode = bs ? in.band_node_idx.data_ptr<int64_t>() : nullptr;
@@ -2142,9 +2220,18 @@ void fluid_solid_backward(const SemFluidSolidBackwardInputCore& in) {
         cudaMemcpyAsync(u_hi_z, in.fin_uz.data_ptr<float>(), ngb, cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(u_lo_x, in.fin_ux_prev.data_ptr<float>(), ngb, cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(u_lo_z, in.fin_uz_prev.data_ptr<float>(), ngb, cudaMemcpyDeviceToDevice, stream);
+        // the fluid C-PML memories the reverse step reads: zero, and nothing
+        // in the loop writes them (they are not ringed; the band's w_sum is
+        // pinned to the chi ring instead, below)
+        cudaMemsetAsync(r_px, 0, ngb, stream);
+        cudaMemsetAsync(r_pz, 0, ngb, stream);
+        cudaMemsetAsync(r_zx, 0, ngb, stream);
+        cudaMemsetAsync(r_zz, 0, ngb, stream);
     }
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.pat_chi, &in.pat_x, &in.pat_z);
     for (int mm = nt; mm >= 1; --mm) {
+        src(mm - 1, stream);   // per-source wavelets: the patterns of step k
         const int k = mm - 1;
         if (bs) {
             // Re-anchor the reverse march on the forward's checkpoint: the
@@ -2162,24 +2249,6 @@ void fluid_solid_backward(const SemFluidSolidBackwardInputCore& in) {
                     cudaMemcpyAsync(u_lo_x, in.ck_ux_prev.data_ptr<float>() + co, ngb, cudaMemcpyDeviceToDevice, stream);
                     cudaMemcpyAsync(u_lo_z, in.ck_uz_prev.data_ptr<float>() + co, ngb, cudaMemcpyDeviceToDevice, stream);
                 }
-            }
-            // rebuild the acoustic memories at level k: zero outside the band
-            // (exact there), band values inside. state^k = ring row k-1.
-            const bool r4c2 = (r_pz == r_px + ngB) && (r_zx == r_px + 2 * ngB)
-                           && (r_zz == r_px + 3 * ngB);
-            if (r4c2) {
-                cudaMemsetAsync(r_px, 0, 4 * ngb, stream);
-            } else {
-                cudaMemsetAsync(r_px, 0, ngb, stream);
-                cudaMemsetAsync(r_pz, 0, ngb, stream);
-                cudaMemsetAsync(r_zx, 0, ngb, stream);
-                cudaMemsetAsync(r_zz, 0, ngb, stream);
-            }
-            if (k >= 1 && nband > 0) {
-                sem2d_band_load(h_px, k - 1, band_g, r_px, nband, TPB, stream, B, ng);
-                sem2d_band_load(h_pz, k - 1, band_g, r_pz, nband, TPB, stream, B, ng);
-                sem2d_band_load(h_zx, k - 1, band_g, r_zx, nband, TPB, stream, B, ng);
-                sem2d_band_load(h_zz, k - 1, band_g, r_zz, nband, TPB, stream, B, ng);
             }
             if (k == 0) {
                 // step 0's element histories are identically zero (u starts
@@ -2272,6 +2341,25 @@ void fluid_solid_backward(const SemFluidSolidBackwardInputCore& in) {
                     chi_k, gbxp, gbzp, gbkx, gbkz, gbax, gbaz, ibool, D, ac_ir, w1d,
                     ixx, ixz, iex, iez, ac_me, lchi_G, lapx, lapz, gAcIR, ngll, E,
                     ng, 0);
+                if (bs && nband > 0) {
+                    // w_sum^k on the fluid ring from chi^{k+1}, chi^k, chi^{k-1}
+                    // and s_ac^k (sem2d_acoustic_cpml_pin_wsum): the memories
+                    // above were read as zero. Before the kappa gradient and
+                    // the march both read it, so the solid force at a ring
+                    // node gets the forward's chi_dd too. chi_km1 is free
+                    // here (the march below rewrites it) and holds chi^{k-1}
+                    // on the ring after the load.
+                    if (k == 1) {
+                        cudaMemsetAsync(chi_km1, 0, ngb, stream);   // chi^0 = 0
+                    } else {
+                        sem2d_band_load(h_chi, k - 2, band_g, chi_km1, nband, TPB, stream,
+                                        B, ng, e_chi);
+                    }
+                    SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_pin_wsum,
+                        dim3((nband + TPB - 1) / TPB, B), TPB, 0, stream,
+                        chi_hi, chi_lo, chi_km1, ac_kp, ac_iM, pat_chi, wav, k, s_ac,
+                        dt2, band_g, nband, w_sum, ng, 0, wst);
+                }
             } else {
                 cudaMemsetAsync(w_sum, 0, ngb, stream);
                 cudaMemsetAsync(lchi_G, 0, ngb, stream);
@@ -2382,7 +2470,8 @@ void fluid_solid_backward(const SemFluidSolidBackwardInputCore& in) {
                 if (kdir > 0)
                     SWEEP_LAUNCH_ON(sem2d_dirichlet_fill_b, gD, TPB, 0, stream, chi_km1, didx, kdir, ng);
                 if (nband > 0)
-                    sem2d_band_load(h_chi, k - 2, band_g, chi_km1, nband, TPB, stream, B, ng);
+                    sem2d_band_load(h_chi, k - 2, band_g, chi_km1, nband, TPB, stream,
+                                    B, ng, e_chi);
             }
         }
 

@@ -67,7 +67,8 @@ from .propagator import (SEMPropagator, PointStamp, PointStamp3D, EdgeStamp, Gra
 from .prop_base import PropSEM
 from .plane_wave import PlaneWave
 from .boundary_saving import run_boundary_saved
-from .discretization import suggest_discretization, SEMDiscretization
+from .discretization import (suggest_discretization, SEMDiscretization, suggest_grading,
+                             SEMGrading)
 
 __all__ = [
     "PlaneWave",
@@ -113,5 +114,7 @@ __all__ = [
     "PropSEM",
     "run_boundary_saved",
     "suggest_discretization",
+    "suggest_grading",
+    "SEMGrading",
     "SEMDiscretization",
 ]

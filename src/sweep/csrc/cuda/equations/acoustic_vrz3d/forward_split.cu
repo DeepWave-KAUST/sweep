@@ -95,6 +95,9 @@ __global__ void __launch_bounds__(256) vrz3d_fwd_shell(
 {
     int ix, iy, iz, b;
     if (!fdtd::box_cell(reg, solver.B, ix, iy, iz, b)) return;
+    constexpr bool is_runtime = (Order == -1);
+    constexpr int  m_static  = is_runtime ? 0 : (Order / 2);
+    const int halo = is_runtime ? solver.M : m_static;
     const bool on_x = ix < clear.xlo || ix >= clear.xhi;
     const bool on_y = iy < clear.ylo || iy >= clear.yhi;
     const bool on_z = iz < clear.zlo || iz >= clear.zhi;
@@ -133,10 +136,10 @@ __global__ void __launch_bounds__(256) vrz3d_fwd_shell(
     // per axis: the CPML terms, or (clear axis) exactly what they reduce to
     float wx = lap_x, px = dudx;
     if (on_x) {
-        float dpsixdx = gradient<3, Order, X>(f.psix, ix, iy, iz, grad_ctx);
-        float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
+        float daipsix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, idx, grad_ctx.sx,
+                                                 halo, grad_ctx.coeff, grad_ctx.dx);
         float ax_ = cpml.ax[ix], bx_ = cpml.bx[ix];
-        float tmpx = ((1.0f + bx_) * lap_x + cpml.dbxdx[ix] * dudx) + daxdx * f.psix[idx] + ax_ * dpsixdx;
+        float tmpx = ((1.0f + bx_) * lap_x + cpml.dbxdx[ix] * dudx) + daipsix_dx;
         float psixn = bx_ * dudx + ax_ * f.psix[idx];
         float zetaxn = bx_ * tmpx + ax_ * f.zetax[idx];
         wx = (1.0f + bx_) * tmpx + ax_ * f.zetax[idx];
@@ -146,10 +149,10 @@ __global__ void __launch_bounds__(256) vrz3d_fwd_shell(
     }
     float wy = lap_y, py = dudy;
     if (on_y) {
-        float dpsiydy = gradient<3, Order, Y>(f.psiy, ix, iy, iz, grad_ctx);
-        float daydy = gradient<2, Order, X>(cpml.ay, iy, 0, 0, grad_ctx_y);
+        float daipsiy_dy = fused_d_aPsi<Order>(cpml.ay, f.psiy, iy, idx, grad_ctx.sy,
+                                                 halo, grad_ctx.coeff, grad_ctx.dy);
         float ay_ = cpml.ay[iy], by_ = cpml.by[iy];
-        float tmpy = ((1.0f + by_) * lap_y + cpml.dbydy[iy] * dudy) + daydy * f.psiy[idx] + ay_ * dpsiydy;
+        float tmpy = ((1.0f + by_) * lap_y + cpml.dbydy[iy] * dudy) + daipsiy_dy;
         float psiyn = by_ * dudy + ay_ * f.psiy[idx];
         float zetayn = by_ * tmpy + ay_ * f.zetay[idx];
         wy = (1.0f + by_) * tmpy + ay_ * f.zetay[idx];
@@ -159,10 +162,10 @@ __global__ void __launch_bounds__(256) vrz3d_fwd_shell(
     }
     float wz = lap_z, pz = dudz;
     if (on_z) {
-        float dpsizdz = gradient<3, Order, Z>(f.psiz, ix, iy, iz, grad_ctx);
-        float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
+        float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, idx, grad_ctx.sz,
+                                                 halo, grad_ctx.coeff, grad_ctx.dz);
         float az_ = cpml.az[iz], bz_ = cpml.bz[iz];
-        float tmpz = ((1.0f + bz_) * lap_z + cpml.dbzdz[iz] * dudz) + dazdz * f.psiz[idx] + az_ * dpsizdz;
+        float tmpz = ((1.0f + bz_) * lap_z + cpml.dbzdz[iz] * dudz) + daipsiz_dz;
         float psizn = bz_ * dudz + az_ * f.psiz[idx];
         float zetazn = bz_ * tmpz + az_ * f.zetaz[idx];
         wz = (1.0f + bz_) * tmpz + az_ * f.zetaz[idx];
@@ -303,10 +306,10 @@ template<int Order>
 void launch_fwd(const FwdArgs& a, const SolverContext& ctx)
 {
     const Box all = fdtd::computed_box(ctx);
-    // interior = the physical box less the db leak cell next to each band
-    // (in_cpml_3d false) within the x range: the shell's per-axis CPML terms
-    // carry db = np.gradient(b), nonzero on that cell (dropping it reflected)
-    const Box in = fdtd::intersect(fdtd::phys_box(ctx, 1), all);
+    // interior = the physical box less the halo cells next to each band: the
+    // shell's per-axis CPML terms carry the fused d(a psi), whose taps reach M
+    // cells past the band (and db = np.gradient(b), nonzero on the first one)
+    const Box in = fdtd::intersect(fdtd::phys_box(ctx, ctx.M), all);
     if (!fdtd::empty(in)) {
         const auto L = fdtd::box_launch(in, ctx.B, fdtd::kBoxBlock);
         SWEEP_LAUNCH_ROWS((vrz3d_fwd_interior<Order>), Vrz3dFwdInteriorRows<Order>::run, L.grid, L.block,
@@ -324,10 +327,13 @@ void launch_fwd(const FwdArgs& a, const SolverContext& ctx)
 template<int Order>
 void launch_nopml(const FwdArgs& a, const SolverContext& ctx)
 {
-    // the reconstruction box: the physical box, one cell in from each non-cut face
-    const Box box{ctx.phys_x0() + (ctx.cut_x_lo() ? 0 : 1), ctx.phys_x1() - (ctx.cut_x_hi() ? 0 : 1),
-                  ctx.phys_y0() + (ctx.cut_y_lo() ? 0 : 1), ctx.phys_y1() - (ctx.cut_y_hi() ? 0 : 1),
-                  ctx.phys_z0() + (ctx.cut_z_lo() ? 0 : 1), ctx.phys_z1() - (ctx.cut_z_hi() ? 0 : 1)};
+    // the reconstruction box: the physical box, M cells in from each non-cut
+    // face -- the cells the fused CPML term d(a psi) reaches are restored from
+    // the shell (offset -(M-1), width 2M-1; backward.cu) instead
+    const int m = ctx.M;
+    const Box box{ctx.phys_x0() + (ctx.cut_x_lo() ? 0 : m), ctx.phys_x1() - (ctx.cut_x_hi() ? 0 : m),
+                  ctx.phys_y0() + (ctx.cut_y_lo() ? 0 : m), ctx.phys_y1() - (ctx.cut_y_hi() ? 0 : m),
+                  ctx.phys_z0() + (ctx.cut_z_lo() ? 0 : m), ctx.phys_z1() - (ctx.cut_z_hi() ? 0 : m)};
     if (fdtd::empty(box)) return;
     const auto L = fdtd::box_launch(box, ctx.B, fdtd::kBoxBlock);
     SWEEP_LAUNCH_ROWS((vrz3d_nopml_box<Order>), Vrz3dNopmlBoxRows<Order>::run, L.grid, L.block,

@@ -19,7 +19,7 @@ from __future__ import annotations
 import torch
 
 from ..cdrive import (Alloc, check_filled, dims, fill, give, grads_or_none,
-                      need_backward, put, take)
+                      need_backward, put, refuse_c_create_graph, take)
 from .vs_chunks import backward_chunks, chunk_of, forward_chunks
 
 _GEOM = ("ibool", "D", "wJ", "ixx", "ixz", "iex", "iez", "qmask", "pin_n", "slot_elem",
@@ -105,6 +105,7 @@ class _SEMBiot2DC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, gseis):
+        refuse_c_create_graph()
         import sweep._C as _C
         wavelet, *leaves = ctx.saved_tensors
         c, carry = ctx.c, ctx.carry

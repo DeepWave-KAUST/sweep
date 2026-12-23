@@ -4,7 +4,9 @@ saved and back-propagated.
 
 Covers: bit-exact degeneration when the tail covers the whole record,
 steady-state margin convergence of the truncated gradient, storage parity,
-the 3-D backend, and the unsupported-combination guards.
+the 3-D backend, and the unsupported-combination guards. The truncated gradient
+is compared with the save-all tape of impl='c' by the relative L2 error (bounds and
+measured values at the ``*_TOL`` below).
 """
 import numpy as np
 import pytest
@@ -18,6 +20,18 @@ if not torch.cuda.is_available():
 
 DEV = torch.device("cuda:0")
 
+# Bounds on the relative L2 error of the truncated gradient against the save-all tape.
+# MARGIN_TOL: 2-D, a tail of 300 + (0, 200, 600) steps of which the misfit reads the
+# last 300; TAIL3D_TOL: 3-D, a tail of 300 steps, the misfit reading the last 120.
+# What they bound is the truncation's own error, bit-reproducible run to run and the
+# same on an RTX 6000 Ada and an A100: 0.60, 9.5e-2 and 1.6e-4 at the margins 0, 200
+# and 600 (the untruncated ring 2.1e-7), 1.9e-5 in 3-D (untruncated 1.9e-7). The
+# bounds are about 3x, except at margin 0: there the truncation drops 60% of the
+# gradient by design and 3x would pass a zero gradient (rel 1), so the bound sits just
+# above it.
+MARGIN_TOL = (0.7, 0.3, 5e-4)
+TAIL3D_TOL = 6e-5
+
 
 def _steady_wavelet(nt, dt, f=10.0, rise=0.3):
     t = np.arange(nt) * dt
@@ -26,9 +40,11 @@ def _steady_wavelet(nt, dt, f=10.0, rise=0.3):
                            device=DEV)[None]
 
 
-def _grad_2d(tail, nt=1200, n_probe=300, storage="gpu"):
+def _grad_2d(tail, nt=1200, n_probe=300, storage="gpu", bs=True):
+    """The gradient with boundary saving (truncated to the last ``tail`` steps when
+    given), or with the save-all tape (``bs=False``)."""
     torch.manual_seed(0)
-    cfg = {"enabled": True, "storage": storage}
+    cfg = {"enabled": True, "storage": storage} if bs else {"enabled": False}
     if tail:
         cfg["tail_steps"] = tail
     shape, abcn, dt = (140, 160), 20, 1e-3
@@ -50,9 +66,10 @@ def _grad_2d(tail, nt=1200, n_probe=300, storage="gpu"):
     return vp.grad.detach().clone()
 
 
-def _cos(a, b):
-    return torch.nn.functional.cosine_similarity(
-        a.double().flatten(), b.double().flatten(), dim=0).item()
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm())
 
 
 def test_tail_covering_full_record_is_bitwise():
@@ -62,13 +79,13 @@ def test_tail_covering_full_record_is_bitwise():
 
 
 def test_steady_state_margin_convergence():
-    g_full = _grad_2d(None)
-    cs = [_cos(_grad_2d(300 + m), g_full) for m in (0, 200, 600)]
+    g_full = _grad_2d(None, bs=False)
+    rs = [_rel(_grad_2d(300 + m), g_full) for m in (0, 200, 600)]
     # truncation discards only the adjoint x ring-up-transient correlation;
     # with a growing drain margin the gradient converges to the full one
-    assert cs[0] > 0.98
-    assert cs[-1] > 0.9995
-    assert cs == sorted(cs)
+    for r, tol in zip(rs, MARGIN_TOL):
+        assert r <= tol, f"margins 0/200/600: rel {rs}"
+    assert rs == sorted(rs, reverse=True), f"not converging: rel {rs}"
 
 
 def test_storage_parity_gpu_cpu():
@@ -77,29 +94,32 @@ def test_storage_parity_gpu_cpu():
     assert torch.equal(g_gpu, g_cpu)
 
 
-def test_3d_tail_and_margin():
-    def g3(tail):
-        torch.manual_seed(0)
-        cfg = {"enabled": True, "storage": "gpu"}
-        if tail:
-            cfg["tail_steps"] = tail
-        nt, dt, shape, abcn = 400, 1e-3, (56, 48, 56), 12
-        eq = Acoustic3D(spatial_order=4, device=DEV, backend="torch")
-        p = PropTorch(eq, backend="torch", impl="c", shape=shape, dev=DEV,
-                      dh=10.0, dt=dt, nt=nt, abcn=abcn,
-                      boundary_saving_config=cfg, use_ckpt=False)
-        z = torch.linspace(0, 1, shape[0], device=DEV)
-        vp = (1800 + 600 * z)[:, None, None].expand(shape).contiguous()
-        vp = vp.clone().requires_grad_(True)
-        src = np.array([[[24, 24, 28]]], dtype=np.int64)
-        rec = np.array([[[14, 24, x] for x in range(6, 50, 4)]], dtype=np.int64)
-        syn = p(_steady_wavelet(nt, dt, rise=0.15), src, rec, models=[vp])
-        (syn[:, -120:] ** 2).sum().backward()
-        return vp.grad.detach().clone()
+def _grad_3d(tail, bs=True):
+    """As ``_grad_2d``, on a 3-D grid of 400 steps, the misfit reading the last 120."""
+    torch.manual_seed(0)
+    cfg = {"enabled": True, "storage": "gpu"} if bs else {"enabled": False}
+    if tail:
+        cfg["tail_steps"] = tail
+    nt, dt, shape, abcn = 400, 1e-3, (56, 48, 56), 12
+    eq = Acoustic3D(spatial_order=4, device=DEV, backend="torch")
+    p = PropTorch(eq, backend="torch", impl="c", shape=shape, dev=DEV,
+                  dh=10.0, dt=dt, nt=nt, abcn=abcn,
+                  boundary_saving_config=cfg, use_ckpt=False)
+    z = torch.linspace(0, 1, shape[0], device=DEV)
+    vp = (1800 + 600 * z)[:, None, None].expand(shape).contiguous()
+    vp = vp.clone().requires_grad_(True)
+    src = np.array([[[24, 24, 28]]], dtype=np.int64)
+    rec = np.array([[[14, 24, x] for x in range(6, 50, 4)]], dtype=np.int64)
+    syn = p(_steady_wavelet(nt, dt, rise=0.15), src, rec, models=[vp])
+    (syn[:, -120:] ** 2).sum().backward()
+    return vp.grad.detach().clone()
 
-    g_full = g3(None)
-    assert torch.equal(g_full, g3(400 + 9))
-    assert _cos(g3(120 + 180), g_full) > 0.999
+
+def test_3d_tail_and_margin():
+    g_bs = _grad_3d(None)
+    assert torch.equal(g_bs, _grad_3d(400 + 9))
+    r = _rel(_grad_3d(120 + 180), _grad_3d(None, bs=False))
+    assert r <= TAIL3D_TOL, f"3-D tail of 300 vs full tape rel {r:.2e}"
 
 
 def test_guards():

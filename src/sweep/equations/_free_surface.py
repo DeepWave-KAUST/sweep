@@ -438,6 +438,23 @@ def zero_above_topo(u, iz_surf, axis):
     return u.masked_fill(mask, 0.0)
 
 
+# Moduli in Pa (~1e10) times this are of order one.  The surface-row coefficients
+# are ratios such as mu (lam+mu) / (lam+2mu); formed in Pa, their backward divides
+# the adjoint by 1e10 (1e19 for a squared denominator) before multiplying it back,
+# and at ordinary wavelet amplitudes that quotient falls below float32's smallest
+# number: the surface row of the model gradient came out wrong or zero.  Scaling
+# numerator and denominator by the same power of two rounds nothing, so the
+# coefficient, and every gradient that did not underflow, keeps its bits.
+MODULUS_SCALE = 2.0 ** -32
+
+
+def fs_tangential_modulus(lame_lambda, lame_mu, lame_lambda_2mu):
+    """``4 mu (lam+mu) / (lam+2mu)``, the surface-row modulus of the tangential
+    normal stress at zero normal traction."""
+    return ((4.0 * MODULUS_SCALE) * lame_mu * (lame_lambda + lame_mu)
+            / (MODULUS_SCALE * lame_lambda_2mu))
+
+
 def fs_sxx_correction(sxx, sxx_pre, dt, c_surf, vx_x, top_halo, axis=-2):
     """Robertsson free-surface sigma_xx correction, shared across the staggered
     elastic equations (Elastic, DASMu, ElasticVR).

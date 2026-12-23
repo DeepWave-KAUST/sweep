@@ -76,6 +76,10 @@ struct ForwardInput {
     // matching fields (a C ABI field is never removed), so these stay too.
     torch::Tensor topo_category;
     bool use_apm = false;
+    // Acoustic 2-D (impl='c'): advance a step as ONE launch over the tile
+    // (the kernel visco_acoustic2d uses) instead of the interior box plus the
+    // CPML ring.  CUDAOptions(step_launch='fused'); false = 'split'.
+    bool single_step_launch = false;
 
     unsigned int nt;
     float dt;
@@ -274,6 +278,10 @@ struct BackwardInput {
     bool has_topo = false;
     torch::Tensor topo_category;
     bool use_apm = false;
+    // Acoustic 2-D (impl='c'): advance a step as ONE launch over the tile
+    // (the kernel visco_acoustic2d uses) instead of the interior box plus the
+    // CPML ring.  CUDAOptions(step_launch='fused'); false = 'split'.
+    bool single_step_launch = false;
     bool checkpoint_on_cpu = false;
     bool boundary_on_cpu = false;
     bool boundary_on_disk = false;

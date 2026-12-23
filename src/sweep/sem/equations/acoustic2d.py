@@ -270,6 +270,11 @@ class AcousticSEM2D(DerivedInitState, DirichletNodes):
     # Ringing the memories (AcousticSEM3D) is exact too, but 2.6-3.4x the ring,
     # and worse with a bf16/int8 one (1.8e-3 against 1.2e-4, bf16).
     bs_pin_fields: ClassVar[tuple] = (0,)
+    # a bf16 / int8 ring keeps its nodes on the model exact: the pin reads
+    # their second time difference (boundary_saving.ring_exact_positions).
+    # Without that an int8 ring moved the vp gradient by 1.1e-4 (rim) and
+    # 2.2e-4 (full) against the full tape, with it by 1e-15 (float64, 49x65).
+    bs_exact_edge: ClassVar[bool] = True
 
     def reverse_step(self, fields, src, dt):
         u_ip1, u_i = fields[0], fields[1]

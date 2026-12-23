@@ -61,6 +61,7 @@ class PseudoelasticP(Elastic):
     supports_boundary_saving_eager = False        # the projection reads the whole grid
     supports_boundary_saving_c = False
     supports_batched_models = False
+    HALO_WALL_IN_STEP = False   # eager-only: no compiled kernel whose halo the step has to match
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch'):
         """Build the pure P-mode operator.

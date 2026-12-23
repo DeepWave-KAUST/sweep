@@ -16,6 +16,7 @@ import itertools
 import numpy as np
 
 from ._invariants import once
+from ._halo_wall import halo_wall
 from .base import FirstOrderEquation
 from .cuda_layout import CUDALayoutSpec, record_multi
 from .elastic import Elastic
@@ -354,6 +355,7 @@ class ViscoElastic(FirstOrderEquation):
     # elastic pieces are reused by composition instead.
     C_NAME = "visco_elastic2d"
     default_pml_type = "cpmls"   # staggered-grid CPML (8 profiles)
+    HALO_WALL_IN_STEP = True
     supports_per_edge_free_surface = True
     takes_invariants = True
     supports_per_edge_free_surface_c = True
@@ -496,6 +498,10 @@ class ViscoElastic(FirstOrderEquation):
          m_vxx, m_vxz, m_vzx, m_vzz,
          m_txxx, m_txxz, m_tzzx, m_tzzz,
          m_txzx, m_txzz) = elastic_velocity_substep(*base, **kw)
+        # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP);
+        # the memory variables are never differentiated, so they need no wall
+        keep = getattr(self, "halo_keep", None)
+        vx, vz = halo_wall(keep, vx, vz)
 
         exx, ezz, vx_z, vz_x, m_vxx, m_vzz = elastic_velocity_gradients(
             vx, vz, m_vxx, m_vzz,
@@ -556,6 +562,7 @@ class ViscoElastic(FirstOrderEquation):
 
         if free_surface:
             szz, sxz, sxx = self._fs_zero_traction(szz, sxz, sxx)
+        sxx, szz, sxz = halo_wall(keep, sxx, szz, sxz)
 
         return (
             vx, vz, sxx, szz, sxz,

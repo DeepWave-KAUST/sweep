@@ -40,6 +40,7 @@ from .fields import FieldSpec, ModelSpec
 from ._registry import register_equation
 from ._cpml import cpml_update
 from ._invariants import once
+from ._halo_wall import halo_wall
 
 def step_vti_2d(
     vx, vz, sH, sV,
@@ -49,6 +50,7 @@ def step_vti_2d(
     pml=None,
     free_surface=False,
     invariants=None,
+    halo_keep=None,
 ):
     """One leapfrog time step of the 2-D acoustic VTI system.
 
@@ -91,6 +93,8 @@ def step_vti_2d(
 
     vx = vx + once(invariants, "dt*inv_rho", lambda: dt * inv_rho) * dsH_dx
     vz = vz + once(invariants, "dt*inv_rho", lambda: dt * inv_rho) * dsV_dz
+    # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP)
+    vx, vz = halo_wall(halo_keep, vx, vz)
 
     # --- stress update ---
     # dvx/dx at cell centre (i, j)
@@ -104,6 +108,7 @@ def step_vti_2d(
 
     sH = sH + dt * (c11 * dvx_dx + c13 * dvz_dz)
     sV = sV + dt * (c13 * dvx_dx + c33 * dvz_dz)
+    sH, sV = halo_wall(halo_keep, sH, sV)
 
     return vx, vz, sH, sV, m_sHx, m_sVz, m_vxx, m_vzz
 
@@ -120,6 +125,7 @@ def step_vti_3d(
     pml=None,
     free_surface=False,
     invariants=None,
+    halo_keep=None,
 ):
     """One leapfrog time step of the 3-D acoustic VTI system.
 
@@ -159,6 +165,8 @@ def step_vti_3d(
     vx = vx + once(invariants, "dt*inv_rho", lambda: dt * inv_rho) * dsH_dx
     vy = vy + once(invariants, "dt*inv_rho", lambda: dt * inv_rho) * dsH_dy
     vz = vz + once(invariants, "dt*inv_rho", lambda: dt * inv_rho) * dsV_dz
+    # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP)
+    vx, vy, vz = halo_wall(halo_keep, vx, vy, vz)
 
     # --- stress update ---
     dvx_dx = pd.x_backward(vx)
@@ -175,6 +183,7 @@ def step_vti_3d(
 
     sH = sH + dt * (c11 * div_h + c13 * dvz_dz)
     sV = sV + dt * (c13 * div_h + c33 * dvz_dz)
+    sH, sV = halo_wall(halo_keep, sH, sV)
 
     return vx, vy, vz, sH, sV, m_sHx, m_sHy, m_sVz, m_vxx, m_vyy, m_vzz
 
@@ -283,6 +292,7 @@ class AcousticVTI1st(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
 
     def __init__(self, spatial_order=4, device="cpu", backend="torch", free_surface=False):
@@ -395,6 +405,7 @@ class AcousticVTI1st(FirstOrderEquation):
             pd=self.pd,
             pml=self.b,
             free_surface=getattr(self, "free_surface", False),
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 
@@ -502,6 +513,7 @@ class AcousticVTI1st3D(FirstOrderEquation):
     )
 
     default_pml_type = "cpmls"
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
 
     def __init__(self, spatial_order=4, device="cpu", backend="torch", free_surface=False):
@@ -593,6 +605,7 @@ class AcousticVTI1st3D(FirstOrderEquation):
             pd=self.pd,
             pml=self.b,
             free_surface=getattr(self, "free_surface", False),
+            halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
 

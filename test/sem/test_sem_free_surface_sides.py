@@ -35,6 +35,7 @@ import numpy as np
 import pytest
 import torch
 
+from sweep.propagator import EagerOptions
 from sweep.sem import PropSEM
 from sweep.sem.equations.acoustic_potential2d import AcousticPotentialSEM2D
 from sweep.sem.prop_base import _resolve_free_surface
@@ -48,19 +49,40 @@ NZ, NX, DH, F0, VP, ABCN = 33, 41, 20.0, 10.0, 2200.0, 3
 DT = 0.30 * (0.172 * 4 * DH) / (VP * 1.2)
 ALL4 = ("top", "bottom", "left", "right")
 
+# Bounds on the relative L2 error of impl='c' (float32) against eager float64, in the
+# records and in dL/dvp: about 3x the largest of five c runs (not bit-reproducible: the
+# assembly adds atomically) over the three side sets, on an RTX 6000 Ada and an A100;
+# eager float32 against float64 -- the float32 floor -- in brackets:
+#
+#              RTX 6000 Ada        A100
+#   records    1.9e-6 (1.5e-6)     1.6e-6 (1.5e-6)
+#   gradient   5.0e-6 (2.9e-6)     4.5e-6 (2.4e-6)
+#
+# The wavelet scaled by 2**-20 and 2**20 moves neither c nor eager float32.
+REC_TOL = 6e-6
+GRAD_TOL = 1.5e-5
 
-def _prop(fs, impl, nt):
+
+def _prop(fs, impl, nt, dtype=torch.float32):
+    kw = ({"eager_options": EagerOptions(use_compile=False)}
+          if impl == "eager" and dtype == torch.float64 else {})
     return PropSEM(AcousticPotentialSEM2D, shape=(NZ, NX), dh=DH, dt=DT, nt=nt,
                    n_order=4, free_surface=fs, abcn=ABCN * 4, f_dominant=F0,
-                   dev="cuda", dtype=torch.float32, impl=impl)
+                   dev="cuda", dtype=dtype, impl=impl, **kw)
 
 
-def _run(fs, impl, nt, grad=False):
-    p = _prop(fs, impl, nt)
-    vp = torch.full((NZ, NX), VP, device="cuda", requires_grad=grad)
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b`` (float64 arrays)."""
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+def _run(fs, impl, nt, grad=False, dtype=torch.float32):
+    p = _prop(fs, impl, nt, dtype)
+    vp = torch.full((NZ, NX), VP, device="cuda", dtype=dtype, requires_grad=grad)
     t = np.arange(nt) * DT
     a = (np.pi * F0 * (t - 1.5 / F0)) ** 2
-    w = torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32), device="cuda")
+    w = torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32),
+                     device="cuda").to(dtype)
     src = np.array([[NX // 2, NZ // 2]], dtype=np.int64)
     rix = np.arange(4, NX - 4, 4)
     rec = np.stack([rix, np.full_like(rix, NZ // 3)], -1)[None]
@@ -175,10 +197,7 @@ def test_a_receiver_on_a_free_surface_reads_exactly_zero():
 @pytest.mark.parametrize("fs", [("top", "bottom"), ("left", "right"), ALL4],
                          ids=["tb", "lr", "all4"])
 def test_c_matches_eager_on_multi_sided_free_surfaces(fs):
-    se, ge = _run(fs, "eager", 300, grad=True)
+    se, ge = _run(fs, "eager", 300, grad=True, dtype=torch.float64)
     sc, gc_ = _run(fs, "c", 300, grad=True)
-    def cos(a, b):
-        a, b = a.reshape(-1), b.reshape(-1)
-        return float(a @ b) / (np.linalg.norm(a) * np.linalg.norm(b))
-    assert cos(sc, se) >= 1 - 1e-6, f"seis cos={cos(sc, se):.8f}"
-    assert cos(gc_, ge) >= 1 - 1e-6, f"grad cos={cos(gc_, ge):.8f}"
+    assert _rel(sc, se) <= REC_TOL, f"seis rel {_rel(sc, se):.2e}"
+    assert _rel(gc_, ge) <= GRAD_TOL, f"grad rel {_rel(gc_, ge):.2e}"

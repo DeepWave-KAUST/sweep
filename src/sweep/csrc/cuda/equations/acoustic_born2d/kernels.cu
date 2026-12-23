@@ -128,15 +128,15 @@ CellBox born2d_halo_box(const SolverContext& s)
 }
 
 // acoustic2d_single and acoustic_born2nd: where acoustic_cpml_update_2d's
-// solver.in_cpml_2d(ix, iz, halo) is false -- in_cpml_x / in_cpml_z: the band
-// plus the db leak cell past it on a band face, nothing past the halo on a DD
-// cut face -- inside the halo guard.
+// solver.in_cpml_fused_2d(ix, iz, halo) is false -- in_cpml_fused_x / _z: the
+// band plus halo cells past it on a band face (the fused d(a psi) taps), nothing
+// past the halo on a DD cut face -- inside the halo guard.
 template <int Order>
 CellBox born2d_cpml_interior_box(const SolverContext& s)
 {
     const int halo = born2d_halo<Order>(s);
-    return CellBox{s.phys_x0(halo) + (s.cut_x_lo() ? 0 : 1), s.phys_x1(halo) - (s.cut_x_hi() ? 0 : 1),
-                   s.phys_z0(halo) + (s.cut_z_lo() ? 0 : 1), s.phys_z1(halo) - (s.cut_z_hi() ? 0 : 1)}
+    return CellBox{s.phys_x0(halo) + (s.cut_x_lo() ? 0 : halo), s.phys_x1(halo) - (s.cut_x_hi() ? 0 : halo),
+                   s.phys_z0(halo) + (s.cut_z_lo() ? 0 : halo), s.phys_z1(halo) - (s.cut_z_hi() ? 0 : halo)}
         .intersect(born2d_halo_box<Order>(s));
 }
 

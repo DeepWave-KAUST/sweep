@@ -491,6 +491,32 @@ def test_pressure_flux_and_stress_receivers_on_shots_and_snapshots():
     torch.testing.assert_close(seis, one[:1], rtol=0, atol=0)
 
 
+def test_records_on_element_edges_do_not_depend_on_the_dtype():
+    # a receiver on an element edge or corner reads the flux and the stress of the element it
+    # is located in, and they jump across the edge (here q_z by 2.5e-2 of its trace, the
+    # stresses by 5e-4 to 3e-3). The locator took whichever element it tried first, which the
+    # float32 and the float64 mesh broke the opposite ways at z = 24; a point on an edge takes
+    # the element below / right of it now (test_sem_point_locator_batch), and the two dtypes
+    # record alike, to float32 round-off (8e-6 of q_z)
+    shape, dh, dt, nt = (33, 41), 10.0, 5e-4, 360
+    fields = ["vx", "vz", "p", "qx", "qz", "sxx", "szz", "sxz"]
+    rec = np.array([[[x, 24] for x in (6, 14, 22, 30)]          # on a row edge
+                    + [[x, 24] for x in (8, 16, 24, 32)]        # on corners
+                    + [[x, 22] for x in (12, 20, 28)]], dtype=float)   # on a column edge
+    rock = _layered_rock(shape)
+    rock["kappa"] = 1e-10
+    out = []
+    for dtype in (torch.float32, torch.float64):
+        prop = _prop(shape, dh, dt, ["sxx", "szz"], fields, dtype=dtype, f0=12.0,
+                     free_surface=False, abcn=THIN_ABCN)
+        with torch.no_grad():
+            out.append(prop(_ricker(nt, dt, 12.0, dtype), np.array([[20, 10]]), rec,
+                            models=_fields(biot_from_rock(**rock), shape, dtype)).double())
+    for j, name in enumerate(fields):
+        a, b = out[0][..., j], out[1][..., j]
+        assert float((a - b).norm() / b.norm()) < 1e-4, name
+
+
 def test_boundary_saving_is_refused_and_cuda_routes():
     from sweep.propagator.options import BoundarySaving
     from sweep.sem.prop_c import C_SUPPORTED

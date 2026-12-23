@@ -46,10 +46,14 @@ def _pressure_form():
             _wav(), SRC, REC, models=[_vp()])[..., 0]
 
 
-def _potential(rtype):
+def _potential(rtype, form="nodal"):
+    # by default the nodal C-PML: the pressure form's and the fluid-solid fluid's
+    # layer, so the records agree to round-off after the echo too (the element
+    # form's layer gives 2.4e-5 there); form=None is PropSEM's default
+    opts = None if form is None else {"cpml_form": form}
     with torch.no_grad():
         return PropSEM(AcousticPotentialSEM2D, density=RHO, receiver_type=rtype,
-                       **KW)(_wav(), SRC, REC, models=[_vp()])
+                       equation_options=opts, **KW)(_wav(), SRC, REC, models=[_vp()])
 
 
 def test_conversion_is_the_wavelet_under_the_matched_stencil():
@@ -150,4 +154,4 @@ def test_propsem_records_the_pressure_by_default():
     assert resolve_field_types(AcousticPotentialSEM2D, None, "receiver") == ["chi"]
     with torch.no_grad():
         dflt = p(_wav(), SRC, REC, models=[_vp()])
-    torch.testing.assert_close(dflt, _potential(["p"]), rtol=0, atol=0)
+    torch.testing.assert_close(dflt, _potential(["p"], form=None), rtol=0, atol=0)

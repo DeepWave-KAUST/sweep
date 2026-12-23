@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256) vrz2d_adj_ring(
     #define VRZ_GTMP_X(n, nix) ( cpml.bx[nix] * f.zetax[n] + (1.0f + cpml.bx[nix]) * VRZ_GW(n) )
     #define VRZ_GTMP_Z(n, niz) ( cpml.bz[niz] * f.zetaz[n] + (1.0f + cpml.bz[niz]) * VRZ_GW(n) )
 
-    // X: L((1+b)·gtmp), D(b·ψ* + db·gtmp + (1+b)·Cx·dt²·λ), D(a·gtmp)
+    // X: L((1+b)·gtmp), D(b·ψ* + db·gtmp + (1+b)·Cx·dt²·λ), D(gtmp)
     const float lx0 = (1.0f + bx_) * gtmpx0;   // centre tap, difference form
     float Lx_gl = 0.0f;
     float Dx_gg = 0.0f, Dx_gq = 0.0f;
@@ -186,11 +186,10 @@ __global__ void __launch_bounds__(256) vrz2d_adj_ring(
         float tp = VRZ_GTMP_X(np, nixp), tm = VRZ_GTMP_X(nm, nixm);
         float bxp = cpml.bx[nixp], bxm = cpml.bx[nixm];
         float dbp = Pp ? cpml.dbxdx[nixp] : 0.0f, dbm = Pm ? cpml.dbxdx[nixm] : 0.0f;
-        float ap  = Pp ? cpml.ax[nixp]    : 0.0f, am  = Pm ? cpml.ax[nixm]    : 0.0f;
         Lx_gl += lc[k] * (tap_diff((1.0f + bxp) * tp, lx0) + tap_diff((1.0f + bxm) * tm, lx0));
         Dx_gg += gc[k] * ((bxp * f.psix[np] + dbp * tp + (1.0f + bxp) * Cx_b[np] * dt2 * lam[np])
                         - (bxm * f.psix[nm] + dbm * tm + (1.0f + bxm) * Cx_b[nm] * dt2 * lam[nm]));
-        Dx_gq += gc[k] * (ap * tp - am * tm);
+        Dx_gq += gc[k] * (tp - tm);   // d(gtmp)/dx: every tap ran the fused term
     }
     Lx_gl *= invdx2; Dx_gg *= invdx; Dx_gq *= invdx;
 
@@ -206,11 +205,10 @@ __global__ void __launch_bounds__(256) vrz2d_adj_ring(
         float tp = VRZ_GTMP_Z(np, nizp), tm = VRZ_GTMP_Z(nm, nizm);
         float bzp = cpml.bz[nizp], bzm = cpml.bz[nizm];
         float dbp = Pp ? cpml.dbzdz[nizp] : 0.0f, dbm = Pm ? cpml.dbzdz[nizm] : 0.0f;
-        float ap  = Pp ? cpml.az[nizp]    : 0.0f, am  = Pm ? cpml.az[nizm]    : 0.0f;
         Lz_gl += lc[k] * (tap_diff((1.0f + bzp) * tp, lz0) + tap_diff((1.0f + bzm) * tm, lz0));
         Dz_gg += gc[k] * ((bzp * f.psiz[np] + dbp * tp + (1.0f + bzp) * Cz_b[np] * dt2 * lam[np])
                         - (bzm * f.psiz[nm] + dbm * tm + (1.0f + bzm) * Cz_b[nm] * dt2 * lam[nm]));
-        Dz_gq += gc[k] * (ap * tp - am * tm);
+        Dz_gq += gc[k] * (tp - tm);   // d(gtmp)/dz: every tap ran the fused term
     }
     Lz_gl *= invdz2; Dz_gg *= invdz; Dz_gq *= invdz;
 
@@ -223,11 +221,9 @@ __global__ void __launch_bounds__(256) vrz2d_adj_ring(
     // so skipping the writes keeps them exactly 0 -- same as pure interior.
     if (!own_pml) return;
 
-    // da_d = D_d a_d, exactly as the forward computes it (product-rule form)
-    const float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
-    const float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
-    psix_out[oidx]  = ax_ * (f.psix[idx] + Cx_b[idx] * dt2 * lam[idx]) + daxdx * gtmpx0 - Dx_gq;
-    psiz_out[oidx]  = az_ * (f.psiz[idx] + Cz_b[idx] * dt2 * lam[idx]) + dazdz * gtmpz0 - Dz_gq;
+    // transpose of the fused d(a psi): a · D^T(gtmp) = -a · D(gtmp)
+    psix_out[oidx]  = ax_ * (f.psix[idx] + Cx_b[idx] * dt2 * lam[idx] - Dx_gq);
+    psiz_out[oidx]  = az_ * (f.psiz[idx] + Cz_b[idx] * dt2 * lam[idx] - Dz_gq);
     zetax_out[oidx] = ax_ * (f.zetax[idx] + gw0);
     zetaz_out[oidx] = az_ * (f.zetaz[idx] + gw0);
     #undef VRZ_GW

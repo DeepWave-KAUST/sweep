@@ -1,5 +1,5 @@
-"""The 2-D elastic C-PML drivers on CUDA (SPECFEM2D-style 2nd-order
-displacement CPML): the fused single-domain Function (``prop_c``'s
+"""The 2-D elastic C-PML drivers on CUDA (the 2nd-order displacement
+C-PML of Xie et al. 2014): the fused single-domain Function (``prop_c``'s
 ``_SEMElasticCpmlC``, shot-batchable over one shared model) and the strip
 Function of ``dd`` (``_SEMElasticCpmlDDC``). Differentiable inputs: lam, mu,
 lam2mu (stress), inv_M (mass), w_rho_J (the rho-weighted quadrature factor
@@ -18,8 +18,8 @@ import torch
 
 from ..cdrive import (EL_CPML_FLAT, Alloc, check_filled, dd_grads, dims,
                       fill, give, grads_or_none, illum_alloc, illum_receiver,
-                      illum_source, memory_mode, need_backward, put, roll,
-                      swap, take)
+                      illum_source, memory_mode, need_backward, put,
+                      refuse_c_create_graph, roll, src_series, swap, take)
 
 _EL2D_CONSTS = ("ibool", "D", "wJ", "ixx", "ixz", "iex", "iez", "mask_e",
                 "outer_edge_idx", "pat_x", "pat_z", "rec_G", "rec_W",
@@ -48,6 +48,7 @@ def _el2d_forward_input(c, mats, wavelet, mode, B=1):
     A = Alloc(dev, B * ng, nt)
     s = _C.SemElasticCpmlForwardInput()
     fill(s, c, _EL2D_CONSTS)
+    src_series(s, c)
     s.B = B
     s.lam, s.mu, s.lam2mu, s.inv_M, s.w_rho_J = mats
     s.wavelet = wavelet
@@ -105,6 +106,7 @@ def _el2d_backward_input(c, mats, wavelet, carry, grads, B=1, own=None):
     A = Alloc(dev, B * ng, nt)
     b = _C.SemElasticCpmlBackwardInput()
     fill(b, c, _EL2D_CONSTS + ("pin_mask",))
+    src_series(b, c)
     b.B = B
     b.lam, b.mu, b.lam2mu, b.inv_M, b.w_rho_J = mats
     b.wavelet = wavelet
@@ -175,6 +177,7 @@ class _SEMElasticCpmlC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_sx, grad_sz):
+        refuse_c_create_graph()
         import sweep._C as _C
         *mats, wavelet = ctx.saved_tensors
         B, ng = ctx.B, ctx.c["n_global"]
@@ -229,6 +232,7 @@ class _SEMElasticCpmlDDC(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_seis):
+        refuse_c_create_graph()
         import sweep._C as _C
         from ..dd import _patch_dup_grad_syn
         wavelet, *mats = ctx.saved_tensors

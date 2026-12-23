@@ -55,9 +55,9 @@ __device__ inline float acoustic_cpml_update_3d(
 
     // Interior fast-path: ax/bx/dbxdx vanish, so w_sum reduces to the sum of
     // laplacians and the aux fields stay zero. Skip the 14+ extra loads/stores.
-    // in_cpml: the band AND the cell past it, where db = np.gradient(b) is
-    // still nonzero (dropping it there reflected off the CPML).
-    bool in_pml = solver.in_cpml_3d(ix, iy, iz, halo);
+    // in_cpml_fused: the band AND halo cells past it, where the fused d(a psi)
+    // taps still reach the band (and db = np.gradient(b) leaks one).
+    bool in_pml = solver.in_cpml_fused_3d(ix, iy, iz, halo);
     if (!in_pml) {
         return lap_x + lap_y + lap_z;
     }
@@ -68,9 +68,9 @@ __device__ inline float acoustic_cpml_update_3d(
     float dudy = gradient<3, Order, Y>(f.u_now, ix, iy, iz, grad_ctx);
     float dudz = gradient<3, Order, Z>(f.u_now, ix, iy, iz, grad_ctx);
 
-    float dpsixdx = gradient<3, Order, X>(f.psix, ix, iy, iz, grad_ctx);
-    float dpsiydy = gradient<3, Order, Y>(f.psiy, ix, iy, iz, grad_ctx);
-    float dpsizdz = gradient<3, Order, Z>(f.psiz, ix, iy, iz, grad_ctx);
+    float daipsix_dx = fused_d_aPsi<Order>(cpml.ax, f.psix, ix, idx, grad_ctx.sx, halo, grad_ctx.coeff, grad_ctx.dx);
+    float daipsiy_dy = fused_d_aPsi<Order>(cpml.ay, f.psiy, iy, idx, grad_ctx.sy, halo, grad_ctx.coeff, grad_ctx.dy);
+    float daipsiz_dz = fused_d_aPsi<Order>(cpml.az, f.psiz, iz, idx, grad_ctx.sz, halo, grad_ctx.coeff, grad_ctx.dz);
 
     float ax_ = cpml.ax[ix];
     float bx_ = cpml.bx[ix];
@@ -82,21 +82,17 @@ __device__ inline float acoustic_cpml_update_3d(
     float bz_ = cpml.bz[iz];
     float dbzdz_ = cpml.dbzdz[iz];
 
-    float daxdx = gradient<2, Order, X>(cpml.ax, ix, 0, 0, grad_ctx_x);
-    float daydy = gradient<2, Order, X>(cpml.ay, iy, 0, 0, grad_ctx_y);
-    float dazdz = gradient<2, Order, X>(cpml.az, iz, 0, 0, grad_ctx_z);
-
-    float tmpx = ((1.0f + bx_) * lap_x + dbxdx_ * dudx) + ax_ * dpsixdx + daxdx * f.psix[idx];
+    float tmpx = ((1.0f + bx_) * lap_x + dbxdx_ * dudx) + daipsix_dx;
     w_sum += (1.0f + bx_) * tmpx + ax_ * f.zetax[idx];
     (f.psixn ? f.psixn : f.psix)[idx] = bx_ * dudx + ax_ * f.psix[idx];   // race-free fwd double-buffer
     f.zetax[idx] = bx_ * tmpx + ax_ * f.zetax[idx];
 
-    float tmpy = ((1.0f + by_) * lap_y + dbydy_ * dudy) + ay_ * dpsiydy + daydy * f.psiy[idx];
+    float tmpy = ((1.0f + by_) * lap_y + dbydy_ * dudy) + daipsiy_dy;
     w_sum += (1.0f + by_) * tmpy + ay_ * f.zetay[idx];
     (f.psiyn ? f.psiyn : f.psiy)[idx] = by_ * dudy + ay_ * f.psiy[idx];   // race-free fwd double-buffer
     f.zetay[idx] = by_ * tmpy + ay_ * f.zetay[idx];
 
-    float tmpz = ((1.0f + bz_) * lap_z + dbzdz_ * dudz) + az_ * dpsizdz + dazdz * f.psiz[idx];
+    float tmpz = ((1.0f + bz_) * lap_z + dbzdz_ * dudz) + daipsiz_dz;
     w_sum += (1.0f + bz_) * tmpz + az_ * f.zetaz[idx];
     (f.psizn ? f.psizn : f.psiz)[idx] = bz_ * dudz + az_ * f.psiz[idx];   // race-free fwd double-buffer
     f.zetaz[idx] = bz_ * tmpz + az_ * f.zetaz[idx];
@@ -106,7 +102,7 @@ __device__ inline float acoustic_cpml_update_3d(
 
 // One cell of acoustic3d_single: everything after the kernel's bounds guards
 // (launch/cell_path.h).  Interior box: the cells acoustic_cpml_update_3d's
-// in_cpml_3d test sends down its laplacian-only branch (kernels.cu
+// in_cpml_fused_3d test sends down its laplacian-only branch (kernels.cu
 // born3d_forward_box).  There the cell asks the helper for exactly that
 // branch with use_pml = false, which returns the same lap_x + lap_y + lap_z
 // before any CPML test.  Optional output: u_this, which the kernel stores
@@ -372,7 +368,6 @@ __device__ __forceinline__ void acoustic_born3d_adjoint_exact_cell(
         float Lacc, Dgg = 0.0f;                                                                          \
         if (FULL) {                                                                                      \
             const float a_ = A[I];                                                                       \
-            const float da = gradient<2, Order, X>(A, I, 0, 0, GCTX);                                    \
             const float gtmp0 = B_[I] * ZETA[idx] + (1.0f + B_[I]) * BORN3_GW(idx);                     \
             const float l0 = (1.0f + B_[I]) * gtmp0;   /* centre tap, difference form */                 \
             Lacc = 0.0f;                                                                                 \
@@ -386,10 +381,10 @@ __device__ __forceinline__ void acoustic_born3d_adjoint_exact_cell(
                 Lacc += lc[k] * (tap_diff((1.0f + B_[ip]) * tp, l0)                                      \
                                  + tap_diff((1.0f + B_[im]) * tm, l0));                                  \
                 Dgg += gc[k] * ((B_[ip] * PSI[np] + DB[ip] * tp) - (B_[im] * PSI[nm] + DB[im] * tm));    \
-                Dgq += gc[k] * (A[ip] * tp - A[im] * tm);                                                \
+                Dgq += gc[k] * (tp - tm);   /* d(gtmp): a applied below (fused d(a psi)) */            \
             }                                                                                            \
             Lacc *= INV2; Dgg *= INV; Dgq *= INV;                                                        \
-            PSIN[idx] = a_ * PSI[idx] + da * gtmp0 - Dgq;                                                \
+            PSIN[idx] = a_ * (PSI[idx] - Dgq);                                                           \
             ZETAN[idx] = a_ * (ZETA[idx] + BORN3_GW(idx));                                              \
         } else {                                                                                         \
             Lacc = dt2 * laplace_diff<3, Order, AXIS>(g_b, ix, iy, iz, lap_ctx);                         \

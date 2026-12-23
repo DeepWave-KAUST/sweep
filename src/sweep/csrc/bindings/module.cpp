@@ -143,6 +143,16 @@ constexpr int ID_elastic_born2d_backward = 159;
 constexpr int ID_elastic_born2d_backward_bs = 160;
 constexpr int ID_elastic_born2d_backward_ckpt = 161;
 constexpr int ID_elastic_born2d_backward_recursive_ckpt = 162;
+constexpr int ID_acoustic1st2d_forward = 169;
+constexpr int ID_acoustic1st2d_backward = 170;
+constexpr int ID_acoustic1st2d_backward_bs = 171;
+constexpr int ID_acoustic1st2d_backward_ckpt = 172;
+constexpr int ID_acoustic1st2d_backward_recursive_ckpt = 173;
+constexpr int ID_acoustic1st3d_forward = 174;
+constexpr int ID_acoustic1st3d_backward = 175;
+constexpr int ID_acoustic1st3d_backward_bs = 176;
+constexpr int ID_acoustic1st3d_backward_ckpt = 177;
+constexpr int ID_acoustic1st3d_backward_recursive_ckpt = 178;
 
 [[noreturn]] void raise_core(const char* err) { throw std::runtime_error(err); }
 
@@ -373,6 +383,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("elastic_born2d_backward_bs", wrap_backward([](const BackwardInput& in) { return call_backward(ID_elastic_born2d_backward_bs, in); }), "Elastic Born backward with boundary saving 2D (CUDA)");
     m.def("elastic_born2d_backward_ckpt", wrap_backward([](const BackwardInput& in) { return call_backward(ID_elastic_born2d_backward_ckpt, in); }), "Elastic Born backward with checkpointing 2D (CUDA)");
     m.def("elastic_born2d_backward_recursive_ckpt", wrap_backward([](const BackwardInput& in) { return call_backward(ID_elastic_born2d_backward_recursive_ckpt, in); }), "Elastic Born backward with recursive checkpointing 2D (CUDA)");
+    m.def("acoustic1st2d_forward", wrap_forward([](const ForwardInput& in) { return call_forward(ID_acoustic1st2d_forward, in); }), "Acoustic1st forward 2D (cpmls)");
+    m.def("acoustic1st2d_backward", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st2d_backward, in); }), "Acoustic1st backward 2D");
+    m.def("acoustic1st2d_backward_bs", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st2d_backward_bs, in); }), "Acoustic1st backward 2D boundary-saving");
+    m.def("acoustic1st2d_backward_ckpt", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st2d_backward_ckpt, in); }), "Acoustic1st backward 2D checkpoint");
+    m.def("acoustic1st2d_backward_recursive_ckpt", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st2d_backward_recursive_ckpt, in); }), "Acoustic1st backward 2D recursive ckpt (not implemented)");
+    m.def("acoustic1st3d_forward", wrap_forward([](const ForwardInput& in) { return call_forward(ID_acoustic1st3d_forward, in); }), "Acoustic1st forward 3D (cpmls)");
+    m.def("acoustic1st3d_backward", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st3d_backward, in); }), "Acoustic1st backward 3D");
+    m.def("acoustic1st3d_backward_bs", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st3d_backward_bs, in); }), "Acoustic1st backward 3D boundary-saving");
+    m.def("acoustic1st3d_backward_ckpt", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st3d_backward_ckpt, in); }), "Acoustic1st backward 3D checkpoint");
+    m.def("acoustic1st3d_backward_recursive_ckpt", wrap_backward([](const BackwardInput& in) { return call_backward(ID_acoustic1st3d_backward_recursive_ckpt, in); }), "Acoustic1st backward 3D recursive ckpt (not implemented)");
 
     m.def("visco_acoustic2d_fft_workspace_bytes",
           [](int64_t B, int64_t nz, int64_t nx) { return sweep_visco_fft_workspace_bytes(B, nz, nx); },

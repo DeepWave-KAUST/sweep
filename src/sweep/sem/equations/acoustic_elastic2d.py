@@ -141,7 +141,7 @@ class AcousticElasticSEM2D(DerivedInitState):
             domain = DomainMask.from_vs(mesh, vs_e)
         ac = AcousticPotentialSEM2D.build(mesh, vp_e, rho_e,
                                           dirichlet=dirichlet, domain=domain,
-                                          cpml=cpml_ac)
+                                          cpml=cpml_ac, cpml_form="nodal")
         el = ElasticSEM2DDeformed.build(mesh, vp_e, vs_e, rho_e,
                                         cpml=cpml_el, domain=domain)
         ifc = FluidSolidInterface.detect(mesh, domain)

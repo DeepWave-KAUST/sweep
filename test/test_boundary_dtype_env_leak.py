@@ -18,6 +18,17 @@ torch = pytest.importorskip("torch")
 
 K = "SWEEP_BOUNDARY_DTYPE"
 
+# Bound on the relative L2 error of the int8-ring gradient against the save-all tape
+# of impl='c': about 3x the 3.2e-4 measured on an RTX 6000 Ada and an A100 alike
+# (bit-reproducible run to run; the fp32 ring is 3.3e-7 from the tape).
+INT8_TOL = 1e-3
+
+
+def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
+    a, b = a.double(), b.double()
+    return float((a - b).norm() / b.norm())
+
 
 def _binding_ready():
     if not torch.cuda.is_available():
@@ -33,7 +44,7 @@ def _binding_ready():
 @pytest.mark.skipif(not _binding_ready(), reason="CUDA + compiled sweep._C required")
 def test_storage_dtype_does_not_leak_across_instances(monkeypatch):
     from sweep.equations import Acoustic
-    from sweep.propagator.options import BoundaryOptions, CUDAOptions, MemoryOptions
+    from sweep.propagator.options import BoundaryOptions, CUDAOptions, Full, MemoryOptions
     from sweep.propagator.torch import PropTorch
 
     monkeypatch.delenv(K, raising=False)
@@ -71,6 +82,9 @@ def test_storage_dtype_does_not_leak_across_instances(monkeypatch):
     def default_solver():  # no boundary config -> default boundary saving (leak victim)
         return PropTorch(acoustic(), backend="torch", impl="c", **common)
 
+    def full_solver():  # the save-all tape: the reference of the int8 gradient
+        return PropTorch(acoustic(), backend="torch", impl="c", memory=Full(), **common)
+
     # Reference fp32 gradient from a default solver on a clean process.
     g_ref = run(default_solver())
     assert K not in os.environ
@@ -84,14 +98,16 @@ def test_storage_dtype_does_not_leak_across_instances(monkeypatch):
     # int8 via a leaked env).
     g_after = run(default_solver())
     assert K not in os.environ
-    max_abs = (g_after - g_ref).abs().max().item()
-    assert max_abs < 1e-6, f"default solver after int8 diverged from fp32 ref ({max_abs})"
+    assert torch.equal(g_after, g_ref), (
+        f"default solver after int8 diverged from fp32 ref (rel {_rel(g_after, g_ref):.2e})")
 
-    # Sanity: int8 boundary storage still produces a valid (near-identical,
-    # slightly lossy) gradient -- i.e. the dtype really is being delivered.
-    cos = float(torch.nn.functional.cosine_similarity(
-        g_int8.flatten().unsqueeze(0), g_ref.flatten().unsqueeze(0))[0])
-    assert cos > 0.99, f"int8 boundary gradient diverged unexpectedly (cos={cos})"
+    # Sanity: int8 boundary storage still produces a valid (slightly lossy)
+    # gradient, and one that differs from the fp32 ring's -- i.e. the dtype
+    # really is being delivered.
+    g_full = run(full_solver())
+    assert _rel(g_int8, g_full) <= INT8_TOL, (
+        f"int8 boundary gradient diverged unexpectedly (rel {_rel(g_int8, g_full):.2e})")
+    assert not torch.equal(g_int8, g_ref), "the int8 ring gave the fp32 ring's gradient"
 
 
 @pytest.mark.parametrize("name,value", [

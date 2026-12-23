@@ -18,6 +18,7 @@ import torch
 
 from .quad4 import boundary_element_edges as _edges_2d
 from .hex8 import boundary_element_faces as _faces_3d
+from .conforming import face_nodes, is_conforming, sided_boundary
 
 # side -> (ibool axis to slice, take the FIRST or the LAST GLL index on it).
 # ``ibool`` is (element, z, [y,] x): axis 0 is z, and in 3-D axis 1 is y.
@@ -36,7 +37,10 @@ def mesh_ndim(mesh) -> int:
 
 
 def boundary_elements(mesh):
-    """Element indices touching each boundary — edges in 2-D, faces in 3-D."""
+    """Element indices touching each boundary — edges in 2-D, faces in 3-D. A
+    mesh with explicit connectivity carries its own (:mod:`.conforming`)."""
+    if is_conforming(mesh):
+        return sided_boundary(mesh, "boundary_elements")
     return _edges_2d(mesh) if mesh_ndim(mesh) == 2 else _faces_3d(mesh)
 
 
@@ -55,6 +59,16 @@ def free_surface_node_idx(mesh, sides, device) -> torch.Tensor:
     empty = torch.zeros(0, dtype=torch.long, device=device)
     if not sides:
         return empty
+    if is_conforming(mesh):
+        # by named sets of faces (sweep.sem.mesh.conforming): the sides of an upright
+        # mesh, or the sets a mesh turned any way carries (a free surface read from a
+        # file); the same nodes as the sides' rows and columns below
+        unknown = [s for s in sides if s not in mesh.faces]
+        if unknown:
+            raise ValueError(f"unknown boundary face set(s) {unknown}; this mesh has "
+                             f"{sorted(mesh.faces)}")
+        picked = [face_nodes(mesh, mesh.faces[s]).reshape(-1).to(device) for s in sides]
+        return torch.unique(torch.cat(picked))
     ndim = mesh_ndim(mesh)
     table = _SIDE_AXIS[ndim]
     bnd = boundary_elements(mesh)

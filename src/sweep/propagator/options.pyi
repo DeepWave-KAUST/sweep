@@ -122,6 +122,7 @@ class MemoryOptions:
 @dataclass
 class CUDAOptions:
     memory: MemoryOptions | None = ...
+    step_launch: str | None = ...
 
 
 # The memory-strategy API. These are the names the user guide, the API docs and

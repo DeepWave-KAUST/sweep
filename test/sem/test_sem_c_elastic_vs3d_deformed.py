@@ -6,14 +6,20 @@ x and y, so all nine inv_J streams are non-zero and a transposed metric index
 cannot hide behind a zero cross term (a topography-only mesh leaves six of them
 at zero).
 
-* seis_vx/vy/vz and dL/d{vp,vs,rho} vs eager full-tape autograd: cos >= 1-1e-4;
-* a record long enough to go through the C-PML and back: relative L2, records
-  1e-5 and gradients 1e-4, as in test_sem_c_elastic_vs3d.py;
-* a flat Hex27 reproduces the Hex8 CUDA path (ElasticVSSEM3D), records and
-  gradients, to fp32 round-off;
-* PropSEM(topography=..., impl='c') takes the CUDA path and agrees with eager.
+impl='c' in float32 against eager full-tape autograd in float64, by the relative L2
+error of the records and of every model's gradient (bounds and measured values at
+``REC_TOL`` / ``GRAD_TOL``):
 
-Force source scaled up (1e6) to lift the gradients off the fp32 noise floor.
+* seis_vx/vy/vz and dL/d{vp,vs,rho}, bare and with the C-PML;
+* a record long enough to go through the C-PML and back;
+* PropSEM(topography=..., impl='c') takes the CUDA path;
+* a unit force and a unit explosion through PropSEM with ``sum(d**2)``, whose gradient
+  increments lie below FLT_MIN unless PropSEM runs the backward at a power of two
+  (``sweep.sem.backward_scale``); a core that flushed float32 subnormals to zero lost
+  them.
+
+A flat Hex27 reproduces the Hex8 CUDA path (ElasticVSSEM3D), records and gradients,
+to fp32 round-off (both impl='c').
 """
 from __future__ import annotations
 
@@ -21,6 +27,7 @@ import numpy as np
 import pytest
 import torch
 
+from sweep.propagator import EagerOptions
 from sweep.sem import PropSEM, SEMPropagator
 from sweep.sem.cpml.elastic_vs3d import build_simple_elastic_cpml_3d
 from sweep.sem.equations.elastic_vs3d import ElasticVSSEM3D
@@ -46,8 +53,28 @@ REC = [(x, y, 170.0) for y in (150.0, 350.0)
 PAYLOAD = (1.0e6, 0.7e6, 0.5e6)
 SIDES = ("left", "right", "front", "back", "bottom")
 
+# Bounds on the relative L2 error of impl='c' (float32) against eager float64, about 3x
+# the largest of five c runs (they are not bit-reproducible: the assembly adds
+# atomically), measured on an A100 80GB PCIe; eager float32 against float64 -- the
+# float32 floor -- in brackets:
+#
+#   records                       2.1e-6 (2.2e-6)
+#   records, PropSEM's v_y        1.3e-5 (1.3e-5): source and receivers lie near the
+#                                 symmetry plane of the topography, v_y is 1/160 of v_z
+#   gradients, SEMCudaPropagator  1.9e-6 (2.0e-6)
+#   gradients, PropSEM            4.9e-6 (4.0e-6)
+#   gradients, unit wavelets      4.1e-6 (3.8e-6)
+#
+# Before PropSEM scaled its backward by a power of two, on a core that flushed float32
+# subnormals to zero, the unit wavelets' gradients were at 1.2e-4 / 1.8e-5 / 2.5e-5 (vp /
+# vs / rho, the force) and 1.0 / 1.0 / 0.95 (the explosion); eager float32 was at its
+# floor for the force and at 2.6e-5 to 3.0e-5 for the explosion.
+REC_TOL = 7e-6
+REC_TOL_PROPSEM = 5e-5
+GRAD_TOL = 1.5e-5
 
-def _curved_mesh():
+
+def _curved_mesh(dtype=torch.float32):
     """Gaussian valley on top, graded columns, plus an interior x/y shear that
     vanishes on every outer face (the C-PML sides stay planar)."""
     nc = lambda ne: 2 * ne + 1
@@ -65,22 +92,25 @@ def _curved_mesh():
     Ys = Y + 18.0 * bump * torch.sin(2 * np.pi * X / XMAX)
     ctl = _pack_control(Xs.contiguous(), Ys.contiguous(), Z.contiguous(),
                         NEZ, NEY, NEX)
-    return hex27_from_control_nodes(ctl, NEX, NEY, NEZ, n_order=4,
-                                    dtype=torch.float32)
+    return hex27_from_control_nodes(ctl, NEX, NEY, NEZ, n_order=4, dtype=dtype)
 
 
-def _models(m, grad):
-    vp = (2400.0 + 300.0 * (m.z_e / ZMAX)).to(torch.float32).contiguous()
-    vs = (1200.0 + 200.0 * (m.x_e / XMAX)).to(torch.float32).contiguous()
-    rho = (2000.0 + 150.0 * (m.y_e / YMAX)).to(torch.float32).contiguous()
+def _models(m, grad, dtype=None):
+    """vp, vs, rho on the nodes of ``m`` (float32), in ``dtype`` (``m``'s if None)."""
+    dtype = dtype or m.x_e.dtype
+    vp, vs, rho = (t.to(torch.float32).to(dtype).contiguous() for t in (
+        2400.0 + 300.0 * (m.z_e / ZMAX), 1200.0 + 200.0 * (m.x_e / XMAX),
+        2000.0 + 150.0 * (m.y_e / YMAX)))
     if grad:
         vp, vs, rho = (vp.requires_grad_(True), vs.requires_grad_(True),
                        rho.requires_grad_(True))
     return vp, vs, rho
 
 
-def _eq(cls, m, cpml, grad=False):
-    vp, vs, rho = _models(m, grad)
+def _eq(cls, m, cpml, grad=False, m32=None):
+    """The equation on mesh ``m``, in its dtype, with the models of ``m32`` (the float32
+    mesh; ``m`` itself if None) cast, so that a float64 reference runs the same model."""
+    vp, vs, rho = _models(m if m32 is None else m32, grad, m.x_e.dtype)
     kw = {}
     if cpml:
         kw["cpml"] = build_simple_elastic_cpml_3d(
@@ -95,16 +125,23 @@ def _wav(nt=NT):
     return torch.tensor((1 - 2 * a) * np.exp(-a), dtype=torch.float32)
 
 
-def _cos(a, b):
-    a = np.asarray(a, dtype=np.float64).reshape(-1)
-    b = np.asarray(b, dtype=np.float64).reshape(-1)
-    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
-
-
 def _rel(a, b):
+    """Relative L2 error of ``a`` against the reference ``b``, in float64."""
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
     return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+def _assert_close(oc, oe, gc, ge, names=("vp", "vs", "rho"), rec_tol=None):
+    """Records per component, then every model's gradient."""
+    rec_tol = REC_TOL if rec_tol is None else rec_tol
+    for j in range(oe.shape[-1]):
+        assert _rel(oc[..., j], oe[..., j]) <= rec_tol, \
+            f"record {j} rel {_rel(oc[..., j], oe[..., j]):.2e}"
+    errs = {nm: _rel(c, e) for nm, c, e in zip(names, gc, ge)}
+    for nm, err in errs.items():
+        assert err <= GRAD_TOL, f"grad {nm}: rel {err:.2e} > {GRAD_TOL:.1e} (all: " + \
+            ", ".join(f"{k} {x:.1e}" for k, x in errs.items()) + ")"
 
 
 def _prop(eq, use_cuda, nt=NT, src=SRC):
@@ -133,48 +170,44 @@ def test_the_mesh_exercises_every_metric_stream():
             assert float(J[..., a, j].abs().max()) > 0.02 * diag, (a, j)
 
 
+def _run_low(use_cuda, dtype, cpml=True, nt=NT, src=SRC, misfit="weighted"):
+    """Records and dL/d{vp,vs,rho} of the low-level propagator on the curved mesh in
+    ``dtype``."""
+    eq, ms = _eq(ElasticVSSEM3DDeformed, _curved_mesh(dtype), cpml, grad=True,
+                 m32=_curved_mesh())
+    o = _prop(eq, use_cuda, nt=nt, src=src).forward(_wav(nt).to(dtype))
+    (_weighted_loss(o) if misfit == "weighted" else o.square().sum()).backward()
+    return o.detach().cpu(), [t.grad.cpu() for t in ms]
+
+
 @pytest.mark.parametrize("cpml", [False, True], ids=["bare", "cpml"])
 def test_forward_matches_eager(cpml):
+    eq64, _ = _eq(ElasticVSSEM3DDeformed, _curved_mesh(torch.float64), cpml,
+                  m32=_curved_mesh())
     eq, _ = _eq(ElasticVSSEM3DDeformed, _curved_mesh(), cpml)
-    oe = _prop(eq, False).forward(_wav())
-    oc = _prop(eq, True).forward(_wav())
+    oe = _prop(eq64, False).forward(_wav().double()).cpu()
+    oc = _prop(eq, True).forward(_wav()).cpu()
     for j, nm in enumerate(("v_x", "v_y", "v_z")):
-        c = _cos(oc[..., j].T.cpu(), oe[..., j].T.cpu())
-        assert c >= 1 - 1e-4, f"{nm} cos={c:.6f}"
+        assert _rel(oc[..., j], oe[..., j]) <= REC_TOL, \
+            f"{nm} rel {_rel(oc[..., j], oe[..., j]):.2e}"
 
 
 @pytest.mark.parametrize("cpml", [False, True], ids=["bare", "cpml"])
 def test_grads_match_eager(cpml):
-    def run(uc):
-        eq, (vp, vs, rho) = _eq(ElasticVSSEM3DDeformed, _curved_mesh(), cpml,
-                                grad=True)
-        _weighted_loss(_prop(eq, uc).forward(_wav())).backward()
-        return vp.grad.cpu(), vs.grad.cpu(), rho.grad.cpu()
-    ge = run(False)
-    gc = run(True)
-    for name, e, c in zip(("vp", "vs", "rho"), ge, gc):
-        assert _cos(c, e) >= 1 - 1e-4, f"grad {name} cos={_cos(c, e):.6f}"
+    oe, ge = _run_low(False, torch.float64, cpml)
+    oc, gc = _run_low(True, torch.float32, cpml)
+    _assert_close(oc, oe, gc, ge)
 
 
 def test_cpml_matches_eager_in_the_layer():
     """The C-PML terms on the curved mesh: a source next to the bottom layer and
-    a record long enough to go through it and come back (the cosine tests end
+    a record long enough to go through it and come back (the tests above end
     before the wave reaches the layer). Relative L2, records and every
     gradient."""
-    nt = 450
-    src = (350.0, 250.0, ZMAX - 260.0)
-
-    def run(uc):
-        eq, (vp, vs, rho) = _eq(ElasticVSSEM3DDeformed, _curved_mesh(), True,
-                                grad=True)
-        o = _prop(eq, uc, nt=nt, src=src).forward(_wav(nt))
-        o.square().sum().backward()
-        return o.detach().cpu(), vp.grad.cpu(), vs.grad.cpu(), rho.grad.cpu()
-    oe, *ge = run(False)
-    oc, *gc = run(True)
-    assert _rel(oc, oe) < 1e-5, f"record rel {_rel(oc, oe):.2e}"
-    for name, e, c in zip(("vp", "vs", "rho"), ge, gc):
-        assert _rel(c, e) < 1e-4, f"grad {name} rel {_rel(c, e):.2e}"
+    kw = dict(nt=450, src=(350.0, 250.0, ZMAX - 260.0), misfit="l2")
+    oe, ge = _run_low(False, torch.float64, **kw)
+    oc, gc = _run_low(True, torch.float32, **kw)
+    _assert_close(oc, oe, gc, ge)
 
 
 def test_flat_hex27_matches_the_hex8_cuda_path():
@@ -216,11 +249,15 @@ def _ztop_rows():
     return (top / DH).numpy()
 
 
-def _run_propsem(impl):
+def _run_propsem(impl, dtype=torch.float32, amp=1e10, source_type=None, src=PSRC,
+                 rec=PREC, misfit="weighted"):
+    kw = {} if source_type is None else {"source_type": source_type}
+    if impl == "eager":                  # the float64 reference: no compile
+        kw["eager_options"] = EagerOptions(use_compile=False)
     p = PropSEM(ElasticVSSEM3DDeformed, shape=(NZ, NY, NX), dh=DH, dt=PDT,
                 nt=PNT, n_order=4, free_surface=True, abcn=AB * 4,
                 f_dominant=8.0, topography=_ztop_rows(), dev="cuda",
-                dtype=torch.float32, impl=impl)
+                dtype=dtype, impl=impl, **kw)
     assert p.impl == impl
     z = torch.arange(NZ, dtype=torch.float32)[:, None, None]
     x = torch.arange(NX, dtype=torch.float32)[None, None, :]
@@ -228,20 +265,40 @@ def _run_propsem(impl):
     vp = (2200.0 + 15.0 * z + 120.0 * torch.sin(x / 7.0)).expand(shape)
     vs = (vp / 1.8)
     rho = torch.full(shape, 2100.0)
-    ms = [t.contiguous().cuda().requires_grad_(True) for t in (vp, vs, rho)]
+    ms = [t.to(dtype).contiguous().cuda().requires_grad_(True) for t in (vp, vs, rho)]
     t = np.arange(PNT) * PDT
     a = (np.pi * 8.0 * (t - 0.15)) ** 2
-    wav = torch.tensor(1e10 * (1 - 2 * a) * np.exp(-a), dtype=torch.float32,
-                       device="cuda")
-    s = p(wav, PSRC, PREC, models=ms)
-    W = torch.linspace(0.4, 1.6, s.numel(), device=s.device).reshape(s.shape)
-    (W * s).sum().backward()
-    return (s.detach().cpu().numpy(),) + tuple(m.grad.cpu().numpy() for m in ms)
+    wav = torch.tensor(amp * (1 - 2 * a) * np.exp(-a), dtype=torch.float32).to(
+        device="cuda", dtype=dtype)
+    s = p(wav, src, rec, models=ms)
+    if misfit == "l2":
+        s.square().sum().backward()
+    else:
+        W = torch.linspace(0.4, 1.6, s.numel(), device=s.device).reshape(s.shape)
+        (W * s).sum().backward()
+    return s.detach().cpu().numpy(), [m.grad.cpu().numpy() for m in ms]
 
 
 def test_propsem_topography_takes_the_cuda_path():
-    se, *ge = _run_propsem("eager")
-    sc, *gc = _run_propsem("c")
-    assert _cos(sc, se) >= 1 - 1e-4, f"fwd cos={_cos(sc, se):.6f}"
-    for name, e, c in zip(("vp", "vs", "rho"), ge, gc):
-        assert _cos(c, e) >= 1 - 1e-4, f"grad {name} cos={_cos(c, e):.6f}"
+    se, ge = _run_propsem("eager", torch.float64)
+    sc, gc = _run_propsem("c")
+    _assert_close(sc, se, gc, ge, rec_tol=REC_TOL_PROPSEM)
+
+
+# every point inside an element (elements are 4 cells, the pads whole elements)
+USRC = np.array([[10, 6, 6]])
+_uix = np.arange(3, 23, 4)
+UREC = np.stack([_uix, np.full_like(_uix, 9), np.full_like(_uix, 3)], -1)[None]
+
+
+@pytest.mark.parametrize("source_type", [None, ["sxx", "syy", "szz"]],
+                         ids=["force", "explosion"])
+def test_unit_wavelet_matches_float64(source_type):
+    """A unit vertical force and a unit explosion with ``sum(d**2)``: the gradient
+    increments are below FLT_MIN unless PropSEM scales the backward by a power of two;
+    the comment at the bounds gives the errors on a core that flushed them to zero,
+    without the scaling."""
+    kw = dict(amp=1.0, source_type=source_type, src=USRC, rec=UREC, misfit="l2")
+    se, ge = _run_propsem("eager", torch.float64, **kw)
+    sc, gc = _run_propsem("c", **kw)
+    _assert_close(sc, se, gc, ge)

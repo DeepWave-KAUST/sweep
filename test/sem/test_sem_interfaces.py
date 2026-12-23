@@ -99,7 +99,7 @@ def test_what_is_refused():
     with pytest.raises(ValueError, match="below the interface 0"):
         _prop(interfaces=[x + 20.0, x + 10.0])
     with pytest.raises(ValueError, match="interface_elements"):
-        _prop(interfaces=[x + 20.0], interface_elements=[3, 3])
+        _prop(interfaces=[x + 20.0], interface_elements=[3, 0])
     with pytest.raises(ValueError, match="one value per layer"):
         _prop(interfaces=[x + 20.0]).layered_model([1.0])
     with pytest.raises(ValueError, match="curved-element"):

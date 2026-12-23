@@ -138,6 +138,7 @@ class CompiledCallParams:
     drop_air_receivers: bool = False
     fs_faces: int = -1   # per-edge free-surface bitmask (-1 => legacy z-min)
     cut_face_mask: int = 0   # DD cut faces (0 => single domain)
+    single_step_launch: bool = False   # CUDAOptions(step_launch='fused'): Acoustic 2-D, one launch per step
     # Equation-specific aux tensors, opaque to the wrapper (e.g. the
     # visco-acoustic |k| grid).  Constants -- no grad flows through them.
     eq_aux: tuple = ()

@@ -25,6 +25,7 @@ from sweep.sem import (PropSEM, AcousticSEM2DDeformed, AcousticSEM3D,
                        ElasticSEM2DDeformed, ElasticVSSEM2DDeformed, ElasticTTISEM2DDeformed,
                        ElasticVTISEM2DDeformed, ElasticVSSEM3D, ElasticVSSEM3DDeformed)
 from sweep.sem._assembly import assemble, first_copies
+from sweep.sem.equations.elastic2d_deformed import layer_coefficients
 from sweep.sem.fields import FieldSpec
 
 SHAPE, NT, DT = (25, 41), 140, 8e-4
@@ -45,45 +46,23 @@ class _FullMesh(ElasticSEM2DDeformed):
     def _step_cpml(self, u_x_now, u_z_now, u_x_prev, u_z_prev,
                    r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz,
                    r_displ_x, r_displ_z, b_x, b_z, dt):
-        cp = self.cpml
+        cp = layer_coefficients(lambda name: getattr(self.cpml, name))
         dt2, inv_M, ib = dt * dt, self._inv_M, self.mesh.ibool
-        ixx, ixz, iex, iez = self._ixx, self._ixz, self._iex, self._iez
-        U_e = torch.stack([u_x_now, u_z_now, u_x_prev, u_z_prev], dim=-1)[ib]
-        dU_dxi = torch.einsum("bg,eagk->eabk", self._D, U_e)
-        dU_deta = torch.einsum("ag,egbk->eabk", self._D, U_e)
-        dU_dx = ixx.unsqueeze(-1) * dU_dxi + iex.unsqueeze(-1) * dU_deta
-        dU_dz = ixz.unsqueeze(-1) * dU_dxi + iez.unsqueeze(-1) * dU_deta
-        dux_dx, duz_dx = dU_dx[..., 0], dU_dx[..., 1]
-        dux_dz, duz_dz = dU_dz[..., 0], dU_dz[..., 1]
-        dux_dx_o, duz_dx_o = dU_dx[..., 2], dU_dx[..., 3]
-        dux_dz_o, duz_dz_o = dU_dz[..., 2], dU_dz[..., 3]
-        ux_e, uz_e, ux_e_o, uz_e_o = (U_e[..., k] for k in range(4))
-        r_dux_dx = self._conv_update(r_dux_dx, cp.zx1, cp.zx2, dux_dx, dux_dx_o)
-        r_duz_dx = self._conv_update(r_duz_dx, cp.zx1, cp.zx2, duz_dx, duz_dx_o)
-        r_dux_dz = self._conv_update(r_dux_dz, cp.xz1, cp.xz2, dux_dz, dux_dz_o)
-        r_duz_dz = self._conv_update(r_duz_dz, cp.xz1, cp.xz2, duz_dz, duz_dz_o)
-        dux_dx_s = cp.Sx0 * dux_dx + cp.Sx1 * r_dux_dx[..., 0] + cp.Sx2 * r_dux_dx[..., 1]
-        duz_dx_s = cp.Sx0 * duz_dx + cp.Sx1 * r_duz_dx[..., 0] + cp.Sx2 * r_duz_dx[..., 1]
-        dux_dz_s = cp.Sz0 * dux_dz + cp.Sz1 * r_dux_dz[..., 0] + cp.Sz2 * r_dux_dz[..., 1]
-        duz_dz_s = cp.Sz0 * duz_dz + cp.Sz1 * r_duz_dz[..., 0] + cp.Sz2 * r_duz_dz[..., 1]
-        sig_xx = self._lam2mu * dux_dx_s + self._lam * duz_dz
-        sig_zz = self._lam2mu * duz_dz_s + self._lam * dux_dx
-        sig_zx = self._mu * (duz_dx + dux_dz_s)
-        sig_xz = self._mu * (dux_dz + duz_dx_s)
-        R_x, R_z = self._assemble_stress(sig_xx, sig_zz, sig_xz, sig_zx, u_x_now)
-        r_displ_x = self._conv_update(r_displ_x, cp.l1, cp.l2, ux_e, ux_e_o)
-        r_displ_z = self._conv_update(r_displ_z, cp.l1, cp.l2, uz_e, uz_e_o)
-        v_x_e, v_z_e = (ux_e - ux_e_o) / dt, (uz_e - uz_e_o) / dt
-        wrhoJ = self._w_rho_J
-        aPML_x_e = wrhoJ * (cp.La1 * v_x_e + cp.La2 * ux_e
-                            + cp.La3 * r_displ_x[..., 0] + cp.La4 * r_displ_x[..., 1])
-        aPML_z_e = wrhoJ * (cp.La1 * v_z_e + cp.La2 * uz_e
-                            + cp.La3 * r_displ_z[..., 0] + cp.La4 * r_displ_z[..., 1])
-        aPML_x, aPML_z = assemble(torch.stack([aPML_x_e, aPML_z_e], dim=-1), ib, u_x_now)
-        u_x_next = 2.0 * u_x_now - u_x_prev + dt2 * inv_M * (-R_x - aPML_x + b_x)
-        u_z_next = 2.0 * u_z_now - u_z_prev + dt2 * inv_M * (-R_z - aPML_z + b_z)
-        return (u_x_next, u_z_next, r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz,
-                r_displ_x, r_displ_z)
+        ixx, ixz, iex, iez = (t.unsqueeze(-1) for t in (self._ixx, self._ixz,
+                                                        self._iex, self._iez))
+        U = torch.stack([u_x_now, u_z_now, u_x_prev, u_z_prev], dim=-1)[ib]
+        d_xi = torch.einsum("bg,eagk->eabk", self._D, U)
+        d_eta = torch.einsum("ag,egbk->eabk", self._D, U)
+        d_x, d_z = ixx * d_xi + iex * d_eta, ixz * d_xi + iez * d_eta
+        (P_xx, P_xz, P_zx, P_zz), inertia, mem = self._layer_terms(
+            d_x, d_z, U,
+            (r_dux_dx, r_dux_dz, r_duz_dx, r_duz_dz, r_displ_x, r_displ_z), cp,
+            self._lam, self._mu, self._lam2mu, self._w_rho_J, dt)
+        R_x, R_z = self._assemble_stress(P_xx, P_zz, P_zx, P_xz, u_x_now)
+        a_x, a_z = assemble(inertia, ib, u_x_now)
+        u_x_next = 2.0 * u_x_now - u_x_prev + dt2 * inv_M * (-R_x - a_x + b_x)
+        u_z_next = 2.0 * u_z_now - u_z_prev + dt2 * inv_M * (-R_z - a_z + b_z)
+        return (u_x_next, u_z_next, *mem)
 
 
 @pytest.fixture(autouse=True)

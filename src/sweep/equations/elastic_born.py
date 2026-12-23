@@ -29,8 +29,9 @@ from ._elastic_step_core import (
     elastic_velocity_substep,
     elastic_stress_substep,
 )
-from ._free_surface import FS_MOD_SXX, overwrite_surface_row
+from ._free_surface import FS_MOD_SXX, MODULUS_SCALE, overwrite_surface_row
 from ._invariants import once
+from ._halo_wall import halo_wall
 from ._registry import register_equation
 from .elastic import Elastic
 
@@ -96,6 +97,7 @@ class ElasticBorn(FirstOrderEquation):
     C_NAME = "elastic_born2d"
 
     default_pml_type = "cpmls"
+    HALO_WALL_IN_STEP = True
     takes_invariants = True
     supports_per_edge_free_surface = True
     supports_per_edge_free_surface_c = True
@@ -189,10 +191,11 @@ class ElasticBorn(FirstOrderEquation):
 
         z_sides, x_sides = _fs_sides(kw["fs_faces"], kw["free_surface"])
         if FS_MOD_SXX and (z_sides or x_sides):
-            # d/dλ, d/dμ of c = 4 μ (λ+μ)/(λ+2μ)
+            # d/dλ, d/dμ of c = 4 μ (λ+μ)/(λ+2μ); the moduli scaled as in
+            # fs_tangential_modulus (den is ~1e19 Pa^2)
             def _dc():
-                den = lam2mu * lam2mu
-                return (4 * mu * mu * dlam + 4 * (lam * lam + 2 * lam * mu + 2 * mu * mu) * dmu) / den
+                l, m, l2m = (MODULUS_SCALE * v for v in (lam, mu, lam2mu))
+                return (4 * m * m * dlam + 4 * (l * l + 2 * l * m + 2 * m * m) * dmu) / (l2m * l2m)
             dc = once(inv, "fs_dc", _dc)
             halo = self.pd.coes.shape[0]
             if z_sides:
@@ -218,8 +221,16 @@ class ElasticBorn(FirstOrderEquation):
         kw = self._kw(models, dt, h, b, self.b)
         if invariants is not None:
             kw["invariants"] = invariants
+        keep = getattr(self, "halo_keep", None)
         wf = self._velocity_substep(list(wavefields), models, kw)
-        return tuple(self._stress_substep(wf, models, kw))
+        # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP),
+        # background and scattered alike
+        for o in (0, _NF):
+            wf[o:o + 2] = halo_wall(keep, *wf[o:o + 2])
+        out = self._stress_substep(wf, models, kw)
+        for o in (0, _NF):
+            out[o + 2:o + 5] = halo_wall(keep, *out[o + 2:o + 5])
+        return tuple(out)
 
     def interior_substeps(self):
         """The two half-steps of :meth:`func` (background and scattered

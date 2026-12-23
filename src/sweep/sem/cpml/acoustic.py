@@ -35,8 +35,10 @@ import torch
 
 from ._axis import damping_profile as _damping_profile
 from ._axis import gradient_along as _gradient_along
+from ._axis import gradient_on_lines as _gradient_on_lines
 
 from ..mesh.quad4 import Quad4Mesh
+from ..mesh.conforming import is_conforming
 
 
 @dataclass
@@ -124,6 +126,25 @@ def build_cpml(
     safe_z = torch.where(denom_z > 0, denom_z, torch.ones_like(denom_z))
     b_z = (sigma_z / safe_z) * (a_z - 1.0)
     b_z = torch.where(sigma_z > 0, b_z, torch.zeros_like(b_z))
+
+    if is_conforming(mesh):
+        # no grid lines: the same differences along the element GLL lines through each
+        # node (ξ lines for x, η lines for z), which on a structured mesh are the grid's
+        ib = mesh.ibool.detach().cpu().numpy()
+        dbx_dx = torch.as_tensor(_gradient_on_lines(
+            b_x.detach().cpu().numpy(), mesh.x_global.detach().cpu().numpy(), ib, 2),
+            dtype=dtype, device=device)
+        dbz_dz = torch.as_tensor(_gradient_on_lines(
+            b_z.detach().cpu().numpy(), mesh.z_global.detach().cpu().numpy(), ib, 1),
+            dtype=dtype, device=device)
+        return CPMLProfile(
+            sides=tuple(sides),
+            pml_thickness=max(Lx, Lz),
+            a_x=a_x.to(dtype),  b_x=b_x.to(dtype),  dbx_dx=dbx_dx,
+            a_z=a_z.to(dtype),  b_z=b_z.to(dtype),  dbz_dz=dbz_dz,
+            sigma_x=sigma_x.to(dtype), alpha_x=alpha_x.to(dtype),
+            sigma_z=sigma_z.to(dtype), alpha_z=alpha_z.to(dtype),
+        )
 
     # ∂b/∂x and ∂b/∂z by finite differences on the structured global mesh
     # (global node (i_z, i_x), row-major), along every row and column with its

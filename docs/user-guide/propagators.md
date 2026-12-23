@@ -266,7 +266,7 @@ quick reference:
 | Option block | Used with | Configures |
 | --- | --- | --- |
 | `EagerOptions` | `impl="eager"` | `torch.compile` flags, [time steps per compiled call](eager-tuning.md#steps-per-call), the [CPML strip layout](eager-tuning.md#cpml-strips) (`cpml_strips`, on by default in 3-D), [Inductor options](eager-tuning.md#inductor-options), debug knobs |
-| `CUDAOptions` | `impl="c"` | Container for `impl="c"`-only options; its `memory=` is equivalent to `PropTorch(memory=...)` |
+| `CUDAOptions` | `impl="c"` | Container for `impl="c"`-only options; its `memory=` is equivalent to `PropTorch(memory=...)`; `step_launch=` picks the [Acoustic step launch](#step-launch) |
 | `Full` | as `memory=` | Keep the whole forward wavefield. No parameters |
 | `BoundarySaving` | as `memory=` | Boundary saving with GPU / CPU / disk storage |
 | `Ckpt` | as `memory=` | Chunk- or recursive-mode checkpointing |
@@ -276,6 +276,56 @@ quick reference:
     the same three things and is deprecated; `BoundarySaving` and `Ckpt` subclass
     the `BoundaryOptions` / `CkptOptions` it wrapped, so every field, default and
     validation rule is the one you already knew.
+
+
+### Step launch
+
+On `impl="c"`, `Acoustic` (2-D) and `Acoustic3D` can advance a time step in two
+ways, with the same results (bit for bit; in 2-D to float32 rounding at
+`spatial_order=16`):
+
+```python
+PropTorch(..., cuda_options=CUDAOptions(step_launch="fused"))
+```
+
+- `"split"` (default): the interior and the CPML band are separate kernels
+  (one ring in 2-D, six slabs in 3-D). The interior kernel is lean, which pays
+  off once the grid is large.
+- `"fused"`: one kernel over the whole grid. Fewer launches per step (2-D: one
+  fewer, 3-D: six fewer; twice that per gradient step), which pays off on
+  small grids, where the launches rather than the arithmetic set the time.
+
+Per-step GPU time, 2-D, FD8, 1 shot, 50-cell CPML, `fused` / `split`:
+
+| GPU | 128² | 256² | 512² | 1024² | 2048² |
+| --- | --- | --- | --- | --- | --- |
+| V100 forward | 0.75 | 0.89 | 1.08 | 1.16 | 1.25 |
+| V100 gradient | 0.76 | 0.83 | 0.99 | 1.11 | 1.22 |
+| A100 PCIe forward | 0.81 | 0.85 | 0.95 | 1.08 | 1.16 |
+| A100 PCIe gradient | 0.76 | 0.83 | 0.94 | 1.10 | 1.21 |
+| RTX 6000 Ada forward | 0.76 | 0.80 | 0.93 | 1.11 | 1.19 |
+| RTX 6000 Ada gradient | 0.73 | 0.82 | 0.88 | 0.99 | 0.96 |
+
+`Acoustic3D`, FD8, 1 shot, 20-cell CPML, `fused` / `split`:
+
+| GPU | 32³ | 64³ | 96³ | 128³ | 192³ |
+| --- | --- | --- | --- | --- | --- |
+| V100 forward | 0.64 | 0.75 | 0.82 | 0.90 | 1.04 |
+| V100 gradient | 0.70 | 0.80 | 0.88 | 0.93 | 0.99 |
+| A100 PCIe forward | 0.56 | 0.72 | 0.84 | 0.93 | 1.02 |
+| A100 PCIe gradient | 0.59 | 0.76 | 0.88 | 0.95 | 1.03 |
+| RTX 6000 Ada forward | 0.58 | 0.77 | 0.90 | 0.92 | 0.88 |
+| RTX 6000 Ada gradient | 0.58 | 0.87 | 0.90 | 0.90 | 0.93 |
+
+With 4 shots the `"fused"` forward is ahead up to 128³ on a V100 (0.82–0.96)
+and up to 96³ on an A100 (0.80–0.97), and behind beyond that, by up to 8% at
+192³; on an RTX 6000 Ada it is ahead at every size measured (0.85–0.92).
+
+Below 1 means `"fused"` is faster. More shots per call act like a larger grid:
+in 2-D, with 8 to 16 shots the break-even edge drops to about 300² on an A100 or an
+RTX 6000 Ada and to about 130²–240² on a V100, and `"fused"` gains at most
+about 10% below it.
+Domain decomposition (`DDPropagator`) always runs `"split"`.
 
 ## A full Option composition example
 

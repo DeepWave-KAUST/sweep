@@ -8,6 +8,36 @@ import numpy as np
 import math
 from typing import List, Optional, Tuple
 
+# Suggested target reflection ``r_val`` of the C-PML profile when ``max_vel``
+# is the model's maximum velocity (it is not by default), as log10(1 / r_val)
+# against the PML width in cells (the thicker of the two layers on the axis):
+# piecewise linear between the knots, flat outside them.  The damping
+# amplitude is d0 ∝ max_vel · ln(1 / r_val) / L, so the default r_val = 1e-3
+# damps a wide layer no harder than a thin one.  Measured on homogeneous media
+# of 2000 and 5000 m/s at 5–15 Hz with dh 10 m ('cpmls' on Elastic with
+# vs = vp / 1.8, 'cpmlr' on Acoustic) and checked on layered models; other
+# classes were not measured with it.
+PML_R_VAL_SUGGESTED = {
+    "cpmls": ((5, 10, 15, 20, 30), (3.0, 4.0, 7.0, 10.0, 12.0)),
+    "cpmlr": ((5, 10, 15, 20), (4.0, 5.0, 10.0, 15.0)),
+}
+PML_R_VAL_DEFAULT = 1e-3
+
+
+def suggested_r_val(kind: str, width_cells: int) -> float:
+    """Suggested ``pml_r_val`` for a ``kind`` ('cpmls' or 'cpmlr') C-PML that is
+    ``width_cells`` thick, to be passed together with ``max_vel`` = the model's
+    maximum velocity (see ``PML_R_VAL_SUGGESTED``).  With the default
+    ``max_vel`` (4500 m/s) it overdamps media much slower than 4500 m/s."""
+    widths, log10_inv_r = PML_R_VAL_SUGGESTED[kind]
+    return 10.0 ** -float(np.interp(width_cells, widths, log10_inv_r))
+
+
+def _check_r_val(r_val: float) -> None:
+    if not 0.0 < float(r_val) < 1.0:
+        raise ValueError(f"pml_r_val must lie in (0, 1), got {r_val!r}.")
+
+
 def set_spml_profiles(
     pml_width: List[int],      # [Nz_front, Nz_back, Nx_left, Nx_right]
     grid_spacing: List[float], # [dz, dx]
@@ -88,6 +118,7 @@ def set_cpml_profiles_s(
     dtype: np.dtype,
     pml_freq: float,
     shape: Tuple[int, ...],
+    r_val: float = PML_R_VAL_DEFAULT,
 ) -> List[np.ndarray]:
     """Sets up PML profiles for a staggered grid.
 
@@ -104,12 +135,14 @@ def set_cpml_profiles_s(
         device: The device on which the tensors will be (e.g., 'cuda', 'cpu').
         pml_freq: The PML frequency.
         shape: The number of grid points in each spatial dimension.
+        r_val: Target reflection coefficient of the damping profile.
 
     Returns:
         A list of torch.Tensors representing the PML profiles (e.g., in 2D:
         ay, ayh, ax, axh, by, byh, bx, bxh).
 
     """
+    _check_r_val(r_val)
     ndim = len(shape)
     pml_start: List[List[int]] = [
         [
@@ -135,6 +168,7 @@ def set_cpml_profiles_s(
             dtype,
             pml_freq,
             start=0.0,
+            r_val=r_val,
         )
         ah, bh = setup_pml(
             pml_width[2 * dim : 2 * dim + 2],
@@ -146,6 +180,7 @@ def set_cpml_profiles_s(
             dtype,
             pml_freq,
             start=0.5,
+            r_val=r_val,
         )
         s_list: List[Optional[slice]] = [None] * (ndim + 1)
         s_list[1 + dim] = slice(None)
@@ -164,12 +199,15 @@ def set_cpml_profiles_r(
     dtype: np.dtype,
     pml_freq: float,
     shape: Tuple[int, ...],
+    r_val: float = PML_R_VAL_DEFAULT,
 ) -> List[np.ndarray]:
     """Sets up PML profiles for a regular grid (NumPy version).
 
     Returns list like: [a_dim0, b_dim0, db_dim0, a_dim1, b_dim1, db_dim1, ...]
     where each entry is broadcastable to (1, *shape) if you treat leading axis as batch/channel.
+    ``r_val`` is the target reflection coefficient of the damping profile.
     """
+    _check_r_val(r_val)
     ndim = len(shape)
 
     pml_start: List[List[float]] = [
@@ -196,6 +234,7 @@ def set_cpml_profiles_r(
             max_vel,
             dtype,
             pml_freq,
+            r_val=r_val,
         )
 
         # db = diffx1(b, accuracy, 1.0 / grid_spacing[dim])
@@ -223,7 +262,7 @@ def setup_pml(
     dtype: np.dtype,
     pml_freq: float,
     start: float = 0.0,
-    r_val: float = 0.001,
+    r_val: float = PML_R_VAL_DEFAULT,
     n_power: int = 2,
     eps: float = 1e-9,
 ) -> Tuple[np.ndarray, np.ndarray]:

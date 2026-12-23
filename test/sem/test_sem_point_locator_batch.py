@@ -11,8 +11,9 @@ out first), so a shot at the same receivers locates only its source.
 
 These tests pin: the batch recovers points of known element and local
 coordinates; its stamps are the per-point formulas; a repeated point is not
-located again; the record stays bounded; and records do not depend on
-whether a stamp came from the record.
+located again; the record stays bounded; records do not depend on whether a
+stamp came from the record; and a point on a face two elements share goes to
+the higher one, whatever the mesh dtype.
 """
 from __future__ import annotations
 
@@ -21,8 +22,10 @@ import pytest
 import torch
 
 import sweep.sem.propagator as P
-from sweep.sem import (PropSEM, ElasticSEM2DDeformed, build_point_stamps,
-                       build_topography_hex27, build_topography_quad9, locate_points)
+from sweep.sem import (AcousticSEM2D, AcousticSEM2DDeformed, AcousticSEM3D,
+                       AcousticSEM3DDeformed, PropSEM, ElasticSEM2DDeformed, build_point_stamps,
+                       build_topography_hex27, build_topography_quad9, locate_points,
+                       quad9_from_control_nodes)
 from sweep.sem.basis.quad9 import evaluate_q2_jacobian, q2_basis_at
 from sweep.sem.propagator import lagrange_basis_at, lagrange_basis_deriv_at
 
@@ -34,11 +37,11 @@ def _quad9(dtype):
                                   z_top_fn=z_top, n_order=4, dtype=dtype)
 
 
-def _hex27():
+def _hex27(dtype=torch.float64):
     def z_top(x, y):
         return 30.0 * torch.exp(-((x - 100.0) ** 2 + (y - 80.0) ** 2) / (2.0 * 40.0 ** 2))
     return build_topography_hex27(nex=6, ney=5, nez=4, x_max=200.0, y_max=160.0, z_bottom=120.0,
-                                  z_top_fn=z_top, n_order=4, dtype=torch.float64)
+                                  z_top_fn=z_top, n_order=4, dtype=dtype)
 
 
 def _known_points(control, n, seed, ndim):
@@ -184,3 +187,119 @@ def test_records_do_not_depend_on_the_record(impl, device):
         assert torch.equal(later, again)
     else:
         torch.testing.assert_close(later, again, rtol=0, atol=1e-4 * float(again.abs().max()))
+
+
+# ------------------------------------------------------------------------------------------ #
+# a point on a face two elements share: the higher element, in either dtype
+# ------------------------------------------------------------------------------------------ #
+def _grid_prop(eq, shape, dh, dtype):
+    return PropSEM(eq, shape=shape, dh=dh, dt=1e-4, nt=4, n_order=4, f_dominant=10.0,
+                   free_surface=False, abcn=8, dev="cpu", dtype=dtype, impl="eager")
+
+
+@pytest.mark.parametrize("dh", [10.0, 0.1, 7.3])
+@pytest.mark.parametrize("eq,shape", [
+    (AcousticSEM2DDeformed, (17, 21)), (AcousticSEM3DDeformed, (9, 9, 13)),
+    (AcousticSEM2D, (17, 21)), (AcousticSEM3D, (9, 9, 13))],
+    ids=["quad9", "hex27", "quad4", "hex8"])
+def test_a_grid_point_on_an_element_face_takes_the_higher_element_in_either_dtype(eq, shape, dh):
+    """A receiver on an element edge, face or corner records the element-local fields (a
+    Biot stress or flux) of the element it is located in. The locator took whichever side
+    it tried first: on a Quad9 / Hex27 mesh an order set by the element centres' round-off,
+    which the float32 and the float64 mesh of one model broke the opposite ways (205 of a
+    2-D model's 633 edge points, every y face in 3-D); on a Quad4 / Hex8 mesh
+    ``int(x / dx_e)``, which a grid spacing float64 does not hold (0.1, 7.3) rounds to the
+    lower side. Every model grid point on a face now takes the element that starts at it
+    along each axis (right, behind, below), at local coordinate -1 there, in both dtypes."""
+    no, elems = 4, {}
+    for dtype in (torch.float32, torch.float64):
+        p = _grid_prop(eq, shape, dh, dtype)
+        # the model grid points on a face, (z, [y,] x)
+        idx = np.array([i for i in np.ndindex(*shape) if any(k % no == 0 for k in i)])
+        g = idx + np.array(p._pad0)                       # the padded grid's indices
+        loc = np.array(locate_points(p.mesh, [p._coords(list(map(float, i[::-1]))) for i in idx]))
+        k = g // no
+        want = (k[:, 0] * p.mesh.nex + k[:, 1] if len(shape) == 2
+                else (k[:, 0] * p.mesh.ney + k[:, 1]) * p.mesh.nex + k[:, 2])
+        np.testing.assert_array_equal(loc[:, 0].astype(np.int64), want)
+        local = loc[:, :0:-1]                              # (ξ, η[, γ]) -> (z, [y,] x)
+        assert np.all(local[g % no == 0] == -1.0)
+        elems[dtype] = loc[:, 0]
+    np.testing.assert_array_equal(elems[torch.float32], elems[torch.float64])
+
+
+def _gll_nodes_and_their_elements(mesh):
+    """Every GLL node of every element (the copies on shared faces too), ``(points (N, d) in
+    (x, [y,] z), element (N,), local (N, d) in (ξ, η[, γ]))``, element and local coordinates
+    by the rule: along each axis, the element that starts at the node, at -1 there (the last
+    element's far face keeps +1)."""
+    ngll = mesh.ngll
+    no, gll = ngll - 1, mesh.xi.double().numpy()
+    if mesh.z_e.dim() == 3:                                    # Quad9: arrays [e, η, ξ]
+        counts, strides = (mesh.nex, mesh.nez), (1, mesh.nex)
+        pos = np.stack([mesh.x_e.double().numpy(), mesh.z_e.double().numpy()], -1)
+    else:                                                      # Hex27: arrays [e, γ, η, ξ]
+        counts, strides = (mesh.nex, mesh.ney, mesh.nez), (1, mesh.nex, mesh.nex * mesh.ney)
+        pos = np.stack([mesh.x_e.double().numpy(), mesh.y_e.double().numpy(),
+                        mesh.z_e.double().numpy()], -1)
+    d, E = len(counts), pos.shape[0]
+    j = np.stack(np.meshgrid(*[np.arange(ngll)] * d, indexing="ij")[::-1], -1)   # (ξ, η[, γ])
+    j = np.broadcast_to(j, (E,) + j.shape).reshape(-1, d)
+    e = np.repeat(np.arange(E), ngll ** d)
+    k = np.stack([(e // s) % c for s, c in zip(strides, counts)], -1)
+    up = (j == no) & (k < np.array(counts) - 1)
+    want_t = np.where(j == 0, -1.0, np.where(j == no, np.where(up, -1.0, 1.0), gll[j]))
+    want_e = ((k + up) * np.array(strides)).sum(-1)
+    return pos.reshape(-1, d), want_e, want_t
+
+
+@pytest.mark.parametrize("build", [_quad9, _hex27], ids=["quad9", "hex27"])
+def test_a_node_on_a_curved_face_takes_the_higher_element_in_either_dtype(build):
+    """Under topography the faces are curved and a row's centre depth changes from column
+    to column. Every GLL node of the float64 mesh -- inside an element, on an edge or a
+    face, at a corner, on the surface -- is located by the rule on the float64 mesh and on
+    the float32 one, whose nodes round ~1e-6 of an element away."""
+    pts, want_e, want_t = _gll_nodes_and_their_elements(build(torch.float64))
+    on = np.abs(want_t) == 1.0
+    for dtype, atol in ((torch.float64, 1e-9), (torch.float32, 1e-4)):
+        loc = np.array(locate_points(build(dtype), [tuple(p) for p in pts]))
+        np.testing.assert_array_equal(loc[:, 0].astype(np.int64), want_e)
+        assert np.all(loc[:, 1:][on] == want_t[on])
+        np.testing.assert_allclose(loc[:, 1:][~on], want_t[~on], rtol=0, atol=atol)
+
+
+def test_a_long_float32_line_still_takes_the_higher_element():
+    """float32 rounds a node by up to half an ulp of its coordinate, on a long line a good
+    part of an element: 2000 elements of 29.2 m (a 7.3 m grid over 58 km) leave the points of
+    their edges up to 1.3e-4 off the edges in local units, past a fixed band of 1e-4. The band
+    grows with the largest coordinate over the element size, and these points too take the
+    element to their right, as on the float64 mesh."""
+    nex, nez, h = 2000, 2, 29.2
+    i = np.arange(3)
+    control = np.zeros((nez, nex, 3, 3, 2))
+    control[..., 0] = ((2 * np.arange(nex)[:, None] + i) * (h / 2))[None, :, None, :]
+    control[..., 1] = ((2 * np.arange(nez)[:, None] + i) * (h / 2))[:, None, :, None]
+    pts = np.stack([np.arange(1, nex) * h, np.full(nex - 1, 0.5 * h)], -1)
+    for dtype in (torch.float64, torch.float32):
+        mesh = quad9_from_control_nodes(torch.tensor(control), n_order=4, dtype=dtype)
+        e, xi, _ = P._locate_in_quad9_many(mesh, pts)
+        np.testing.assert_array_equal(e, np.arange(1, nex))
+        assert np.all(xi == -1.0)
+    # the float32 nodes do put some of these points past 1e-4 off the edges
+    got, ok = P._newton_q2(P._locate_geometry(mesh)["control"][np.arange(1, nex)], pts,
+                           P._newton_tol(pts), np.zeros_like(pts))
+    assert ok.all() and np.abs(got[:, 0] + 1.0).max() > 1e-4
+
+
+@pytest.mark.parametrize("eq", [AcousticSEM2DDeformed, AcousticSEM2D], ids=["quad9", "quad4"])
+def test_a_point_just_off_an_edge_stays_in_its_element(eq):
+    """The band is round-off, not a snap to the grid: a point 1e-3 of an element off an edge
+    (2 cm of a 40 m element) stays in the element that holds it, in either dtype."""
+    for dtype in (torch.float32, torch.float64):
+        p = _grid_prop(eq, (17, 21), 10.0, dtype)
+        (above, _, eta_a), (below, _, eta_b) = locate_points(
+            p.mesh, [p._coords([10.0, 8.0 - 0.002]), p._coords([10.0, 8.0 + 0.002])])
+        ez = (8 + p._pad0[0]) // 4                         # the row that starts at z = 8
+        assert (above // p.mesh.nex, below // p.mesh.nex) == (ez - 1, ez)
+        assert eta_a == pytest.approx(1.0 - 1e-3, abs=1e-5)
+        assert eta_b == pytest.approx(-1.0 + 1e-3, abs=1e-5)

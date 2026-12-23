@@ -9,6 +9,7 @@ import torch
 from sweep.sources.torch import SourceTorch
 from sweep.receivers.torch import ReceiverTorch
 from sweep.propagator._second_order import refuse_create_graph, refuse_forward_ad
+from sweep.propagator._backward_errors import release_queued_backward_at_exit
 
 
 class _GradBridgeFn(torch.autograd.Function):
@@ -312,14 +313,20 @@ class _CustomGradientMixin:
                             continue
                         contrib = fn(forward, adjoint, runtime_models, dt, h)
                         holder[idx] = holder[idx] + contrib
+                except BaseException:
+                    # The backward stops here with other steps still queued.
+                    release_queued_backward_at_exit()
+                    raise
                 finally:
                     # Drop snapshot references so the underlying CUDA tensors
                     # can be freed once backward releases this hook.
                     uf_snaps_by_name.clear()
             return cb
 
+        from sweep.propagator._torch_eager import apply_halo_wall, halo_wall_slots
+        wall = halo_wall_slots(eq, self.wavefield_names)    # full-grid fields here
         for i in range(nt):
-            wf = list(eq.func(wf, runtime_models, dt, h, None))
+            wf = list(apply_halo_wall(eq, wall, eq.func(wf, runtime_models, dt, h, None)))
             for k in self.source_indices:
                 wf[k] = src(wf[k], wavelet_steps[i])
 

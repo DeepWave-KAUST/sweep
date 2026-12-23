@@ -44,6 +44,11 @@ struct Sem3dForwardInput {
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // Per-source wavelets: sem2d's SemForwardInput src_* (sem2d/sem_types.h,
+    // sem2d/src_refresh.h), on the 3-D node numbering (batch = 1): src_dst is
+    // field * n_global + node, the fields the source patterns in field order.
+    // EMPTY src_dst = off. Additive.
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input (save-all adjoint). Returns
@@ -70,6 +75,8 @@ struct Sem3dBackwardInput {
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Forward input for the 3-D acoustic SEM WITH C-PML (P6). Node coefficient
@@ -106,19 +113,20 @@ struct Sem3dCpmlForwardInput {
     // enters through w_sum alone, so with this tape the seven above are
     // unnecessary: the drivers leave them empty. Additive.
     torch::Tensor save_w_sum;
-    // boundary saving (bs=1): band histories + final two u levels
+    // boundary saving (bs=1): the history of u on the band + the final two u
+    // levels. The C-PML memories are not ringed: the backward pins w_sum to
+    // the three u levels the ring holds (sem2d_acoustic_cpml_pin_wsum).
     torch::Tensor band_idx;                        // (nband,) int64
-    torch::Tensor band_u, band_psi_x, band_psi_y, band_psi_z;
-    torch::Tensor band_zeta_x, band_zeta_y, band_zeta_z;
-    // band_split=1: psi_d / zeta_d are ringed on band_idx_d (the nodes of the
-    // band where b_d != 0) instead of on band_idx; u stays on band_idx. See
-    // SemBandIdx in sem2d/kernels.cuh. Additive: unset keeps the union.
+    torch::Tensor band_u, band_psi_x, band_psi_y, band_psi_z;   // (nt, nband); band_psi_* retired: must be empty
+    torch::Tensor band_zeta_x, band_zeta_y, band_zeta_z;        // retired: must be empty
+    // retired with the memory rings (they ringed psi_d / zeta_d on
+    // band_idx_d): must be 0 / empty. Kept so the layout does not move.
     int band_split = 0;
     torch::Tensor band_idx_x, band_idx_y, band_idx_z;
     // ring storage precision: 0 fp32, 1 bf16, 2 int8. int8 also needs
-    // band_scale (7, nt) fp32 -- one amax per (field, step).
+    // band_scale (1, nt) fp32 -- one amax per step.
     int band_kind = 0;
-    torch::Tensor band_scale;   // (nt, nband)
+    torch::Tensor band_scale;
     torch::Tensor fin_u, fin_u_prev;
     int bs = 0;
     // psi_slab=1: the C-PML memory fields psi_d / zeta_d / apsi_d are stored
@@ -130,9 +138,10 @@ struct Sem3dCpmlForwardInput {
     // numbering g = (iz*ny + iy)*nx + ix gives the slot arithmetically from
     // one table per axis (tab_d[i_d] = plane index inside the slab, or -1;
     // planes_d = its inverse), so there is no per-node map. Field lengths:
-    // x: nz*ny*nsx, y: nz*nsy*nx, z: nsz*ny*nx. ring_slot_d re-expresses
-    // band_idx_d in slot coordinates for the rings; dir_slot_d the Dirichlet
-    // nodes that lie on the slab. Additive; unset keeps the full layout.
+    // x: nz*ny*nsx, y: nz*nsy*nx, z: nsz*ny*nx. dir_slot_d lists the
+    // Dirichlet nodes that lie on the slab; ring_slot_d is retired (it held
+    // the memory rings' slots) and must be empty. Additive; unset keeps the
+    // full layout.
     // Not valid together with the save-all tape (save_u), which copies the
     // full arrays. See SemSlabs in kernels.cuh.
     int psi_slab = 0;
@@ -167,6 +176,17 @@ struct Sem3dCpmlForwardInput {
     double dt = 0.0; double ihx = 0.0, ihy = 0.0, ihz = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // The exact copy of a bf16 / int8 ring's nodes on the model -- the
+    // model's edge line in rim mode, its outermost element layer in full
+    // mode: band_edge (nt, n_edge) fp32, and band_edge_idx (nband,) int64,
+    // the order the ring is stored in: band_idx with those n_edge nodes first
+    // (sem2d SemBandEdge). Saved and loaded by the ring's own kernels,
+    // so the reverse march and the w_sum pin read those nodes unrounded
+    // (sweep.sem.boundary_saving.ring_exact_positions). Empty = none; refused
+    // next to an fp32 ring and without bs. Additive.
+    torch::Tensor band_edge_idx, band_edge;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input (P6). Returns (grad_vp2_node, grad_wavelet) — the mass and
@@ -197,20 +217,21 @@ struct Sem3dCpmlBackwardInput {
     torch::Tensor save_zeta_x, save_zeta_y, save_zeta_z;
     torch::Tensor save_w_sum;     // see the forward struct; non-empty => no recompute
     torch::Tensor band_idx;
-    torch::Tensor band_u, band_psi_x, band_psi_y, band_psi_z;
-    torch::Tensor band_zeta_x, band_zeta_y, band_zeta_z;
-    int band_split = 0;                            // see the forward struct
+    torch::Tensor band_u, band_psi_x, band_psi_y, band_psi_z;   // band_psi_* retired: must be empty
+    torch::Tensor band_zeta_x, band_zeta_y, band_zeta_z;        // retired: must be empty
+    int band_split = 0;                            // retired: see the forward struct
     torch::Tensor band_idx_x, band_idx_y, band_idx_z;
     // ring storage precision: 0 fp32, 1 bf16, 2 int8. int8 also needs
-    // band_scale (7, nt) fp32 -- one amax per (field, step).
+    // band_scale (1, nt) fp32 -- one amax per step.
     int band_kind = 0;
     torch::Tensor band_scale;
     torch::Tensor fin_u, fin_u_prev, u_hi, u_lo, u_km1;
+    // the memory fields the reverse step reads: zero (zeroed once per call)
     torch::Tensor r_psi_x, r_psi_y, r_psi_z, r_zeta_x, r_zeta_y, r_zeta_z;
     int bs = 0;
     // psi_slab=1 (see the forward struct): r_psi_d / r_zeta_d and apx/apy/apz
-    // live on their axis slab; the ring restores go through ring_slot_d.
-    // Only meaningful with bs=1 -- the save-all tapes are full-length.
+    // live on their axis slab. Only meaningful with bs=1 or the w_sum tape --
+    // the save-all state tapes are full-length.
     int psi_slab = 0;
     int nx = 0, ny = 0, nz = 0, nsx = 0, nsy = 0, nsz = 0;
     torch::Tensor tab_x, tab_y, tab_z, planes_x, planes_y, planes_z;   // int32
@@ -240,6 +261,11 @@ struct Sem3dCpmlBackwardInput {
     // for the WAVELET gradient (a global reduction; a cut PLANE is complete
     // on both strips after the adjoint exchange). Empty = use src_pattern.
     torch::Tensor src_pattern_own;
+    // The exact copy of a bf16 / int8 ring's nodes on the model: see the
+    // forward struct. Additive.
+    torch::Tensor band_edge_idx, band_edge;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // P7: 3-D elastic (bare, natural free surface). G* are the (2/da)(2/db)
@@ -266,6 +292,8 @@ struct Sem3dElasticForwardInput {
     double Gxx = 0.0, Gyy = 0.0, Gzz = 0.0, Gxy = 0.0, Gxz = 0.0, Gyz = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Returns (grad_lam, grad_mu, grad_lam2mu, grad_inv_M, grad_wavelet).
@@ -290,6 +318,8 @@ struct Sem3dElasticBackwardInput {
     double Gxx = 0.0, Gyy = 0.0, Gzz = 0.0, Gxy = 0.0, Gxz = 0.0, Gyz = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int ndim = 3, batch = 1;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // P8: 3-D velocity-stress elastic WITH simple per-axis CPML (ElasticVSSEM3D).
@@ -339,6 +369,8 @@ struct Sem3dVsForwardInput {
     // history holds t1 - t0 + 1 rows, the first the v the call starts from (the
     // driver copies it in; zero at t0 = 0); the gradient history t1 - t0.
     int t0 = 0, t1 = 0;
+    // per-source wavelets: as in Sem3dForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Returns (grad_lam, grad_mu, grad_lam2mu, grad_inv_M, grad_wavelet).
