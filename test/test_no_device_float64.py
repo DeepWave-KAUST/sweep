@@ -206,3 +206,75 @@ def test_sem_illumination_runs_without_device_float64():
         src, rec = prop.source_illumination, prop.receiver_illumination
     assert torch.isfinite(src).all() and src.abs().max() > 0
     assert rec is not None and torch.isfinite(rec).all()
+
+
+@needs_gpu
+def test_sem_check_discretization_runs_without_device_float64():
+    """PropSEM.check_discretization measures the elements in float64: on the host where
+    the device has none, with the answer the device's own float64 gives."""
+    import sweep.sem as S
+    shape = (9, 13)
+    prop = S.PropSEM(_sem_eqs.ElasticSEM2DDeformed, shape=shape, dh=25.0, dt=1e-3, nt=6, n_order=2,
+                     abcn=4, f_dominant=8.0, dev=GPU, impl="eager")
+    models = [torch.full(shape, v, device=GPU) for v in (2400.0, 1250.0, 2000.0)]
+    with NoDeviceFloat64():
+        report = prop.check_discretization(models, f_max=5.0)
+    if GPU == "cuda":
+        ref = prop.check_discretization(models, f_max=5.0)
+        assert report.courant == pytest.approx(ref.courant, rel=1e-12)
+        assert report.points_per_wavelength == pytest.approx(ref.points_per_wavelength, rel=1e-12)
+
+
+@needs_gpu
+@pytest.mark.parametrize("wave", ["SV", "SH"])
+def test_sem_plane_wave_runs_without_device_float64(wave):
+    """The plane wave's loads and its free field are made in float64, on the host where the
+    device has none; the run, its gradients and the free field are then the device's."""
+    import sweep.sem as S
+    from sweep.sem.plane_wave import PlaneWave
+    shape, dt, nt, f0 = (17, 33), 1e-3, 180, 12.0
+    a = (np.pi * f0 * (np.arange(nt) * dt - 2.0 / f0)) ** 2
+    wav = torch.tensor(((1 - 2 * a) * np.exp(-a)).astype(np.float32), device=GPU)
+    cls = _sem_eqs.ElasticSHSEM2DDeformed if wave == "SH" else _sem_eqs.ElasticSEM2DDeformed
+    values = (1250.0, 2000.0) if wave == "SH" else (2400.0, 1250.0, 2000.0)
+    points = torch.tensor([[12.0, 0.0], [16.0, 4.0]])
+
+    def run():
+        prop = S.PropSEM(cls, shape=shape, dh=10.0, dt=dt, n_order=4, abcn=8, f_dominant=f0, dev=GPU,
+                         free_surface=True, receiver_type=["u_y"] if wave == "SH" else ["u_x", "u_z"],
+                         impl="eager", eager_options=EagerOptions(use_compile=False), memory=Full())
+        models = [torch.full(shape, v, device=GPU).requires_grad_(True) for v in values]
+        w = PlaneWave(wave, 20.0)
+        rec = prop(wav, w, points[None], models=models)
+        rec.square().sum().backward()
+        return [rec.detach(), *(m.grad for m in models), prop.free_field(wav, w, points, models)]
+
+    with NoDeviceFloat64():
+        out = run()
+    assert all(torch.isfinite(t).all() and float(t.abs().max()) > 0 for t in out)
+    if GPU == "cuda":
+        for t, ref in zip(out, run()):
+            assert float((t.cpu() - ref.cpu()).norm() / ref.cpu().norm()) < 1e-5
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ["external", "sh", "visco", "stacey"])
+def test_sem_specfem_import_runs_without_device_float64(name):
+    """A SPECFEM2D case with its absorbing layer (elastic, SH, viscoelastic, fluid-solid) on
+    the device: the layer's profile and the reading at the stations are float64 work."""
+    from pathlib import Path
+    from sweep.sem.io import read_specfem2d
+    path = Path(__file__).parent / "sem" / "specfem_compare" / "import_cases" / name
+    run = read_specfem2d(path, **({"stacey": "cpml"} if name == "stacey" else {})).to_sweep()
+    assert int((run.pml.region > 0).sum()) > 0
+    run.wavelet = run.wavelet[:, :40]
+    kw = dict(impl="eager", device=GPU, eager_options={"use_compile": False})
+    with NoDeviceFloat64():
+        _, out = run.seismograms(**kw)
+    assert all(np.isfinite(np.asarray(v)).all() for v in out.values())
+    assert max(float(np.abs(np.asarray(v)).max()) for v in out.values()) > 0
+    if GPU == "cuda":
+        _, ref = run.seismograms(**kw)
+        for k in out:
+            a, b = np.asarray(out[k]), np.asarray(ref[k])
+            assert np.linalg.norm(a - b) <= 1e-4 * np.linalg.norm(b)

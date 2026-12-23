@@ -38,6 +38,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from sweep._float64 import float64_device
+
 from ..mesh.conforming import face_nodes
 from ._axis import gradient_on_lines
 from .acoustic import CPMLProfile
@@ -108,12 +110,13 @@ class _Layer:
 
 
 def _layer(mesh, pml: PMLElements) -> _Layer:
-    region = pml.region.to(mesh.ibool.device)
+    work = float64_device(mesh.ibool.device)      # the CPU on MPS (no float64 there)
+    region = pml.region.to(work)
     if region.numel() != mesh.n_elements:
         raise ValueError(f"PMLElements.region has {region.numel()} entries, the mesh "
                          f"{mesh.n_elements} elements")
-    x, z = mesh.x_e.double(), mesh.z_e.double()
-    xg, zg = mesh.x_global.double(), mesh.z_global.double()
+    x, z = mesh.x_e.to(work).double(), mesh.z_e.to(work).double()
+    xg, zg = mesh.x_global.to(work).double(), mesh.z_global.to(work).double()
     x_lo, x_hi, z_lo, z_hi = (float(xg.min()), float(xg.max()), float(zg.min()),
                               float(zg.max()))
     xo = x_lo + (x_hi - x_lo) / 2.0
@@ -146,10 +149,12 @@ def _layer(mesh, pml: PMLElements) -> _Layer:
 def _damping(mesh, pml, lay: _Layer, *, vp_max: float, damping_factor: float,
              alpha_max: float):
     """``(d_x, alpha_x, d_z, alpha_z)`` at every element GLL node ``(E, ngll, ngll)``,
-    float64, as ``pml_init.F90`` computes them for an element of one kind (fluid or
-    solid: ``vp_max`` and ``damping_factor`` of that kind)."""
-    region = pml.region.to(mesh.ibool.device)
-    x, z = mesh.x_e.double(), mesh.z_e.double()
+    float64 (on :func:`~sweep._float64.float64_device`), as ``pml_init.F90`` computes them
+    for an element of one kind (fluid or solid: ``vp_max`` and ``damping_factor`` of that
+    kind)."""
+    work = float64_device(mesh.ibool.device)
+    region = pml.region.to(work)
+    x, z = mesh.x_e.to(work).double(), mesh.z_e.to(work).double()
     rx = ((region == CPML_X_ONLY) | (region == CPML_XZ)).reshape(-1, 1, 1)
     rz = ((region == CPML_Z_ONLY) | (region == CPML_XZ)).reshape(-1, 1, 1)
     zero = torch.zeros_like(x)
@@ -202,7 +207,7 @@ def layer_vp_max(pml: PMLElements, vp_e: torch.Tensor, fluid: torch.Tensor | Non
     """``(vp_max over the layer's fluid elements, vp_max over its solid ones)``, 0 for a
     kind the layer has none of; ``fluid`` ``(E,)`` bool (default: every element solid)."""
     reg = pml.region.to(vp_e.device) > 0
-    vp = vp_e.detach().reshape(vp_e.shape[0], -1).max(dim=1).values.double()
+    vp = vp_e.detach().reshape(vp_e.shape[0], -1).max(dim=1).values
     fl = (torch.zeros_like(reg) if fluid is None
           else torch.as_tensor(fluid, device=vp_e.device).reshape(-1))
     vmax = lambda sel: float(vp[sel].max()) if bool(sel.any()) else 0.0
@@ -222,27 +227,31 @@ def build_elastic_cpml_specfem(mesh, pml: PMLElements, *, dt: float, f_dominant:
                                   damping_factor=pml.damping_factor_elastic,
                                   alpha_max=alpha_max)
     sides, thick = _sides(lay)
-    region = pml.region.to(mesh.ibool.device).reshape(-1, 1, 1).expand_as(d_x)
+    region = pml.region.to(d_x.device).reshape(-1, 1, 1).expand_as(d_x)
     t_x = max(lay.thickness["left"], lay.thickness["right"])
     t_z = max(lay.thickness["top"], lay.thickness["bottom"])
     pole_gap = (alpha_max / 8.0 * lay.distance_min / max(t_x, t_z)) if thick > 0 else 0.0
-    dt_ = mesh.x_e.dtype
     prof = elastic_profile_from_damping(
         d_x, a_x, d_z, a_z, corner=region == CPML_XZ, in_pml=region > 0,
         dt=dt, pole_gap=pole_gap, sides=sides, pml_thickness=thick,
         outer_edge_idx=outer_wall_nodes(mesh, pml, solid))
-    return _cast_elastic(prof, dt_)
+    return _cast_elastic(prof, mesh.x_e.dtype, mesh.x_e.device)
 
 
-def _cast_elastic(p: ElasticCPMLProfile, dtype) -> ElasticCPMLProfile:
+def _cast_elastic(p: ElasticCPMLProfile, dtype, device) -> ElasticCPMLProfile:
+    """``p`` in the mesh's dtype, on its device: cast first, the device may have no float64."""
     from dataclasses import fields, replace
+
+    def cast(t):
+        return (t.to(dtype) if t.is_floating_point() else t).to(device)
+
     out = {}
     for f in fields(p):
         v = getattr(p, f.name)
-        if torch.is_tensor(v) and v.is_floating_point():
-            out[f.name] = v.to(dtype)
+        if torch.is_tensor(v):
+            out[f.name] = cast(v)
         elif isinstance(v, tuple) and v and all(torch.is_tensor(t) for t in v):
-            out[f.name] = tuple(t.to(dtype) for t in v)
+            out[f.name] = tuple(cast(t) for t in v)
     return replace(p, **out)
 
 
@@ -260,7 +269,7 @@ def build_cpml_specfem(mesh, pml: PMLElements, *, dt: float, f_dominant: float,
                                   damping_factor=(pml.damping_factor_elastic if solid
                                                   else pml.damping_factor_acoustic),
                                   alpha_max=float(np.pi * f_dominant))
-    ib = mesh.ibool.reshape(-1)
+    ib = mesh.ibool.reshape(-1).to(d_x.device)
     n = mesh.n_global
 
     def to_global(v):
@@ -283,7 +292,7 @@ def build_cpml_specfem(mesh, pml: PMLElements, *, dt: float, f_dominant: float,
     dbz = gradient_on_lines(b_z.cpu().numpy(), mesh.z_global.cpu().double().numpy(), ibn, lines)
     sides, thick = _sides(lay)
     dt_, dev = mesh.x_e.dtype, mesh.x_e.device
-    c = lambda t: torch.as_tensor(t).to(device=dev, dtype=dt_)
+    c = lambda t: torch.as_tensor(t).to(dt_).to(dev)     # cast first: MPS has no float64
     return CPMLProfile(sides=sides, pml_thickness=thick,
                        a_x=c(a_x), b_x=c(b_x), dbx_dx=c(dbx),
                        a_z=c(a_z), b_z=c(b_z), dbz_dz=c(dbz),

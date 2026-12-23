@@ -2900,9 +2900,11 @@ class PropSEM:
         """The plane wave ``wave`` of the background ``models`` have outside its box --
         what the records inside the box would be with nothing there to scatter -- at
         ``points`` ``(n, 2)`` (model grid units, x first): the displacement ``(n, nt, 2)``
-        (z down; SH's ``u_y``: ``(n, nt, 1)``; float64) at the records' times."""
+        (z down; SH's ``u_y``: ``(n, nt, 1)``; float64, on the CPU for MPS) at the records'
+        times."""
         if self._use_c:
             raise NotImplementedError("plane-wave incidence runs on impl='eager'")
+        from sweep._float64 import float64_device
         self._set_nt(wavelet)
         eq, pershot = self._resolve_model_batch(models)
         if pershot is not None:
@@ -2910,7 +2912,7 @@ class PropSEM:
         free = self._plane_wave_band(eq, wave).free
         xz = torch.tensor([self._coords(q) for q in torch.as_tensor(points).reshape(-1, 2)],
                           dtype=torch.float64)
-        w = torch.as_tensor(wavelet).to(device=self.dev, dtype=torch.float64)
+        w = torch.as_tensor(wavelet).to(float64_device(self.dev))
         # the record of step n is the state it makes, at (n + 1) dt
         u = free.displacement(xz[:, 0], xz[:, 1], w, self.dt, self.nt, t0=self.dt)
         return u.transpose(1, 2)
@@ -2955,7 +2957,7 @@ class PropSEM:
                               self._with_gradients(build_point_stamps(eq.mesh, xz), xz),
                               receiver_type=list(self._recv_base))
         prop.grid_label = self._grid_label()
-        acq = _PlaneWaveShot(receivers, inj.wavelet(self.dtype))
+        acq = _PlaneWaveShot(receivers, inj.wavelet(self.dtype).to(self.dev))
         self._spatial_call = (receivers, eq, pershot) if self._spatial else None
         self._illumination = self._illumination_for(models, snap_steps)
         compile_options = self._compile_options()
