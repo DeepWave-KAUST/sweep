@@ -43,7 +43,8 @@
     on the halo, and a snapshot, which has it cropped, resumes a rollout bit
     for bit as well; Acoustic1st, ElasticTTI and Biot step the halo cells too,
     and there only ``final_state`` does.  Handing ``final_state`` back as ``initial_state`` with the next
-    samples of the wavelet continues the rollout exactly.  It is a
+    samples of the wavelet continues the rollout: bit for bit uncompiled, to
+    float32 rounding under ``torch.compile``.  It is a
     :class:`WavefieldState`, a dict that knows the time step and grid spacing
     it was computed with: a propagator with others refuses it (the previous
     level of a second-order equation is one time step back).  A plain dict
@@ -121,7 +122,7 @@ class WavefieldState(dict):
     """``{wavefield name: tensor}`` with the time step ``dt`` and the grid
     ``spacing`` (axis-major) it was computed with, which a propagator given it
     as ``initial_state`` compares with its own.  A dict built from it by hand
-    carries neither; :meth:`detach` keeps them."""
+    carries neither; ``detach()`` keeps them."""
 
     def __init__(self, fields=(), dt=None, spacing=None):
         super().__init__(fields)
@@ -302,13 +303,15 @@ def warn_cut_at_the_edge(prop, fields):
                    for a in range(nd) for side, pad in ((0, prop.pad[2 * a]), (-1, prop.pad[2 * a + 1]))
                    if pad > 0)
         if peak > 0 and edge > EDGE_RATIO * peak:
-            cut.append(f"{key!r} ({edge / peak:.0%} of its peak)")
+            cut.append(repr(key))
     if cut:
+        # no number in the text: Python shows a repeated text once, not at every
+        # iteration of an inversion
         warnings.warn(
-            f"initial_state: {', '.join(cut)} on the edge of the model grid, next to an absorbing face. The "
-            "PML beyond it starts at zero, so the field is cut there and the cut radiates into the record. "
-            f"Taper the field to zero at the edge, or give it on the PML grid {pml} (prop.shape), where it "
-            "can go on.", UserWarning, stacklevel=2)
+            f"initial_state: {', '.join(cut)} above {EDGE_RATIO:.0%} of its peak on the edge of the model "
+            "grid, next to an absorbing face. The PML beyond it starts at zero, so the field is cut there and "
+            "the cut radiates into the record. Taper the field to zero at the edge, or give it on the PML "
+            f"grid {pml} (prop.shape), where it can go on.", UserWarning, stacklevel=2)
 
 
 def resolve(prop, initial_state, batch_size, dtype=torch.float32):
@@ -514,7 +517,7 @@ def at_rest(prop, p0, models=None, start=None):
       zero initial velocity (second order in dt).  It is taken from the
       equation's own step S, run once from (u^0, u^0) without a source:
       S = u^0 + L u^0, and u^-1 = (u^0 + S) / 2.  Both fields come back on the
-      runtime grid, in a :class:`WavefieldState` (they hold for this dt only).
+      runtime grid, in a ``WavefieldState`` (they hold for this dt only).
     * ``start="repeat"``: u^-1 = u^0, so u^1 = u^0 + L u^0: p_t(0) = 0 only to
       first order in dt.  Both fields are ``p0`` as given.
 

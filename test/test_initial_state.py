@@ -54,8 +54,8 @@ def _vp(shape=SHAPE2):
 def _prop(memory="full", eq=None, shape=SHAPE2, abcn=ABCN2, **kw):
     eq = eq if eq is not None else Acoustic(spatial_order=SO)
     mem = MEMORIES[memory]() if isinstance(memory, str) else memory
-    return PropTorch(eq, impl="eager", shape=shape, dev="cpu", dh=DH, dt=DT, abcn=abcn, memory=mem,
-                     eager_options=EagerOptions(use_compile=False), **kw)
+    kw.setdefault("eager_options", EagerOptions(use_compile=False))
+    return PropTorch(eq, impl="eager", shape=shape, dev="cpu", dh=DH, dt=DT, abcn=abcn, memory=mem, **kw)
 
 
 def _bump(shape=SHAPE2, seed=0):
@@ -285,7 +285,7 @@ def test_a_state_cut_at_the_model_edge_warns():
     small = ramp.clone()
     small[:3] *= 0.04
     prop, free = _prop(), _prop(free_surface=True)
-    with pytest.warns(UserWarning, match=r"'p' \(100% of its peak\) on the edge of the model grid"):
+    with pytest.warns(UserWarning, match="'p' above 5% of its peak on the edge of the model grid"):
         _call(prop, initial_state={"p": ramp, "h2": 0})
     with pytest.warns(UserWarning, match="'p0'"):
         at_rest(prop, ramp, [_vp()])
@@ -384,6 +384,40 @@ def test_at_rest_gradient_is_the_adjoint():
     (prop(torch.zeros(NT2), SRC2, REC2, models=[vp], initial_state=at_rest(prop, p0, [vp])) * r).sum().backward()
     lhs, rhs = _dot(jv, r), _dot(v, p0.grad)
     assert abs(lhs - rhs) / abs(lhs) < 1e-5, (lhs, rhs)
+
+
+def test_wavelet_gradient_from_a_given_state():
+    """The record is the state's plus the wavelet's: started from a state, the
+    wavelet's gradient is the adjoint of the run without one, and the state's
+    that of the run without a source."""
+    prop, vp = _prop("full"), [_vp()]
+    w, dw = _wavelet(NT2).requires_grad_(), _wavelet(NT2).roll(9)
+    p0, dp = (5.0 * _bump(seed=6)).requires_grad_(), _bump(seed=7)
+    rec = prop(w, SRC2, REC2, models=vp, initial_state={"p": p0, "h2": 0})
+    r = torch.randn(rec.shape, generator=torch.Generator().manual_seed(9))
+    (rec * r).sum().backward()
+    with torch.no_grad():
+        from_w = _dot(prop(dw, SRC2, REC2, models=vp), r)
+        from_p = _dot(prop(None, None, REC2, models=vp, nt=NT2, initial_state={"p": dp, "h2": 0}), r)
+    assert abs(_dot(dw, w.grad) - from_w) < 1e-5 * abs(from_w)
+    assert abs(_dot(dp, p0.grad) - from_p) < 1e-5 * abs(from_p)
+
+
+def test_a_compiled_rollout_takes_and_returns_a_state():
+    """The calls of the compiled path, several steps each, traced without
+    generating code (aot_eager), against the uncompiled ones."""
+    k, w, out = 10, _wavelet(22), []
+    for eager in (EagerOptions(use_compile=False),
+                  EagerOptions(use_compile=True, compile_backend="aot_eager", steps_per_call=4)):
+        prop, vp = _prop("full", eager_options=eager), [_vp()]
+        p0 = _bump(seed=6).requires_grad_()
+        first, state = prop(w[:k], SRC2, REC2, models=vp, initial_state={"p": p0, "h2": 0},
+                            return_final_state=True)
+        second = prop(w[k:], SRC2, REC2, models=vp, initial_state=state.detach())
+        first.square().sum().backward()
+        out.append((first.detach(), second, p0.grad))
+    for a, b in zip(*out):
+        assert _rel(b, a) < 1e-6
 
 
 def _joint_gradient(memory):
