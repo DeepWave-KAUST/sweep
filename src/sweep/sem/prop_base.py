@@ -226,7 +226,7 @@ def _axis_taps(coords, dh, origin, n, dev, dtype, n_order):
     nodes outside the model (:func:`_outside_model`). The tables are built in
     float64 on the host: the same coordinates give the same tables on every
     caller."""
-    p = coords.detach().double().cpu()
+    p = coords.detach().cpu().double()
     outside = _outside_model(p / dh - origin, n)
     lo, hi = _line_boxes(p, n_order)
     rows, w = _box_taps(lo, hi, dh, origin, n, dev, dtype)
@@ -299,7 +299,7 @@ def _node_share_boxes(mesh, ndim):
     names = ["z_global", "x_global"] if ndim == 2 else ["z_global", "y_global", "x_global"]
     out = []
     for ax, name in enumerate(names):
-        c = getattr(mesh, name).detach().double().cpu()
+        c = getattr(mesh, name).detach().cpu().double()
         p = c[ib]                                    # each element's nodes
         shape = [1] * p.dim()
         shape[1 + ax] = ng - 1
@@ -398,7 +398,7 @@ def _resolve_topography(topography, shape):
             "topography is the surface row of every column, as on PropTorch "
             "-- an (nx,) array, (ny, nx) in 3-D, fractional rows allowed -- "
             "not a function: sample it, e.g. z_top(np.arange(nx) * dh) / dh.")
-    t = torch.as_tensor(topography).detach().to(device="cpu", dtype=torch.float64)
+    t = torch.as_tensor(topography).detach().cpu().to(torch.float64)
     want = tuple(shape[1:])
     if tuple(t.shape) != want:
         raise ValueError(

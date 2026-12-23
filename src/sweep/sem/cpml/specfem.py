@@ -279,8 +279,8 @@ def build_cpml_specfem(mesh, pml: PMLElements, *, dt: float, f_dominant: float,
     a_z, b_z = coeffs(sz, az_)
     ibn = mesh.ibool.detach().cpu().numpy()
     lines = (1, 2)                    # both families of element GLL lines: any orientation
-    dbx = gradient_on_lines(b_x.cpu().numpy(), mesh.x_global.double().cpu().numpy(), ibn, lines)
-    dbz = gradient_on_lines(b_z.cpu().numpy(), mesh.z_global.double().cpu().numpy(), ibn, lines)
+    dbx = gradient_on_lines(b_x.cpu().numpy(), mesh.x_global.cpu().double().numpy(), ibn, lines)
+    dbz = gradient_on_lines(b_z.cpu().numpy(), mesh.z_global.cpu().double().numpy(), ibn, lines)
     sides, thick = _sides(lay)
     dt_, dev = mesh.x_e.dtype, mesh.x_e.device
     c = lambda t: torch.as_tensor(t).to(device=dev, dtype=dt_)
