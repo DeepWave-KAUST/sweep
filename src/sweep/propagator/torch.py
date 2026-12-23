@@ -4,6 +4,7 @@ import warnings
 
 import torch
 
+from sweep import initial_state as _state
 from sweep.propagator._torch_eager import _PropTorchEager
 from sweep.core.arguments import warn_deprecated_spelling, resolve_device
 from sweep.propagator.options import (
@@ -836,6 +837,10 @@ class PropTorch(torch.nn.Module):
         check = getattr(backend.equation, "check_stability", None)
         if callable(check) and models is not None:
             check(models, backend._dt, backend._grid_spacing)
+        # A forward from a given state without a source: wavelet=None,
+        # sources=None, nt= (sweep.initial_state), on the eager backend only.
+        if isinstance(backend, _PropTorchEager):
+            wavelet, sources = _state.source_free_call(backend, wavelet, sources, receivers, kwargs)
         # Off-grid points (location_interp): the backend runs the whole-index
         # points they spread over, and the record is summed back to the
         # original receivers.

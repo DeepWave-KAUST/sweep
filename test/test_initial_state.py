@@ -13,8 +13,8 @@ import numpy as np
 import pytest
 import torch
 
-from sweep.equations import Acoustic, Acoustic3D, AcousticCurvilinear, Elastic
-from sweep.initial_state import at_rest
+from sweep.equations import Acoustic, Acoustic1st, Acoustic3D, AcousticCurvilinear, Elastic
+from sweep.initial_state import WavefieldState, at_rest
 from sweep.propagator import BoundarySaving, Ckpt, EagerOptions, Full, PropTorch
 
 from conftest import ricker
@@ -157,19 +157,21 @@ def _hankel_solution(r, t):
     return ((vals[:, 1:] + vals[:, :-1]) * 0.5 * np.diff(k)[None]).sum(1)
 
 
-def _gaussian_error(h, start):
+def _gaussian_error(h, start, eq=None):
     n = int(round(2 * HALF / h)) + 1
     nt = int(round(T_END / (0.25 * h / C)))
     x = (np.arange(n) - (n - 1) / 2) * h
     r = np.hypot(*np.meshgrid(x, x))
     p0 = torch.tensor(np.exp(-0.5 * (r / SIGMA) ** 2), dtype=torch.float32)
-    prop = PropTorch(Acoustic(spatial_order=8), impl="eager", shape=(n, n), dev="cpu", dh=h,
+    eq = Acoustic(spatial_order=8) if eq is None else eq
+    prop = PropTorch(eq, impl="eager", shape=(n, n), dev="cpu", dh=h,
                      dt=T_END / nt, abcn=20, memory=Full(), eager_options=EagerOptions(use_compile=False))
-    vp = torch.full((n, n), C)
-    state = at_rest(prop, p0, [vp], start=start)
-    _, final = prop(torch.zeros(nt), np.array([[0, 0]]), np.array([[[0, 0]]]), models=[vp],
+    models = [torch.full((n, n), v) for v in (C, 1000.0)[:len(eq.models)]]
+    state = at_rest(prop, p0, models, start=start)
+    _, final = prop(None, None, np.array([[[0, 0]]]), models=models, nt=nt,
                     initial_state=state, return_final_state=True)
-    u = prop.crop(prop._crop_runtime_halo(final["h1"][0])).numpy()
+    p = prop._wavefield_spec_index["pressure"].name
+    u = prop.crop(prop._crop_runtime_halo(final[p][0])).numpy()
     inside = r < RADIUS
     ref = _hankel_solution(r[inside], T_END)
     return np.abs(u[inside] - ref).max() / np.abs(ref).max()
@@ -188,6 +190,112 @@ def test_at_rest_against_hankel_solution():
     assert 0.8 < order_repeat < 1.2, (repeat, order_repeat)
     assert taylor[1] < 0.05 * repeat[1]
     assert taylor[1] < 5e-4
+
+
+def test_first_order_at_rest_against_hankel_solution():
+    """Acoustic1st from its pressure with the velocities at zero: they live
+    half a step before t = 0, so it converges at first order in dt."""
+    pytest.importorskip("scipy")
+    err = [_gaussian_error(h, None, Acoustic1st(spatial_order=8)) for h in (8.0, 4.0)]
+    assert 0.8 < np.log2(err[0] / err[1]) < 1.2, err
+    assert err[1] < 0.02, err
+
+
+# ---------------------------------------------------------------------------
+# 3b. calls without a source, zeros by number, what a state remembers
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("memory", list(MEMORIES))
+def test_no_source_is_a_zero_wavelet(memory):
+    """wavelet=None, sources=None, nt=: record and state gradient of a zero
+    wavelet, bit for bit; the shots are the receivers' leading axis."""
+    prop = _prop(memory)
+    rec2 = np.repeat(REC2, 2, axis=0)
+    out = []
+    for w, src, kw in ((torch.zeros(NT2), np.repeat(SRC2, 2, axis=0), {}), (None, None, {"nt": NT2})):
+        p0 = torch.stack([_bump(seed=1), _bump(seed=2)]).requires_grad_()
+        rec = prop(w, src, rec2, models=[_vp()], initial_state={"p": p0, "pressure_prev": 0}, **kw)
+        rec.square().sum().backward()
+        out.append((rec.detach(), p0.grad))
+    assert out[0][0].shape == (2, NT2, REC2.shape[1], 1) and out[0][0].abs().max() > 0
+    assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
+
+
+def test_no_source_with_off_grid_receivers():
+    prop = _prop(location_interp="linear")
+    rec = REC2[:, 1:3] + np.array([0.5, 0.0])
+    state = {"p": _bump(seed=1), "h2": 0}
+    a = prop(None, None, rec, models=[_vp()], initial_state=state, nt=40)
+    b = prop(torch.zeros(40), SRC2, rec, models=[_vp()], initial_state=state)
+    assert torch.equal(a, b) and a.abs().max() > 0
+
+
+@pytest.mark.parametrize("wavelet, sources, kw, match", [
+    (None, None, {}, "needs nt="),
+    (None, None, {"nt": 0}, "needs nt="),
+    (None, None, {"nt": 20.0}, "needs nt="),
+    (None, None, {"nt": 20, "initial_state": None}, "nothing to propagate"),
+    (None, SRC2, {"nt": 20}, "sources without wavelet"),
+    ("w", None, {}, "a wavelet without sources"),
+    ("w", SRC2, {"nt": 20}, "Leave nt out"),
+])
+def test_half_given_sources_are_refused(wavelet, sources, kw, match):
+    kw = {"initial_state": {"p": _bump(), "h2": 0}, **kw}
+    with pytest.raises(ValueError, match=match):
+        _prop()(_wavelet(20) if wavelet else None, sources, REC2, models=[_vp()], **kw)
+
+
+def test_the_number_zero_is_a_zero_field():
+    prop = _prop()
+    p0 = _bump(seed=1)
+    a = _call(prop, initial_state={"p": p0, "h2": 0})
+    b = _call(prop, initial_state={"p": p0, "h2": torch.zeros(SHAPE2), "psix": 0.0})
+    assert torch.equal(a, b)
+    assert torch.equal(_call(prop, initial_state={"p": 0, "h2": 0}), _call(prop))
+
+
+def test_a_final_state_knows_its_time_step_and_spacing(tmp_path):
+    prop = _prop()
+    vp = _vp().requires_grad_()
+    _, final = prop(_wavelet(20), SRC2, REC2, models=[vp], return_final_state=True)
+    off = final.detach()
+    assert final["h1"].requires_grad and not any(t.requires_grad for t in off.values())
+    torch.save(off, tmp_path / "state.pt")
+    loaded = torch.load(tmp_path / "state.pt", weights_only=True)
+    rest = at_rest(prop, _bump(), [_vp()])
+    for state in (off, loaded, rest):
+        assert isinstance(state, WavefieldState) and state.dt == DT and state.spacing == (DH, DH)
+    assert torch.equal(_call(prop, initial_state=loaded), _call(prop, initial_state=off))
+    for kw, match in (({"dt": DT / 2}, "computed with dt"), ({"dh": 2 * DH}, "computed with dh")):
+        other = PropTorch(Acoustic(spatial_order=SO), impl="eager", shape=SHAPE2, dev="cpu", abcn=ABCN2,
+                          memory=Full(), eager_options=EagerOptions(use_compile=False),
+                          **{"dh": DH, "dt": DT, **kw})
+        for state in (loaded, rest):
+            with pytest.raises(ValueError, match=match):
+                _call(other, initial_state=state)
+        _call(other, initial_state=dict(off))        # a plain dict is not checked
+
+
+def test_a_state_cut_at_the_model_edge_warns():
+    """Only a field on the model grid, on an absorbing face, above 5 % of its
+    peak there."""
+    import warnings
+    ramp = torch.zeros(SHAPE2)
+    ramp[:25, 20:30] = 1.0                            # up to the top edge
+    small = ramp.clone()
+    small[:3] *= 0.04
+    prop, free = _prop(), _prop(free_surface=True)
+    with pytest.warns(UserWarning, match=r"'p' \(100% of its peak\) on the edge of the model grid"):
+        _call(prop, initial_state={"p": ramp, "h2": 0})
+    with pytest.warns(UserWarning, match="'p0'"):
+        at_rest(prop, ramp, [_vp()])
+    pml = torch.zeros(prop.shape)
+    pml[:ABCN2 + 25, ABCN2 + 20:ABCN2 + 30] = 1.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _call(prop, initial_state={"p": small, "h2": 0})
+        _call(prop, initial_state={"p": pml, "h2": 0})
+        _call(free, initial_state={"p": ramp, "h2": 0})
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +353,7 @@ def test_state_gradient_element_wise_in_float64(eager_fp64):
         for cell in cells:
             e = torch.zeros(rt, dtype=torch.float64)
             e[cell] = 1.0
-            ref = float((prop(zero, SRC2, REC2, models=[vp], initial_state={name: e}) * r).sum())
+            ref = float((prop(zero, SRC2, REC2, models=[vp], initial_state={"h1": 0, "h2": 0, name: e}) * r).sum())
             got = float(u[name].grad[cell])
             assert ref != 0.0 and abs(got - ref) <= 1e-12 * abs(ref), (name, cell, got, ref)
 
@@ -311,7 +419,8 @@ def test_state_reaching_the_model_edge_under_boundary_saving(free_surface):
         prop = _prop(memory, free_surface=free_surface)
         vp = _vp().requires_grad_()
         h1, h2 = f.clone().requires_grad_(), (0.9 * f).requires_grad_()
-        rec = prop(_wavelet(NT2), SRC2, REC2, models=[vp], initial_state={"h1": h1, "h2": h2})
+        with pytest.warns(UserWarning, match="edge of the model grid"):
+            rec = prop(_wavelet(NT2), SRC2, REC2, models=[vp], initial_state={"h1": h1, "h2": h2})
         rec.square().sum().backward()
         grads[memory] = (vp.grad, h1.grad, h2.grad)
     (vp_bs, *state_bs), (vp_full, *state_full) = grads["boundary"], grads["full"]
@@ -327,7 +436,7 @@ def test_state_alone_records_the_rollout():
     for memory in MEMORIES:
         prop = _prop(memory)
         p0 = _bump(seed=7).requires_grad_()
-        rec = prop(_wavelet(NT2), SRC2, REC2, models=[_vp()], initial_state={"p": p0})
+        rec = prop(_wavelet(NT2), SRC2, REC2, models=[_vp()], initial_state={"p": p0, "h2": 0})
         assert rec.requires_grad, memory
         rec.square().sum().backward()
         assert p0.grad is not None and p0.grad.abs().max() > 0, memory
@@ -347,7 +456,12 @@ def _call(prop, **kw):
     ({"p": torch.zeros((10, 10))}, "has shape"),
     ({"p": torch.zeros((3,) + SHAPE2)}, "3 shots"),
     ({"p": torch.zeros(SHAPE2, dtype=torch.int32)}, "floating-point"),
-    ({"p": None}, "leave the field out"),
+    ({"p": None}, "give 0"),
+    ({"p": 1.0, "h2": 0}, "only number it takes is 0"),
+    ({"p": torch.full(SHAPE2, float("nan")), "h2": 0}, "NaN or Inf"),
+    ({"p": torch.zeros(SHAPE2)}, r"leaves out h2 \(pressure_prev\)"),
+    ({"psix": 0}, "leaves out h1"),
+    ({}, "leaves out h1"),
     ([torch.zeros(SHAPE2)], "must be a dict"),
 ])
 def test_bad_state_is_refused(state, match):
@@ -366,11 +480,11 @@ def test_boundary_saving_refuses_a_state_in_the_pml():
     pml = torch.zeros(prop.shape)
     pml[1, 1] = 1.0
     with pytest.raises(NotImplementedError, match="outside the model grid"):
-        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"p": pml})
+        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"p": pml, "h2": 0})
     with pytest.raises(NotImplementedError, match="CPML memory field"):
-        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"psix": pml})
+        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"h1": 0, "h2": 0, "psix": pml})
     # the same state without a gradient to save a boundary for runs
-    prop(_wavelet(20), SRC2, REC2, models=[_vp()], initial_state={"p": pml})
+    prop(_wavelet(20), SRC2, REC2, models=[_vp()], initial_state={"p": pml, "h2": 0})
 
 
 def test_state_between_the_cpml_strips_is_refused():
@@ -379,7 +493,7 @@ def test_state_between_the_cpml_strips_is_refused():
     psi[tuple(s // 2 for s in prop.shape)] = 1.0
     name = next(n for n, ax in zip(prop.wavefield_names, prop._backend_impl._strips.axes) if ax is not None)
     with pytest.raises(ValueError, match="between the CPML strips"):
-        prop(_wavelet(10), SRC3, REC3, models=[_vp(SHAPE3)], initial_state={name: psi})
+        prop(_wavelet(10), SRC3, REC3, models=[_vp(SHAPE3)], initial_state={"h1": 0, "h2": 0, name: psi})
 
 
 def test_free_surface_refuses_a_state_in_its_halo():
@@ -387,8 +501,8 @@ def test_free_surface_refuses_a_state_in_its_halo():
     grid = torch.zeros(prop._runtime_shape())
     grid[0, 20] = 1.0
     with pytest.raises(ValueError, match="free surface"):
-        _call(prop, initial_state={"p": grid})
-    _call(prop, initial_state={"p": _bump()})        # the model grid has no halo
+        _call(prop, initial_state={"p": grid, "h2": 0})
+    _call(prop, initial_state={"p": _bump(), "h2": 0})        # the model grid has no halo
 
 
 # A velocity-stress free surface (image method): each step zeroes the normal
@@ -471,10 +585,10 @@ def test_qp_state_gradient_needs_the_exact_mode(name, mode):
     eq = _registry.get_equation(name)(spatial_order=SO, s_gradient=mode)
     prop = _prop(eq=eq)
     models = [_vp()] + [torch.full(SHAPE2, v) for v in (0.1, 0.05, 0.3)][:len(eq.models) - 1]
-    state = {"h1": _bump().requires_grad_()}
+    state = {"h1": _bump().requires_grad_(), "h2": 0}
     with pytest.raises(NotImplementedError, match="s_gradient='exact'"):
         prop(_wavelet(10), SRC2, REC2, models=models, initial_state=state)
-    prop(_wavelet(10), SRC2, REC2, models=models, initial_state={"h1": state["h1"].detach()})
+    prop(_wavelet(10), SRC2, REC2, models=models, initial_state={"h1": state["h1"].detach(), "h2": 0})
     with torch.no_grad():
         prop(_wavelet(10), SRC2, REC2, models=models, initial_state=state)
 
@@ -518,12 +632,35 @@ def test_curvilinear_grid_is_refused():
         _call(prop, initial_state={"p": torch.zeros(SHAPE2)})
 
 
-def test_at_rest_needs_one_second_order_pair():
-    eq = Elastic(spatial_order=SO)
-    with pytest.raises(NotImplementedError, match="velocities at zero"):
-        at_rest(_prop(eq=eq), torch.zeros(SHAPE2))
-    with pytest.raises(ValueError, match="taylor"):
-        at_rest(_prop(), torch.zeros(SHAPE2), start="euler")
+def test_at_rest_fields():
+    """What at_rest fills in and what it refuses, on both kinds of equation."""
+    p, prop = _bump(), _prop()
+    a, b = at_rest(prop, {"pressure": p}, [_vp()]), at_rest(prop, p, [_vp()])
+    assert set(a) == {"h1", "h2"} and all(torch.equal(a[n], b[n]) for n in a)
+    elastic = _elastic(faces=False)
+    state = at_rest(elastic, {"stress_xx": p, "szz": p})
+    assert state["sxx"] is p and state["szz"] is p and [state[n] for n in ("vx", "vz", "sxz")] == [0, 0, 0]
+    rec = elastic(None, None, REC2, models=_elastic_models(), initial_state=state, nt=60)
+    assert rec.isfinite().all() and rec.abs().max() > 0
+    for prop_, given, kw, error, match in (
+            (prop, p, {"start": "euler"}, ValueError, "taylor"),
+            (prop, {"pressure_prev": p}, {}, ValueError, "takes the one field h1"),
+            (prop, {"nope": p}, {}, ValueError, "not a wavefield"),
+            (elastic, p, {}, TypeError, "takes a dict"),
+            (elastic, {"vx": p}, {}, ValueError, "sets the velocities to zero"),
+            (elastic, {"sxx": p, "stress_xx": p}, {}, ValueError, "twice"),
+            (elastic, {"sxx": p}, {"start": "taylor"}, ValueError, "first order")):
+        with pytest.raises(error, match=match):
+            at_rest(prop_, given, **kw)
+
+
+def test_at_rest_refuses_a_displacement_equation():
+    """ElasticTTI2nd is of the first-order class but steps (now, previous)
+    displacements: zeroing ``ux_pre`` would not be a medium at rest."""
+    from sweep.equations import _registry
+    prop = _prop(eq=_registry.get_equation("ElasticTTI2nd")(spatial_order=SO))
+    with pytest.raises(NotImplementedError, match="ux_pre"):
+        at_rest(prop, {"ux": _bump()})
 
 
 def test_impl_c_refuses_even_the_defaults():
@@ -534,6 +671,10 @@ def test_impl_c_refuses_even_the_defaults():
     for kw in ({"initial_state": None}, {"return_final_state": False}):
         with pytest.raises(NotImplementedError, match="impl='eager'"):
             _call(prop, **kw)
+    with pytest.raises(NotImplementedError, match="impl='eager'"):
+        prop(None, None, REC2, models=[_vp()], initial_state={"p": _bump(), "h2": 0}, nt=20)
+    with pytest.raises(NotImplementedError, match="impl='eager'"):
+        at_rest(prop, _bump(), [_vp()])
 
 
 @pytest.mark.parametrize("where", ["jax", "sem", "model_parallel", "eager_dd"])
