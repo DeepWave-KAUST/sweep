@@ -25,7 +25,7 @@ receiver at every surface cell. The lowest velocities are thin gas-filled lenses
 from sweep import datasets
 
 true = datasets.load("marmousi")["vp"]                            # the demo, no download
-init = datasets.load_marmousi("vp_smooth")                        # a preset of the demo
+init = datasets.load("marmousi", preset="vp_smooth")["vp"]        # a preset of the demo
 full = datasets.load("marmousi", "2d-acoustic", downsample=4)     # 5 m grid
 ```
 
@@ -47,10 +47,10 @@ g["receivers"][3]        # (nx, 2): (ix, iz) of the receivers of shot 3
 
 | key | type | content |
 |---|---|---|
-| `vp` | float32 `(281, 1361)` | the field of the preset, `vp_true` by default |
+| `vp` | float32 `(281, 1361)` | P velocity; a `vs_*` or `rho_*` preset returns `vs` or `rho` instead |
 | `dh` | tuple | `(dz, dx)` in metres |
 | `units` | str | `"mixed"`: m/s for `vp` and `vs`, kg/m³ for `rho` |
-| `presets` | list | names that `load_marmousi` accepts |
+| `presets` | list | names that `preset=` accepts, `vp_true` by default |
 
 `2d-acoustic`:
 

@@ -55,7 +55,8 @@ full = datasets.load("overthrust", "3d-acoustic")   # downloads on first call
 - **Download models** — also `dt`, `nt` (suggested time step / step count).
 - **Multi-parameter models** — extra field arrays: `marmousi2` adds `vs`, `rho`;
   `bp-2007-tti` adds `epsilon`, `delta`, `theta`; `hess-vti` adds `epsilon`, `delta`.
-- **Model-specific** — `units` (`hess-vti`, demos), `presets` (embedded demos),
+- **Model-specific** — `units` (`hess-vti`, demos), `presets` (embedded demos: the names
+  that `load(..., preset="vp_smooth")` accepts),
   `geometry` (a sources/receivers dict on `marmousi:2d-acoustic`).
 
 The minimum you can rely on for any model is `vp` and `dh`. The data sets

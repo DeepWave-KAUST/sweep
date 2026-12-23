@@ -162,6 +162,9 @@ def load(name: str, variant: str | None = None, **kwargs: Any) -> dict[str, Any]
     ``vp`` for the data sets ``chevron-fwi-2014`` and ``viking``, which have
     no true model). ``utah-forge``, ``poland-line-001`` and ``subridge`` have
     no model on a solver grid and return neither: see the data sets guide.
+    The embedded demos take ``preset``, one of the names in the ``presets`` they
+    return; a ``vs_*`` or ``rho_*`` preset of ``marmousi`` is returned as ``vs`` or
+    ``rho`` in place of ``vp``.
     Most entries also provide ``dt`` and ``nt``; some add ``geometry``. The license and
     citation are printed once per process on first load.
     """
