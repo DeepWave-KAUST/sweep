@@ -11,7 +11,7 @@ gradient end to end is
 
 | Page | What is on it |
 | --- | --- |
-| [PropSEM](prop_sem.md) | The solver, with `PropTorch`'s constructor and call, and `suggest_discretization` for the mesh and time step |
+| [PropSEM](prop_sem.md) | The solver, with `PropTorch`'s constructor and call, `suggest_discretization` for the mesh and time step, and `suggest_grading` for rows graded with depth |
 | [SEM equations](equations.md) | The equation classes passed to `PropSEM`, and the registry helpers |
 | [Meshes, basis and C-PML](mesh.md) | The GLL basis, the Quad4 / Quad9 / Hex8 / Hex27 meshes and their builders, the C-PML profiles |
 | [SEMPropagator](low_level.md) | The low-level time loop under `PropSEM`, the point and moment stamps, boundary saving |

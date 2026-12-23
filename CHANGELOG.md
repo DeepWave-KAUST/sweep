@@ -55,6 +55,43 @@ and this project adheres to
   gives a value that follows the PML width, for use with `max_vel` = the
   model's maximum velocity; on Acoustic and Elastic from 20 cells on it
   reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- **SEM meshes graded with depth.** `PropSEM(interfaces=..., interface_elements=...)` takes
+  element-row counts that sum to other than the model's `(nz - 1) / n_order`: the rows of a
+  layer are then taller (or shorter) than the model's. `sweep.sem.suggest_grading(velocity,
+  dh)` picks flat layers whose rows grow with the slowest wave speed, at most `growth` times
+  from layer to layer, keeping the resolution the model's rows give at the slowest speed (or,
+  with `f_max`, `ppw` GLL points per wavelength). A linear gradient from 1500 to 4500 m/s keeps
+  68 of 90 rows; the time step is unchanged, as the smallest GLL spacing stays the lateral one.
+  The grid model's mean over each node's share (below) keeps every grid row in the model and
+  in the gradient; the absorbing layers keep the model's element height. Records against the
+  uniform mesh 3.7e-7 with the model given at the GLL nodes, 3.4e-5 read from the grid
+  (float64, a resolved case), the gradient against central differences
+  8e-11 (Richardson), CUDA against eager to
+  fp32 round-off (2-D and 3-D). Notebook 62 and the user guide's *Graded meshes*. The
+  multi-GPU decomposition takes a graded mesh on one strip only (the single-GPU CUDA path of
+  the 3-D acoustic classes).
+- **SEM doubling layers.** `PropSEM(interface_coarsening=...)` gives each layer between
+  `interfaces` its element width in model elements, top-down (1, 2, 4, ...). Where a layer is
+  twice as wide as the one above, its first row is a row of doubling bricks, the 2-D section
+  of SPECFEM3D's superbrick (upside down where a layer is half as wide), and every node is
+  shared by the elements that touch it: no hanging nodes, no constraints.
+  `suggest_grading(coarsen=True)` widens a layer as much as it makes its rows taller, so the
+  time step stays; a brick's half rows halve it where the rows keep the model's height
+  (`check_discretization` says so). On three layers of 81 x 161 nodes of 10 m, 602 elements
+  instead of 1568 and 8.5 s instead of 18 s a shot (eager, CPU, float64); the records differ
+  from the uniform mesh's by 1.9%, and from a converged reference by 8.2% against the uniform
+  mesh's 7.1%. With one medium, 3.4e-4. The gradient matches central differences to 1.1e-12
+  (Richardson). The doubled meshes are Quad9 meshes with explicit connectivity
+  (`sweep.sem.mesh.conforming`), which every 2-D curved-mesh class runs on `impl='eager'`,
+  fluid-solid faces on the bricks' slanted sides included, and every 2-D class with CUDA
+  kernels on `impl='c'` (records and gradient eager's to 1e-5 in float32) except the Biot
+  ones, whose kernels keep four copies of a node (`impl=None` runs them on eager).
+  Plane-wave incidence, `return_wavefield`, the multi-GPU decomposition and 3-D refuse them. Notebook 63 and the
+  user guide's *Doubling layers*.
+- **`PropSEM.check_discretization(models)`** reports the fewest GLL points per shortest
+  wavelength in any element and the largest Courant number, with the elements' places, and
+  warns below `ppw` points or above 90% of the leapfrog's Courant limit (measured at
+  `n_order=4`: 0.6 in 2-D, 0.45 in 3-D).
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,
   `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
@@ -534,6 +571,22 @@ and this project adheres to
   equation" section with a table of what each class runs on `impl='c'` (boundary
   saving, shot batch, domain decomposition, illumination). Links into the old
   page's sections point to their new pages.
+- **SEM: a grid model is read onto the GLL nodes as the mean of its bilinear (3-D trilinear)
+  interpolant over each node's share of the mesh**, not as its value at the node. Along each
+  line of nodes the shares tile the line, each as wide as its node's quadrature weight, so
+  through the transpose every grid sample collects exactly its share of the gradient on a flat
+  mesh, whatever the size of the elements (0.89 to 1.09 times in a doubling brick). Read at the
+  nodes, which crowd towards the element faces, the sample mid-element collected 1.42 times its
+  share per axis and its neighbours 0.75 times, a checkerboard of the element size in every
+  SEM gradient. A step between grid rows no longer moves its reflection with where it falls
+  between the nodes (against a converged reference, 6-22% off and up to 3.2 ms late before,
+  4-6% within 0.4 ms now). The shares are not centred on their nodes (by up to 0.0134 of the
+  element at `n_order=4`), so a smooth model's records move by 1e-4 (acoustic) to 5e-4
+  (elastic) against the same model given at the GLL nodes, more on taller elements.
+  GLL-native models are untouched. The multi-GPU strips read through the same tables,
+  bitwise. User guide: *Reading a grid model*.
+- `PropSEM(interface_elements=...)` without `interfaces` is refused; it was ignored. Counts
+  that do not sum to the model's rows are no longer refused: they grade the mesh.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class

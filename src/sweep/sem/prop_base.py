@@ -70,7 +70,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import itertools
 import math
 import numbers
 
@@ -80,6 +79,7 @@ import torch.utils.checkpoint
 from .._compile import SettledSteps, compile_or_fallback, init_cuda_before_checkpoint
 from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
+from .mesh.conforming import is_conforming
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
 from .backward_scale import BackwardScale, scaled_above
@@ -125,6 +125,214 @@ def _outside_model(raw, n):
     """
     tol = 1e-3
     return (raw < -tol) | (raw > (n - 1) + tol)
+
+
+# ---------------------------------------------------------------------------- #
+# Grid model -> GLL nodes. Each node takes the mean of the grid's multilinear
+# interpolant over a box around it -- its share of the mesh along each axis --
+# rather than the interpolant's value at the node. Along a line of nodes the
+# boxes tile the line, each as wide as its node's quadrature weight: two
+# neighbours' boxes meet where the weight summed from the element's start
+# reaches the first one's. Through the transpose, the gradient's route back to
+# the grid, every grid sample then collects its share of the quadrature weight
+# exactly on a flat mesh, whatever the size of the elements. The point read
+# weighted the samples where the nodes crowd, towards the element faces, ~40%
+# more than those mid-element (n_order 4): a checkerboard of the element size in
+# the gradient; boxes centred on their nodes, halfway to the neighbours, still
+# did on elements several cells wide (0.52 to 1.24 at sixteen cells), stripes
+# in the gradient on a graded or doubled mesh. The price: a box is not centred
+# on its node (off by up to 0.0134 of the element at n_order 4), so a model
+# linear along an axis is read at the boxes' centres. The two ends of a line --
+# the free surface, a topography's included -- read at the node. The map is
+# separable on the structured meshes (their nodes move in z only): 1-D tables
+# per axis, the z ones per column of nodes where the mesh is curved.
+# ---------------------------------------------------------------------------- #
+def _box_fractions(n_order):
+    """Where the boxes of an element's GLL nodes ``j`` and ``j + 1`` meet, as a fraction
+    of the way from ``j`` to ``j + 1``: the point where the quadrature weight summed from
+    the element's start reaches node ``j``'s. ``(n_order,)``, float64; the separation
+    property of the Gauss-Lobatto weights keeps each strictly between 0 and 1."""
+    from .basis.gll import gll_nodes_weights
+    xi, w = gll_nodes_weights(n_order, dtype=torch.float64)
+    meet = -1.0 + torch.cumsum(w, 0)[:-1]
+    return (meet - xi[:-1]) / (xi[1:] - xi[:-1])
+
+
+def _line_boxes(p, n_order):
+    """Each node's box ``(lo, hi)`` on a line of GLL nodes ``p`` along dim 0 (``(m,)``,
+    or ``(m, ncol)``, one line per column; ``m = elements * n_order + 1``): from where
+    it meets its neighbour before to where it meets the one after
+    (:func:`_box_fractions`). The line's two end nodes read at the node (``lo = hi``)."""
+    m = p.shape[0]
+    s = _box_fractions(n_order)[torch.arange(m - 1) % n_order]
+    s = s.reshape((m - 1,) + (1,) * (p.dim() - 1))
+    meet = p[:-1] + s * (p[1:] - p[:-1])
+    lo, hi = p.clone(), p.clone()
+    lo[1:-1], hi[1:-1] = meet[:-1], meet[1:]
+    return torch.minimum(lo, hi), torch.maximum(lo, hi)
+
+
+def _interval_taps(c, d, n):
+    """The mean of the linear interpolant of a line of ``n`` grid samples over
+    ``[c - d, c + d]`` (grid units) as weights on the samples: ``(rows, w)``, both
+    ``(K,) + c.shape``, ``rows`` clamped to ``n - 1`` (a row past it has weight 0).
+    Past ``[0, n - 1]`` the interpolant is its edge value, as the absorbing pad
+    reads it. An empty interval reads the interpolant at ``c``, which must then be
+    inside. float64 in, float64 out."""
+    lo, hi = c - d, c + d
+    row0 = lo.floor().long().clamp(0, max(n - 2, 0))
+    K = max(int((hi.ceil().long().clamp(max=n - 1) - row0).max()) + 1, 2)
+    k = torch.arange(K).reshape((K,) + (1,) * c.dim())
+    rows = row0[None] + k
+    r = rows.double()
+    a, b = lo[None], hi[None]
+    # the hat of row r rises on [r - 1, r] and falls on [r, r + 1]: over each
+    # piece its integral is the overlap's length times the hat at the overlap's
+    # midpoint (no difference of squares to cancel on a short interval). The
+    # first row's hat is 1 all the way below it and the last's all the way
+    # above: nothing on an interval inside [0, n - 1]
+    first, last = rows == 0, rows == n - 1
+    x0, x1 = torch.where(first, a, torch.maximum(a, r - 1.0)), torch.minimum(b, r)
+    up = (x1 - x0).clamp(min=0.0) * torch.where(first, 1.0, 0.5 * (x0 + x1) - (r - 1.0))
+    x0, x1 = torch.maximum(a, r), torch.where(last, b, torch.minimum(b, r + 1.0))
+    down = (x1 - x0).clamp(min=0.0) * torch.where(last, 1.0, (r + 1.0) - 0.5 * (x0 + x1))
+    width = hi - lo
+    point = width < 1e-12
+    w = (up + down) / torch.where(point, torch.ones_like(width), width)[None]
+    f = (c - row0.double())[None]            # the point read: rows row0, row0 + 1
+    wp = torch.where(k == 0, 1.0 - f, torch.where(k == 1, f, torch.zeros_like(r)))
+    w = torch.where(point[None], wp, w)
+    w = torch.where(rows <= n - 1, w, torch.zeros_like(w))
+    return rows.clamp(max=n - 1), w
+
+
+def _box_taps(lo, hi, dh, origin, n, dev, dtype):
+    """The read's weights for boxes ``[lo, hi]`` (metres along one axis, any shape):
+    ``(rows, w)``, each ``(K,) + lo.shape``. Past the model's edge the model is its edge
+    value, as the absorbing pad reads it: the part of a box outside weighs on the edge
+    sample, and a box wholly outside reads the edge."""
+    a, b = lo / dh - origin, hi / dh - origin
+    c = 0.5 * (a + b)
+    c = torch.where(b - a < 1e-12, c.clamp(0.0, n - 1), c)    # a point reads inside
+    rows, w = _interval_taps(c, 0.5 * (b - a), n)
+    return rows.to(dev), w.to(device=dev, dtype=dtype)
+
+
+def _axis_taps(coords, dh, origin, n, dev, dtype, n_order):
+    """One axis of the grid -> node map: ``(rows, w, outside)`` for nodes at
+    ``coords`` (metres along that axis, laid out along dim 0: ``(m,)``, or
+    ``(m, ncol)`` for the z of a curved mesh's columns), each reading the mean
+    over its box (:func:`_line_boxes`, :func:`_box_taps`). ``outside`` marks the
+    nodes outside the model (:func:`_outside_model`). The tables are built in
+    float64 on the host: the same coordinates give the same tables on every
+    caller."""
+    p = coords.detach().double().cpu()
+    outside = _outside_model(p / dh - origin, n)
+    lo, hi = _line_boxes(p, n_order)
+    rows, w = _box_taps(lo, hi, dh, origin, n, dev, dtype)
+    return rows, w, outside.to(dev)
+
+
+def _apply_taps(t, dim, rows, w):
+    """``sum_k w[k] * t.index_select(dim, rows[k])`` for 1-D tables ``(K, m)``
+    (broadcast along ``dim``); for ``(K, m, ncol)`` tables (``dim`` 0) each column
+    of ``t.reshape(n, ncol)`` has its own rows and weights."""
+    out = None
+    if rows.dim() == 2:
+        shape = [1] * t.dim()
+        shape[dim] = -1
+        for k in range(rows.shape[0]):
+            term = w[k].reshape(shape) * t.index_select(dim, rows[k])
+            out = term if out is None else out + term
+        return out
+    tf = t.reshape(t.shape[0], -1)
+    for k in range(rows.shape[0]):
+        term = w[k] * torch.gather(tf, 0, rows[k])
+        out = term if out is None else out + term
+    return out.reshape(rows.shape[1], *t.shape[1:])
+
+
+def _grid_to_nodes(grid, taps):
+    """The grid model on a structured mesh's node grid ``(nz_g, [ny_g,] nx_g)``:
+    the axis tables ``taps`` (z, [y,] x order, :func:`_axis_taps`) applied x
+    first, then y, then z. Elementwise in a fixed order, so a slice of the x
+    tables gives that slice of the result bitwise -- the DD strips' material
+    (dd.py) is the propagator's."""
+    t = grid
+    for ax in range(grid.dim() - 1, -1, -1):
+        rows, w = taps[ax]
+        t = _apply_taps(t, ax, rows, w)
+    return t
+
+
+def _node_axes(mesh, ndim):
+    """A structured mesh's node coordinates per axis, z, [y,] x. The lateral ones
+    are 1-D -- the meshes move nodes in z only -- and so is z where every column
+    of nodes is the same (a flat mesh, graded or not); a curved mesh's z is
+    ``(nz_g, ncol)``. The flat hex8 mesh answers from its layout's axes, which is
+    what the DD strips read."""
+    lay = getattr(mesh, "layout", None)
+    if lay is not None:
+        return [lay.z_axis, lay.y_axis, lay.x_axis]
+    no = mesh.n_order
+    dims = ([mesh.nez * no + 1] + ([mesh.ney * no + 1] if ndim == 3 else [])
+            + [mesh.nex * no + 1])
+    axes = [mesh.x_global.reshape(dims)[(0,) * (ndim - 1)]]
+    if ndim == 3:
+        axes.insert(0, mesh.y_global.reshape(dims)[0, :, 0])
+    z = mesh.z_global.reshape(dims[0], -1)
+    if bool((z == z[:, :1]).all()):
+        z = z[:, 0]
+    return [z] + axes
+
+
+def _node_share_boxes(mesh, ndim):
+    """A conforming mesh's nodes, no lines of nodes to share along: per axis
+    (z, [y,] x), each global node's box ``(lo, hi)``, the union of its boxes on the
+    element GLL lines through it along that axis (η lines for z, ξ lines for x), each
+    made on the element's own line as :func:`_line_boxes` makes it on a line of the
+    structured mesh. A node with a box on one side only -- on the mesh's boundary
+    along that axis -- reads at the node. On a structured mesh these are
+    :func:`_axis_taps`' boxes, bitwise. float64 on the host."""
+    ib = mesh.ibool.detach().cpu()
+    ng = ib.shape[1]
+    names = ["z_global", "x_global"] if ndim == 2 else ["z_global", "y_global", "x_global"]
+    out = []
+    for ax, name in enumerate(names):
+        c = getattr(mesh, name).detach().double().cpu()
+        p = c[ib]                                    # each element's nodes
+        shape = [1] * p.dim()
+        shape[1 + ax] = ng - 1
+        a, b = p.narrow(1 + ax, 0, ng - 1), p.narrow(1 + ax, 1, ng - 1)
+        meet = a + _box_fractions(ng - 1).reshape(shape) * (b - a)
+        lo, hi = p.clone(), p.clone()                # an element's end nodes: up to the node
+        lo.narrow(1 + ax, 1, ng - 1).copy_(meet)
+        hi.narrow(1 + ax, 0, ng - 1).copy_(meet)
+        lo, hi = torch.minimum(lo, hi).reshape(-1), torch.maximum(lo, hi).reshape(-1)
+        lo = c.clone().scatter_reduce_(0, ib.reshape(-1), lo, "amin")
+        hi = c.clone().scatter_reduce_(0, ib.reshape(-1), hi, "amax")
+        end = (lo == c) | (hi == c)
+        out.append((torch.where(end, c, lo), torch.where(end, c, hi)))
+    return out
+
+
+def _grid_to_points(grid, taps):
+    """The grid model at points with their own boxes: ``taps`` (z, [y,] x order,
+    :func:`_box_taps`) as a product of the axes' weights over the box's grid
+    samples, ``(P,)``."""
+    flat = grid.reshape(-1)
+    strides = [1] * grid.dim()
+    for ax in range(grid.dim() - 2, -1, -1):
+        strides[ax] = strides[ax + 1] * grid.shape[ax + 1]
+    terms = [(0, None)]                       # (flat index, weight) over the taps so far
+    for ax, (rows, w) in enumerate(taps):
+        terms = [(idx + rows[k] * strides[ax], w[k] if wt is None else wt * w[k])
+                 for idx, wt in terms for k in range(rows.shape[0])]
+    out = None
+    for idx, wt in terms:
+        term = wt * flat.index_select(0, idx)
+        out = term if out is None else out + term
+    return out
 
 
 def propsem_models(equation) -> list:
@@ -229,13 +437,15 @@ def _resolve_interfaces(interfaces, shape, topography):
 def _layer_elements(bounds, total, given):
     """Element rows per layer, top-down: ``given`` checked, or ``total`` shared by the
     layers' mean thicknesses (``bounds``: the surface, the interfaces and the last row, in
-    rows), at least one each, by largest remainders."""
+    rows), at least one each, by largest remainders. ``given`` may sum to other than
+    ``total``: then the rows are thicker or thinner than the model's element height, a
+    graded mesh."""
     n_layers = len(bounds) - 1
     if given is not None:
         given = [int(n) for n in given]
-        if len(given) != n_layers or min(given) < 1 or sum(given) != total:
+        if len(given) != n_layers or min(given) < 1:
             raise ValueError(f"interface_elements must give {n_layers} positive element-row "
-                             f"counts summing to the model's {total}; got {given}")
+                             f"counts, one per layer; got {given}")
         return given
     thick = [float((bounds[k + 1] - bounds[k]).mean()) for k in range(n_layers)]
     if total < n_layers:
@@ -731,7 +941,12 @@ class PropSEM:
     interfaces given the same way, top-down, which the curved mesh (Quad9 in
     2-D, Hex27 in 3-D) follows in ``interface_elements`` element rows (layers)
     per layer (default: by the layers' mean thicknesses), see
-    :meth:`layered_model`; ``memory`` is ``Full()``,
+    :meth:`layered_model` -- counts summing to other than the model's
+    ``(nz - 1) / n_order`` rows grade the mesh (taller or shorter rows than the
+    model's, see :func:`~sweep.sem.suggest_grading`), and in 2-D
+    ``interface_coarsening`` widens a layer's elements to that many of the
+    model's (1, 2, 4, ...; neighbouring layers equal or a factor 2 apart),
+    joined through doubling layers (:mod:`sweep.sem.mesh.doubling`); ``memory`` is ``Full()``,
     ``BoundarySaving(storage_dtype=...)`` or ``Ckpt(chunks=...)``; ``impl``
     ``None`` is ``'auto'``; ``eager_options`` is an ``EagerOptions`` (or its dict)
     for ``impl='eager'``, the step compiled unless ``use_compile=False``; ``nt``
@@ -759,6 +974,7 @@ class PropSEM:
         topography=None,
         interfaces=None,
         interface_elements=None,
+        interface_coarsening=None,
         memory=None,
         f_dominant: float = 10.0,
         impl=None,
@@ -810,7 +1026,14 @@ class PropSEM:
         self.nt = self._nt_given
         self.topography = _resolve_topography(topography, shape)
         self.interfaces = _resolve_interfaces(interfaces, shape, self.topography)
+        if interface_elements is not None and self.interfaces is None:
+            raise ValueError("interface_elements gives the element rows of the layers that "
+                             "interfaces cut; it needs interfaces")
         self._interface_elements = interface_elements
+        if interface_coarsening is not None and self.interfaces is None:
+            raise ValueError("interface_coarsening gives the element widths of the layers "
+                             "that interfaces cut; it needs interfaces")
+        self._interface_coarsening = interface_coarsening
         # resolved to a tuple of side names; an empty tuple is falsey, so the
         # places that ask "is there a free surface at all" keep working
         self.free_surface = _resolve_free_surface(
@@ -821,7 +1044,8 @@ class PropSEM:
 
         from sweep.propagator.options import as_memory_strategy
         memory = as_memory_strategy(memory)
-        self._select_backend(equation, impl, self.dev, density, memory)
+        doubled = interface_coarsening is not None and len(set(interface_coarsening)) > 1
+        self._select_backend(equation, impl, self.dev, density, memory, doubled)
         self.eager_options = self._resolve_eager_options(eager_options)
         self._resolve_memory(memory, bs_store_dtype_elem)
         self._check_compile_mode()
@@ -1220,12 +1444,14 @@ class PropSEM:
             out[i] = t
         return out
 
-    def _select_backend(self, equation, impl, dev, density, memory=None):
+    def _select_backend(self, equation, impl, dev, density, memory=None, doubled=False):
         """impl=None / 'auto' / 'eager' / 'c', as on PropTorch: the CUDA
         backend serves exactly the equations its dispatch implements, read
         from prop_c.C_SUPPORTED, and 'auto' takes it wherever it can run --
         for ``memory=BoundarySaving()``, wherever its kernels save the boundary
-        (prop_c.c_boundary_saving_supported). ``self.impl`` is the one chosen."""
+        (prop_c.c_boundary_saving_supported), and on a mesh with doubling layers
+        (``doubled``), wherever its kernels take the bricks
+        (prop_c.c_doubling_supported). ``self.impl`` is the one chosen."""
         # impl='c': route through the CUDA SEM backend. It implements the 2-D
         # AcousticPotentialSEM2D (variable-density potential form); vp is the FWI
         # model and ``density`` is the fixed density. impl='eager' and impl='c'
@@ -1268,6 +1494,15 @@ class PropSEM:
                                 getattr(equation, "bs_refusal", None)
                                 or f"memory=BoundarySaving() has no impl='c' kernels for "
                                 f"{equation.__name__}{where}: use impl='eager', or "
+                                "impl=None, which runs it there.")
+                        self._use_c = False
+                    from .prop_c import BIOT2D_MAX_COPIES, c_doubling_supported
+                    if self._use_c and doubled and not c_doubling_supported(equation):
+                        if impl == "c":
+                            raise NotImplementedError(
+                                f"impl='c' has no kernels for {equation.__name__} on doubling "
+                                f"layers: a brick's corners are in six elements, the 2-D Biot "
+                                f"kernels take {BIOT2D_MAX_COPIES}. Use impl='eager', or "
                                 "impl=None, which runs it there.")
                         self._use_c = False
                 elif impl == "c":
@@ -1325,6 +1560,8 @@ class PropSEM:
         if self.ndim == 3:
             common.update(ney=elems_pad[1], y_max=maxes[1])
         self._layer_rows = [elems_pad[0]]
+        self._graded = False                     # element rows of different heights
+        self._dz_band = None                     # their absorbing layers' element height
         if self.interfaces is not None:
             if kind not in ("quad9", "hex27"):
                 raise ValueError(
@@ -1337,6 +1574,7 @@ class PropSEM:
                    else torch.zeros(tuple(shape[1:]), dtype=torch.float64))
             bounds = [top, *self.interfaces, torch.full_like(top, float(shape[0] - 1))]
             rows = _layer_elements(bounds, elems_int[0], self._interface_elements)
+            self._graded = sum(rows) != elems_int[0]
             rows[0] += low_pad[0]                 # the layers take the pads at their sides
             rows[-1] += high_pad[0]
             self._layer_rows = rows
@@ -1347,7 +1585,31 @@ class PropSEM:
                         else _FlatTop()]
             surfaces += [_SurfaceRows(r + z_pad, self.dh, self._pad0[1:])
                          for r in self.interfaces]
-            if kind == "quad9":
+            if self._graded:
+                # The absorbing layers keep the model's element height: the bottom pad
+                # becomes a layer of its own below the model's last row (the top pad stays
+                # in the first layer, as the C-PML is laid out by distance), and the C-PML
+                # builders read that height as the mesh's dz_e.
+                rows = list(rows)
+                if high_pad[0]:
+                    rows[-1] -= high_pad[0]
+                    rows.append(high_pad[0])
+                    surfaces.append(_SurfaceRows(torch.full_like(top, float(shape[0] - 1))
+                                                 + z_pad, self.dh, self._pad0[1:]))
+                self._dz_band = float(n_order * self.dh)
+            widths = self._layer_widths(len(self._layer_rows), kind, elems_pad[-1],
+                                        self._layer_rows)
+            if widths is not None:
+                from .mesh.doubling import build_doubled_quad9
+                if len(rows) > len(widths):          # the bottom pad's own layer
+                    widths = widths + widths[-1:]
+                band = float(n_order * self.dh)
+                build = (build_doubled_quad9,
+                         dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
+                              surfaces=surfaces, rows=rows, factors=widths,
+                              n_order=n_order, dx_band=band, dz_band=band, dtype=dtype,
+                              device=dev))
+            elif kind == "quad9":
                 build = (build_layered_quad9,
                          dict(nex=elems_pad[-1], x_max=maxes[-1], z_bottom=maxes[0],
                               surfaces=surfaces, rows=rows, n_order=n_order, dtype=dtype,
@@ -1376,20 +1638,53 @@ class PropSEM:
         self._mesh_build = build
         self._mesh = None
         self._layout = None
-        # interpolation tables are built on first use (see _interp_to_gll);
+        # the grid -> GLL tables are built on first use (see _interp_to_gll);
         # the GLL shape is free and some callers read it directly
-        self._g_i0 = None
+        self._g_map = None
         n_el = 1
-        for e in elems_pad:
+        for e in [sum(self._layer_rows), *elems_pad[1:]]:   # a graded mesh has its own rows
             n_el *= e
         self._gll_shape = (n_el,) + (n_order + 1,) * self.ndim
         if topography is not None or self.interfaces is not None:
             self.mesh
+            # a doubled mesh's element count is its own
+            self._gll_shape = tuple(self._mesh.x_e.shape)
+
+    def _layer_widths(self, n_layers, kind, nex, rows):
+        """``interface_coarsening`` checked against the padded mesh (``nex`` model-wide
+        columns, ``rows`` per layer with the pads), or None when every layer keeps the
+        model's element width."""
+        widths = self._interface_coarsening
+        if widths is None:
+            return None
+        widths = [int(f) for f in widths]
+        if len(widths) != n_layers:
+            raise ValueError(f"interface_coarsening must give {n_layers} element widths, one "
+                             f"per layer; got {list(self._interface_coarsening)}")
+        if all(f == 1 for f in widths):
+            return None
+        if kind != "quad9":
+            raise NotImplementedError(
+                "interface_coarsening (doubling layers) is 2-D only so far: the Quad9 mesh of "
+                "the 'Deformed' 2-D classes")
+        from .mesh.doubling import check_layer_widths
+        try:
+            check_layer_widths(nex, rows, widths)
+        except ValueError as err:
+            raise ValueError(
+                f"{err}. The mesh is {nex} elements wide with its absorbing layers "
+                f"((nx - 1) / n_order + the abcn / n_order elements on each absorbing side): "
+                f"change nx or abcn") from None
+        return widths
 
     @property
     def element_layer(self):
         """``(E,)`` long: each element's layer, 0 at the top -- the layers ``interfaces``
         cut, the absorbing pads in the layer they border; all zeros without interfaces."""
+        layer = getattr(self._mesh, "layer", None)
+        if layer is not None:                         # a doubled mesh numbers its own
+            n_model = len(self._layer_rows)           # (a graded bottom pad: its last layer)
+            return layer.cpu().clamp(max=n_model - 1)
         per_layer = 1
         for n in self._elems_pad[1:]:                 # the elements of one layer: (ny,) nx
             per_layer *= n
@@ -1418,12 +1713,15 @@ class PropSEM:
         if m is None:
             builder, kw = self._mesh_build
             m = self._mesh = builder(**kw)
+            if getattr(self, "_dz_band", None) is not None:
+                m.dz_band = self._dz_band
         return m
 
     @mesh.setter
     def mesh(self, m):
         self._mesh = m
         self._layout = None          # the layout follows the mesh (below)
+        self._g_map = None           # and so do the grid -> GLL tables
 
     def hex8_layout(self):
         """The mesh's O(nx + ny + nz) description -- axes and scalars, no
@@ -1457,37 +1755,39 @@ class PropSEM:
         return lay
 
     # ------------------------------------------------------------------ #
-    # Differentiable grid -> GLL multilinear interpolation (2-D bilinear /
-    # 3-D trilinear, dispatched generically over ``ndim``).
+    # Differentiable grid -> GLL map: each node reads the mean of the grid's
+    # multilinear interpolant over its share of the mesh (see _axis_taps).
     # ------------------------------------------------------------------ #
     def _build_grid_to_gll(self):
-        # Per shape-axis GLL physical coords (order z, [y,] x), mapped to INTERIOR
-        # grid coords: subtract the interior origin, clamp to [0, n-1] so pad nodes
-        # read the nearest model boundary (velocity edge-extended into the PML).
-        coords_e = ([self.mesh.z_e, self.mesh.x_e] if self.ndim == 2
-                    else [self.mesh.z_e, self.mesh.y_e, self.mesh.x_e])
-        self._g_i0, self._g_f = [], []
+        mesh = self.mesh
+        # The pad's element-nodes, which _interp_to_gll cuts out of the
+        # gradient; None when there is no pad (abcn=0, or no absorbing side).
+        # By position, per axis, on the element copies themselves.
+        coords_e = ([mesh.z_e, mesh.x_e] if self.ndim == 2
+                    else [mesh.z_e, mesh.y_e, mesh.x_e])
         outside = None
         for ax, ce in enumerate(coords_e):
-            n = self.shape[ax]
-            raw = ce.reshape(-1) / self.dh - self._pad0[ax]
-            off = _outside_model(raw, n)
+            off = _outside_model(ce.reshape(-1) / self.dh - self._pad0[ax],
+                                 self.shape[ax])
             outside = off if outside is None else outside | off
-            c = raw.clamp(0, n - 1)
-            i0 = c.floor().long().clamp(0, n - 2)
-            self._g_i0.append(i0)
-            self._g_f.append((c - i0).to(self.dtype))
-        # the pad's element-nodes, which _interp_to_gll cuts out of the
-        # gradient; None when there is no pad (abcn=0, or no absorbing side)
         self._g_pad = outside if bool(outside.any()) else None
-        self._gll_shape = self.mesh.x_e.shape
+        self._gll_shape = mesh.x_e.shape
+        if is_conforming(mesh):
+            # no lines of nodes: each node carries its own box ("points")
+            self._g_map = ("points", [
+                _box_taps(lo, hi, self.dh, self._pad0[ax], self.shape[ax],
+                          self.dev, self.dtype)
+                for ax, (lo, hi) in enumerate(_node_share_boxes(mesh, self.ndim))])
+            return
+        self._g_map = [_axis_taps(c, self.dh, self._pad0[ax], self.shape[ax],
+                                  self.dev, self.dtype, mesh.n_order)[:2]
+                       for ax, c in enumerate(_node_axes(mesh, self.ndim))]
 
     def _interp_to_gll(self, grid: torch.Tensor) -> torch.Tensor:
-        # Lazy: the tables are (E*ngll^dim) x 3 axes of int64 + float32 --
-        # measured 70 B/node, more than the mesh itself -- and the DD path
-        # interpolates per strip and never calls this, so a rank that only
-        # runs DD never pays for them.
-        if getattr(self, "_g_i0", None) is None:
+        # Lazy, though the tables are small now: per axis O(n) numbers, and
+        # K x n_global for the z of a curved mesh. The DD path maps per strip
+        # (dd.py) and never calls this.
+        if getattr(self, "_g_map", None) is None:
             self._build_grid_to_gll()
         ng = self.mesh.ngll
         gll_native = (self.mesh.n_elements,) + (ng,) * self.ndim
@@ -1497,24 +1797,60 @@ class PropSEM:
             raise ValueError(
                 f"model shape {tuple(grid.shape)} is neither the grid "
                 f"{self.shape} nor the GLL shape {gll_native}.")
-        out = None
-        for corner in itertools.product((0, 1), repeat=self.ndim):
-            w, idx = 1.0, []
-            for ax, c in enumerate(corner):
-                f = self._g_f[ax]
-                w = w * ((1.0 - f) if c == 0 else f)
-                idx.append(self._g_i0[ax] + c)
-            term = w * grid[tuple(idx)]
-            out = term if out is None else out + term
+        if isinstance(self._g_map, tuple):            # a conforming mesh's own boxes
+            nodes = _grid_to_points(grid, self._g_map[1])
+        else:
+            nodes = _grid_to_nodes(grid, self._g_map)
+        out = nodes.reshape(-1).index_select(0, self.mesh.ibool.reshape(-1))
         if self._g_pad is not None and out.requires_grad:
-            # The pad reads the clamped model edge, so through the interpolant
-            # the whole C-PML band's sensitivity would land on the outermost
-            # ring of cells -- measured 24% of the gradient's L2 there, against
+            # The pad reads the clamped model edge, so through the map the
+            # whole C-PML band's sensitivity would land on the outermost ring
+            # of cells -- measured 24% of the gradient's L2 there, against
             # 4.2% for FD, whose EdgePadding backward drops the pad instead.
             # Same here: the pad's values are a constant of the model. The
             # forward values are untouched.
             out = torch.where(self._g_pad, out.detach(), out)
         return out.reshape(self._gll_shape)
+
+    def check_discretization(self, models, *, f_max=None, ppw=5.0):
+        """Check the mesh and ``dt`` against ``models`` before a run: the fewest GLL
+        points per shortest wavelength in any element (at ``f_max``, default
+        ``2.5 * f_dominant``, the Ricker's band; fewer than ``ppw`` warns) and the
+        largest Courant number on an element's smallest GLL spacing (above 90% of the
+        leapfrog's measured limit warns). The slowest speed is ``vs``, or ``vp`` where
+        there is no ``vs`` or it is zero (a fluid); the fastest is ``vp``, the horizontal
+        P speed ``vp sqrt(1 + 2 epsilon)`` on the VTI / TTI classes. Returns a
+        :class:`~sweep.sem.discretization.SEMCheck` and issues its warnings."""
+        import warnings
+        from .discretization import check_discretization
+        names = list(self.model_names)
+        if "vp" not in names:
+            raise NotImplementedError(
+                f"check_discretization reads the vp (and vs) models; {self.equation.__name__} "
+                f"takes {names}")
+        if torch.is_tensor(models):
+            models = [models]
+        if len(models) != len(names):
+            raise ValueError(f"this equation needs models={names}.")
+        with torch.no_grad():
+            g = {n: self._interp_to_gll(torch.as_tensor(m).to(device=self.dev, dtype=self.dtype))
+                 for n, m in zip(names, models)}
+            v_fast = g["vp"]
+            if "epsilon" in g:
+                v_fast = v_fast * torch.sqrt(1.0 + 2.0 * g["epsilon"].clamp(min=0.0))
+            v_slow = g["vp"]
+            if "vs" in g:
+                v_slow = torch.where(g["vs"] > 0, torch.minimum(g["vs"], g["vp"]), g["vp"])
+            mesh = self.mesh
+            coords = ([mesh.z_e, mesh.x_e] if self.ndim == 2
+                      else [mesh.z_e, mesh.y_e, mesh.x_e])
+            report = check_discretization(
+                coords, v_slow, v_fast, n_order=self.n_order, dt=self.dt,
+                f_max=float(f_max if f_max is not None else 2.5 * self.f_dominant),
+                ppw=float(ppw), origin=list(self._pad0), dh=self.dh)
+        for msg in report.warnings:
+            warnings.warn(msg, stacklevel=2)
+        return report
 
     def _absorbing_sides(self):
         return tuple(nm for nm, _, _ in _SIDES[self.ndim]
@@ -2141,6 +2477,16 @@ class PropSEM:
                                    records=backward_will_run(
                                        models, acq.wav_per_shot, acq.sv))
 
+    def _structured_only(self, what):
+        """Refuse ``what`` on a mesh with explicit connectivity (doubling layers):
+        it reads the mesh by element rows and columns, or is not checked there yet."""
+        # a conforming mesh is always built (set, or built at construction); the
+        # structured ones may not be yet, and need not be for this test
+        if self._mesh is not None and is_conforming(self._mesh):
+            raise NotImplementedError(
+                f"{what} is not available on a mesh with explicit connectivity (doubling "
+                f"layers) yet; it runs on the structured meshes")
+
     # ------------------------------------------------------------------ #
     # Plane-wave incidence (sweep.sem.plane_wave): one shot whose source is the
     # band's nodal loads, a time series per node and component
@@ -2152,6 +2498,7 @@ class PropSEM:
         from .plane_wave import injection_band
         if self.ndim != 2:
             raise NotImplementedError("plane-wave incidence is wired for the 2-D SEM")
+        self._structured_only("plane-wave incidence")
         no, (pz, px), (nz, nx) = self.n_order, self._pad0, self.shape
         # the top is free unless an absorbing layer sits on it (abcn=0: every side is)
         top_free = "top" in self.free_surface or self.abcn_elements == 0
@@ -2393,6 +2740,7 @@ class PropSEM:
         not for speed. The seismogram is the same number either way (the loop
         and the vmap are bit-identical; see _run_batched).
         """
+        self._structured_only("return_wavefield (snapshots on the grid)")
         seis, snaps = [], []
         for b in range(acq.nshots):
             s, w = props[b].forward(acq.wav_per_shot[b],
@@ -2451,7 +2799,7 @@ class PropSEM:
         n_lat = 1
         for e in self._elems_pad[1:]:
             n_lat *= e
-        nez = self._elems_pad[0]
+        nez = mesh.nez                    # the mesh's rows (a graded mesh has its own)
         z_e = mesh.z_e.detach().cpu().double().reshape(mesh.n_elements, ng, -1)
         top, bot = z_e[:, 0], z_e[:, -1]                       # (E, ng_lat)
         z0 = torch.stack([(top[ez * n_lat + col_e] * col_w).sum(-1)

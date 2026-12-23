@@ -121,6 +121,12 @@ def test_elem_thread_slice_refuses_a_mesh_that_varies_between_elements():
         _elem_thread_slice(torch.zeros(m + 1), "ragged", m)
 
 
+FLOOR = {"record": 1e-12, "d_vp": 1e-11, "d_wavelet": 1e-12}
+"""The smallest bar per output (:func:`_cos_gap`). A kernel that read the NaN tail
+returns NaN; one that read another element's slice moves the outputs by orders of
+magnitude more than these."""
+
+
 def _cos_gap(a, b):
     """1 - cosine, in fp64. The metric this path admits.
 
@@ -128,8 +134,13 @@ def _cos_gap(a, b):
     between two runs of the SAME code is ~5e-7 here and carries no
     information -- an equality test on it fails for reasons that have nothing
     to do with the change. The cosine gap of the same pairs sits at 1e-16 to
-    1e-14, i.e. the round-off of the comparison itself, and moves when the
-    physics moves.
+    1e-14 for the record and the wavelet gradient, i.e. the round-off of the
+    comparison itself, and moves when the physics moves. The model gradient
+    carries the atomics' noise further: its largest entries, between the source
+    and the receivers, are sums over many nodes, and two runs of the same code
+    gave gaps with medians of 4e-14 and 1.3e-13 and up to 1.7e-12 in 120 pairs
+    (up to 4.6e-13 with the point read of the grid model before). Hence
+    :data:`FLOOR`.
     """
     x, y = a.double().reshape(-1), b.double().reshape(-1)
     nx, ny = x.norm(), y.norm()
@@ -195,7 +206,7 @@ def test_nothing_past_the_first_element_slice_is_ever_read(px):
         assert torch.isfinite(nan[i]).all(), (
             f"px={px}: {nm} is not finite when the tail is NaN -- a kernel "
             "reads past the first element slice, so the shrink loses data")
-        bar = max(_cos_gap(a1[i], a2[i]), 1e-12)
+        bar = max(_cos_gap(a1[i], a2[i]), FLOOR[nm])
         shrink = _cos_gap(a1[i], copy[i])
         unread = _cos_gap(copy[i], nan[i])
         assert shrink <= bar, (

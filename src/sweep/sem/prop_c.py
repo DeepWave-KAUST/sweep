@@ -820,6 +820,18 @@ _CKPT_ROUTES = ("_forward_elastic_vs3d", "_forward_elastic_vs2d", "_forward_biot
 C_CHECKPOINT_CHUNK = 64
 
 
+# The 2-D Biot kernels hold each node's flux copies in a fixed array
+# (BIOT2D_KMAX, sem2d/biot2d_kernels.cuh): the four elements around a node of
+# a structured quad mesh. A doubling brick's corners are in six.
+BIOT2D_MAX_COPIES = 4
+_BIOT2D = (BiotVSSEM2DDeformed, BiotAnisoPermSEM2DDeformed, ViscoBiotVSSEM2DDeformed)
+
+
+def c_doubling_supported(equation) -> bool:
+    """Do the CUDA kernels run ``equation`` (a class) on a mesh with doubling bricks?"""
+    return not issubclass(equation, _BIOT2D)
+
+
 def c_checkpoint_supported(equation) -> bool:
     """Do the CUDA kernels run ``memory=Ckpt(chunks=...)`` for ``equation`` (a class)?"""
     return any(c_route(equation, cp) in _CKPT_ROUTES for cp in (False, True))
@@ -1342,6 +1354,11 @@ class SEMCudaPropagator(SEMPropagator):
         E, m, ng, dev = b.E, b.m, b.ng, torch.device("cuda")
         f = lambda t: _f32(t.reshape(E, m))
         kmax = int(eq._kmax)
+        if kmax > BIOT2D_MAX_COPIES:
+            raise NotImplementedError(
+                f"a node of this mesh is in {kmax} elements (a doubling brick); the 2-D Biot "
+                f"CUDA kernels take at most {BIOT2D_MAX_COPIES}, as on a structured mesh. "
+                "Use impl='eager'.")
         slot_elem = torch.full((ng * kmax,), -1, dtype=torch.int32, device=dev)
         slot_elem[eq._slot_idx.to(dev)] = torch.arange(E * m, dtype=torch.int32, device=dev)
         pin = torch.ones(ng, dtype=torch.float32, device=dev)
