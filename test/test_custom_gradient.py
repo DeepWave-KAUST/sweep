@@ -412,8 +412,10 @@ def _interior_error(ref, got):
 def test_boundary_saving_hooks_match_the_full_tape(name, mode):
     """Under memory=BoundarySaving() the registered conditions are evaluated
     in the backward, on each step's reconstructed state and its adjoint, and
-    give the full tape's images and gradients inside the model (fp32
-    round-off, at most 1.2e-5 of the maximum here).  The adjoint of a field
+    give the full tape's images and gradients inside the model.  What is
+    left is fp32 round-off: 9e-14 of the maximum with the arithmetic in
+    float64, up to 4.7e-5 (ElasticBorn drho) in fp32 on one CPU and 7.6e-5
+    on another, against the 2e-4 allowed here.  The adjoint of a field
     is that of the step's output tensor: a staggered velocity's includes the
     same step's stress update reading it, which the gradient of the state
     alone left out (Elastic images then 5e-2 off).  The outermost cells next
@@ -425,7 +427,7 @@ def test_boundary_saving_hooks_match_the_full_tape(name, mode):
             continue
         assert bs[param] is not None, param
         err = _interior_error(ref, bs[param])
-        assert err < 5e-5, f"{name} {mode} {param}: interior error {err:.2e}"
+        assert err < 2e-4, f"{name} {mode} {param}: interior error {err:.2e}"
 
 
 @requires_compile
