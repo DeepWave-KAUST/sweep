@@ -39,10 +39,10 @@
     ``(record, final_state)``, or ``(record, snapshots, final_state)`` with
     ``return_wavefield=True``.  ``final_state`` maps every wavefield's name
     to a ``(shots, *runtime_grid)`` tensor, still on the autograd graph.  It is
-    on the runtime grid, halo included, because the eager step updates the
-    halo cells as well (the stencil reads the zeros beyond them), so a state
-    with its halo cropped -- a snapshot -- does not resume a rollout bit for
-    bit.  Handing ``final_state`` back as ``initial_state`` with the next
+    on the runtime grid, halo included.  Most equations keep their fields zero
+    on the halo, and a snapshot, which has it cropped, resumes a rollout bit
+    for bit as well; Acoustic1st, ElasticTTI and Biot step the halo cells too,
+    and there only ``final_state`` does.  Handing ``final_state`` back as ``initial_state`` with the next
     samples of the wavelet continues the rollout exactly.  It is a
     :class:`WavefieldState`, a dict that knows the time step and grid spacing
     it was computed with: a propagator with others refuses it (the previous
@@ -70,19 +70,21 @@ they are refused with a registered custom gradient or imaging condition and on
 a boundary-fitted (curvilinear) grid.  A state that requires grad is refused on
 the qP equations (AcousticVTI, AcousticTTI) unless they are built with
 ``s_gradient='exact'``: their default and 'frozen' backwards are by design not
-the derivative of the forward in the field.  With a free surface, a field of the
-state must be zero on the cells the surface holds at zero after every step: the
-stencil halo of a free face and the air above a topography for the
-second-order equations, the normal stress (and the Biot pressure) on the
-surface row for the velocity-stress ones.  Those cells are found by running
-one step of the propagator itself from a random state, so the rule follows
-each equation's own surface (per-edge faces and 3-D included).  The halo of a
-velocity-stress surface is not held at zero, but its step never reads it (the
-image method rebuilds it from the interior), so a value there, a final state's
-included, is accepted and has no effect.  Under eager boundary saving the given
-state must be zero in the PML (and stencil halo) and in the CPML memory fields:
-the reconstruction replaces both with zeros.  Use ``memory=Full()`` or
-``memory=Ckpt()`` for such a state.
+the derivative of the forward in the field.
+
+A field of the state must be zero on the cells the equation's step holds at
+zero: the stencil halo on the edge of the runtime grid (which a state on the
+model or the PML grid never touches), and with a free surface the air above a
+topography and, on the velocity-stress equations, the normal stress (and the
+Biot pressure) on the surface row.  Those cells are found by running one step
+of the propagator itself from a random state, so the rule follows each
+equation's own step (per-edge faces and 3-D included).  A halo value the step
+overwrites without reading (the previous level of a second-order equation, the
+Biot free-surface halo) is accepted and has no effect.
+
+Under eager boundary saving the given state must be zero in the PML (and stencil
+halo) and in the CPML memory fields: the reconstruction replaces both with
+zeros.  Use ``memory=Full()`` or ``memory=Ckpt()`` for such a state.
 
 :func:`at_rest` builds the state of a medium at rest with a given pressure or
 stress.
@@ -350,16 +352,17 @@ def resolve(prop, initial_state, batch_size, dtype=torch.float32):
     return given
 
 
-def check_free_surface(prop, given, step_once, dtype=torch.float32):
-    """Refuse a given field that is non-zero where a free surface holds it at
-    zero.  ``step_once(fields)`` runs one source-free step of the rollout from
+def check_held_cells(prop, given, step_once, dtype=torch.float32):
+    """Refuse a given field that is non-zero where the equation's step holds it
+    at zero: a free surface, or the halo on the grid's edge (``halo_keep``).
+    ``step_once(fields)`` runs one source-free step of the rollout from
     ``{index: (B, 1, *runtime) tensor}`` (the other fields at zero) and returns
     the full fields after it.  Run from a random state, every cell it leaves at
-    exactly zero is one the step zeroes whatever its input: the surface's own
-    condition, which no forward reaches past, so a state non-zero there is one
-    no rollout produces.  The CPML memory fields are not checked here."""
+    exactly zero is one the step zeroes whatever its input, so a state non-zero
+    there is one no rollout produces.  The CPML memory fields are not checked
+    here."""
     eq = prop.equation
-    if not given or not getattr(eq, "free_surface", False):
+    if not given or not (getattr(eq, "free_surface", False) or getattr(eq, "halo_keep", None) is not None):
         return
     plain = [k for k, n in enumerate(prop.wavefield_names)
              if not getattr(prop._wavefield_spec_index.get(n), "boundary_related", False)]
@@ -379,11 +382,10 @@ def check_free_surface(prop, given, step_once, dtype=torch.float32):
             name = prop.wavefield_names[k]
             n_bad = int(bad[0, 0].sum()) if bad.dim() > 2 else int(bad.sum())
             raise ValueError(
-                f"initial_state[{name!r}] is non-zero on {n_bad} cell(s) the free surface of "
-                f"{type(eq).__name__} holds at zero after every step (the stencil halo of a free "
-                "face or the air above a topography for a second-order equation, the normal stress "
-                "on the surface row for a velocity-stress one), so no rollout reaches it. Zero those "
-                "cells, or build the propagator with free_surface=False.")
+                f"initial_state[{name!r}] is non-zero on {n_bad} cell(s) that {type(eq).__name__} holds at "
+                "zero after every step (the stencil halo on the edge of the runtime grid; with a free "
+                "surface also the air above a topography, or the normal stress on the surface row), so no "
+                "rollout reaches it. Zero those cells, or give the field on the model grid.")
 
 
 def initial_wavefield(prop, given, shapes, dtype=torch.float32):

@@ -133,11 +133,11 @@ def test_final_state_with_snapshots_and_snapshot_grid():
                              return_final_state=True)
     last = snaps[-1, 0, :, 0]
     assert torch.equal(last, prop._crop_runtime_halo(final["h1"]).detach())
-    # snapshot 19 is the state after step 19: steps 20.. continue from it
+    # snapshot 19 is the state after step 19: steps 20.. continue from it, bit
+    # for bit, as the halo it has cropped is held at zero
     r2 = prop(_wavelet(40)[20:], SRC2, REC2, models=[vp],
               initial_state={n: snaps[19, i, :, 0] for i, n in enumerate(prop.wavefield_names)})
-    # the cropped halo holds the stencil's spill, deep in the PML: not bit-exact
-    assert _rel(r2, rec[:, 20:]) < 1e-5
+    assert torch.equal(r2, rec[:, 20:])
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +335,7 @@ def eager_fp64(monkeypatch):
 
 def test_state_gradient_element_wise_in_float64(eager_fp64):
     """d<record, r>/d state at single cells -- in the model, next to its edge,
-    in the PML, in the halo -- of h1 and h2, against <J e_i, r>."""
+    in the PML -- of h1 and h2, against <J e_i, r>."""
     prop = _prop("full")
     _to64(prop._backend_impl.equation, set())
     vp = _vp().double()
@@ -348,7 +348,7 @@ def test_state_gradient_element_wise_in_float64(eager_fp64):
     (rec * r).sum().backward()
     halo, pad = prop._runtime_fd_halo(), ABCN2
     cells = [(halo + pad + 20, halo + pad + 30), (halo + pad, halo + pad + 5),
-             (halo + 10, halo + pad + 28), (1, 60)]
+             (halo + 10, halo + pad + 28)]
     for name in u:
         for cell in cells:
             e = torch.zeros(rt, dtype=torch.float64)
@@ -496,18 +496,26 @@ def test_state_between_the_cpml_strips_is_refused():
         prop(_wavelet(10), SRC3, REC3, models=[_vp(SHAPE3)], initial_state={"h1": 0, "h2": 0, name: psi})
 
 
-def test_free_surface_refuses_a_state_in_its_halo():
-    prop = _prop(free_surface=True)
+@pytest.mark.parametrize("free_surface", [False, True], ids=["pml", "free_surface"])
+@pytest.mark.parametrize("cell", [(0, 20), (-1, 20), (20, 0)], ids=["top", "bottom", "left"])
+def test_a_state_in_the_halo_is_refused(free_surface, cell):
+    """Every step zeroes h1 on the grid-edge halo, next to a free surface or
+    a PML; the previous level there is overwritten unread."""
+    prop = _prop(free_surface=free_surface)
     grid = torch.zeros(prop._runtime_shape())
-    grid[0, 20] = 1.0
-    with pytest.raises(ValueError, match="free surface"):
+    grid[cell] = 1.0
+    with pytest.raises(ValueError, match="1 cell.* holds at zero"):
         _call(prop, initial_state={"p": grid, "h2": 0})
-    _call(prop, initial_state={"p": _bump(), "h2": 0})        # the model grid has no halo
+    p = _bump()
+    if not free_surface:
+        assert torch.equal(_call(prop, initial_state={"p": p, "h2": grid}),
+                           _call(prop, initial_state={"p": p, "h2": 0}))
+    _call(prop, initial_state={"p": p, "h2": 0})        # the model grid has no halo
 
 
 # A velocity-stress free surface (image method): each step zeroes the normal
-# stress on the surface row (szz on the top face, sxx on a left face) and
-# rebuilds the halo above it from the interior, so the halo is never read.
+# stress on the surface row (szz on the top face, sxx on a left face), and the
+# halo on every face.
 def _elastic(memory="full", faces=True):
     eq = Elastic(spatial_order=SO)
     return _prop(memory, eq=eq, free_surface=faces, pml_type=eq.default_pml_type,
@@ -535,21 +543,16 @@ def test_velocity_stress_free_surface(faces):
     assert torch.equal(torch.cat([first, second], 1), straight)
     pad = prop._backend_impl._runtime_padding()      # (x low, x high, z low, z high)
     top, left = int(pad[2]), int(pad[0])               # model row 0 / column 0 on the runtime grid
-    # the halo above the surface is not held at zero, and its values change nothing
-    # (right of a left face's surface column, which reaches into the corner)
-    assert bool(final["sxx"][:, :top, left + 1:].ne(0).any())
-    halo = {n: t.clone() for n, t in final.items()}
-    for t in halo.values():
-        t[:, :top, left + 1:] += 1.0
-    with torch.no_grad():
-        again = prop(w[k:], SRC2, REC2, models=_elastic_models(), initial_state=halo)
-    assert torch.equal(again, second)
-    # the normal stress on the surface row is held at zero: a state there is refused
-    held = [("szz", (top, 20))] + ([("sxx", (20, left))] if isinstance(faces, tuple) else [])
+    # the normal stress on the surface row and every field on the halo are held
+    # at zero: a state there is refused
+    assert not any(bool(final[n][:, :top].any()) for n in ("vx", "vz", "sxx", "szz", "sxz"))
+    held = [("szz", (top, 20)), ("sxx", (top - 1, 20)), ("vx", (20, -1))]
+    if isinstance(faces, tuple):
+        held.append(("sxx", (20, left)))
     for name, cell in held:
         bad = {n: t.clone() for n, t in final.items()}
         bad[name][(slice(None),) + cell] = 1.0
-        with pytest.raises(ValueError, match="free surface"):
+        with pytest.raises(ValueError, match="holds at zero"):
             prop(w[k:], SRC2, REC2, models=_elastic_models(), initial_state=bad)
 
 
