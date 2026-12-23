@@ -2,8 +2,9 @@
 
 Forward-modelling topics that are not tied to one equation: how the solver
 settings change the wavefield, an irregular free surface, free surfaces on any
-of the four faces, sources and receivers between grid points, elastic TTI
-in 3-D, and looking an equation class up by what it solves. Each equation has its own notebook under
+of the four faces, sources and receivers between grid points, starting from a
+given wavefield, elastic TTI in 3-D, and looking an equation class up by what it
+solves. Each equation has its own notebook under
 [FD equations](../fd-equations/index.md).
 
 <div class="grid cards" markdown>
@@ -56,6 +57,18 @@ in 3-D, and looking an equation class up by what it solves. Each equation has it
     the grid, and a 12.5 m streamer given in metres under a free surface.
 
     [:material-notebook-outline: Open notebook](../../notebooks/wavefields/86_wavefield_off_grid_locations.ipynb)
+
+-   ![Starting from a given wavefield](../../figures/gallery/114_wavefield_initial_state.png){ loading=lazy }
+
+    **Starting from a given wavefield**
+
+    ---
+
+    `initial_state=` propagates an initial pressure without a source, the
+    gradient inverts for it from the records, and `return_final_state=True`
+    runs one simulation in two segments.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/wavefields/114_wavefield_initial_state.ipynb)
 
 -   ![Wavefield Elastic TTI 3-D](../../figures/gallery/27_wavefield_elastic_tti_3d.png){ loading=lazy }
 

@@ -283,6 +283,19 @@ record = prop(wavelet, sources, receivers, models=None, return_wavefield=False)
   `snapshot_interval=` choose the time steps; the default keeps every step.
   Read by `impl="eager"`.
 
+- **initial_state**{: #initial_state } (*dict*, default `None`) – The wavefield
+  the first step starts from, `{name: tensor or 0}`; `None` starts from zero.
+  `impl="eager"` only. See [Initial state](propagators.md#initial-state).
+
+- **return_final_state**{: #return_final_state } (*bool*, default `False`) –
+  With `True`, the call also returns the state after the last step, last in the
+  tuple: `(record, final_state)` or `(record, snapshots, final_state)`.
+  `impl="eager"` only.
+
+- **nt**{: #call-nt } (*int*) – The number of time steps of a call without a
+  source, `wavelet=None, sources=None`, which needs `initial_state=`. With a
+  wavelet its length is the number of steps, and `nt=` raises.
+
 **Returns** – the record, a tensor `(nshots, nt, nreceivers, nfields)` with
 one field per entry of `receiver_type`.
 

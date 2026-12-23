@@ -247,6 +247,84 @@ pad (a free face has none):
   the transpose of the gradient; for any direction that is zero on the ring
   the two agree.
 
+## Initial state {#initial-state}
+
+A forward starts from zero unless you give it a wavefield. On the
+finite-difference eager backend (`impl="eager"`), `initial_state=` is the state
+the first step reads, and `return_final_state=True` returns the one after the
+last step. Example:
+[Starting from a given wavefield](../notebooks/wavefields/114_wavefield_initial_state.ipynb).
+
+```python
+from sweep.initial_state import at_rest
+
+# an initial pressure at rest, no source
+record = prop(None, None, receivers, models=[vp], nt=600,
+              initial_state=at_rest(prop, p0, [vp]))
+
+# a run in two segments
+rec1, state = prop(wavelet[:k], sources, receivers, models=[vp], return_final_state=True)
+rec2 = prop(wavelet[k:], sources, receivers, models=[vp], initial_state=state)
+```
+
+**What to give.** A dict from wavefield name to tensor, or to the number `0` for
+a field that starts at zero. `prop.equation.field_specs` lists the names and
+aliases.
+
+- Every field except the C-PML memory ones (`boundary_related` in the list) must
+  be there; a missing one raises. The acoustic equation has two, the current and
+  the previous time level: `{"p": p_now, "pressure_prev": p_before}`.
+- `at_rest` fills them in for a medium at rest. Second-order equations take the
+  pressure, and the previous level is computed so that the initial velocity is
+  zero to second order in `dt` (`start="repeat"` repeats the pressure instead,
+  first order). Velocity-stress equations take the stresses,
+  `at_rest(prop, {"sxx": a, "szz": b})`, and start with zero velocities, first
+  order in `dt`.
+- A final state goes back whole. It holds the C-PML memory too, and remembers its
+  `dt` and `dh`: a propagator with others refuses it.
+
+**Grids.** With or without a leading shot axis, a tensor may have the size of
+
+| Grid | Size | Outside it |
+| --- | --- | --- |
+| the model | `shape` | zero in the PML |
+| the PML grid, as snapshots | `prop.shape` | zero in the stencil halo |
+| the runtime grid, as a final state | `prop.shape` plus `spatial_order // 2` on each side | – |
+
+A field on the model grid that is not small at an absorbing edge is cut there, and
+the cut radiates; above 5 % of the field's peak a warning says so. Taper it, or
+give it on the PML grid.
+
+**Time.** Column `t` of the record is the wavefield after step `t`, so the initial
+state itself is not in the record. Resuming matches a single run bit for bit
+uncompiled, and to float32 rounding with `torch.compile`.
+
+**No source.** `wavelet=None, sources=None, nt=...` runs from the state alone; the
+number of shots is that of `receivers`. With a source, the record is the sum of
+the two (except on `AcousticVTI` and `AcousticTTI`, which are not linear in the
+wavefield).
+
+**Gradients.** A state that requires grad gets its gradient from `backward()`,
+together with the models and the wavelet.
+
+- `Full()` and `Ckpt()` take any state. `BoundarySaving()` needs one that is zero
+  in the PML, so it refuses the final state of a wave that has reached it, and a
+  `p0` that is non-zero on the model's outermost cells.
+- Call `at_rest` inside the optimisation loop: its graph is freed by each
+  `backward()`, and its state depends on the model.
+- Between segments whose gradient you do not need, pass `state.detach()`;
+  otherwise the graph of every segment stays in memory.
+- `AcousticVTI` and `AcousticTTI` need `s_gradient="exact"`: their default
+  backward is not the derivative with respect to the wavefield.
+
+**With a free surface**, the state must be zero where the surface holds it at
+zero: in the air above a topography, and in the normal stress on the surface row
+of a velocity-stress equation.
+
+**Not supported** (each raises): `impl="c"`, `PropJax`, `PropSEM`, domain
+decomposition, curvilinear grids, and calls with a registered custom gradient or
+imaging condition.
+
 ## Implementation-specific options
 
 Pass each block through the matching kwarg. The memory strategy (`Full`,
@@ -372,6 +450,8 @@ fail loudly at construction time rather than during a long FWI run.
   checkpointing for gradients.
 - [Derivative products](derivatives.md) — Hessian-vector and Jacobian-vector
   products.
+- [Initial state](../api/propagators/initial_state.md) — API of `at_rest` and of
+  the final state.
 - [Tuning the eager step](eager-tuning.md) — Inductor options, time steps per
   compiled call, C-PML strips.
 - [Environment toggles and consistency testing](../dev/environment_and_tests.md)
