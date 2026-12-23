@@ -94,6 +94,7 @@ register(Entry(
 
 # Side-effect import: registers all downloadable benchmark entries.
 from sweep.datasets import _benchmarks as _benchmarks  # noqa: E402,F401
+from sweep.datasets import _open_data as _open_data  # noqa: E402,F401
 
 
 __all__ = [
