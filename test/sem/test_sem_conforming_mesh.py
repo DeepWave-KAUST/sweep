@@ -78,7 +78,9 @@ def test_a_structured_mesh_numbered_as_conforming():
     to_c[m.ibool.reshape(-1)] = c.ibool.reshape(-1)
     assert torch.equal(to_c[m.ibool], c.ibool)
     assert torch.equal(torch.sort(to_c).values, torch.arange(c.n_global))
-    assert torch.equal(c.x_global[c.ibool], c.x_e) and torch.equal(c.z_global[c.ibool], c.z_e)
+    # an element's own copy of a shared node: equal to rounding, which depends on the CPU
+    for at_node, copies in ((c.x_global, c.x_e), (c.z_global, c.z_e)):
+        assert (at_node[c.ibool] - copies).abs().max() < 1e-12 * 700.0
     edges = boundary_element_edges(m)
     for side in ("left", "right", "top", "bottom"):
         assert torch.equal(torch.sort(getattr(edges, side)).values, getattr(c.boundary, side))
