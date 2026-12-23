@@ -23,7 +23,7 @@ class Entry:
         The ``(name, variant)`` key used to look the model up.
     loader
         Callable returning a dict with at least ``vp`` and ``dh`` (a data set
-        without a released model, such as ``chevron-fwi-2014``, returns
+        without a true model, ``chevron-fwi-2014`` or ``viking``, returns
         ``vp_init`` instead of ``vp``). It may download and cache data on
         first call.
     kind
@@ -158,7 +158,8 @@ def load(name: str, variant: str | None = None, **kwargs: Any) -> dict[str, Any]
     """Load (and download if needed) a benchmark dataset.
 
     Returns a dict with at least ``vp`` and ``dh`` (``vp_init`` instead of
-    ``vp`` for ``chevron-fwi-2014``, whose true model was never released).
+    ``vp`` for the data sets ``chevron-fwi-2014`` and ``viking``, which have
+    no true model).
     Most entries also provide ``dt`` and ``nt``; some add ``geometry``. The license and
     citation are printed once per process on first load.
     """

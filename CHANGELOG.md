@@ -10,6 +10,12 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- `sweep.datasets` gains `viking`, the Mobil AVO Viking Graben Line 12 field
+  data: 1001 raw shot gathers (120 channels, 6 s at 4 ms), the far-field source
+  signature and an FWI starting vp, with their geometry. Field data have no
+  true model, so the entry returns `vp_init` and no `vp`; `fields=` and
+  `shots=` limit what is read. The files come from Zenodo, else Hugging Face
+  (the starting vp: Hugging Face only), pinned by sha256.
 - `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
   3-D forward runs the CPML shell kernel over every cell (a cell outside every
   band takes the interior kernel's arithmetic there) in v0.3.5's 32x4x2 block;

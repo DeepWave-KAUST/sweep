@@ -31,7 +31,7 @@ in order and a download that does not match is discarded; a cached file gets
 the same check on every load and is fetched again if it fails. If no source
 answers, the error names the cache path to put the original file at. The SEG
 open-data S3 bucket (`open.source.geoscience`) that served every file stopped serving
-anonymous downloads in 2026. The originals of five models are re-hosted on
+anonymous downloads in 2026. The originals of five models and one field data set are re-hosted on
 Zenodo, one record each, listed first, and in the Hugging Face dataset
 `shaowinw/seismic-benchmark-models` (one folder per record), listed second; the
 bucket stays last:
@@ -43,6 +43,7 @@ bucket stays last:
 | Marmousi2 (`elastic-marmousi-model.tar.gz`, used by `marmousi` and `marmousi2`) | doi:10.5281/zenodo.23469300 |
 | BP 2004 (`vel_z6.25m_x12.5m_exact.segy.gz` with its README files) | doi:10.5281/zenodo.23469290 |
 | BP 2007 TTI (`ModelParams.tar.gz` with its terms of use) | doi:10.5281/zenodo.23475636 |
+| Viking Graben Line 12 (`seismic.segy`, `FarField.dat`; the starting vp is on Hugging Face only) | doi:10.5281/zenodo.23481108 |
 
 `overthrust:3d-acoustic` falls back to the HDF5 copy of the model
 (doi:10.5281/zenodo.4252588) if no source serves the CD. `hess-vti` lists only
@@ -79,8 +80,9 @@ sweep datasets where                    # print the cache directory
 | `bp-2007-tti` | `2d-tti` | download | 1801×12596 @ 6.25 m (vp/ε/δ/θ) | 1492–4554 | free+attr, courtesy BP | ➖ | ✅ |
 | `hess-vti` | `2d-vti` | download | 1500×3617 @ ~7.62 m (vp/ε/δ) | 1524–4511¹ | free+attr, Hess AS-IS | ➖ | ✅¹ |
 | `chevron-fwi-2014` | `2d-elastic-data` | download | data 1600×2001×321 @ 4 ms; vp_init 1200×3820, dz5/dx12.5² | — (no true model) | Chevron DLA, AS-IS | ➖ | ✅ |
+| `viking` | `2d-marine-data` | download | data 1001×1500×120 @ 4 ms; vp_init 320×2285 @ 12.5 m³ | — (field data) | public domain; vp_init **CC-BY-4.0** | ✅ | ✅ |
 
-**re-host?** ✅ = CC-BY-4.0: anyone may re-host the files, with attribution;
+**re-host?** ✅ = CC-BY-4.0 or public domain: anyone may re-host the files, with attribution;
 ➖ = the files may be passed on only with their original documentation and terms
 (the project's BP records carry them; `hess-vti` is not re-hosted).
 
@@ -96,6 +98,12 @@ widely-used value — confirm against your reference if dh matters).
 2026-10: all 513 600 traces read (IBM float, 2001 samples at 4 ms, shot `i` at
 x = 1000 + 25 i m, receivers at offsets 0–8000 m on the +x side, depth 15 m,
 coordinate scalar −10000); starting model x = 0–47 737.5 m (cdpx), dz = 5 m.
+
+³ **viking** is a data set: `data`, `vp_init`, `wavelet`, `geometry`, no `vp`.
+Verified 2026-12: all 120 120 trace headers match the geometry returned (shots
+from x = 3237 to 28 512 m, 25 m apart but for four steps of 75–100 m; offsets
+−3237 to −262 m; streamer depth 10 m). The source-depth headers are zero; 6 m is
+the acquisition value.
 
 Verification notes (resolved 2026-07-06):
 - **overthrust 3d**: official SEG/EAGE 3-D Modeling Series CD (CD1 →
@@ -146,7 +154,7 @@ Loaders return a dict with at least `vp` and `dh`; most add `dt`, `nt`,
 
 ## Downsampling
 
-Every model download loader (not `chevron-fwi-2014`) takes `downsample`, either a single int (applied to all
+Every model download loader (not the data sets) takes `downsample`, either a single int (applied to all
 axes) or a per-axis list/tuple; `dh` is scaled per axis to match. Multi-field
 models (marmousi2, bp-2007-tti, hess-vti) decimate every field by the same
 factor. Factors must be `>= 1` and the sequence length must equal the model

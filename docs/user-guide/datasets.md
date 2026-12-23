@@ -31,7 +31,9 @@ Implementation: `src/sweep/datasets/`.
     from the original files placed at the cache path that the error message
     names. `chevron-fwi-2014` is on Hugging Face only (folder
     `chevron_fwi_2014/`); without it, its files are extracted from the bucket's
-    original archive as the Internet Archive captured it (3.8 GB).
+    original archive as the Internet Archive captured it (3.8 GB). `viking` is on
+    Zenodo ([10.5281/zenodo.23481108](https://doi.org/10.5281/zenodo.23481108)) and Hugging Face,
+    its starting model on Hugging Face only.
 
 ## Quick start
 
@@ -56,8 +58,8 @@ full = datasets.load("overthrust", "3d-acoustic")   # downloads on first call
 - **Model-specific** — `units` (`hess-vti`, demos), `presets` (embedded demos),
   `geometry` (a sources/receivers dict on `marmousi:2d-acoustic`).
 
-The minimum you can rely on for any model is `vp` and `dh`. The one data
-set, `chevron-fwi-2014`, has no `vp` (see below).
+The minimum you can rely on for any model is `vp` and `dh`. The data sets
+`chevron-fwi-2014` and `viking` return `vp_init` and no `vp` (see below).
 
 !!! note "`variant` is optional"
     With a single variant it is inferred (`load("bp-2004")`). A multi-variant
@@ -80,6 +82,7 @@ set, `chevron-fwi-2014`, has no `vp` (see below).
 | `bp-2007-tti` | download | 1801×12596 @ 6.25 m | courtesy of BP |
 | `hess-vti` | download | 1500×3617 @ ~7.62 m | Hess "AS IS" |
 | `chevron-fwi-2014` | download (data) | 1600 shots; `vp_init` 1200×3820, dz 5 / dx 12.5 m | Chevron DLA |
+| `viking` | download (field data) | 1001 shots; `vp_init` 320×2285 @ 12.5 m | public domain; `vp_init` **CC-BY-4.0** |
 
 Multi-parameter models return every field: `marmousi2` → `vp`/`vs`/`rho`,
 `bp-2007-tti` → `vp`/`epsilon`/`delta`/`theta`, `hess-vti` → `vp`/`epsilon`/`delta`.
@@ -117,6 +120,41 @@ the 3.8 GB file is fetched only when `data` is asked for. `shots` (0-based
 indices: int, sequence or slice) selects the gathers and the geometry. Each
 gather's trace headers are checked against this geometry when it is read.
 The entry takes no `downsample`.
+
+## The Viking Graben field data
+
+`viking` is Mobil AVO Viking Graben Line 12, a 2-D marine streamer line from the
+North Sea released for a 1994 SEG workshop. These are field records, so there
+is no true model; the entry returns:
+
+| key | content |
+|---|---|
+| `data` | `(nshots, 1500, 120)` float32 raw gathers, 4 ms, 6 s |
+| `vp_init` | FWI starting vp, `(320, 2285)`, `dh = (12.5, 12.5)`, x from 0 m |
+| `wavelet`, `wavelet_dt` | far-field source signature of the release, 500 samples at 4 ms |
+| `geometry` | `source_x` `(nshots,)`, `receiver_x` `(nshots, 120)` in metres, `source_depth` = 6 m, `receiver_depth` = 10 m, `dt`, `nt` |
+
+Shots run from x = 3237 to 28512 m, 25 m apart except for four steps of
+75–100 m. The streamer trails on the −x side at offsets 3237 to 262 m, so
+channel 0 is the farthest. `vp_init` is not part of the original release: it is
+a first-arrival tomogram above 1.2 km blended into a well-velocity trend below
+1.7 km, under 1485.6 m/s water. The far-field signature starts about 0.1 s into
+its trace, while the direct arrival in the gathers starts at offset / water
+velocity: remove that delay before modelling with it.
+
+```python
+d = datasets.load("viking")                                  # 750 MB download, 0.7 GB of gathers
+d = datasets.load("viking", shots=slice(0, 1001, 100))       # 11 shots
+d = datasets.load("viking", fields=("vp_init", "wavelet"))   # 6 MB, no gathers
+```
+
+`fields` and `shots` work as for `chevron-fwi-2014`, the trace headers are
+checked the same way, and there is no `downsample`. The well logs of the
+release (LIS format) are not loaded; they are in the
+[Zenodo record](https://doi.org/10.5281/zenodo.23481108). For an inversion of
+this line from the SEG-Y file to a velocity model, see the
+[Viking walkthrough](https://sweepx.deepwave.group/tasks/datasets/viking/) of
+`sweepx`.
 
 ## Downsampling
 
@@ -205,7 +243,9 @@ documentation and terms, which the project's Zenodo records and the Hugging Face
 copy include; loading these models prints a note saying so. `hess-vti` is not
 re-hosted. The Chevron Data License Agreement of `chevron-fwi-2014` has the
 same conditions and asks that publications using the data acknowledge Chevron;
-its Hugging Face folder carries the agreement and the original README.
+its Hugging Face folder carries the agreement and the original README. The
+`viking` data are in the public domain (cite Keys and Foster, 1998); its
+starting model is CC-BY-4.0.
 
 !!! warning "Intentionally not bundled"
     - **Sigsbee2A/2B** — gated behind a signed Data Release Agreement; original

@@ -85,9 +85,11 @@ assert vp_t.shape == (71, 341) and dh_small == (50.0, 50.0)
 | `bp-2007-tti` | `2d-tti` | download | 1801 x 12596 @ 6.25 m | courtesy of BP |
 | `hess-vti` | `2d-vti` | cache / manual only | 1500 x 3617 | Hess "AS IS" |
 | `chevron-fwi-2014` | `2d-elastic-data` | download (shot data, 3.8 GB) | 1600 shots; `vp_init` only, no true model | Chevron DLA |
+| `viking` | `2d-marine-data` | download (field data, 750 MB) | 1001 shots; `vp_init` only, no true model | public domain; `vp_init` CC-BY-4.0 |
 
 `chevron-fwi-2014` returns `data` `(nshots, 2001, 321)`, `vp_init`, `wavelet`, `well_log` and
-`geometry` instead of `vp`; `fields=` and `shots=` limit what is read. Sigsbee, SEAM and
+`geometry` instead of `vp`; `fields=` and `shots=` limit what is read. `viking` works the same way: `data`
+`(nshots, 1500, 120)`, `vp_init`, `wavelet` and `geometry`. Sigsbee, SEAM and
 OpenFWI are intentionally not bundled (licences).
 
 ## 4. Cache, downloads, licences
