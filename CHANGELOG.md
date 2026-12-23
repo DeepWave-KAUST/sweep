@@ -563,6 +563,12 @@ and this project adheres to
   two forms' difference once waves reach the layer (6e-4 of the records on a 10 m, 8-element
   layer); `equation_options={"cpml_form": "nodal"}` gives the former results. SEM DD keeps
   the nodal form.
+- `impl='c'`: the staggered-grid derivative on the GPU reads its stencil from one base
+  pointer per cell instead of computing an address for every tap. Up to 1.24x faster a step
+  at order 8 on large grids (elastic forward and backward 1.10-1.19x on an A100), unchanged
+  at order 10 and above. Records and gradients are identical to the bit, except the
+  `DASElastic` / `DASElastic3D` gradients, which differ from run to run in any case. No C
+  interface change; rebuild the core to get it.
 - **`Acoustic` (2-D) on `impl='c'`: one launch a step for the sources and
   receivers.**  The forward's source injection and receiver sampling, and the
   backward's adjoint-source injection and source-wavelet sampling, each ran as
