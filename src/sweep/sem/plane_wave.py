@@ -36,6 +36,8 @@ from typing import Optional
 
 import torch
 
+from sweep._float64 import float64_device
+
 from .propagator import SEMPropagator
 
 WAVES = ("P", "SV", "SH", "Rayleigh")
@@ -205,12 +207,13 @@ class FreeField:
 
     def displacement(self, x, z, wavelet: torch.Tensor, dt: float, nt: int,
                      t0: float = 0.0) -> torch.Tensor:
-        """``u0`` ``(n, 2, nt)`` (``(n, 1, nt)`` for SH; float64) at the points ``x, z``
+        """``u0`` ``(n, 2, nt)`` (``(n, 1, nt)`` for SH; float64, on the wavelet's
+        device, the CPU for MPS, which has none) at the points ``x, z``
         (metres, z down) at ``t = t0 + k dt``; ``wavelet`` is sampled at ``k dt`` and taken
         as zero outside its record."""
-        x = torch.as_tensor(x, dtype=torch.float64).reshape(-1).cpu()
-        z = torch.as_tensor(z, dtype=torch.float64).reshape(-1).cpu()
-        w = wavelet.to(torch.float64)
+        x, z = ((p.cpu() if torch.is_tensor(p) else torch.as_tensor(p, dtype=torch.float64))
+                .double().reshape(-1) for p in (x, z))
+        w = wavelet.to(float64_device(wavelet.device)).double()
         dev = w.device
         if self.surface is not None and self.evanescent and bool(
                 (z < self.surface - 1e-9 * max(1.0, abs(self.surface))).any()):
@@ -332,9 +335,11 @@ def _band_residual(eq, elems, U):
     of :class:`~sweep.sem.ElasticSEM2DDeformed` (``_grads`` and ``_divergence_e``; ``k = 2``)
     or of :class:`~sweep.sem.ElasticSHSEM2DDeformed` (``stiffness_apply``; ``k = 1``) with a
     trailing time axis, on the detached moduli."""
-    D = eq._D.detach().to(U.dtype)
+    elems = elems.to(eq._D.device)
+    on_u = lambda t: t.to(U.device).to(U.dtype)          # move first: MPS has no float64
+    D = on_u(eq._D.detach())
     if U.shape[-2] == 1:              # SH: the flux mu grad(u_y)
-        g = {k: getattr(eq, k).detach()[elems].to(U.dtype)[..., None, None]
+        g = {k: on_u(getattr(eq, k).detach()[elems])[..., None, None]
              for k in ("_ixx", "_ixz", "_iex", "_iez", "_w_J", "_inv_rho")}
         dU_dxi = torch.einsum("bg,eagkt->eabkt", D, U)
         dU_deta = torch.einsum("ag,egbkt->eabkt", D, U)
@@ -344,7 +349,7 @@ def _band_residual(eq, elems, U):
         F_alpha = g["_w_J"] * (q_x * g["_iex"] + q_z * g["_iez"])
         return (torch.einsum("db,eadkt->eabkt", D, F_beta)
                 + torch.einsum("ga,egbkt->eabkt", D, F_alpha))
-    g = {k: getattr(eq, k).detach()[elems].to(U.dtype)[..., None]
+    g = {k: on_u(getattr(eq, k).detach()[elems])[..., None]
          for k in ("_ixx", "_ixz", "_iex", "_iez", "_w_J", "_lam", "_mu", "_lam2mu")}
     dU_dxi = torch.einsum("bg,eagkt->eabkt", D, U)
     dU_deta = torch.einsum("ag,egbkt->eabkt", D, U)
@@ -456,11 +461,12 @@ def injection_band(eq, wave: PlaneWave, *, rows: tuple, cols: tuple, nex: int,
 def band_injection(eq, band: Band, wavelet: torch.Tensor, dt: float, nt: int,
                    chunk: int = 128) -> BandInjection:
     """The loads of ``band.free`` on ``band`` for the wavelet sampled at ``k dt``, over
-    ``nt`` steps, in float64 on the equation's device."""
+    ``nt`` steps, in float64 on the equation's device (on the CPU for MPS, which has none;
+    the loads stay there)."""
     mesh, free, nodes = eq.mesh, band.free, band.nodes
     xg, zg = mesh.x_global.detach().cpu().double(), mesh.z_global.detach().cpu().double()
-    dev = eq.vp_e.device
-    w64 = wavelet.to(device=dev, dtype=torch.float64)
+    dev = float64_device(eq.vp_e.device)
+    w64 = wavelet.to(dev).double()
     u0 = free.displacement(xg[nodes], zg[nodes], w64, dt, nt)       # (n, k, nt)
     # a run starts at rest: the wave must not be on the band yet
     start = free.displacement(xg[nodes], zg[nodes], w64.detach(), dt, 2, t0=-dt).abs().amax()
@@ -478,7 +484,7 @@ def band_injection(eq, band: Band, wavelet: torch.Tensor, dt: float, nt: int,
     loc = torch.full((mesh.n_global,), -1, dtype=torch.long)
     loc[nodes] = torch.arange(nodes.numel())
     elems = band.elements.to(dev)
-    lb = loc.to(dev)[mesh.ibool[elems]]                        # (E_b, ngll, ngll) local ids
+    lb = loc.to(dev)[mesh.ibool.to(dev)[elems]]                # (E_b, ngll, ngll) local ids
     is_b = band.on_boundary.to(dev)
     mask_e = (~is_b)[lb].to(torch.float64)[..., None, None]
     mask_b = 1.0 - mask_e

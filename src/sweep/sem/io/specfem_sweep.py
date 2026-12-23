@@ -146,7 +146,7 @@ class SpecfemSweep:
         elements, which :meth:`seismograms` reads SPECFEM2D's records from."""
         mesh = self.mesh
         nd = torch.as_tensor(self.stations.nodes, device=mesh.x_global.device)
-        rec = torch.stack([mesh.x_global[nd], mesh.z_global[nd]], 1).double().cpu()
+        rec = torch.stack([mesh.x_global[nd], mesh.z_global[nd]], 1).cpu().double()
         dtype = kw.get("dtype", torch.float32)
         dev = kw.get("device", kw.get("dev", "cpu"))
         models = self.models if models is None else models
@@ -178,14 +178,14 @@ class SpecfemSweep:
         requires grad, the records keep the graph to it, so a misfit on them
         differentiates through the runs and the reading at the stations."""
         dt = self.case.dt
-        F = self.node_records(models, **kw).double().cpu()  # (nt, nnode, nfield)
+        F = self.node_records(models, **kw).cpu().double()  # (nt, nnode, nfield)
         models = self.models if models is None else models
-        mats = [m.double().cpu() for m in models]
+        mats = [m.cpu().double() for m in models]
         st = self.stations
         mesh = self.mesh
-        nodes = mesh.xi.double().cpu()
-        D = mesh.deriv.double().cpu()
-        inv_j = mesh.inv_J.double().cpu()
+        nodes = mesh.xi.cpu().double()
+        D = mesh.deriv.cpu().double()
+        inv_j = mesh.inv_J.cpu().double()
         names = list(self.receiver_type)
         fluid = self.fluid.cpu().numpy()
         out = {n: [] for n in self.record_names}
@@ -300,9 +300,9 @@ def locate_stations(mesh, points) -> SpecfemStations:
     for a station on the side: the records do not hang on rounding."""
     ib = mesh.ibool.cpu().numpy()
     ng = ib.shape[1]
-    xz = torch.stack([mesh.x_global, mesh.z_global], 1).double().cpu().numpy()
-    gll = mesh.xi.double().cpu()
-    ctrl = mesh.control_xy.double().cpu()
+    xz = torch.stack([mesh.x_global, mesh.z_global], 1).cpu().double().numpy()
+    gll = mesh.xi.cpu().double()
+    ctrl = mesh.control_xy.cpu().double()
     upward = ib[:, ::-1]                                  # SPECFEM2D's rows run up
     corners = ib[:, [0, 0, -1, -1], [0, -1, 0, -1]]
     elem, local = [], []
@@ -399,8 +399,8 @@ def _tomo_models(case, mesh, origin, dtype, device):
     E, ng = mesh.n_elements, mesh.ngll
     tomo = np.array([q.kind == -1 for q in mats])
     out = []
-    xe = mesh.x_e.detach().double().cpu().numpy() + origin[0]       # SPECFEM2D's x
-    ze = origin[1] - mesh.z_e.detach().double().cpu().numpy()       # and z (up)
+    xe = mesh.x_e.detach().cpu().double().numpy() + origin[0]       # SPECFEM2D's x
+    ze = origin[1] - mesh.z_e.detach().cpu().double().numpy()       # and z (up)
     for attr, grid in (("vp", vp_t), ("vs", vs_t), ("rho", rho_t)):
         v = np.broadcast_to(np.array([getattr(q, attr) for q in mats])[:, None, None],
                             (E, ng, ng)).copy()
