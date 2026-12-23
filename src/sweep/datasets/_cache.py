@@ -58,6 +58,12 @@ def checksum_error(path: Path, *, sha256: str | None = None, md5: str | None = N
     return "; ".join(bad) or None
 
 
+def _digests_of(data: bytes, *, sha256: str) -> str | None:
+    """:func:`checksum_error` for bytes in memory."""
+    got = hashlib.sha256(data).hexdigest()
+    return None if got == sha256.lower() else f"sha256 {got} (expected {sha256.lower()})"
+
+
 def download(
     urls: str | Sequence[str],
     dest: Path,
