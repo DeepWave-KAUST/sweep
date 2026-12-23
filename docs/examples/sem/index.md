@@ -272,4 +272,16 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/63_sem_doubling_layers.ipynb)
 
+-   ![SEM SPECFEM2D input](../../figures/gallery/64_sem_specfem2d_input.png){ loading=lazy }
+
+    **SPECFEM2D input · reading a case and running it as it is**
+
+    ---
+
+    `read_specfem2d` reads a SPECFEM2D directory and runs it on `PropSEM.from_mesh`: the
+    records laid over SPECFEM2D's own, a gradient on the same mesh, a case with Stacey
+    edges run as a C-PML grown outside it, SH waves and attenuation.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/64_sem_specfem2d_input.ipynb)
+
 </div>

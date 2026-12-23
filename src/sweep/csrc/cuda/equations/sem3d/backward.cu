@@ -15,6 +15,7 @@
 #include "sem3d.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
+#include "../sem2d/src_refresh.h"
 
 namespace sem3d {
 
@@ -84,12 +85,15 @@ void acoustic3d_backward(const Sem3dBackwardInputCore& in) {
                         cudaMemcpyDeviceToDevice, stream);
     }
 
+    // a wavelet per source: line mm-1's pattern (read by the inv_M gradient
+    // and the reverse march below), in the launch that clears Ktmp
+    const sem2d::SemSrcRefresh src = sem2d::sem_src_refresh(in, nt, ng, &in.src_pattern);
     for (int mm = nt; mm >= 1; --mm) {
         // reverse leapfrog: a_m = 2 a_p1 - a_p2 - dt2 K0(c^2 o inv_M o a_p1)
         // + R^T g  (adj holds c^2 o inv_M o a_p1 until the adjoint source)
         SWEEP_LAUNCH_ON(sem2d::sem2d_scale2, nb, TPB, 0, stream, a_p1, inv_M, 1.f, tmp, ng);
         SWEEP_LAUNCH_ON(sem2d::sem2d_scale2, nb, TPB, 0, stream, tmp, c2n, 1.f, adj, ng);
-        cudaMemsetAsync(Ktmp, 0, ngb, stream);
+        src.zero(mm - 1, true, stream, {{Ktmp, ngb}});
         if (def)
             SWEEP_LAUNCH_ON(sem3d_acoustic_stiffness_deformed, grid, m, sh_stiff, stream,
                 adj, ibool, D, wJ, Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz,
@@ -458,6 +462,9 @@ void acoustic3d_cpml_dd_bwd_mid(const Sem3dCpmlBackwardInputCore& in, int64_t k)
         const float dt2 = static_cast<float>(in.dt * in.dt);
         const int nt = in.nt;
         float* u_km1 = in.u_km1.data_ptr<float>();
+        // a wavelet per source: step k's pattern for the march and the pin
+        sem2d::sem_src_refresh(in, nt, ng, &in.src_pattern)
+            .march(static_cast<int>(k), true, stream);
         if (k == 1) {
             cudaMemsetAsync(u_km1, 0, ngb, stream);          // u^0 = 0
         } else {
@@ -606,6 +613,8 @@ void elastic3d_backward(const Sem3dElasticBackwardInputCore& in) {
     const int nb = (ng + TPB - 1) / TPB;
     const int rj = nrec > 0 ? (nrec * m + TPB - 1) / TPB : 0;
     const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
+    const sem2d::SemSrcRefresh src = sem2d::sem_src_refresh(in, nt, ng, &in.pat_x,
+                                                            &in.pat_y, &in.pat_z);
 
     for (int mm = nt; mm >= 1; --mm) {
         const int k = mm - 1;
@@ -617,9 +626,8 @@ void elastic3d_backward(const Sem3dElasticBackwardInputCore& in) {
     const float c_ixx = static_cast<float>(in.col_ixx);
     const float c_iey = static_cast<float>(in.col_iey);
         SWEEP_LAUNCH_ON(sem2d::sem2d_scale2, nb, TPB, 0, stream, az1, inv_M, 1.f, tz, ng);
-        cudaMemsetAsync(Kx, 0, ngb, stream);
-        cudaMemsetAsync(Ky, 0, ngb, stream);
-        cudaMemsetAsync(Kz, 0, ngb, stream);
+        // a wavelet per source: line k's patterns (the inv_M gradient reads them)
+        src.zero(k, true, stream, {{Kx, ngb}, {Ky, ngb}, {Kz, ngb}});
         if (def)
             SEM3D_LAUNCH_SLAB(col, sem3d_elastic_stiffness_deformed,
                               grid, m, sh_st, stream,

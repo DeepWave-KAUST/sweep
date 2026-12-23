@@ -10,7 +10,7 @@ import torch
 
 from ..cdrive import (METRIC_NAMES, Alloc, check_filled, dd_grads, dims,
                       fill, give, need_backward, put, refuse_c_create_graph,
-                      roll, swap, take)
+                      roll, src_series, swap, take)
 
 _AC3D_CONSTS = ("ibool", "D", "w_jac", "w_jx", "w_jy", "w_jz", "inv_M",
                 "a_x", "b_x", "dbx_dx", "a_y", "b_y", "dby_dy",
@@ -83,6 +83,7 @@ def _ac3d_forward_input(c, vp2, wavelet, mode, wtape, slab):
     A = Alloc(dev, c["n_global"], nt)
     s = _C.Sem3dCpmlForwardInput()
     fill(s, c, _AC3D_CONSTS)
+    src_series(s, c)            # the strip's own rows (dd._strip_source_table)
     s.deformed = c["deformed"]
     _ac3d_metric(s, c, A)
     s.vp2_node, s.wavelet = vp2, wavelet
@@ -180,6 +181,7 @@ def _ac3d_backward_input(c, vp2, wavelet, own, carry, grad_syn, mode, slab):
     A = Alloc(dev, c["n_global"], nt)
     b = _C.Sem3dCpmlBackwardInput()
     fill(b, c, _AC3D_CONSTS)
+    src_series(b, c)
     b.deformed = c["deformed"]
     _ac3d_metric(b, c, A)
     b.vp2_node, b.wavelet = vp2, wavelet

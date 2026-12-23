@@ -137,3 +137,40 @@ def test_fluid_solid_grads_match_eager(cpml):
             f"record {nm} rel {_rel(oc[..., j], oe[..., j]):.2e}"
     for name, c, e in zip(("vp", "vs", "rho"), gc, ge):
         assert _rel(c, e) <= GRAD_TOL, f"grad {name} rel {_rel(c, e):.2e}"
+
+
+# Two airguns in the water and a force in the solid, each with its own wavelet: the
+# coupled loops rewrite the three source patterns every step (sem2d/src_refresh.h)
+EACH_XZ = [SRC, (XMAX * 0.6, 250.0), (XMAX * 0.5, 600.0)]
+EACH_KINDS = ["scalar", "scalar", "force"]
+EACH_PAYLOADS = [(1e6,), (-7e5,), (0.0, 3e5, 1e6)]      # force: (chi, u_x, u_z)
+# The gradients' float32 floor is higher with three sources: on an A100 eager float32
+# sits at 1.5e-5 (vp), 4.6e-6 (vs), 1.4e-5 (rho) against float64, and c at 1.4e-5 to
+# 1.7e-5 over three runs, bare and C-PML; the records stay at the single-source floor.
+EACH_GRAD_TOL = 5e-5
+
+
+def _each_wav(dtype):
+    w = _wav(torch.float64)
+    W = torch.stack([w, 0.5 * torch.roll(w, 40), torch.roll(w, 90) - 0.3 * w])
+    return W.to(dtype)
+
+
+@pytest.mark.parametrize("cpml", [False, True], ids=["bare", "cpml"])
+def test_fluid_solid_takes_a_wavelet_per_source(cpml):
+    out = {}
+    for use_cuda, dtype in ((False, torch.float64), (True, torch.float32)):
+        eq, ms = _eq(cpml, grad=True, dtype=dtype)
+        prop = (SEMCudaPropagator if use_cuda else SEMPropagator).build(
+            eq, dt=DT, nt=NT, source_xz=EACH_XZ, receiver_xz=REC,
+            source_kinds=EACH_KINDS, source_payloads=EACH_PAYLOADS, pml_guard="off")
+        o = prop.forward(_each_wav(dtype))
+        W = torch.linspace(0.4, 1.6, o.numel(), dtype=dtype, device=o.device)
+        (W.reshape(o.shape) * o).sum().backward()
+        out[use_cuda] = o.detach().cpu(), [m.grad.cpu() for m in ms]
+    (oe, ge), (oc, gc) = out[False], out[True]
+    for j, nm in enumerate(("chi", "u_x", "u_z")):
+        assert _rel(oc[..., j], oe[..., j]) <= REC_TOL, \
+            f"record {nm} rel {_rel(oc[..., j], oe[..., j]):.2e}"
+    for name, c, e in zip(("vp", "vs", "rho"), gc, ge):
+        assert _rel(c, e) <= EACH_GRAD_TOL, f"grad {name} rel {_rel(c, e):.2e}"

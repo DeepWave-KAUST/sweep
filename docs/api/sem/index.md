@@ -16,6 +16,7 @@ gradient end to end is
 | [Meshes, basis and C-PML](mesh.md) | The GLL basis, the Quad4 / Quad9 / Hex8 / Hex27 meshes and their builders, the C-PML profiles |
 | [SEMPropagator](low_level.md) | The low-level time loop under `PropSEM`, the point and moment stamps, boundary saving |
 | [Parallel (DD)](parallel.md) | Splitting one model across GPUs on `impl='c'` |
+| [SPECFEM2D input](io.md) | Reading a SPECFEM2D case and running it on `PropSEM.from_mesh` |
 
 Every SEM equation, with its mesh family, models and CUDA support, is listed by
 the CLI next to the FD ones; `sweep show` describes one:

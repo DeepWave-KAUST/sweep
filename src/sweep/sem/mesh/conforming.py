@@ -7,10 +7,22 @@ where two elements sit above one, or a mesh read from a file -- carries its
 connectivity instead: the GLL node numbering (``ibool``), the element across
 each face, and the elements on each side of the domain.
 
-Elements must be upright: local ξ runs towards +x and η towards +z (down) in
-every element, so that a face on the domain boundary is the element's face of
-that side, as on the structured meshes (the top boundary is made of the
-elements' top faces, and so on). Interior faces may join any two faces.
+By default the elements are upright: local ξ runs towards +x and η towards +z
+(down) in every element, so that a face on the domain boundary is the element's
+face of that side, as on the structured meshes (the top boundary is made of the
+elements' top faces, and so on), and the domain is the box the sides bound.
+Interior faces may join any two faces. ``upright=False`` takes elements turned
+any way (a mesh read from a file: Gmsh, SPECFEM2D's external meshes), only
+requiring a positive Jacobian, and a domain of any shape; its boundary has no
+sides, only the faces with no neighbour and the named sets of them the caller
+gives (``face_sets``: a free surface, the absorbing edges).
+
+Each mesh names sets of boundary faces (``faces``: name -> ``(F, 2)`` element and
+local face, an index into :data:`FACES`): ``"boundary"``, every face with no
+neighbour; on an upright mesh ``"top"``, ``"bottom"``, ``"left"`` and ``"right"``,
+the faces on each side of the box; and the caller's ``face_sets``. What reads the
+boundary by face (a pressure-release surface, the outer edge of an absorbing
+layer) reads these sets and runs on either kind of mesh.
 
 The node numbering is topological. Corner vertices are numbered once, the
 interior nodes of each edge once (in one direction along the edge, from its
@@ -22,7 +34,7 @@ checks: two elements that share a face must share its middle control node.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 import numpy as np
@@ -52,9 +64,16 @@ class StructuredMeshRequired(AttributeError):
     still answers ``None``)."""
 
 
+class UprightMeshRequired(ValueError):
+    """Code that reads the boundary by the sides of a box (each side made of the
+    elements' faces of that side) was handed a mesh whose elements are turned any
+    way (``upright=False``)."""
+
+
 @dataclass
 class ConformingQuad9Mesh:
-    """A conforming Q2 mesh of upright quadrilaterals with explicit connectivity.
+    """A conforming Q2 mesh of quadrilaterals with explicit connectivity: upright
+    (``upright``) or turned any way.
 
     The geometry fields are those of :class:`~sweep.sem.mesh.quad9.Quad9Mesh`,
     with the same shapes and meanings; ``nex``/``nez`` do not exist (reading
@@ -84,7 +103,9 @@ class ConformingQuad9Mesh:
 
     corners: torch.Tensor             # (E, 4) int64 vertex numbers: TL, TR, BL, BR
     neighbors: torch.Tensor           # (E, 4) int64 element across each face of FACES; -1 none
-    boundary: BoundaryEdges           # the elements on each side, by their face of that side
+    # the elements on each side, by their face of that side; None when the elements are
+    # turned any way (upright=False), whose boundary has no sides
+    boundary: BoundaryEdges | None
 
     # The absorbing layers' element width and height: the C-PML builders take their
     # thickness as ``elements * dx_e`` (``dz_e``), which these answer.
@@ -93,6 +114,11 @@ class ConformingQuad9Mesh:
 
     # each element's layer (0 at the top) when the mesh was built in layers
     layer: torch.Tensor | None = None
+
+    # named sets of boundary faces: name -> (F, 2) int64 (element, index into FACES)
+    faces: dict = field(default_factory=dict)
+    # local ξ towards +x and η towards +z in every element, the domain a box
+    upright: bool = True
 
     structured: ClassVar[bool] = False
 
@@ -127,6 +153,29 @@ def is_conforming(mesh) -> bool:
     return not getattr(type(mesh), "structured", True)
 
 
+def sided_boundary(mesh, who: str) -> BoundaryEdges:
+    """The elements on each side of ``mesh`` (a :class:`BoundaryEdges`), or a clear
+    refusal naming ``who`` on a mesh whose elements are turned any way."""
+    if mesh.boundary is None:
+        raise UprightMeshRequired(
+            f"{who} reads the boundary by the sides of a box, each made of the elements' "
+            f"faces of that side; this mesh's elements are turned any way (upright=False), "
+            f"so its boundary has no sides, only named sets of faces "
+            f"({sorted(mesh.faces)})")
+    return mesh.boundary
+
+
+def face_nodes(mesh, faces: torch.Tensor) -> torch.Tensor:
+    """``(F, ngll)`` global nodes along the faces ``faces`` (``(F, 2)``: element, index
+    into :data:`FACES`), each in its face's local direction (ξ for top/bottom, η for
+    left/right)."""
+    ib = mesh.ibool
+    elem = faces[:, 0].to(device=ib.device, dtype=torch.long)
+    side = faces[:, 1].to(device=ib.device, dtype=torch.long)
+    rows = torch.stack([ib[elem, 0, :], ib[elem, -1, :], ib[elem, :, 0], ib[elem, :, -1]], 1)
+    return rows[torch.arange(elem.numel(), device=ib.device), side]
+
+
 def _match_vertices(points: np.ndarray, tol: float) -> np.ndarray:
     """One number per distinct point of ``points`` ``(P, 2)``, points closer than
     ``tol`` being the same vertex: each takes the lowest index within ``tol``."""
@@ -156,6 +205,8 @@ def conforming_quad9(
     n_order: int = 4,
     dx_band: float | None = None,
     dz_band: float | None = None,
+    upright: bool = True,
+    face_sets: dict | None = None,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str = "cpu",
 ) -> ConformingQuad9Mesh:
@@ -167,7 +218,8 @@ def conforming_quad9(
         ``(E, 3, 3, 2)``: ``control_xy[e, i, j]`` is the (x, z) of control node
         (i, j) of element ``e``, ``i`` down the element (η) and ``j`` across it
         (ξ), as in :func:`~sweep.sem.mesh.quad9.quad9_from_control_nodes`. The
-        elements must be upright (``x`` grows with ``j``, ``z`` with ``i``).
+        elements must be upright (``x`` grows with ``j``, ``z`` with ``i``) unless
+        ``upright=False``, which only asks for a positive Jacobian.
     corners
         ``(E, 4)`` vertex numbers of the corners (top-left, top-right,
         bottom-left, bottom-right); matched from the corner coordinates when
@@ -175,7 +227,14 @@ def conforming_quad9(
     dx_band, dz_band
         The absorbing layers' element width and height (see the class); by
         default the narrowest element on the left side and the shortest on the
-        bottom.
+        bottom (the shortest element edge without sides, ``upright=False``).
+    upright
+        ``False`` takes elements turned any way and a domain of any shape; the
+        boundary then has no sides (``boundary`` is ``None``), only ``faces``.
+    face_sets
+        Named sets of boundary faces, ``name -> (F, 2)`` (element, index into
+        :data:`FACES`), kept in ``faces`` beside the mesh's own; every face must be
+        one with no neighbour.
     """
     control_xy = torch.as_tensor(control_xy)
     if control_xy.ndim != 4 or tuple(control_xy.shape[1:]) != (3, 3, 2):
@@ -193,7 +252,7 @@ def conforming_quad9(
     # upright elements: ξ towards +x and η towards +z
     bad = ~((cpts[:, 1, 0] > cpts[:, 0, 0]) & (cpts[:, 3, 0] > cpts[:, 2, 0])
             & (cpts[:, 2, 1] > cpts[:, 0, 1]) & (cpts[:, 3, 1] > cpts[:, 1, 1]))
-    if bad.any():
+    if upright and bad.any():
         e = int(np.flatnonzero(bad)[0])
         raise ValueError(
             f"element {e} is not upright (corners {cpts[e].tolist()}): local ξ must run "
@@ -299,28 +358,48 @@ def conforming_quad9(
     z_hi = float(p64[..., 1].max())
     if abs(x_lo) > tol:
         raise ValueError(f"the mesh must start at x = 0 (it starts at {x_lo})")
-    sides = {}
-    for f, name in enumerate(FACES):
-        elems = np.flatnonzero(other[:, f] < 0)
-        if name != "top" and elems.size:
-            if name == "bottom":
-                at = p64[elems, -1, :, 1] - z_hi
-            else:
-                at = p64[elems, :, 0 if name == "left" else -1, 0] - (x_lo if name == "left"
-                                                                        else x_hi)
-            if np.abs(at).max() > tol:
-                e = int(elems[np.argmax(np.abs(at).max(-1))])
-                raise ValueError(
-                    f"element {e}'s {name} face has no neighbour but is off the domain's "
-                    f"{name} side: the mesh has a hole or a face that does not conform")
-        sides[name] = torch.as_tensor(elems, dtype=torch.long, device=device)
-    boundary = BoundaryEdges(**sides)
+    open_faces = np.argwhere(other < 0)                       # (F, 2): element, face
+    faces = {"boundary": torch.as_tensor(open_faces, dtype=torch.long, device=device)}
+    boundary = None
+    if upright:
+        sides = {}
+        for f, name in enumerate(FACES):
+            elems = np.flatnonzero(other[:, f] < 0)
+            if name != "top" and elems.size:
+                if name == "bottom":
+                    at = p64[elems, -1, :, 1] - z_hi
+                else:
+                    at = p64[elems, :, 0 if name == "left" else -1, 0] - (x_lo if name == "left"
+                                                                            else x_hi)
+                if np.abs(at).max() > tol:
+                    e = int(elems[np.argmax(np.abs(at).max(-1))])
+                    raise ValueError(
+                        f"element {e}'s {name} face has no neighbour but is off the domain's "
+                        f"{name} side: the mesh has a hole or a face that does not conform")
+            sides[name] = torch.as_tensor(elems, dtype=torch.long, device=device)
+            faces[name] = torch.stack([sides[name], torch.full_like(sides[name], f)], 1)
+        boundary = BoundaryEdges(**sides)
+    open_set = {(int(e), int(f)) for e, f in open_faces}
+    for name, fs in (face_sets or {}).items():
+        if name in faces:
+            raise ValueError(f"face set {name!r} is one of the mesh's own ({sorted(faces)})")
+        fs = np.asarray(torch.as_tensor(fs).cpu(), dtype=np.int64).reshape(-1, 2)
+        if fs.size and ((fs[:, 0] < 0).any() or (fs[:, 0] >= n_el).any()
+                        or (fs[:, 1] < 0).any() or (fs[:, 1] > 3).any()):
+            raise ValueError(f"face set {name!r} names an element or face out of range")
+        inner = [tuple(r) for r in fs.tolist() if tuple(r) not in open_set]
+        if inner:
+            e, f = inner[0]
+            raise ValueError(f"face set {name!r}: element {e}'s {FACES[f]} face has a "
+                             f"neighbour (element {int(other[e, f])}); a boundary set takes "
+                             f"faces with none")
+        faces[name] = torch.as_tensor(fs, dtype=torch.long, device=device)
 
     if dx_band is None:
-        el = sides["left"].cpu().numpy()
+        el = boundary.left.cpu().numpy() if boundary is not None else np.zeros(0, np.int64)
         dx_band = float((p64[el, :, -1, 0] - p64[el, :, 0, 0]).min()) if el.size else h_min
     if dz_band is None:
-        el = sides["bottom"].cpu().numpy()
+        el = boundary.bottom.cpu().numpy() if boundary is not None else np.zeros(0, np.int64)
         dz_band = float((p64[el, -1, :, 1] - p64[el, 0, :, 1]).min()) if el.size else h_min
 
     return ConformingQuad9Mesh(
@@ -333,6 +412,7 @@ def conforming_quad9(
         corners=torch.as_tensor(corners_np, dtype=torch.long, device=device),
         neighbors=neighbors, boundary=boundary,
         dx_band=float(dx_band), dz_band=float(dz_band),
+        faces=faces, upright=bool(upright),
     )
 
 
