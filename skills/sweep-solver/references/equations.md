@@ -44,7 +44,8 @@ CLI equivalent: `sweep list equations`, `sweep show Elastic`. Field aliases are 
 | `Acoustic3D` | 3 | `vp` | `h1` / `h1` | yes | top | |
 | `AcousticVRZ`, `AcousticVRZ3D` | 2/3 | `vp, z` | `h1` / `h1` | yes | top | variable density, `z` = impedance; c refuses wavelet grad |
 | `AcousticVRR` | 2 | `vp, rx, rz` | `h1` / `h1` | no | top | vector-reflectivity form |
-| `Acoustic1st` | 2 | `vp, rho` | `p` / `p` (rec also `vx, vz`) | no | not implemented (see SKILL pitfall 12) | default `backend='jax'`; `pml_type` `cpmls` or `spml` |
+| `Acoustic1st` | 2 | `vp, rho` | `p` / `p` (rec also `vx, vz`) | yes (`cpmls`; no recursive ckpt, no wavelet grad) | not implemented (see SKILL pitfall 12) | default `backend='jax'`; `pml_type` `cpmls` or `spml` (`spml` eager only) |
+| `Acoustic1st3D` | 3 | `vp, rho` | `p` / `p` (rec also `vx, vy, vz`) | yes (no recursive ckpt, no wavelet grad) | not implemented | `pml_type` `cpmls` only |
 | `ViscoAcoustic` | 2 | `vp, Q, omega` | `h1` / `h1` | yes | per-edge | Zhu & Harris (2014) constant Q; no boundary saving (c defaults to `Full()`) |
 | `AcousticBorn`, `AcousticBorn3D` | 2/3 | `vp, mp` | `h1` / **`sh1`** | yes | top | Born pair; see `imaging.md` |
 | `AcousticCurvilinear` | 2 | `vp` | `h1` / `h1` | no | built in | boundary-fitted grid for `topography=` |

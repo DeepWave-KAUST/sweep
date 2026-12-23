@@ -89,6 +89,20 @@ and this project adheres to
   gives a value that follows the PML width, for use with `max_vel` = the
   model's maximum velocity; on Acoustic and Elastic from 20 cells on it
   reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- `Acoustic1st3D`: the 3-D variable-density first-order acoustic equation
+  (`p`, `vx`, `vy`, `vz`; `pml_type='cpmls'`), on eager and on `impl='c'`
+  (CUDA core and host core) with the same coverage as `Acoustic1st`: forward,
+  the `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint
+  memory. No free surface, no recursive checkpointing on `impl='c'`, no
+  source-wavelet gradient on `impl='c'`.
+- `Acoustic1st` runs on `impl='c'` (CUDA core and host core): forward, the
+  `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint memory,
+  `pml_type='cpmls'`. Records and gradients match a float64 restatement of the
+  eager step to <= 5e-7 (rel L2) at orders 4 and 8, sources and receivers at
+  the edges of the model included. `pml_type='spml'` stays on eager
+  (`impl='auto'` picks eager for it; an explicit `impl='c'` falls back with a
+  warning), as do recursive checkpointing (refused at construction) and the
+  source-wavelet gradient (refused).
 - **SEM meshes graded with depth.** `PropSEM(interfaces=..., interface_elements=...)` takes
   element-row counts that sum to other than the model's `(nz - 1) / n_order`: the rows of a
   layer are then taller (or shorter) than the model's. `sweep.sem.suggest_grading(velocity,
@@ -623,6 +637,11 @@ and this project adheres to
   `band_idx` keeps its own order) and `band_edge` (the copy, `(nt, B, n)`
   fp32); their memory-ring fields stay and must be empty. A core built from
   an older tree is refused.
+- `location_interp`: the grid points and weights of off-grid sources and
+  receivers are computed on whole arrays instead of point by point, with the
+  same points in the same order and the same weights to the bit. Building
+  them for 32 shots x 320 receivers with `'hicks'` took 2.3 s of host time on
+  every call; it now takes 0.02 s.
 - SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
   now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
   is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second
