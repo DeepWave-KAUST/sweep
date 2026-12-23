@@ -113,7 +113,20 @@ nav:
               - Validation: user-guide/sem-validation.md
           - Domain decomposition: user-guide/parallel.md
       - Data and tools:
-          - Datasets: user-guide/datasets.md
+          - Datasets:
+              - Overview: user-guide/datasets.md
+              - Marmousi: user-guide/datasets/marmousi.md
+              - Marmousi2: user-guide/datasets/marmousi2.md
+              - SEG/EAGE Overthrust: user-guide/datasets/overthrust.md
+              - SEG/EAGE Salt: user-guide/datasets/seg-eage-salt.md
+              - BP 2004: user-guide/datasets/bp-2004.md
+              - BP 2007 TTI: user-guide/datasets/bp-2007-tti.md
+              - Hess VTI: user-guide/datasets/hess-vti.md
+              - Chevron 2014 FWI: user-guide/datasets/chevron-fwi-2014.md
+              - Viking Graben Line 12: user-guide/datasets/viking.md
+              - Utah FORGE: user-guide/datasets/utah-forge.md
+              - Poland Line 001: user-guide/datasets/poland-line-001.md
+              - SubRidge: user-guide/datasets/subridge.md
           - CLI: user-guide/cli.md
           - AI assistants (Agent Skills): user-guide/agent-skills.md
       - Extending:
