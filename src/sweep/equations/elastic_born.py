@@ -29,7 +29,7 @@ from ._elastic_step_core import (
     elastic_velocity_substep,
     elastic_stress_substep,
 )
-from ._free_surface import FS_MOD_SXX, overwrite_surface_row
+from ._free_surface import FS_MOD_SXX, MODULUS_SCALE, overwrite_surface_row
 from ._invariants import once
 from ._halo_wall import halo_wall
 from ._registry import register_equation
@@ -191,10 +191,11 @@ class ElasticBorn(FirstOrderEquation):
 
         z_sides, x_sides = _fs_sides(kw["fs_faces"], kw["free_surface"])
         if FS_MOD_SXX and (z_sides or x_sides):
-            # d/dλ, d/dμ of c = 4 μ (λ+μ)/(λ+2μ)
+            # d/dλ, d/dμ of c = 4 μ (λ+μ)/(λ+2μ); the moduli scaled as in
+            # fs_tangential_modulus (den is ~1e19 Pa^2)
             def _dc():
-                den = lam2mu * lam2mu
-                return (4 * mu * mu * dlam + 4 * (lam * lam + 2 * lam * mu + 2 * mu * mu) * dmu) / den
+                l, m, l2m = (MODULUS_SCALE * v for v in (lam, mu, lam2mu))
+                return (4 * m * m * dlam + 4 * (l * l + 2 * l * m + 2 * m * m) * dmu) / (l2m * l2m)
             dc = once(inv, "fs_dc", _dc)
             halo = self.pd.coes.shape[0]
             if z_sides:

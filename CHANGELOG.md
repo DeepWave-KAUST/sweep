@@ -271,6 +271,15 @@ and this project adheres to
 - `datasets.load("marmousi", preset="vp_smooth")` and `load("overthrust", preset="smooth")` select a model
   of the embedded demos. The loaders took it as `name`, which `load` could not pass on because its own first
   argument has that name. A `vs_*` or `rho_*` preset is returned as `vs` or `rho`, not as `vp`.
+- `impl='eager'`, `free_surface=`: the surface row of the model gradient was
+  wrong in float32 where the records are weak. The surface-row modulus
+  `4 mu (lam+mu) / (lam+2mu)` was formed in Pa, so its backward divided the
+  adjoint by ~1e10 (~1e19 in `ElasticBorn`) and fell below float32's smallest
+  number. At a unit wavelet `ElasticBorn`'s `dvp` gradient was exactly zero on
+  that row and `dvs` off by half; `DASMu3D` was off by 1-3% and `DASMu` by
+  5e-4; `Elastic`, `Elastic3D`, `ElasticCurvilinear` and `Biot` went the same
+  way at weaker wavelets. The moduli are now scaled by a power of two first.
+  Records, and gradients that did not underflow, keep their bits.
 - `DASMu`, `DASMu3D`: the integrated strains (`exx`, `ezz`, `exz`; in 3-D also
   `eyy`, `exy`, `eyz`) were accepted as `source_type`, but nothing in the step
   reads them back, so the source excited no wave and the record was zero away

@@ -8,6 +8,8 @@ from . import slot_table
 from .fields import FieldSpec, ModelSpec
 from ._free_surface import (
     FS_MOD_SXX,
+    MODULUS_SCALE,
+    fs_tangential_modulus,
     top_free_surface_derivative,
     top_free_surface_cell_derivative,
     zero_top_row,
@@ -165,8 +167,9 @@ def stress_substep(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
             # large -> Rayleigh ~15% slow (2-D analogue: _elastic_step_core /
             # das.py DASMu-2D).
             _l2m = once(invariants, "fs_l2m", lambda: lame_lambda + 2.0 * lame_mu)
-            _coef = once(invariants, "fs_coef", lambda: 4.0 * lame_mu * (lame_lambda + lame_mu) / _l2m)
-            _coef2 = once(invariants, "fs_coef2", lambda: 2.0 * lame_lambda * lame_mu / _l2m)
+            _coef = once(invariants, "fs_coef", lambda: fs_tangential_modulus(lame_lambda, lame_mu, _l2m))
+            _coef2 = once(invariants, "fs_coef2", lambda: (
+                (2.0 * MODULUS_SCALE) * lame_lambda * lame_mu / (MODULUS_SCALE * _l2m)))
             _sxx_surf = sxx_pre_fs + dt * (_coef * dvx_dx + _coef2 * dvy_dy)
             _syy_surf = syy_pre_fs + dt * (_coef2 * dvx_dx + _coef * dvy_dy)
             sxx = overwrite_top_row(sxx, _sxx_surf, top_halo, axis=-3)
