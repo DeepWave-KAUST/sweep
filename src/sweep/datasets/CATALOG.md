@@ -31,7 +31,7 @@ in order and a download that does not match is discarded; a cached file gets
 the same check on every load and is fetched again if it fails. If no source
 answers, the error names the cache path to put the original file at. The SEG
 open-data S3 bucket (`open.source.geoscience`) that served every file stopped serving
-anonymous downloads in 2026. The originals of five models and one field data set are re-hosted on
+anonymous downloads in 2026. The originals of five models and two field data sets are re-hosted on
 Zenodo, one record each, listed first, and in the Hugging Face dataset
 `shaowinw/seismic-benchmark-models` (one folder per record), listed second; the
 bucket stays last:
@@ -44,6 +44,7 @@ bucket stays last:
 | BP 2004 (`vel_z6.25m_x12.5m_exact.segy.gz` with its README files) | doi:10.5281/zenodo.23469290 |
 | BP 2007 TTI (`ModelParams.tar.gz` with its terms of use) | doi:10.5281/zenodo.23475636 |
 | Viking Graben Line 12 (`seismic.segy`, `FarField.dat`; the starting vp is on Hugging Face only) | doi:10.5281/zenodo.23481108 |
+| Poland Line 001 (`2D_Land_vibro_data_2ms.tgz`; last source: its owner's server, not the bucket) | doi:10.5281/zenodo.25550039 |
 
 `overthrust:3d-acoustic` falls back to the HDF5 copy of the model
 (doi:10.5281/zenodo.4252588) if no source serves the CD. `hess-vti` lists only
@@ -81,6 +82,11 @@ sweep datasets where                    # print the cache directory
 | `hess-vti` | `2d-vti` | download | 1500×3617 @ ~7.62 m (vp/ε/δ) | 1524–4511¹ | free+attr, Hess AS-IS | ➖ | ✅¹ |
 | `chevron-fwi-2014` | `2d-elastic-data` | download | data 1600×2001×321 @ 4 ms; vp_init 1200×3820, dz5/dx12.5² | — (no true model) | Chevron DLA, AS-IS | ➖ | ✅ |
 | `viking` | `2d-marine-data` | download | data 1001×1500×120 @ 4 ms; vp_init 320×2285 @ 12.5 m³ | — (field data) | public domain; vp_init **CC-BY-4.0** | ✅ | ✅ |
+| `utah-forge` | `2d-land-data` | download | data 166×4001×161 @ 1 ms; vrms 17×22×201⁴ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
+| `utah-forge` | `3d-land-data` | download | data 1106×4001×1741 @ 1 ms (shots= required)⁴ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
+| `poland-line-001` | `2d-land-data` | download | data 251×1501×282 @ 2 ms⁵ | — (field data) | public domain | ✅ | ✅ |
+| `subridge` | `3d-global-model` | download | c 21×71×401×801, rho; 0.1° × 0.1° × 9.4 km⁶ | — (anisotropic) | **CC-BY-4.0** | ✅ | ✅ |
+| `subridge` | `3d-global-data` | download | 40 events × 213100 × 1302 stations × Z/R/T⁶ | — | **CC-BY-4.0** | ✅ | ✅ |
 
 **re-host?** ✅ = CC-BY-4.0 or public domain: anyone may re-host the files, with attribution;
 ➖ = the files may be passed on only with their original documentation and terms
@@ -104,6 +110,22 @@ Verified 2026-12: all 120 120 trace headers match the geometry returned (shots
 from x = 3237 to 28 512 m, 25 m apart but for four steps of 75–100 m; offsets
 −3237 to −262 m; streamer depth 10 m). The source-depth headers are zero; 6 m is
 the acquisition value.
+
+⁴ **utah-forge** (doi:10.15121/1452746) is read from the publisher's zip archives by HTTP
+byte range, only the shots asked for; the sha256 of each archive's central directory is
+pinned, and with it the CRC-32 of every member. Verified 2026-12: all 166 2-D gathers and 28
+of the 3-D gathers read; one 2-D gather equals segyio's reading. The 3-D archives are
+Deflate64 and need the `unzip` program.
+
+⁵ **poland-line-001** (doi:10.5281/zenodo.25550039): one archive, from Zenodo, else Hugging Face
+(`poland_line_001/`), else from its owner (Geofizyka Toruń). Verified
+2026-12: 26 gathers equal segyio's reading; the SPS source positions are up to 214 m off the
+line, and the first break of the nearest traces is later the larger that distance (correlation 0.84).
+
+⁶ **subridge** (doi:10.5281/zenodo.16634304), read by byte range like `utah-forge`. Verified
+2026-12: both grids parsed and their axes checked; C44, C55 and C66 near 70 GPa at 200 km
+confirm the order of the constants. `resolution="low"` is not a decimation of the full grid
+(correlation of C11 between them: 0.57 at 396 km, −0.30 at 264 km).
 
 Verification notes (resolved 2026-07-06):
 - **overthrust 3d**: official SEG/EAGE 3-D Modeling Series CD (CD1 →
@@ -135,6 +157,8 @@ Verification notes (resolved 2026-07-06):
 | **Sigsbee2A / 2B** | Gated behind a signed **Data Release Agreement**; original host (`delphi.tudelft.nl`) is dead (NXDOMAIN). Not freely redistributable. Get it from the SEG software repo under their terms. |
 | **SEAM Phase I** | License genuinely ambiguous across sources (**CC-BY-4.0 vs CC-BY-NC-SA-4.0**); official pages Cloudflare-gated so no verifiable direct URL. Do not bundle until the license inside the data package is confirmed. |
 | **OpenFWI** | Datasets are **CC BY-NC-SA 4.0** (non-commercial), incompatible with a permissive package; Google-Drive hosted (per-subset ids), so the download path can't be auto-verified. Use the upstream `openfwi-lanl` tooling directly. |
+| **Sleipner 4D** | SLEIPNER CO2 REFERENCE DATASET LICENSE (CC-BY-4.0 based: sharing allowed, selling not), served by co2datashare.org only after the license is accepted. Stacked volumes, no shot gathers. |
+| **Volve** | Equinor Open Data Licence (supersedes CC BY-NC-SA 4.0; not to be resold), served only after registration. |
 
 ## Adding a model
 
