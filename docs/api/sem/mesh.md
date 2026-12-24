@@ -88,6 +88,8 @@ is built on it.
 
 ::: sweep.sem.globe.GlobeProp
 
+::: sweep.sem.globe.GlobeIllumination
+
 ::: sweep.sem.globe.GlobeAttenuation
 
 ::: sweep.sem.globe.q_attenuation

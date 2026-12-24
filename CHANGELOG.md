@@ -85,6 +85,12 @@ and this project adheres to
   element's layer bounds (`labels['layer_bounds']`, before any stretching) for evaluating a
   model inside the mesh layers as SPECFEM does, and `labels['honors_moho']`. Without the flag a
   layer list missing those faces is refused; meshes with them are unchanged, to the bit.
+- **`sweep.sem.globe.simulate(checkpoint_storage="host")`** (`impl='c'`, one device or
+  decomposed; `GlobeProp(checkpoint_storage=)` too): the checkpoints of the backward's chunks
+  are kept in pinned host memory, sent on a side stream in the forward and prefetched in the
+  backward. The same checkpoints; on a NEX = 16 Earth with attenuation and a 30-minute record
+  the peak GPU memory of a gradient goes from 44.2 to 25.4 GiB, the backward takes the same
+  time and the forward 10 % more.
 - **Source illumination of the whole Earth** (`sweep.sem.globe`): `simulate(...,
   illumination=True)` (or a `GlobeIllumination` summed over several calls; a `GlobeProp` call
   takes it too) accumulates Shin et

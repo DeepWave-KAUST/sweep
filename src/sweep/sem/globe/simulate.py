@@ -145,6 +145,10 @@ class GlobeProp:
         self.source_jacobian, self.extrapolate = source_jacobian, extrapolate
         self.eager_options, self.checkpoint_chunk, self.devices = eager_options, checkpoint_chunk, devices
         self.gradient_every = check_gradient_every(gradient_every)
+        many = isinstance(devices, str) or (devices is not None and len(devices) > 1)
+        if self.gradient_every != 1 and impl == "eager" and many:
+            raise ValueError("gradient_every > 1 with impl='eager' runs on one device (the full "
+                             "tape); the decomposed run has it with impl='c'")
         if checkpoint_storage not in ("device", "host"):
             raise ValueError(f"checkpoint_storage must be 'device' or 'host', not {checkpoint_storage!r}")
         if checkpoint_storage != "device" and impl == "eager":

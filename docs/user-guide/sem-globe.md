@@ -734,6 +734,36 @@ them and the ocean; the gradient of a misfit of 30-minute records with respect t
 `μ` at every node takes 9 s forward and 23 s backward in 18.6 GiB elastic, 16 s and 47 s in
 46 GiB with the memory variables (fifteen numbers per GLL node in every checkpoint).
 
+### The gradient's cost: `gradient_every` and `checkpoint_storage`
+
+Two switches of `simulate` and `GlobeProp` trade nothing of the forward run:
+
+- **`gradient_every=S`** samples the gradients' time integrals on the steps `k % S == 0` of the
+  adjoint run, each weighted by `S` (SPECFEM3D_GLOBE's `NTSTEP_BETWEEN_COMPUTE_KERNELS`). The
+  adjoint fields still step every step; the imaging kernels and the other gradient kernels run
+  on the sampled steps only. The integrand has the band of the data squared, so a few samples
+  per shortest period lose nothing. `impl='eager'` has the same switch on one device with the
+  full tape.
+- **`checkpoint_storage="host"`** (`impl='c'`) keeps the checkpoints of the backward's chunks
+  in pinned host memory instead of on the GPU: the same checkpoints, copied out once in the
+  forward and back once in the backward.
+
+One event on sweep's own NEX = 16 mesh with TI PREM, attenuation, gravity, rotation and
+ellipticity, 30 minutes (18918 steps), 40 stations, the gradient of the records' energy with
+respect to `ρ`, `κ`, `μ`, `κh`, `μh` and `η` at every node, on an A100:
+
+| | forward | backward | peak GPU memory |
+|---|---|---|---|
+| `gradient_every=1`, checkpoints on the device | 25.3 s | 73.3 s | 44.2 GiB |
+| `gradient_every=8` | 25.2 s | 62.5 s | 44.2 GiB |
+| `gradient_every=1`, `checkpoint_storage="host"` | 27.7 s | 73.2 s | 25.4 GiB |
+| `gradient_every=8`, `checkpoint_storage="host"` | 27.9 s | 62.5 s | 25.4 GiB |
+
+`gradient_every=8` moves the gradients by 6e-5 (`ρ`), 1e-5 (`κ`) and 1e-6 to 7e-6 (the
+others) of their norm, where two runs of the same settings differ by 4e-5, 5e-6 and 1e-6 to
+3e-6 (the kernels add with atomics, in an order that changes from run to run). The host
+checkpoints leave the gradients within that spread and cost the forward 10 %.
+
 ## Speed against SPECFEM
 
 PREM on SPECFEM's NEX = 32 mesh (56 224 elements), 0.19 s steps, 129 stations: time per step of
