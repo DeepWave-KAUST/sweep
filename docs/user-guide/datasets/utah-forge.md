@@ -10,6 +10,32 @@ the RMS velocity. Ground roll is strong.
 
 [![Survey layout, and one receiver line of a 3-D shot](../../figures/datasets/utah-forge-layout.png)](../../figures/datasets/utah-forge-layout.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+**`2d-land-data`**
+
+| | |
+|---|---|
+| content | Land field records, Utah: 166 shots on two lines, and the RMS velocity of the 3-D survey. No true model and no starting model. |
+| acquisition | Vibroseis, 161 channels at 25 m, offsets to 3.95 km, elevation 1513-2045 m. |
+| processing | Correlated with the sweep, otherwise field records: ground roll is not removed. Dead channels are zero and False in `live`. |
+| source | Vibroseis, correlated with the sweep: the wavelet is close to the zero-phase autocorrelation of the sweep, so an arrival peaks at its travel time and starts before it. No wavelet is returned. |
+| units | Positions and elevations in m, vrms in m/s. Amplitude unit not stated. |
+| notes | 60 Hz mains noise. The lines are not straight and the ground is not flat. |
+
+**`3d-land-data`**
+
+| | |
+|---|---|
+| content | Land field records, Utah: 1106 shots of a 3-D survey, and its RMS velocity. No true model and no starting model. |
+| acquisition | Vibroseis, one fixed spread of 1741 channels, offsets to about 6 km, elevation 1580-1801 m. |
+| processing | Correlated with the sweep, otherwise field records: ground roll is not removed. Dead channels are zero and False in `live`. |
+| source | Vibroseis, correlated with the sweep: the wavelet is close to the zero-phase autocorrelation of the sweep, so an arrival peaks at its travel time and starts before it. No wavelet is returned. |
+| units | Positions and elevations in m, vrms in m/s. Amplitude unit not stated. |
+| notes | The ground is not flat. |
+
 ## What is in it
 
 | | `2d-land-data` (default) | `3d-land-data` |
@@ -101,7 +127,8 @@ coordinates and divide by the grid spacing. Leave out the dead channels (`geomet
 | `vrms["inline"], ["crossline"], ["time"]` | `(17,)`, `(22,)`, `(201,)` | axes; two-way time in s |
 | `vrms["x"], ["y"]` | `(17, 22)` | positions, m |
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

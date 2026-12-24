@@ -42,7 +42,7 @@ from sweep.datasets.overthrust_2d import (
     available as available_overthrust_2d,
     load_overthrust_2d,
 )
-from sweep.datasets.registry import Entry, available, catalog, info, load, register
+from sweep.datasets.registry import Entry, Header, available, catalog, info, load, register
 
 
 _MARMOUSI_ALIASES = {
@@ -99,11 +99,16 @@ register(Entry(
 # Side-effect import: registers all downloadable benchmark entries.
 from sweep.datasets import _benchmarks as _benchmarks  # noqa: E402,F401
 from sweep.datasets import _open_data as _open_data  # noqa: E402,F401
+from sweep.datasets._headers import HEADERS as _HEADERS  # noqa: E402
+
+for _key, _header in _HEADERS.items():
+    info(*_key).header = _header
 
 
 __all__ = [
     # unified registry API
     "Entry",
+    "Header",
     "register",
     "available",
     "catalog",

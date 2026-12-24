@@ -9,8 +9,20 @@ model is materialised so that attribution/usage terms travel with the data.
 
 from __future__ import annotations
 
+import textwrap
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+
+class Header(dict):
+    """The facts a user needs before modelling a data set, by card name; ``print`` shows them as text.
+
+    Cards: ``content``, ``acquisition``, ``processing``, ``source``, ``units``, ``notes``. A model without records has no ``acquisition``, ``processing`` or ``source``.
+    """
+
+    def __str__(self) -> str:
+        return "\n".join(textwrap.fill(text, 100, initial_indent=f"{card.upper():13s}", subsequent_indent=" " * 13)
+                         for card, text in self.items())
 
 
 @dataclass
@@ -22,10 +34,9 @@ class Entry:
     name, variant
         The ``(name, variant)`` key used to look the model up.
     loader
-        Callable returning a dict with at least ``vp`` and ``dh`` (a data set
-        without a true model, ``chevron-fwi-2014`` or ``viking``, returns
-        ``vp_init`` instead of ``vp``; the entries of ``_open_data`` return
-        neither). It may download and cache data on
+        Callable returning a dict with at least ``vp`` and ``dh`` (``chevron-fwi-2014``,
+        which has no true model, returns ``vp_init`` instead of ``vp``;
+        ``viking`` and the entries of ``_open_data`` return neither). It may download and cache data on
         first call.
     kind
         ``"embedded"`` for in-wheel demo blobs (no network), ``"download"``
@@ -39,6 +50,8 @@ class Entry:
         attribution) let the data be passed on only together with their
         original documentation and terms; loading such an entry prints a
         note saying so.
+    header
+        What the data are and how they were processed (:class:`Header`). ``load`` returns it.
     """
 
     name: str
@@ -51,6 +64,7 @@ class Entry:
     redistributable: bool = False
     default: bool = False  # canonical variant picked when `variant` is omitted
     tags: list[str] = field(default_factory=list)
+    header: Header = field(default_factory=Header)
 
 
 _REGISTRY: dict[tuple[str, str], Entry] = {}
@@ -147,6 +161,9 @@ def _announce(entry: Entry) -> None:
             "  note:    if you pass these data on, include their original "
             "documentation and these terms."
         )
+    if "data" in entry.tags and "processing" in entry.header:
+        bits.append(f"  processing: {entry.header['processing']}")
+        bits.append('  more:    print(d["header"]), d being what load returned')
     if "unverified" in entry.tags:
         bits.append(
             "  CAUTION: loader implemented from documented specs but not yet "
@@ -159,14 +176,15 @@ def load(name: str, variant: str | None = None, **kwargs: Any) -> dict[str, Any]
     """Load (and download if needed) a benchmark dataset.
 
     Returns a dict with at least ``vp`` and ``dh`` (``vp_init`` instead of
-    ``vp`` for the data sets ``chevron-fwi-2014`` and ``viking``, which have
-    no true model). ``utah-forge``, ``poland-line-001`` and ``subridge`` have
-    no model on a solver grid and return neither: see the data sets guide.
+    ``vp`` for the data set ``chevron-fwi-2014``, which has no true model).
+    ``viking`` and every entry of ``_open_data`` (land and marine field
+    data, ``subridge``) have no model on a solver grid and return neither: see the data sets guide.
     The embedded demos take ``preset``, one of the names in the ``presets`` they
     return; a ``vs_*`` or ``rho_*`` preset of ``marmousi`` is returned as ``vs`` or
     ``rho`` in place of ``vp``.
     Most entries also provide ``dt`` and ``nt``; some add ``geometry``. The license and
     citation are printed once per process on first load.
+    ``header`` says what the data are and how they were processed: ``print(d["header"])``.
     """
     entry = info(name, variant)
     _announce(entry)
@@ -175,7 +193,8 @@ def load(name: str, variant: str | None = None, **kwargs: Any) -> dict[str, Any]
     out.setdefault("variant", entry.variant)
     out.setdefault("citation", entry.citation)
     out.setdefault("license", entry.license)
+    out.setdefault("header", Header(entry.header))
     return out
 
 
-__all__ = ["Entry", "register", "available", "info", "load", "catalog"]
+__all__ = ["Entry", "Header", "register", "available", "info", "load", "catalog"]

@@ -229,9 +229,6 @@ def test_every_download_entry_pins_a_sha256(tmp_path, monkeypatch):
     assert calls["SEG14.Vpsmoothstarting.segy"][0] == (_benchmarks._CHEVRON_URL + "SEG14.Vpsmoothstarting.segy",)
     assert all(len(s) == 64 for s in _benchmarks._CHEVRON_SHA256.values())
     assert all(len(s) == 64 for _, _, s in _benchmarks._CHEVRON_PARTS)
-    # viking: the released files like the models, the project's starting model on Hugging Face only
-    assert calls["viking_initial_vp_12.5m.npy"][0] == (
-        _benchmarks._HF + "viking_graben_line12/derived/viking_initial_vp_12.5m.npy",)
     assert all(len(s) == 64 for _, s in _benchmarks._VIKING_FILES.values())
 
 
@@ -535,57 +532,52 @@ def small_viking(monkeypatch, tmp_path, fake_net):
     monkeypatch.setattr(_benchmarks, "_VIKING_NREC", nrec)
     monkeypatch.setattr(_benchmarks, "_VIKING_NT", nt)
     monkeypatch.setattr(_benchmarks, "_VIKING_GAPS", ((1, 50.0),))
-    monkeypatch.setattr(_benchmarks, "_VIKING_VP_SHAPE", (2, 3))
     monkeypatch.setenv("SWEEP_DATASETS_CACHE", str(tmp_path / "cache"))
     sx = [3237, 3262, 3337, 3362]
     data = (np.arange(nshot * nrec * nt).reshape(nshot, nrec, nt) / 8.0 - 3.0).astype(np.float32)
     hdrs = [{8: (">i", i + 3), 12: (">i", j + 1), 70: (">h", 1), 72: (">i", sx[i]), 80: (">i", sx[i] - 3237 + 25 * j)}
             for i in range(nshot) for j in range(nrec)]
-    vp = np.array([[1485.6, 1485.6, 1485.6], [2000.0, 2100.0, 2200.0]])
-    buf = io.BytesIO()
-    np.save(buf, vp)
     files = {"seismic.segy": _segy(data.reshape(-1, nt), hdrs, 4000),
-             "FarField.dat": b" -1.5e-02 \n  3.0 \n  2.5e-01 \n",
-             "viking_initial_vp_12.5m.npy": buf.getvalue()}
+             "FarField.dat": b" -1.5e-02 \n  3.0 \n  2.5e-01 \n"}
     monkeypatch.setattr(_benchmarks, "_VIKING_FILES",
                         {n: (_benchmarks._VIKING_FILES[n][0], _sha(b)) for n, b in files.items()})
     routes, fetched = fake_net
     for n, b in files.items():
         for folder in _benchmarks._VIKING_FILES[n][0]:
             routes[folder + n] = (200, b)
-    return files, data.transpose(0, 2, 1), vp, np.array(sx, dtype=float), routes, fetched
+    return files, data.transpose(0, 2, 1), np.array(sx, dtype=float), routes, fetched
 
 
 def test_viking_loads_every_field(small_viking):
-    _, data, vp, sx, _, fetched = small_viking
+    _, data, sx, _, fetched = small_viking
     out = datasets.load("viking")
     np.testing.assert_array_equal(out["data"], data)
-    np.testing.assert_array_equal(out["vp_init"], vp.astype(np.float32))
     np.testing.assert_array_equal(out["wavelet"], np.array([-0.015, 3.0, 0.25], np.float32))
-    assert out["data"].dtype == out["vp_init"].dtype == out["wavelet"].dtype == np.float32
+    assert out["data"].dtype == out["wavelet"].dtype == np.float32
     g = out["geometry"]
     np.testing.assert_array_equal(g["source_x"], sx)
     np.testing.assert_array_equal(g["receiver_x"], sx[:, None] - 3237.0 + 25.0 * np.arange(3))
     assert (g["source_depth"], g["receiver_depth"]) == (6.0, 10.0)
-    assert out["dh"] == (12.5, 12.5) and out["dt"] == out["wavelet_dt"] == 0.004 and out["nt"] == 5
-    assert "vp" not in out and len(fetched) == 3
+    assert out["dt"] == 0.004 and out["nt"] == 5
+    assert out["wavelet_dt"] == 0.001  # the plot in the release: main peak, sample 43, at 0.04 s
+    assert not {"vp", "vp_init", "dh"} & set(out) and len(fetched) == 2
     out = datasets.load("viking", shots=[3, 0])
     np.testing.assert_array_equal(out["data"], data[[3, 0]])
     assert out["geometry"]["source_x"].tolist() == [sx[3], sx[0]]
-    assert len(fetched) == 3  # second load: from the verified cache
+    assert len(fetched) == 2  # second load: from the verified cache
 
 
 def test_viking_fetches_the_gathers_only_when_asked(small_viking):
     *_, sx, _, fetched = small_viking
-    out = datasets.load("viking", fields=("vp_init",), shots=slice(1, 3))
+    out = datasets.load("viking", fields=("wavelet",), shots=slice(1, 3))
     assert "data" not in out and out["geometry"]["source_x"].tolist() == sx[1:3].tolist()
-    assert fetched == [_benchmarks._HF + "viking_graben_line12/derived/viking_initial_vp_12.5m.npy"]
+    assert fetched == [_benchmarks._ZENODO + "23481108/files/FarField.dat"]
     with pytest.raises(ValueError, match="unknown fields"):
         datasets.load("viking", fields=("vp",))
 
 
 def test_viking_falls_back_to_hugging_face(small_viking):
-    _, data, _, _, routes, fetched = small_viking
+    _, data, _, routes, fetched = small_viking
     zenodo = _benchmarks._ZENODO + "23481108/files/seismic.segy"
     routes[zenodo] = (503, b"Service Unavailable")
     np.testing.assert_array_equal(datasets.load("viking", fields=("data",))["data"], data)
@@ -736,7 +728,7 @@ def test_viking_fresh_download_without_the_gathers(tmp_path, monkeypatch, host):
     folder = next(f for f in _benchmarks._VIKING_ORIGINALS if host in f)
     monkeypatch.setitem(_benchmarks._VIKING_FILES, "FarField.dat",
                         ((folder,), _benchmarks._VIKING_FILES["FarField.dat"][1]))
-    out = datasets.load("viking", fields=("vp_init", "wavelet"))
-    assert out["vp_init"].shape == (320, 2285) and out["wavelet"].shape == (500,)
+    out = datasets.load("viking", fields=("wavelet",))
+    assert "vp_init" not in out and out["wavelet"].shape == (500,)
     h = requests.head(folder + "seismic.segy", allow_redirects=True, timeout=60)
     assert h.status_code == 200 and int(h.headers["Content-Length"]) == 749_552_400

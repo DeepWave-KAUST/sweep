@@ -51,12 +51,17 @@ and this project adheres to
   fluid-solid and visco-acoustic forms stay nodal. Core C ABI 7 -> 8: the 2-D acoustic C-PML
   input structs end with `elem_row`, `elem_ab` and `elem_psi` (forward) / `elem_lpsi`
   (backward), empty on the nodal form.
+- `sweep.datasets`: every entry has a `header`, returned by `load` and by `info(name).header`: what
+  the data are, how they were processed, what the wavelet holds, and the units. The first `load` of
+  records prints the processing card.
 - `sweep.datasets` gains `viking`, the Mobil AVO Viking Graben Line 12 field
-  data: 1001 raw shot gathers (120 channels, 6 s at 4 ms), the far-field source
-  signature and an FWI starting vp, with their geometry. Field data have no
-  true model, so the entry returns `vp_init` and no `vp`; `fields=` and
-  `shots=` limit what is read. The files come from Zenodo, else Hugging Face
-  (the starting vp: Hugging Face only), pinned by sha256.
+  data: 1001 raw shot gathers (120 channels, 6 s at 4 ms) and the far-field source
+  signature (1 ms), with their geometry and without a velocity model; `fields=` and
+  `shots=` limit what is read. The files come from Zenodo, else Hugging Face,
+  pinned by sha256.
+- `sweep.datasets` gains `romanche` (3568 marine shots with offsets to 12 km, multiples removed),
+  `sudbury-ln182` (500 land vibroseis shots) and `kentland` (1298 land vibroseis shots), CC-BY-4.0, with
+  positions and without a velocity model. `romanche` and `sudbury-ln182` download only the shots asked for.
 - `sweep.datasets` gains three open data sets:
   `utah-forge` (land vibroseis gathers, 166 2-D and 1106 3-D shots, with
   positions, elevations and the RMS velocity), `poland-line-001` (251 2-D land
