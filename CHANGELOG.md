@@ -296,6 +296,7 @@ and this project adheres to
 - `datasets.load("marmousi", preset="vp_smooth")` and `load("overthrust", preset="smooth")` select a model
   of the embedded demos. The loaders took it as `name`, which `load` could not pass on because its own first
   argument has that name. A `vs_*` or `rho_*` preset is returned as `vs` or `rho`, not as `vp`.
+  `Entry.loader(name=...)`, which sweepx calls, works as in 0.3.7.
 - `impl='eager'`, `free_surface=`: the surface row of the model gradient was
   wrong in float32 where the records are weak. The surface-row modulus
   `4 mu (lam+mu) / (lam+2mu)` was formed in Pa, so its backward divided the
