@@ -53,6 +53,17 @@ C_GRADIENTS = {"ElasticBorn": ("dvp", "dvs", "drho")}
 FD = list_equations("fd")
 PER_SHOT = [n for n in FD if get_equation(n).supports_batched_models]
 
+# Eager, batched against one call per shot: relative limits on the record and on
+# the gradient.  Another batch size may take another convolution kernel, which
+# moves the result by float32 rounding.  The pure-qP operators divide by the
+# wavefield's own gradient and amplify it: with ATEN_CPU_CAPABILITY=default the
+# record moves by 2e-5 and the delta gradient by 1.2e-3 (AcousticVTI), and in
+# float64 arithmetic by 0.  The wrong shot's model changes the gradient by 100%
+# or more.
+EAGER_LIMITS = (5e-6, 5e-5)
+EAGER_LIMITS_QP = (1e-4, 1e-2)
+QP = ("AcousticVTI", "AcousticTTI")
+
 # base + span * g, g in [0, 1]
 RECIPES = {
     "vp": (2000.0, 400.0), "vs": (1100.0, 250.0), "rho": (2000.0, 200.0),
@@ -130,7 +141,7 @@ def _prop(name, impl, memory, free_surface=False):
     kw = dict(shape=shape, dh=DH, dt=DT, dev=DEV, abcn=ABCN, nt=nt, backend="torch", impl=impl,
               free_surface=free_surface, memory=memory())
     if impl == "eager":
-        # uncompiled: no compile time, and the same arithmetic for every batch size
+        # uncompiled: no compile time
         kw["eager_options"] = EagerOptions(use_compile=False)
     return PropTorch(_equation(name), **kw)
 
@@ -157,6 +168,7 @@ def _cells():
 @pytest.mark.parametrize("name, impl, memory, free_surface", list(_cells()))
 def test_batched_models_match_one_call_per_shot(name, impl, memory, free_surface):
     shape, nt = _shape_nt(name)
+    record_limit, gradient_limit = EAGER_LIMITS_QP if impl == "eager" and name in QP else EAGER_LIMITS
     wav, (src, rec), models = _wavelet(nt), _geometry(shape), _shot_models(name, shape)
     assert not np.array_equal(rec[0], rec[1])
     solver = lambda: _prop(name, impl, memory, free_surface)
@@ -175,7 +187,7 @@ def test_batched_models_match_one_call_per_shot(name, impl, memory, free_surface
     if impl == "c":
         assert torch.equal(batched, looped)
     else:
-        assert _rel(batched, looped) <= 5e-6
+        assert _rel(batched, looped) <= record_limit
 
     obs = 0.9 * torch.roll(looped, 3, dims=1)
     params = _equation(name).models
@@ -189,7 +201,7 @@ def test_batched_models_match_one_call_per_shot(name, impl, memory, free_surface
             assert (got.grad is None) == (ref.grad is None), par
             if ref.grad is not None:
                 assert got.grad.shape == (B, *shape)
-                assert _rel(got.grad[b], ref.grad) <= 5e-5, (par, b)
+                assert _rel(got.grad[b], ref.grad) <= gradient_limit, (par, b)
 
 
 def _hvp_equations():
