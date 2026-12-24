@@ -7,6 +7,19 @@ starting model, so build one before inverting, for example from the first arriva
 
 [![A shot gather, and the surveyed shot and receiver positions](../../figures/datasets/poland-line-001.png)](../../figures/datasets/poland-line-001.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+| | |
+|---|---|
+| content | Land field records, Poland: 251 shots of a 19 km line. No true model and no starting model. |
+| acquisition | Vibroseis, 282 channels at 25 m, split spread, offsets to 3.5 km, elevation 41-73 m. Each channel sums 24 geophones (10 Hz) over 25 m, which weakens slow waves. |
+| processing | Correlated with the sweep, otherwise field records: ground roll is not removed. The statics are returned, not applied. |
+| source | Vibroseis, correlated with the sweep: the wavelet is close to the zero-phase autocorrelation of the sweep, so an arrival peaks at its travel time and starts before it. No wavelet is returned. Sweep: 8-95 Hz up, 15 s, +3 dB per octave. |
+| units | Positions and elevations in m, statics in s. Amplitude unit not stated. |
+| notes | Shots lie up to 214 m beside the line: use the positions, not the station numbers. |
+
 ## What is in it
 
 | | |
@@ -93,7 +106,8 @@ shots come out too short. Compare `offset` with the projected distance and leave
 | `geometry["record"]` | int `(nshots,)` | field record number |
 | `geometry["dt"], ["nt"]` | float, int | as `dt` and `nt` |
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

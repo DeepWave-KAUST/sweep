@@ -9,6 +9,16 @@ A 2-D model with vertical transverse isotropy (VTI) released by Hess Corporation
     from the original files placed at the path that the error message of `load` names. That
     is also why this page has no figure.
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+| | |
+|---|---|
+| content | Synthetic VTI model, 1500 x 3617 cells: vp, epsilon, delta. |
+| units | vp in m/s, converted from ft/s; epsilon and delta without unit. |
+| notes | The cell size, 25 ft (7.62 m), is the widely used value. |
+
 ## What is in it
 
 | field | grid | range |
@@ -40,7 +50,8 @@ d = datasets.load("hess-vti")      # needs the original files in the cache
 
 `dt` and `nt` are nominal values that do not depend on `downsample`: check the time step against the stability limit of your grid and scheme.
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

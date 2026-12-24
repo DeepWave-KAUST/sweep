@@ -11,6 +11,24 @@ imaging and inversion.
 
 [![Vertical section and depth slice of the Overthrust model](../../figures/datasets/overthrust.png)](../../figures/datasets/overthrust.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+**`2d-demo`**
+
+| | |
+|---|---|
+| content | Synthetic model, a 2-D slice of 20 km x 4.7 km at 25 m: vp, true or smooth. |
+| units | vp in m/s. |
+
+**`3d-acoustic`**
+
+| | |
+|---|---|
+| content | Synthetic model, 20 km x 20 km x 4.7 km at 25 m: vp only. |
+| units | vp in m/s. |
+
 ## What is in it
 
 | variant | field | grid | range |
@@ -54,7 +72,8 @@ cube = datasets.load("overthrust", "3d-acoustic", downsample=2)       # 50 m gri
 
 `dt` and `nt` are nominal values that do not depend on `downsample`: check the time step against the stability limit of your grid and scheme.
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

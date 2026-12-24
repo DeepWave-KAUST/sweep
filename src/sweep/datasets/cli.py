@@ -28,6 +28,7 @@ def _cmd_info(args) -> int:
     print(f"  re-host     {'yes' if e.redistributable else 'no'}")
     print(f"  default     {e.default}")
     print(f"  tags        {', '.join(e.tags)}")
+    print(f"\n{e.header}")
     return 0
 
 

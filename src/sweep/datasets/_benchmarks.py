@@ -20,7 +20,7 @@ gathers, starting model, wavelet and well log; no true model) is re-hosted on
 Hugging Face only, and is otherwise extracted from the bucket's original
 archive as the Internet Archive captured it. ``viking`` (field shot gathers and
 far-field signature; no true model) is on Zenodo, Hugging Face and the bucket
-like the models; its starting model is on Hugging Face only.
+like the models.
 
 Licensing summary (see CATALOG.md for the full audit):
 
@@ -32,8 +32,7 @@ Licensing summary (see CATALOG.md for the full audit):
 * ``chevron-fwi-2014`` — Chevron Data License Agreement: "AS IS", passed on
   only with all of its documentation (the Hugging Face folder carries it),
   acknowledge Chevron.
-* ``viking`` — the data are in the public domain, cite; the starting model is
-  the project's, CC-BY-4.0.
+* ``viking`` — public domain, cite.
 
 Not included:
 
@@ -534,17 +533,15 @@ def _load_chevron_fwi_2014(*, fields: Sequence[str] = _CHEVRON_FIELDS, shots=Non
 # Mobil AVO Viking Graben Line 12 — field data, public domain (terms of use on
 # its SEG wiki page); cite Keys & Foster (1998).
 # The original files are re-hosted on Zenodo (doi:10.5281/zenodo.23481108) and
-# Hugging Face.  There is no true model; ``vp_init`` is the project's own FWI
-# starting model (CC-BY-4.0, Hugging Face only), not part of the release.
+# Hugging Face.  The release has no velocity model.
 #   seismic.segy: raw pressure gathers, IBM float, 1001 shots x 120 channels x
 #     1500 samples @ 4 ms, traces sorted by shot (FFID 3-1003).  Shots every
 #     25 m from x = 3237 m but for four longer steps; the streamer trails on
 #     the -x side at offsets -3237 to -262 m, so channel 0 is the farthest.
 #     The headers give the streamer depth (10 m) but leave the source depth at
 #     zero; 6 m is the acquisition value.
-#   FarField.dat: far-field source signature, one sample per line @ 4 ms.
-#   viking_initial_vp_12.5m.npy: float64 (depth, x) in m/s, x = 0 at the SEG-Y
-#     coordinate origin.
+#   FarField.dat: far-field source signature, one sample per line @ 1 ms (the
+#     plot FarField.jpg of the release has the main peak at 0.04 s, sample 43).
 # ======================================================================
 _VIKING = "viking_graben_line12"
 _VIKING_ORIGINALS = (_ZENODO + "23481108/files/", _HF + "viking_graben_line12/",
@@ -552,15 +549,11 @@ _VIKING_ORIGINALS = (_ZENODO + "23481108/files/", _HF + "viking_graben_line12/",
 _VIKING_FILES = {  # name: (folders that serve it, sha256)
     "seismic.segy": (_VIKING_ORIGINALS, "64cbb49796b940717c57cddf5c7e0130b56df7061009a770565bdd0978cfccf3"),
     "FarField.dat": (_VIKING_ORIGINALS, "ed57339125285905933984a4518ada58ad41b0697d2cdc43c1bf48412144a1df"),
-    "viking_initial_vp_12.5m.npy": ((_HF + "viking_graben_line12/derived/",),
-                                    "ffaa4bb07d9a91fe475e4ecee5232a9b977a1f57d5966e2aaee55e069aa2dea6"),
 }
 _VIKING_NSHOT, _VIKING_NREC, _VIKING_NT = 1001, 120, 1500
 _VIKING_DT = 0.004
 _VIKING_GAPS = ((78, 50.0), (84, 75.0), (442, 75.0), (749, 75.0))  # (shot, metres beyond 25 to the next shot)
-_VIKING_VP_SHAPE = (320, 2285)  # (nz, nx)
-_VIKING_DH = (12.5, 12.5)
-_VIKING_FIELDS = ("vp_init", "data", "wavelet")
+_VIKING_FIELDS = ("data", "wavelet")
 
 
 def _viking_file(name: str) -> Path:
@@ -589,17 +582,12 @@ def _load_viking(*, fields: Sequence[str] = _VIKING_FIELDS, shots=None) -> dict[
         raise ValueError(f"unknown fields {unknown}; choose from {list(_VIKING_FIELDS)}")
     idx = _select_shots(_VIKING_NSHOT, shots)
     geom = _viking_geometry(idx)
-    out: dict[str, Any] = {"dh": _VIKING_DH, "dt": _VIKING_DT, "nt": _VIKING_NT, "geometry": geom}
-    if "vp_init" in fields:
-        vp = _formats.read_model(_viking_file("viking_initial_vp_12.5m.npy"))
-        if vp.shape != _VIKING_VP_SHAPE:
-            raise ValueError(f"viking_initial_vp_12.5m.npy: grid {vp.shape} != expected {_VIKING_VP_SHAPE}")
-        out["vp_init"] = vp
+    out: dict[str, Any] = {"dt": _VIKING_DT, "nt": _VIKING_NT, "geometry": geom}
     if "data" in fields:
         out["data"] = _read_shots(_viking_file("seismic.segy"), idx, geom, nshot=_VIKING_NSHOT, first_ffid=3)
     if "wavelet" in fields:
         out["wavelet"] = np.array(_viking_file("FarField.dat").read_text().split(), dtype=np.float32)
-        out["wavelet_dt"] = 0.004
+        out["wavelet_dt"] = 0.001  # not the 4 ms of the gathers
     return out
 
 
@@ -668,9 +656,9 @@ def _register_all() -> None:
     register(Entry(
         name="viking", variant="2d-marine-data", loader=_load_viking,
         description="Mobil AVO Viking Graben Line 12 field data: 1001 shots x 120 channels x 6 s (2-D streamer), "
-                    "far-field signature, and an FWI starting vp (320x2285 @ 12.5 m). Field data: no true model.",
+                    "and the far-field signature. Field data: no velocity model.",
         citation="Keys & Foster (1998), SEG Open File Publications No. 4, DOI 10.1190/1.9781560802082.ch1",
-        license="Data: public domain (SEG wiki terms of use). Starting vp: CC-BY-4.0 (S. Wang, 2026).",
+        license="Public domain (SEG wiki terms of use); cite.",
         kind="download", redistributable=True, tags=["2d", "marine", "field", "data"],
     ))
 

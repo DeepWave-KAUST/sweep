@@ -11,6 +11,16 @@ imaging and inversion.
 
 [![Vertical section and depth slice of the Salt model](../../figures/datasets/seg-eage-salt.png)](../../figures/datasets/seg-eage-salt.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+| | |
+|---|---|
+| content | Synthetic model, 13.5 km x 13.5 km x 4.2 km at 20 m: vp only. |
+| units | vp in m/s. |
+| notes | Water on top; the salt is the 4482 m/s body. |
+
 ## What is in it
 
 | field | grid | range |
@@ -41,7 +51,8 @@ d = datasets.load("seg-eage-salt", downsample=[2, 2, 2])    # 40 m grid
 
 `dt` and `nt` are nominal values that do not depend on `downsample`: check the time step against the stability limit of your grid and scheme.
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 
