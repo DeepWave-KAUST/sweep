@@ -33,6 +33,12 @@ struct SemForwardInputCore {
     int n_global = 0;
     int n_rec = 0;
     int ndim = 2;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemBackwardInputCore {
@@ -70,6 +76,12 @@ struct SemBackwardInputCore {
     int n_global = 0;
     int n_rec = 0;
     int ndim = 2;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemElasticForwardInputCore {
@@ -109,6 +121,12 @@ struct SemElasticForwardInputCore {
     int n_global = 0;
     int n_rec = 0;
     int ndim = 2;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemAcousticCpmlForwardInputCore {
@@ -189,6 +207,15 @@ struct SemAcousticCpmlForwardInputCore {
     Buf illum;
     Buf band_edge_idx;
     Buf band_edge;
+    Buf elem_row;
+    Buf elem_ab;
+    Buf elem_psi;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemAcousticCpmlBackwardInputCore {
@@ -292,6 +319,15 @@ struct SemAcousticCpmlBackwardInputCore {
     Buf illum;
     Buf band_edge_idx;
     Buf band_edge;
+    Buf elem_row;
+    Buf elem_ab;
+    Buf elem_lpsi;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemElasticCpmlForwardInputCore {
@@ -401,6 +437,12 @@ struct SemElasticCpmlForwardInputCore {
     Buf band_scale_e;
     int band_kind_e = 0;
     Buf illum;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemFluidSolidForwardInputCore {
@@ -581,6 +623,12 @@ struct SemFluidSolidForwardInputCore {
     Buf illum;
     Buf band_edge_idx;
     Buf band_edge;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemFluidSolidBackwardInputCore {
@@ -821,6 +869,12 @@ struct SemFluidSolidBackwardInputCore {
     Buf illum;
     Buf band_edge_idx;
     Buf band_edge;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemElasticCpmlBackwardInputCore {
@@ -963,6 +1017,12 @@ struct SemElasticCpmlBackwardInputCore {
     Buf band_scale_e;
     int band_kind_e = 0;
     Buf illum;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct SemElasticBackwardInputCore {
@@ -1011,6 +1071,12 @@ struct SemElasticBackwardInputCore {
     int n_global = 0;
     int n_rec = 0;
     int ndim = 2;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem2dVsForwardInputCore {
@@ -1374,6 +1440,12 @@ struct Sem3dForwardInputCore {
     int n_rec = 0;
     int ndim = 3;
     int batch = 1;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dBackwardInputCore {
@@ -1428,6 +1500,12 @@ struct Sem3dBackwardInputCore {
     int n_rec = 0;
     int ndim = 3;
     int batch = 1;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dCpmlForwardInputCore {
@@ -1557,6 +1635,12 @@ struct Sem3dCpmlForwardInputCore {
     int batch = 1;
     Buf band_edge_idx;
     Buf band_edge;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dCpmlBackwardInputCore {
@@ -1712,6 +1796,12 @@ struct Sem3dCpmlBackwardInputCore {
     Buf src_pattern_own;
     Buf band_edge_idx;
     Buf band_edge;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dElasticForwardInputCore {
@@ -1775,6 +1865,12 @@ struct Sem3dElasticForwardInputCore {
     int n_rec = 0;
     int ndim = 3;
     int batch = 1;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dElasticBackwardInputCore {
@@ -1852,6 +1948,12 @@ struct Sem3dElasticBackwardInputCore {
     int n_rec = 0;
     int ndim = 3;
     int batch = 1;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dVsForwardInputCore {
@@ -1925,6 +2027,12 @@ struct Sem3dVsForwardInputCore {
     Buf rmem;
     int t0 = 0;
     int t1 = 0;
+    Buf src_dst;
+    Buf src_ptr;
+    Buf src_w;
+    Buf src_k;
+    Buf src_wav;
+    Buf src_blk;
 };
 
 struct Sem3dVsBackwardInputCore {

@@ -42,7 +42,7 @@ from sweep.datasets.overthrust_2d import (
     available as available_overthrust_2d,
     load_overthrust_2d,
 )
-from sweep.datasets.registry import Entry, available, catalog, info, load, register
+from sweep.datasets.registry import Entry, Header, available, catalog, info, load, register
 
 
 _MARMOUSI_ALIASES = {
@@ -65,14 +65,21 @@ def load_marmousi(name: str = "vp_true"):
 # ---------------------------------------------------------------- embedded
 # Register the embedded demos as first-class registry entries so a single
 # ``load(...)`` covers both demo blobs and downloadable benchmarks.
-def _embedded_marmousi(*, name: str = "vp_true") -> dict[str, Any]:
-    vp = load_marmousi(name)
+# The model is chosen with ``preset``: ``load`` itself has a ``name`` parameter,
+# so a loader argument of that name could never be passed through it. ``name`` is
+# the keyword of releases up to 0.3.7; sweepx passes it to ``Entry.loader``. It
+# still works there and, as in those releases, returns every model as ``vp``.
+def _embedded_marmousi(*, preset: str = "vp_true", name: str | None = None) -> dict[str, Any]:
+    preset = preset if name is None else name
+    preset = _MARMOUSI_ALIASES.get(preset, preset)
+    model = load_marmousi(preset)
+    field = preset.split("_")[0] if name is None else "vp"      # "vp", "vs" or "rho"
     dh = (MARMOUSI_DH, MARMOUSI_DH)
-    return {"vp": vp, "dh": dh, "units": MARMOUSI_UNITS, "presets": available_marmousi()}
+    return {field: model, "dh": dh, "units": MARMOUSI_UNITS, "presets": available_marmousi()}
 
 
-def _embedded_overthrust2d(*, name: str = "true") -> dict[str, Any]:
-    vp = load_overthrust_2d(name)
+def _embedded_overthrust2d(*, preset: str = "true", name: str | None = None) -> dict[str, Any]:
+    vp = load_overthrust_2d(preset if name is None else name)
     dh = (OVERTHRUST_2D_DH, OVERTHRUST_2D_DH)
     return {"vp": vp, "dh": dh, "units": OVERTHRUST_2D_UNITS, "presets": available_overthrust_2d()}
 
@@ -94,11 +101,17 @@ register(Entry(
 
 # Side-effect import: registers all downloadable benchmark entries.
 from sweep.datasets import _benchmarks as _benchmarks  # noqa: E402,F401
+from sweep.datasets import _open_data as _open_data  # noqa: E402,F401
+from sweep.datasets._headers import HEADERS as _HEADERS  # noqa: E402
+
+for _key, _header in _HEADERS.items():
+    info(*_key).header = _header
 
 
 __all__ = [
     # unified registry API
     "Entry",
+    "Header",
     "register",
     "available",
     "catalog",

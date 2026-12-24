@@ -34,6 +34,8 @@ CASES = {
     "elastic2d": ("elastic2d", False, ()),
     "elastic_tti_sg2d": ("elastic_tti_sg2d", False, ()),
     "acoustic_vti_1st_2d": ("acoustic_vti_1st_2d", False, ()),
+    "acoustic1st2d": ("acoustic1st2d", False, ()),
+    "acoustic1st3d": ("acoustic1st3d", False, ()),
     "born2d": ("acoustic_born2d", True, ()),
     "das2d": ("das2d", False, ()),
     "elastic_tti_2nd2d": ("elastic_tti_2nd2d", False, ()),

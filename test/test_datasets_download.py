@@ -208,11 +208,11 @@ def test_every_download_entry_pins_a_sha256(tmp_path, monkeypatch):
     monkeypatch.setattr(_cache, "download", record)
     entries = [datasets.info(n, v) for n, v in datasets.available()]
     entries = [e for e in entries if e.loader.__module__ == _benchmarks.__name__]
-    assert len(entries) == 8
+    assert len(entries) == 9
     for e in entries:
         with pytest.raises(_Stop):
             e.loader()
-    assert len(calls) == 7  # the two marmousi entries share one tarball
+    assert len(calls) == 8  # the two marmousi entries share one tarball
     for name, (urls, kw) in calls.items():
         assert urls and not isinstance(urls, str), name
         assert len(kw.get("sha256") or "") == 64, name
@@ -229,6 +229,7 @@ def test_every_download_entry_pins_a_sha256(tmp_path, monkeypatch):
     assert calls["SEG14.Vpsmoothstarting.segy"][0] == (_benchmarks._CHEVRON_URL + "SEG14.Vpsmoothstarting.segy",)
     assert all(len(s) == 64 for s in _benchmarks._CHEVRON_SHA256.values())
     assert all(len(s) == 64 for _, _, s in _benchmarks._CHEVRON_PARTS)
+    assert all(len(s) == 64 for _, s in _benchmarks._VIKING_FILES.values())
 
 
 # ---------------------------------------------------------- overthrust 3d
@@ -522,6 +523,89 @@ def test_chevron_refuses_gathers_whose_headers_disagree(small_chevron, fake_net,
         datasets.load("chevron-fwi-2014", fields=("data",), shots=1)
 
 
+# ------------------------------------------------------------------ viking
+@pytest.fixture
+def small_viking(monkeypatch, tmp_path, fake_net):
+    """A 4-shot, 3-channel, 5-sample Viking set with a longer step after shot 1, on every host."""
+    nshot, nrec, nt = 4, 3, 5
+    monkeypatch.setattr(_benchmarks, "_VIKING_NSHOT", nshot)
+    monkeypatch.setattr(_benchmarks, "_VIKING_NREC", nrec)
+    monkeypatch.setattr(_benchmarks, "_VIKING_NT", nt)
+    monkeypatch.setattr(_benchmarks, "_VIKING_GAPS", ((1, 50.0),))
+    monkeypatch.setenv("SWEEP_DATASETS_CACHE", str(tmp_path / "cache"))
+    sx = [3237, 3262, 3337, 3362]
+    data = (np.arange(nshot * nrec * nt).reshape(nshot, nrec, nt) / 8.0 - 3.0).astype(np.float32)
+    hdrs = [{8: (">i", i + 3), 12: (">i", j + 1), 70: (">h", 1), 72: (">i", sx[i]), 80: (">i", sx[i] - 3237 + 25 * j)}
+            for i in range(nshot) for j in range(nrec)]
+    files = {"seismic.segy": _segy(data.reshape(-1, nt), hdrs, 4000),
+             "FarField.dat": b" -1.5e-02 \n  3.0 \n  2.5e-01 \n"}
+    monkeypatch.setattr(_benchmarks, "_VIKING_FILES",
+                        {n: (_benchmarks._VIKING_FILES[n][0], _sha(b)) for n, b in files.items()})
+    routes, fetched = fake_net
+    for n, b in files.items():
+        for folder in _benchmarks._VIKING_FILES[n][0]:
+            routes[folder + n] = (200, b)
+    return files, data.transpose(0, 2, 1), np.array(sx, dtype=float), routes, fetched
+
+
+def test_viking_loads_every_field(small_viking):
+    _, data, sx, _, fetched = small_viking
+    out = datasets.load("viking")
+    np.testing.assert_array_equal(out["data"], data)
+    np.testing.assert_array_equal(out["wavelet"], np.array([-0.015, 3.0, 0.25], np.float32))
+    assert out["data"].dtype == out["wavelet"].dtype == np.float32
+    g = out["geometry"]
+    np.testing.assert_array_equal(g["source_x"], sx)
+    np.testing.assert_array_equal(g["receiver_x"], sx[:, None] - 3237.0 + 25.0 * np.arange(3))
+    assert (g["source_depth"], g["receiver_depth"]) == (6.0, 10.0)
+    assert out["dt"] == 0.004 and out["nt"] == 5
+    assert out["wavelet_dt"] == 0.001  # the plot in the release: main peak, sample 43, at 0.04 s
+    assert not {"vp", "vp_init", "dh"} & set(out) and len(fetched) == 2
+    out = datasets.load("viking", shots=[3, 0])
+    np.testing.assert_array_equal(out["data"], data[[3, 0]])
+    assert out["geometry"]["source_x"].tolist() == [sx[3], sx[0]]
+    assert len(fetched) == 2  # second load: from the verified cache
+
+
+def test_viking_fetches_the_gathers_only_when_asked(small_viking):
+    *_, sx, _, fetched = small_viking
+    out = datasets.load("viking", fields=("wavelet",), shots=slice(1, 3))
+    assert "data" not in out and out["geometry"]["source_x"].tolist() == sx[1:3].tolist()
+    assert fetched == [_benchmarks._ZENODO + "23481108/files/FarField.dat"]
+    with pytest.raises(ValueError, match="unknown fields"):
+        datasets.load("viking", fields=("vp",))
+
+
+def test_viking_falls_back_to_hugging_face(small_viking):
+    _, data, _, routes, fetched = small_viking
+    zenodo = _benchmarks._ZENODO + "23481108/files/seismic.segy"
+    routes[zenodo] = (503, b"Service Unavailable")
+    np.testing.assert_array_equal(datasets.load("viking", fields=("data",))["data"], data)
+    assert fetched == [zenodo, _benchmarks._HF + "viking_graben_line12/seismic.segy"]
+
+
+def test_viking_refuses_gathers_whose_headers_disagree(small_viking, monkeypatch):
+    files, *_, routes, _ = small_viking
+    seis = bytearray(files["seismic.segy"])
+    off = 3600 + (1 * 3 + 2) * (240 + 4 * 5) + 80  # gx of shot 1, channel 2
+    seis[off:off + 4] = struct.pack(">i", 999)
+    folders, _ = _benchmarks._VIKING_FILES["seismic.segy"]
+    monkeypatch.setitem(_benchmarks._VIKING_FILES, "seismic.segy", (folders, _sha(bytes(seis))))
+    routes[folders[0] + "seismic.segy"] = (200, bytes(seis))
+    datasets.load("viking", fields=("data",), shots=[0, 2])
+    with pytest.raises(ValueError, match="shot 1"):
+        datasets.load("viking", fields=("data",), shots=1)
+
+
+def test_viking_shot_positions_match_the_acquisition():
+    """The four longer steps put the last shot at 28512 m, its nearest channel 262 m behind."""
+    g = datasets.load("viking", fields=())["geometry"]
+    step = np.diff(g["source_x"])
+    assert {int(i): float(step[i]) for i in np.flatnonzero(step != 25)} == {78: 75.0, 84: 100.0, 442: 100.0, 749: 100.0}
+    assert g["source_x"][[0, -1]].tolist() == [3237.0, 28512.0]
+    assert g["receiver_x"][0, 0] == 0.0 and g["receiver_x"][-1, -1] == 28250.0
+
+
 # ---------------------------------------------------------------- network
 # md5 of the original files, as the Zenodo records publish them
 ZENODO_FILES = {
@@ -634,3 +718,17 @@ def test_chevron_fresh_download_without_the_gathers(tmp_path, monkeypatch):
     assert 1400 < float(out["vp_init"].min()) < 1600 < float(out["vp_init"].max())
     assert out["wavelet"].shape == (1025,)
     assert out["well_log"]["depth"][[0, -1]].tolist() == [1000.0, 2450.0]
+
+
+@network
+@pytest.mark.parametrize("host", ["zenodo.org", "huggingface.co"])
+def test_viking_fresh_download_without_the_gathers(tmp_path, monkeypatch, host):
+    requests = pytest.importorskip("requests")
+    monkeypatch.setenv("SWEEP_DATASETS_CACHE", str(tmp_path))
+    folder = next(f for f in _benchmarks._VIKING_ORIGINALS if host in f)
+    monkeypatch.setitem(_benchmarks._VIKING_FILES, "FarField.dat",
+                        ((folder,), _benchmarks._VIKING_FILES["FarField.dat"][1]))
+    out = datasets.load("viking", fields=("wavelet",))
+    assert "vp_init" not in out and out["wavelet"].shape == (500,)
+    h = requests.head(folder + "seismic.segy", allow_redirects=True, timeout=60)
+    assert h.status_code == 200 and int(h.headers["Content-Length"]) == 749_552_400

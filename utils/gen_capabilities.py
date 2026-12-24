@@ -151,7 +151,7 @@ def fd_rows():
             "topo_eager": bool(getattr(eq, "supports_image_topography", False)),
             "topo_c": has_c and bool(getattr(eq, "supports_image_topography_c", False)),
             "edge_fs_c": has_c and bool(getattr(eq, "supports_per_edge_free_surface_c", False)),
-            "shot_models": eq.ndim == 2 and bool(getattr(eq, "supports_batched_models", False)),
+            "shot_models": bool(getattr(eq, "supports_batched_models", False)),
             "bs_eager": bool(getattr(eq, "supports_boundary_saving_eager", True)),
             "born": next((b for b in (name + "Born", name.replace("3D", "") + "Born3D")
                           if b in names and b != name), None),

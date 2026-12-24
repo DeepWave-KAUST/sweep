@@ -9,6 +9,7 @@ dependencies.
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -45,6 +46,38 @@ def test_every_entry_has_license_and_citation():
         assert e.citation, f"{name}:{variant} missing citation"
 
 
+def test_every_entry_has_a_header():
+    """A user has to know, for example, whether surface multiples were removed."""
+    for name, variant in datasets.available():
+        e = datasets.info(name, variant)
+        cards = {"content", "units"} | ({"processing", "source"} if "data" in e.tags else set())
+        assert cards <= set(e.header), f"{name}:{variant} lacks {cards - set(e.header)}"
+        assert all(e.header.values())
+
+
+def test_every_page_of_the_docs_shows_the_header():
+    """The table "Data header" of each page is the text of ``Entry.header``."""
+    pages = Path(__file__).parents[1] / "docs" / "user-guide" / "datasets"
+    if not pages.is_dir():
+        pytest.skip("no docs beside the tests")
+    for name, variant in datasets.available():
+        page = (pages / f"{name}.md").read_text(encoding="utf-8")
+        for card, text in datasets.info(name, variant).header.items():
+            assert f"| {card} | {text} |" in page, f"{name}.md lacks the card {card!r} of {variant}"
+
+
+def test_load_returns_the_header_and_prints_the_processing_card(capsys, monkeypatch):
+    header = datasets.Header({"content": "Marine records.", "processing": "Multiples were removed."})
+    monkeypatch.setitem(datasets.registry._REGISTRY, ("t", "v"), datasets.Entry(
+        name="t", variant="v", loader=lambda: {}, tags=["data"], header=header))
+    monkeypatch.setattr(datasets.registry, "_ANNOUNCED", set())
+    out = datasets.load("t")
+    assert out["header"]["processing"] == "Multiples were removed."
+    assert "Multiples were removed." in capsys.readouterr().out
+    assert str(out["header"]).splitlines() == ["CONTENT      Marine records.",
+                                               "PROCESSING   Multiples were removed."]
+
+
 def test_embedded_marmousi_loads_offline():
     prob = datasets.load("marmousi", "2d-demo")
     assert prob["vp"].shape == (281, 1361)
@@ -56,6 +89,39 @@ def test_embedded_overthrust2d_loads_offline():
     prob = datasets.load("overthrust", "2d-demo")
     assert prob["vp"].shape == (187, 801)
     assert prob["dh"] == (25.0, 25.0)
+
+
+def test_load_selects_an_embedded_preset():
+    """``preset=`` reaches the demo loaders; the field is keyed by what it is."""
+    d = datasets.load("marmousi", "2d-demo", preset="vp_smooth")
+    np.testing.assert_array_equal(d["vp"], datasets.load_marmousi("vp_smooth"))
+    assert d["name"] == "marmousi"
+
+    d = datasets.load("marmousi", preset="smooth")        # alias, default variant
+    np.testing.assert_array_equal(d["vp"], datasets.load_marmousi("vp_smooth"))
+
+    for field in ("vs", "rho"):
+        d = datasets.load("marmousi", preset=f"{field}_true")
+        np.testing.assert_array_equal(d[field], datasets.load_marmousi(f"{field}_true"))
+        assert "vp" not in d
+
+    d = datasets.load("overthrust", preset="smooth")
+    np.testing.assert_array_equal(d["vp"], datasets.load_overthrust_2d("smooth"))
+
+    for name in ("marmousi", "overthrust"):
+        for preset in datasets.load(name)["presets"]:
+            datasets.load(name, preset=preset)
+        with pytest.raises(KeyError, match="available"):
+            datasets.load(name, preset="nope")
+
+
+def test_embedded_loaders_accept_the_old_name_keyword():
+    """sweepx calls ``info(...).loader(name=<preset>)``, the keyword up to 0.3.7."""
+    marmousi = datasets.info("marmousi", "2d-demo").loader
+    for preset in ("vp_smooth", "vs_true"):
+        np.testing.assert_array_equal(marmousi(name=preset)["vp"], datasets.load_marmousi(preset))
+    d = datasets.info("overthrust", "2d-demo").loader(name="smooth")
+    np.testing.assert_array_equal(d["vp"], datasets.load_overthrust_2d("smooth"))
 
 
 def test_backcompat_helpers():

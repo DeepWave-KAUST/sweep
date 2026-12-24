@@ -55,6 +55,7 @@ from ._invariants import once
 from ._elastic_step_core import _fsd
 from ._free_surface import (
     FS_MOD_SXX,
+    MODULUS_SCALE,
     FS_NEARSURF_O2,
     get_o2_pd,
     near_surface_o2_count,
@@ -303,8 +304,9 @@ class Biot(FirstOrderEquation):
                 # surface sxx with d vz/dz from sigma_zz = 0, (H - lam_u^2 / H) d vx/dx
                 # + C (1 - lam_u / H) div q, and d qz/dz extrapolated linearly from below
                 qz_z_surf = 2.0 * qz_z.roll(-1, -2) - qz_z.roll(-2, -2)
-                surf = sxx_old + dt * (once(inv, "fs_4mu(lam+mu)", lambda: 4.0 * mu * (lam_u + mu)) * vx_x
-                                       + once(inv, "fs_2muc", lambda: 2.0 * mu * c) * (qx_x + qz_z_surf)) / hmod
+                surf = sxx_old + dt * (once(inv, "fs_4mu(lam+mu)", lambda: (4.0 * MODULUS_SCALE) * mu * (lam_u + mu)) * vx_x
+                                       + once(inv, "fs_2muc", lambda: (2.0 * MODULUS_SCALE) * mu * c) * (qx_x + qz_z_surf)
+                                       ) / once(inv, "fs_h", lambda: MODULUS_SCALE * hmod)
                 sxx = overwrite_top_row(sxx, surf, halo, axis=-2)
             szz = zero_top_row(szz, halo, axis=-2)
             p = zero_top_row(p, halo, axis=-2)

@@ -87,6 +87,64 @@ def point_taps(coord, method, halfwidth=None):
     return cells, w.reshape(-1)
 
 
+def _many_taps(coords, method, halfwidth=None):
+    """:func:`point_taps` of every row of ``coords`` ``(N, ndim)`` at once:
+    ``(cells (T, ndim) int64, weights (T,), counts (N,))``, the taps of the
+    points one after the other, ``counts`` taps each.  Cells and weights are
+    those of :func:`point_taps`, bit for bit: the same expressions, evaluated
+    on arrays."""
+    coords = np.asarray(coords, np.float64)
+    N, ndim = coords.shape
+    nearest = np.rint(coords)
+    on = np.abs(coords - nearest) < EPS
+    k = 2 if method == "linear" else 2 * halfwidth
+    # Off-grid taps of every off-grid coordinate (taps_1d, vectorised).
+    x = coords[~on]
+    base = np.floor(x).astype(np.int64)
+    if method == "linear":
+        idx_off = base[:, None] + np.arange(2, dtype=np.int64)
+        f = x - base
+        w_off = np.stack([1.0 - f, f], axis=-1)
+    else:
+        r = halfwidth
+        idx_off = base[:, None] + np.arange(1 - r, r + 1, dtype=np.int64)
+        d = idx_off - x[:, None]
+        beta = _HICKS_BETA[r - 1]
+        w_off = np.sinc(d) * np.i0(beta * np.sqrt(1.0 - (d / r) ** 2)) / np.i0(beta)
+    idx_all = np.zeros((N, ndim, k), np.int64)
+    w_all = np.zeros((N, ndim, k))
+    idx_all[~on] = idx_off
+    w_all[~on] = w_off
+    idx_all[on, 0] = nearest[on].astype(np.int64)
+    w_all[on, 0] = 1.0
+    # Points with the same axes on the grid share a tap layout.
+    pattern = (on * (1 << np.arange(ndim))).sum(axis=1)
+    sizes = np.where(on, 1, k)
+    counts = sizes.prod(axis=1)
+    starts = np.zeros(N + 1, np.int64)
+    np.cumsum(counts, out=starts[1:])
+    cells = np.empty((int(starts[-1]), ndim), np.int64)
+    weights = np.empty(int(starts[-1]))
+    for pat in np.unique(pattern):
+        pts = np.flatnonzero(pattern == pat)
+        ks = [int(v) for v in sizes[pts[0]]]
+        G = len(pts)
+        shape = (G, *ks)
+        parts = []
+        for a in range(ndim):
+            view = [G] + [1] * ndim
+            view[1 + a] = ks[a]
+            parts.append(np.broadcast_to(idx_all[pts, a, :ks[a]].reshape(view), shape))
+        c = np.stack(parts, axis=-1).reshape(G, -1, ndim)       # meshgrid "ij"
+        w = w_all[pts, 0, :ks[0]]
+        for a in range(1, ndim):                                # multiply.outer
+            w = w[..., None] * w_all[pts, a, :ks[a]].reshape((G,) + (1,) * a + (ks[a],))
+        where = starts[pts][:, None] + np.arange(c.shape[1])
+        cells[where] = c
+        weights[where] = w.reshape(G, -1)
+    return cells, weights, counts
+
+
 def _as_numpy(coords):
     if torch.is_tensor(coords):
         return coords.detach().cpu().numpy()
@@ -201,38 +259,63 @@ class LocationPlan:
         """Per shot, the distinct grid points ``points`` spread over (padded to
         the widest shot with copies of its first one), and for every original
         point its taps: flat index ``shot * n_grid + j`` and weight, ``(B, n,
-        Kmax)``, padded taps weighing 0."""
-        B, n, _ = points.shape
-        shot_cells, shot_taps = [], []
+        Kmax)``, padded taps weighing 0.
+
+        A shot's grid points are numbered in the order their first tap appears
+        (point by point, each point's taps in :func:`point_taps` order), and
+        the weights are those of :func:`point_taps`, bit for bit; the work is
+        done on whole arrays (:func:`_many_taps`), not point by point.
+        """
+        B, n, ndim = points.shape
+        flat = points.reshape(B * n, ndim)
+        cells, w, counts = _many_taps(flat, self.method, self.halfwidth)
+        starts = np.zeros(B * n + 1, np.int64)
+        np.cumsum(counts, out=starts[1:])
+        if not self._all_inside(cells):
+            # The message names the first point (shot, then point) with a bad
+            # tap, exactly as a point-by-point check would.
+            for p in range(B * n):
+                self._check(cells[starts[p]:starts[p + 1]], role, p // n, p % n, flat[p])
+        span = self._hi - self._lo + 1
+        shot_cells, local = [], np.empty(len(cells), np.int64)
         for b in range(B):
-            seen, cells, taps = {}, [], []
-            for i in range(n):
-                c, w = point_taps(points[b, i], self.method, self.halfwidth)
-                self._check(c, role, b, i, points[b, i])
-                idx = []
-                for cell in map(tuple, c):
-                    j = seen.get(cell)
-                    if j is None:
-                        j = seen[cell] = len(cells)
-                        cells.append(cell)
-                    idx.append(j)
-                taps.append((np.asarray(idx, np.int64), w))
-            shot_cells.append(cells)
-            shot_taps.append(taps)
+            s, e = starts[b * n], starts[(b + 1) * n]
+            key = np.ravel_multi_index(tuple((cells[s:e] - self._lo).T), span)
+            _, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+            order = np.argsort(first, kind="stable")        # by first appearance
+            rank = np.empty_like(order)
+            rank[order] = np.arange(len(order))
+            local[s:e] = rank[inverse.reshape(-1)]
+            shot_cells.append(cells[s:e][first[order]])
         n_grid = max(len(c) for c in shot_cells)
-        kmax = max(len(t[0]) for taps in shot_taps for t in taps)
+        kmax = int(counts.max())
         grid = np.empty((B, n_grid, self.ndim), np.int64)
-        index = np.zeros((B, n, kmax), np.int64)
-        weight = np.zeros((B, n, kmax))
-        for b in range(B):
-            cells = np.asarray(shot_cells[b], np.int64)
-            grid[b, :len(cells)] = cells
-            grid[b, len(cells):] = cells[0]
-            for i, (idx, w) in enumerate(shot_taps[b]):
-                index[b, i, :len(idx)] = b * n_grid + idx
-                index[b, i, len(idx):] = b * n_grid
-                weight[b, i, :len(w)] = w
-        return grid, index, weight
+        for b, c in enumerate(shot_cells):
+            grid[b, :len(c)] = c
+            grid[b, len(c):] = c[0]
+        point = np.repeat(np.arange(B * n), counts)
+        slot = np.arange(len(cells)) - starts[point]
+        offset = (point // n) * n_grid
+        index = np.repeat(np.arange(B, dtype=np.int64) * n_grid, n * kmax).reshape(B * n, kmax)
+        index[point, slot] = offset + local
+        weight = np.zeros((B * n, kmax))
+        weight[point, slot] = w
+        return grid, index.reshape(B, n, kmax), weight.reshape(B, n, kmax)
+
+    def _all_inside(self, cells):
+        """Whether every tap of ``cells`` ``(T, ndim)`` is inside the grid and
+        not above the topography (False also when the topography lookup
+        fails, which the point-by-point check then reports)."""
+        if (cells < self._lo).any() or (cells > self._hi).any():
+            return False
+        if self._topography is None:
+            return True
+        topo = self._topography
+        try:
+            surf = topo[cells[:, 0]] if self.ndim == 2 else topo[cells[:, 1], cells[:, 0]]
+        except IndexError:
+            return False
+        return not (cells[:, -1] < surf).any()
 
     # -- the call -------------------------------------------------------------
     def grid_sources(self, like):

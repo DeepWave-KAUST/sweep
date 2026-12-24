@@ -64,6 +64,7 @@ from ._cpml import Strips, cpml_update
 from ._invariants import once
 from .cuda_layout import CUDALayoutSpec
 from .fields import FieldSpec, ModelSpec
+from ._free_surface import fs_tangential_modulus
 from ._registry import register_equation
 
 
@@ -250,7 +251,7 @@ def step_curv_asym(
         dvt_xi, m_txzx = cpml_update(dvt_xi, m_txzx, ax, bx, (v_t, k["kx"], d_xi))
         # d(v.t)/ds = eps'_11 + v . dt/ds  ->  subtract the curvature term
         eps_tt = inv_len * dvt_xi - (vx * geom["tau_x"] + vz * geom["tau_z"])
-        m_surf = once(invariants, "fs_coef", lambda: 4.0 * lame_mu * (lame_lambda + lame_mu) / lame_lambda_2mu)
+        m_surf = once(invariants, "fs_coef", lambda: fs_tangential_modulus(lame_lambda, lame_mu, lame_lambda_2mu))
         a_surf = m_surf * eps_tt
         mask = geom["surf_mask"]
         rate_xx = rate_xx + mask * (a_surf * inv_len2 - rate_xx)
@@ -377,6 +378,7 @@ class ElasticCurvilinear(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
                   grid="curvilinear", purpose="forward", parameterization=None, ndim=2)
 

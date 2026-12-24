@@ -114,7 +114,23 @@ nav:
               - Whole Earth: user-guide/sem-globe.md
           - Domain decomposition: user-guide/parallel.md
       - Data and tools:
-          - Datasets: user-guide/datasets.md
+          - Datasets:
+              - Overview: user-guide/datasets.md
+              - Marmousi: user-guide/datasets/marmousi.md
+              - Marmousi2: user-guide/datasets/marmousi2.md
+              - SEG/EAGE Overthrust: user-guide/datasets/overthrust.md
+              - SEG/EAGE Salt: user-guide/datasets/seg-eage-salt.md
+              - BP 2004: user-guide/datasets/bp-2004.md
+              - BP 2007 TTI: user-guide/datasets/bp-2007-tti.md
+              - Hess VTI: user-guide/datasets/hess-vti.md
+              - Chevron 2014 FWI: user-guide/datasets/chevron-fwi-2014.md
+              - Viking Graben Line 12: user-guide/datasets/viking.md
+              - Romanche: user-guide/datasets/romanche.md
+              - Utah FORGE: user-guide/datasets/utah-forge.md
+              - Poland Line 001: user-guide/datasets/poland-line-001.md
+              - Sudbury LN182: user-guide/datasets/sudbury-ln182.md
+              - Kentland: user-guide/datasets/kentland.md
+              - SubRidge: user-guide/datasets/subridge.md
           - CLI: user-guide/cli.md
           - AI assistants (Agent Skills): user-guide/agent-skills.md
       - Extending:
@@ -200,6 +216,9 @@ nav:
               - Attenuation · visco-elastic in 3-D: notebooks/sem/59_sem_visco_elastic3d.ipynb
               - Anisotropy · VTI and TTI in 3-D: notebooks/sem/60_sem_tti3d.ipynb
               - Interfaces · a curved sea floor in 3-D: notebooks/sem/61_sem_seafloor3d.ipynb
+              - Graded mesh · taller rows where the rock is faster: notebooks/sem/62_sem_graded_mesh.ipynb
+              - Doubling layers · wider elements where the rock is faster: notebooks/sem/63_sem_doubling_layers.ipynb
+              - SPECFEM2D input · reading a case and running it as it is: notebooks/sem/64_sem_specfem2d_input.ipynb
               - Whole Earth · PREM seismograms on a cubed sphere: notebooks/sem/105_sem_global_prem.ipynb
               - Whole Earth · seismograms with attenuation: notebooks/sem/106_sem_global_attenuation.ipynb
               - Whole Earth · seismograms with transverse isotropy: notebooks/sem/107_sem_global_transverse_isotropy.ipynb
@@ -306,3 +325,4 @@ nav:
           - Meshes, basis and C-PML: api/sem/mesh.md
           - SEMPropagator: api/sem/low_level.md
           - Parallel (DD): api/sem/parallel.md
+          - SPECFEM2D input: api/sem/io.md

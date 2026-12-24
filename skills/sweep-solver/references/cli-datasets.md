@@ -39,7 +39,8 @@ sweep datasets download bp-2004 --downsample 2 4      # per-axis (dz, dx) decima
 ## 2. `sweep.datasets` in Python
 
 `load(name, variant=None, **kwargs)` returns a dict: always `vp` (float32 ndarray, depth first),
-`dh` (per-axis spacing, model order), `name`, `variant`, `citation`, `license`; downloads also
+`dh` (per-axis spacing, model order), `name`, `variant`, `citation`, `license`, `header` (what the data are,
+processing, wavelet, units: read `print(d["header"])` before modelling); downloads also
 give suggested `dt`, `nt`; multi-parameter models add fields (`marmousi2`: `vs`, `rho`;
 `bp-2007-tti`: `epsilon`, `delta`, `theta`; `hess-vti`: `epsilon`, `delta`).
 
@@ -85,10 +86,23 @@ assert vp_t.shape == (71, 341) and dh_small == (50.0, 50.0)
 | `bp-2007-tti` | `2d-tti` | download | 1801 x 12596 @ 6.25 m | courtesy of BP |
 | `hess-vti` | `2d-vti` | cache / manual only | 1500 x 3617 | Hess "AS IS" |
 | `chevron-fwi-2014` | `2d-elastic-data` | download (shot data, 3.8 GB) | 1600 shots; `vp_init` only, no true model | Chevron DLA |
+| `viking` | `2d-marine-data` | download (field data, 750 MB) | 1001 shots; no model | public domain |
+| `utah-forge` | `2d-land-data` (default), `3d-land-data` | download (land field data) | 166 / 1106 shots; no model | CC-BY-4.0 |
+| `poland-line-001` | `2d-land-data` | download (land field data, 0.4 GB) | 251 shots; no model | public domain |
+| `romanche` | `2d-marine-data` | download (marine field data, 13 MB per shot) | 3568 shots, offsets to 12 km, surface multiples removed; no model | CC-BY-4.0 |
+| `sudbury-ln182` | `2d-land-data` | download (land field data, 30 MB per shot) | 500 shots; no model | CC-BY-4.0 |
+| `kentland` | `2d-land-data` | download (land field data, 1.9 GB) | 1298 shots; no model | CC-BY-4.0 |
+| `subridge` | `3d-global-model` (default), `3d-global-data` | download | 71 x 401 x 801 elastic constants; 40 events | CC-BY-4.0 |
 
 `chevron-fwi-2014` returns `data` `(nshots, 2001, 321)`, `vp_init`, `wavelet`, `well_log` and
-`geometry` instead of `vp`; `fields=` and `shots=` limit what is read. Sigsbee, SEAM and
-OpenFWI are intentionally not bundled (licences).
+`geometry` instead of `vp`; `fields=` and `shots=` limit what is read. `viking` works the same way: `data`
+`(nshots, 1500, 120)`, `wavelet` (1 ms) and `geometry`, no velocity model.
+`utah-forge`, `poland-line-001`, `sudbury-ln182` and `kentland` return `data` `(nshots, nt, nrec)` and `geometry` (surveyed
+`source_x/y/elevation`, `receiver_x/y/elevation`) and no velocity model (`utah-forge` adds
+`vrms`); `utah-forge:3d-land-data` needs `shots=` and the `unzip` program; `romanche` and
+`sudbury-ln182` need `shots=`. `subridge` returns `c` (Pa), `rho`,
+`depth`, `lat`, `lon`; its `3d-global-data` needs `events=`. Sigsbee, SEAM, OpenFWI, Sleipner and
+Volve are intentionally not bundled (licence or gated download).
 
 ## 4. Cache, downloads, licences
 

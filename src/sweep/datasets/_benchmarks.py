@@ -1,4 +1,4 @@
-"""Downloadable full-size benchmark velocity models, and one synthetic data set.
+"""Downloadable full-size benchmark velocity models, and two data sets (one synthetic, one field).
 
 Every entry here fetches its files on first use and caches them under
 ``sweep.datasets._cache.cache_root()``. Each file is pinned by the sha256 of
@@ -18,7 +18,9 @@ back. ``overthrust`` falls back to the HDF5 copy of the model on Zenodo.
 the original files placed in the cache by hand. ``chevron-fwi-2014`` (shot
 gathers, starting model, wavelet and well log; no true model) is re-hosted on
 Hugging Face only, and is otherwise extracted from the bucket's original
-archive as the Internet Archive captured it.
+archive as the Internet Archive captured it. ``viking`` (field shot gathers and
+far-field signature; no true model) is on Zenodo, Hugging Face and the bucket
+like the models.
 
 Licensing summary (see CATALOG.md for the full audit):
 
@@ -30,6 +32,7 @@ Licensing summary (see CATALOG.md for the full audit):
 * ``chevron-fwi-2014`` — Chevron Data License Agreement: "AS IS", passed on
   only with all of its documentation (the Hugging Face folder carries it),
   acknowledge Chevron.
+* ``viking`` — public domain, cite.
 
 Not included:
 
@@ -464,20 +467,29 @@ def _scaled(v: np.ndarray, scalar: np.ndarray) -> np.ndarray:
     return np.where(s > 0, v * s, v / -s)
 
 
-def _read_chevron_shots(segy: Path, shots: np.ndarray) -> np.ndarray:
-    """``(len(shots), nt, nrec)`` float32 pressure; checks each shot's headers against the documented geometry."""
-    nshot, nrec, nt = _CHEVRON_NSHOT, _CHEVRON_NREC, _CHEVRON_NT
+def _select_shots(nshot: int, shots) -> np.ndarray:
+    """0-based shot indices from ``shots``: None (all), an int, a sequence or a slice."""
+    idx = np.arange(nshot)
+    if shots is None:
+        return idx
+    return idx[shots] if isinstance(shots, slice) else idx[np.atleast_1d(np.asarray(shots, dtype=np.int64))]
+
+
+def _read_shots(segy: Path, shots: np.ndarray, geom: dict[str, Any], *, nshot: int, first_ffid: int) -> np.ndarray:
+    """``(len(shots), nt, nrec)`` float32 gathers of a shot-sorted IBM-float SEG-Y file of ``nshot`` shots.
+
+    Each shot's headers (field record number, source and receiver x) are checked against ``geom``.
+    """
+    nrec, nt, dt_us = geom["receiver_x"].shape[1], geom["nt"], round(geom["dt"] * 1e6)
     with open(segy, "rb") as f:
         f.seek(3200)
         binhdr = f.read(400)
-    dt_us, ns, fmt = (struct.unpack(">h", binhdr[o:o + 2])[0] for o in (16, 20, 24))
+    got_dt, ns, fmt = (struct.unpack(">h", binhdr[o:o + 2])[0] for o in (16, 20, 24))
     tb = 240 + 4 * nt
-    if (fmt, ns, dt_us) != (1, nt, round(_CHEVRON_DT * 1e6)) or os.path.getsize(segy) != 3600 + nshot * nrec * tb:
-        raise ValueError(f"{segy.name}: format {fmt}, {ns} samples at {dt_us} us, {os.path.getsize(segy)} bytes; "
-                         f"expected IBM float, {nt} samples at {round(_CHEVRON_DT * 1e6)} us, "
-                         f"{3600 + nshot * nrec * tb} bytes")
+    if (fmt, ns, got_dt) != (1, nt, dt_us) or os.path.getsize(segy) != 3600 + nshot * nrec * tb:
+        raise ValueError(f"{segy.name}: format {fmt}, {ns} samples at {got_dt} us, {os.path.getsize(segy)} bytes; "
+                         f"expected IBM float, {nt} samples at {dt_us} us, {3600 + nshot * nrec * tb} bytes")
     raw = np.memmap(segy, dtype=np.uint8, mode="r", offset=3600, shape=(nshot, nrec, tb))
-    geom = _chevron_geometry(shots)
     out = np.empty((len(shots), nt, nrec), dtype=np.float32)
     for k, i in enumerate(shots):
         blk = np.ascontiguousarray(raw[i])
@@ -485,7 +497,7 @@ def _read_chevron_shots(segy: Path, shots: np.ndarray) -> np.ndarray:
         word = lambda a, b, t: np.ascontiguousarray(h[:, a:b]).view(t).ravel()  # noqa: E731
         scalco = word(70, 72, ">i2")
         sx, gx = _scaled(word(72, 76, ">i4"), scalco), _scaled(word(80, 84, ">i4"), scalco)
-        if not ((word(8, 12, ">i4") == i + 1).all() and (sx == geom["source_x"][k]).all()
+        if not ((word(8, 12, ">i4") == i + first_ffid).all() and (sx == geom["source_x"][k]).all()
                 and (gx == geom["receiver_x"][k]).all()):
             raise ValueError(f"{segy.name}: trace headers of shot {i} do not match the documented geometry")
         out[k] = _formats._segy_decode(blk[:, 240:], 1, nt).T
@@ -498,16 +510,14 @@ def _load_chevron_fwi_2014(*, fields: Sequence[str] = _CHEVRON_FIELDS, shots=Non
     unknown = sorted(set(fields) - set(_CHEVRON_FIELDS))
     if unknown:
         raise ValueError(f"unknown fields {unknown}; choose from {list(_CHEVRON_FIELDS)}")
-    idx = np.arange(_CHEVRON_NSHOT)
-    if shots is not None:
-        idx = idx[shots] if isinstance(shots, slice) else idx[np.atleast_1d(np.asarray(shots, dtype=np.int64))]
-    out: dict[str, Any] = {"dh": _CHEVRON_DH, "dt": _CHEVRON_DT, "nt": _CHEVRON_NT,
-                           "geometry": _chevron_geometry(idx)}
+    idx = _select_shots(_CHEVRON_NSHOT, shots)
+    geom = _chevron_geometry(idx)
+    out: dict[str, Any] = {"dh": _CHEVRON_DH, "dt": _CHEVRON_DT, "nt": _CHEVRON_NT, "geometry": geom}
     if "vp_init" in fields:
         out["vp_init"] = _formats.read_model(_chevron_file("SEG14.Vpsmoothstarting.segy"), shape=_CHEVRON_VP_SHAPE)
     if "data" in fields:
         gz = _chevron_file("SEG14.Pisoelastic.segy.gz")
-        out["data"] = _read_chevron_shots(_formats.gunzip(gz), idx)
+        out["data"] = _read_shots(_formats.gunzip(gz), idx, geom, nshot=_CHEVRON_NSHOT, first_ffid=1)
     if "wavelet" in fields:
         lines = _chevron_file("Wavelet.txt").read_text().split("\n")[1:]
         out["wavelet"] = np.array([float(v) for v in lines if v.strip()], dtype=np.float32)
@@ -516,6 +526,68 @@ def _load_chevron_fwi_2014(*, fields: Sequence[str] = _CHEVRON_FIELDS, shots=Non
         rows = re.findall(r"Depth\s*=\s*([-\d.]+)\s+Vp\s*=\s*([-\d.]+)", _chevron_file("SEG14.Vplog").read_text())
         log = np.array(rows, dtype=np.float64)
         out["well_log"] = {"x": 39375.0, "depth": log[:, 0], "vp": log[:, 1].astype(np.float32)}
+    return out
+
+
+# ======================================================================
+# Mobil AVO Viking Graben Line 12 — field data, public domain (terms of use on
+# its SEG wiki page); cite Keys & Foster (1998).
+# The original files are re-hosted on Zenodo (doi:10.5281/zenodo.23481108) and
+# Hugging Face.  The release has no velocity model.
+#   seismic.segy: raw pressure gathers, IBM float, 1001 shots x 120 channels x
+#     1500 samples @ 4 ms, traces sorted by shot (FFID 3-1003).  Shots every
+#     25 m from x = 3237 m but for four longer steps; the streamer trails on
+#     the -x side at offsets -3237 to -262 m, so channel 0 is the farthest.
+#     The headers give the streamer depth (10 m) but leave the source depth at
+#     zero; 6 m is the acquisition value.
+#   FarField.dat: far-field source signature, one sample per line @ 1 ms (the
+#     plot FarField.jpg of the release has the main peak at 0.04 s, sample 43).
+# ======================================================================
+_VIKING = "viking_graben_line12"
+_VIKING_ORIGINALS = (_ZENODO + "23481108/files/", _HF + "viking_graben_line12/",
+                     _S3 + "Mobil_Avo_Viking_Graben_Line_12/")
+_VIKING_FILES = {  # name: (folders that serve it, sha256)
+    "seismic.segy": (_VIKING_ORIGINALS, "64cbb49796b940717c57cddf5c7e0130b56df7061009a770565bdd0978cfccf3"),
+    "FarField.dat": (_VIKING_ORIGINALS, "ed57339125285905933984a4518ada58ad41b0697d2cdc43c1bf48412144a1df"),
+}
+_VIKING_NSHOT, _VIKING_NREC, _VIKING_NT = 1001, 120, 1500
+_VIKING_DT = 0.004
+_VIKING_GAPS = ((78, 50.0), (84, 75.0), (442, 75.0), (749, 75.0))  # (shot, metres beyond 25 to the next shot)
+_VIKING_FIELDS = ("data", "wavelet")
+
+
+def _viking_file(name: str) -> Path:
+    folders, sha = _VIKING_FILES[name]
+    return _cache.download(tuple(f + name for f in folders), _cache.cache_path(_VIKING, name), sha256=sha)
+
+
+def _viking_geometry(shots: np.ndarray) -> dict[str, Any]:
+    sx = 3237.0 + 25.0 * shots.astype(np.float64)
+    for shot, extra in _VIKING_GAPS:
+        sx[shots > shot] += extra
+    return {
+        "source_x": sx,
+        "receiver_x": sx[:, None] - 3237.0 + 25.0 * np.arange(_VIKING_NREC, dtype=np.float64),
+        "source_depth": 6.0,
+        "receiver_depth": 10.0,
+        "dt": _VIKING_DT,
+        "nt": _VIKING_NT,
+    }
+
+
+def _load_viking(*, fields: Sequence[str] = _VIKING_FIELDS, shots=None) -> dict[str, Any]:
+    """``shots``: 0-based shot indices (int, sequence or slice) of the gathers and geometry; default all 1001."""
+    unknown = sorted(set(fields) - set(_VIKING_FIELDS))
+    if unknown:
+        raise ValueError(f"unknown fields {unknown}; choose from {list(_VIKING_FIELDS)}")
+    idx = _select_shots(_VIKING_NSHOT, shots)
+    geom = _viking_geometry(idx)
+    out: dict[str, Any] = {"dt": _VIKING_DT, "nt": _VIKING_NT, "geometry": geom}
+    if "data" in fields:
+        out["data"] = _read_shots(_viking_file("seismic.segy"), idx, geom, nshot=_VIKING_NSHOT, first_ffid=3)
+    if "wavelet" in fields:
+        out["wavelet"] = np.array(_viking_file("FarField.dat").read_text().split(), dtype=np.float32)
+        out["wavelet_dt"] = 0.001  # not the 4 ms of the gathers
     return out
 
 
@@ -580,6 +652,14 @@ def _register_all() -> None:
         citation="Chevron (2014), SEG 2014 FWI workshop 2-D isotropic elastic marine synthetic; acknowledge Chevron",
         license="Chevron Data License Agreement: AS IS; pass on only with all its documentation; acknowledge Chevron.",
         kind="download", redistributable=False, tags=["2d", "elastic", "marine", "data"],
+    ))
+    register(Entry(
+        name="viking", variant="2d-marine-data", loader=_load_viking,
+        description="Mobil AVO Viking Graben Line 12 field data: 1001 shots x 120 channels x 6 s (2-D streamer), "
+                    "and the far-field signature. Field data: no velocity model.",
+        citation="Keys & Foster (1998), SEG Open File Publications No. 4, DOI 10.1190/1.9781560802082.ch1",
+        license="Public domain (SEG wiki terms of use); cite.",
+        kind="download", redistributable=True, tags=["2d", "marine", "field", "data"],
     ))
 
 

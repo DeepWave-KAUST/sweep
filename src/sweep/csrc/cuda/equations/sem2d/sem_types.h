@@ -52,6 +52,22 @@ struct SemForwardInput {
     int n_global = 0;
     int n_rec = 0;
     int ndim = 2;
+    // Per-source wavelets (sweep.sem source encoding, sem2d_src_refresh in
+    // kernels.cuh). EMPTY src_dst = off: the source pattern(s) and the wavelet
+    // are read as above. Otherwise the driver hands a zeroed pattern per source
+    // field and a ones (nt,) wavelet, and every time step (forward, reverse
+    // march, adjoint) first rewrites the pattern rows the sources touch as
+    // sum_j src_w[j] src_wav[src_k[j], n] (most loops in the launch of their
+    // own scratch memsets, src_refresh.h): the kernels' pattern * wavelet[n] is
+    // then the per-source superposition. src_dst (U,) int64 is the flat target
+    // field * (B * n_global) + b * n_global + node (field: the source patterns
+    // in field order), src_ptr (U+1,) int64 its rows into src_w (nnz,) f32 and
+    // src_k (nnz,) int32 (a source each: the long one, read once an entry; the
+    // flat targets can pass 2^31), src_wav (S, nt) f32, the caller's own
+    // wavelets, src_blk (T * S,) f32 scratch: T steps of them time-major,
+    // which the loops refill as they march. The wavelet gradient is then that
+    // of the ones and means nothing.
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input for the 2-D acoustic-potential SEM adjoint (Phase 1, save-all).
@@ -85,6 +101,8 @@ struct SemBackwardInput {
     // --- scalars --------------------------------------------------------------
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0, ndim = 2;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Forward input for the 2-D elastic SEM step (P2, bare, free surface = natural).
@@ -103,6 +121,8 @@ struct SemElasticForwardInput {
     torch::Tensor save_ux, save_uz;                           // (nt, n_global) OPTIONAL for backward
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0, ndim = 2;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Forward input for the 2-D acoustic-potential SEM step WITH C-PML (P3a).
@@ -175,6 +195,17 @@ struct SemAcousticCpmlForwardInput {
     // (sweep.sem.boundary_saving.ring_exact_positions). Empty = none; refused
     // next to an fp32 ring and without bs. Additive.
     torch::Tensor band_edge_idx, band_edge;
+    // cpml_form="element" (AcousticPotentialSEM2D.step_cpml): the inner
+    // memories psi at the band elements' GLL points instead of the nodes.
+    // elem_row (E,) int32: the element's row in psi, or -1; elem_ab (4, nbe,
+    // ngll^2) f32: a_x, b_x, a_z, b_z there; elem_psi (2, B, nbe, ngll^2) f32,
+    // zeroed, updated in place. Non-empty elem_row = the element form: psi_*,
+    // psi_*_n and gx / gz / gax / gaz are not used, and save-all keeps the
+    // w_sum tape (save_psi_* / save_zeta_* refused). Empty = the nodal form.
+    // Single domain only (the DD entries refuse it). Additive.
+    torch::Tensor elem_row, elem_ab, elem_psi;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input for the 2-D acoustic-potential SEM adjoint WITH C-PML (P3b).
@@ -244,6 +275,13 @@ struct SemAcousticCpmlBackwardInput {
     // The exact copy of a bf16 / int8 ring's nodes on the model: see the
     // forward struct. Additive.
     torch::Tensor band_edge_idx, band_edge;
+    // cpml_form="element": elem_row / elem_ab as in the forward struct;
+    // elem_lpsi (2, B, nbe, ngll^2) f32, zeroed, the psi adjoint carried in
+    // place. Non-empty elem_row = the element form (the nodal lpsi_* carries
+    // stay zero). Additive.
+    torch::Tensor elem_row, elem_ab, elem_lpsi;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Forward input for the 2-D elastic SEM WITH the 2nd-order displacement C-PML
@@ -317,6 +355,8 @@ struct SemElasticCpmlForwardInput {
     // time derivative every step, the backward the squared adjoint wavefield
     // M^-1 lambda. EMPTY = off.
     torch::Tensor illum;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Forward input for the 2-D coupled fluid-solid SEM (P4): SPECFEM potential
@@ -443,6 +483,8 @@ struct SemFluidSolidForwardInput {
     // (sweep.sem.boundary_saving.ring_exact_positions). Empty = none; refused
     // next to an fp32 ring and without bs. Additive.
     torch::Tensor band_edge_idx, band_edge;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input for the coupled fluid-solid adjoint (P4). Interleaves the
@@ -552,6 +594,8 @@ struct SemFluidSolidBackwardInput {
     // The exact copy of a bf16 / int8 ring's nodes on the model: see the
     // forward struct. Additive.
     torch::Tensor band_edge_idx, band_edge;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input for the 2-D elastic SEM adjoint WITH C-PML (P3e). The mu_*
@@ -633,6 +677,8 @@ struct SemElasticCpmlBackwardInput {
     // time derivative every step, the backward the squared adjoint wavefield
     // M^-1 lambda. EMPTY = off.
     torch::Tensor illum;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // Backward input for the 2-D elastic SEM adjoint (P2, save-all). Returns
@@ -649,6 +695,8 @@ struct SemElasticBackwardInput {
     torch::Tensor grad_lam, grad_mu, grad_lam2mu, grad_inv_M, grad_wavelet;  // outputs
     double dt = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0, ndim = 2;
+    // per-source wavelets: as in SemForwardInput (EMPTY src_dst = off)
+    torch::Tensor src_dst, src_ptr, src_w, src_k, src_wav, src_blk;
 };
 
 // SEM 2D velocity-stress elastic (ElasticVSSEM2DDeformed and its VTI / TTI /

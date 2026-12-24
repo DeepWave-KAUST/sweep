@@ -129,3 +129,243 @@ def suggest_discretization(
         lambda_min=lam_min, h_elem_x=h_x, h_elem_z=h_z,
         points_per_wavelength=ppw_actual, courant=courant,
     )
+
+
+# ---------------------------------------------------------------------- #
+# Element rows graded with depth: PropSEM's interfaces + interface_elements
+# ---------------------------------------------------------------------- #
+@dataclass
+class SEMGrading:
+    """Flat layers whose element rows grow with the velocity, for :class:`PropSEM`.
+
+    ``interfaces`` and ``interface_elements`` go to PropSEM as they are (``**kwargs``
+    passes both, and ``interface_coarsening`` when the layers are widened too);
+    ``heights`` is each layer's element height, ``widths`` its element width in the
+    model's elements (all 1 unless ``coarsen``) and ``rows`` its model rows
+    ``(top, bottom)``. ``n_rows`` counts the graded mesh's element rows in the model,
+    ``n_rows_uniform`` those of the model at its own element height ``n_order * dh``."""
+
+    interfaces: list | None
+    interface_elements: list | None
+    heights: list
+    rows: list
+    n_rows: int
+    n_rows_uniform: int
+    widths: list | None = None
+
+    @property
+    def kwargs(self) -> dict:
+        """``interfaces=``, ``interface_elements=`` and, with wider layers,
+        ``interface_coarsening=`` for PropSEM (empty: no grading)."""
+        if self.interfaces is None:
+            return {}
+        out = dict(interfaces=self.interfaces, interface_elements=self.interface_elements)
+        if self.widths is not None and any(w != 1 for w in self.widths):
+            out["interface_coarsening"] = list(self.widths)
+        return out
+
+    def __repr__(self) -> str:
+        widths = self.widths or [1] * len(self.heights)
+        lay = ", ".join(f"rows {a}-{b}: {h:.0f} m" + (f" x {w}" if w != 1 else "")
+                        for (a, b), h, w in zip(self.rows, self.heights, widths))
+        return (f"SEMGrading({self.n_rows} element rows instead of {self.n_rows_uniform}; "
+                f"{lay})")
+
+
+def suggest_grading(velocity, dh: float, *, f_max: float | None = None, ppw: float = 5.0,
+                    n_order: int = 4, growth: float = 2.0, topography=None,
+                    coarsen: bool = False) -> SEMGrading:
+    """Grade a PropSEM mesh's element rows with depth, to the slowest wave speed of each row.
+
+    ``velocity`` is the slowest wave speed on the model grid, ``(nz, nx)`` or
+    ``(nz, ny, nx)``: ``vs`` in a solid, ``vp`` in a fluid or an acoustic model; ``v_min``
+    below is its minimum across a row. The rows are merged from the model's own
+    (``n_order * dh`` tall) into flat layers, each at most ``growth`` times taller than
+    the one above, and every row is at most as tall as
+
+    * by default, the resolution the model's own rows give at its slowest speed allows:
+      ``n_order * dh * v_min / min(velocity)`` -- the rows with the slowest speed keep the
+      model's height and the others grow with the speed;
+    * with ``f_max``, ``ppw`` GLL points per shortest wavelength allow:
+      ``n_order * v_min / (f_max * ppw)`` -- then a row may grow wherever ``dh`` is finer
+      than that needs, and where ``dh`` gives fewer points the function warns and keeps
+      the model's rows (a row is never thinner than the model's: laterally the elements
+      keep the model's size).
+
+    Only the element count changes: the time step is set by the smallest GLL spacing,
+    which stays the lateral one. With a ``topography`` (rows, as PropSEM takes it) the
+    first layer reaches below its deepest point.
+
+    ``coarsen=True`` (2-D, ``growth=2``) widens each layer's elements as it heightens
+    them, ``2**k`` of the model's for rows ``2**k`` times taller, through doubling layers
+    (PropSEM's ``interface_coarsening``): fewer elements again, and a layer wider than
+    both its neighbours gets two rows at least, one for each doubling. PropSEM checks
+    that the mesh's width with its absorbing layers takes the doublings.
+    """
+    import warnings
+    import numpy as np
+
+    v = np.asarray(velocity.detach().cpu() if hasattr(velocity, "detach") else velocity,
+                   dtype=np.float64)
+    if v.ndim not in (2, 3):
+        raise ValueError(f"velocity must be (nz, nx) or (nz, ny, nx); got {v.shape}")
+    if not np.isfinite(v).all() or (v <= 0).any():
+        raise ValueError("velocity must be positive everywhere: give the slowest wave speed, "
+                         "vs in a solid and vp in a fluid")
+    if dh <= 0 or ppw <= 0 or (f_max is not None and f_max <= 0) or growth <= 1.0:
+        raise ValueError("dh, f_max and ppw must be positive and growth above 1")
+    if coarsen and growth != 2.0:
+        raise ValueError(f"coarsen=True doubles the element width layer by layer; it needs "
+                         f"growth=2, got {growth}")
+    if coarsen and v.ndim != 2:
+        raise NotImplementedError("coarsen=True (doubling layers) is 2-D only so far")
+    nz = v.shape[0]
+    if (nz - 1) % n_order:
+        raise ValueError(f"(nz - 1) = {nz - 1} must be a multiple of n_order = {n_order}, as "
+                         "PropSEM tiles the grid")
+    n_blocks = (nz - 1) // n_order
+    v_row = v.reshape(nz, -1).min(axis=1)
+    v_blk = np.array([v_row[b * n_order:(b + 1) * n_order + 1].min() for b in range(n_blocks)])
+    if f_max is None:                            # the model's own resolution, everywhere
+        factor = v_blk / v_blk.min()
+    else:                                        # allowed height / the model's element height
+        factor = v_blk / (f_max * ppw * dh)
+    if f_max is not None and (factor < 1.0 - 1e-9).any():
+        b = int(np.argmin(factor))
+        warnings.warn(f"dh = {dh} gives {ppw * factor[b]:.1f} GLL points per wavelength at "
+                      f"rows {b * n_order}-{(b + 1) * n_order} (fewer than ppw = {ppw}); the "
+                      "graded mesh keeps the model's rows there -- refine dh", stacklevel=2)
+    level = np.floor(np.log(np.maximum(factor, 1.0)) / np.log(growth) + 1e-9).astype(int)
+    level = np.maximum(level, 0)
+    first = 0
+    if topography is not None:                   # no interface inside the topography
+        deepest = float(np.max(np.asarray(topography, dtype=np.float64)))
+        first = min(n_blocks, int(np.ceil(deepest / n_order)) + 1)
+        level[:first] = 0
+    for _ in range(2):                           # neighbours at most one level apart
+        for b in range(1, n_blocks):
+            level[b] = min(level[b], level[b - 1] + 1)
+        for b in range(n_blocks - 2, -1, -1):
+            level[b] = min(level[b], level[b + 1] + 1)
+    groups = []                                  # [first block, last block + 1, level]
+    for b in range(n_blocks):                    # (the topography's blocks are all level 0)
+        if groups and groups[-1][2] == int(level[b]):
+            groups[-1][1] = b + 1
+        else:
+            groups.append([b, b + 1, int(level[b])])
+    if len(groups) == 1:
+        if groups[0][2] == 0:
+            h0 = n_order * dh
+            return SEMGrading(None, None, [h0], [(0, nz - 1)], n_blocks, n_blocks)
+        a, b, lev = groups[0]                    # one layer needs an interface: split off a row
+        # (one row of the model's height; widened alike, as the widths may differ by 2 only)
+        groups = [[a, a + 1, lev if coarsen else 0], [a + 1, b, lev]]
+    elements, heights, rows = [], [], []
+    for k, (a, b, lev) in enumerate(groups):
+        q = b - a
+        p = max(1, int(np.ceil(q / growth ** lev - 1e-9)))
+        if coarsen:                              # a doubling at the top and at the bottom
+            above = groups[k - 1][2] if k else lev
+            below = groups[k + 1][2] if k + 1 < len(groups) else lev
+            if lev > above and lev > below:
+                p = max(p, min(2, q))
+        elements.append(p)
+        heights.append(q * n_order * dh / p)
+        rows.append((a * n_order, b * n_order))
+    lateral = v.shape[1:]
+    interfaces = [np.full(lateral, float(r0)) for r0, _ in rows[1:]]
+    widths = [2 ** lev for _, _, lev in groups] if coarsen else None
+    return SEMGrading(interfaces, elements, heights, rows, int(sum(elements)), n_blocks,
+                      widths)
+
+
+# ---------------------------------------------------------------------- #
+# A run's discretization, checked before it starts
+# ---------------------------------------------------------------------- #
+# The leapfrog's Courant limit, v dt / (smallest GLL spacing), n_order = 4, measured on a
+# homogeneous model with no absorbing layer over 4000 steps (2000 in 3-D): 2-D acoustic
+# stable at 0.60 and not at 0.65, 2-D elastic (vp / vs = 1.8) stable at 0.65, 3-D acoustic
+# stable at 0.45 and not at 0.50. Deformed elements bring it down a little.
+COURANT_LIMIT = {2: 0.6, 3: 0.45}
+
+
+@dataclass
+class SEMCheck:
+    """What :meth:`PropSEM.check_discretization` found: the fewest GLL points per
+    shortest wavelength in any element, and the largest Courant number, each with its
+    element's centre in grid indices ``(ix, [iy,] iz)``; ``dt_limit`` is the Courant
+    limit's time step, ``warnings`` the problems found (empty: none)."""
+
+    points_per_wavelength: float
+    ppw_at: tuple
+    courant: float
+    courant_at: tuple
+    courant_limit: float
+    dt: float
+    dt_limit: float
+    f_max: float
+    warnings: list
+
+    def __repr__(self) -> str:
+        at = lambda c: "(" + ", ".join(f"{v:.0f}" for v in c) + ")"
+        return (f"SEMCheck({self.points_per_wavelength:.1f} points per wavelength at "
+                f"{self.f_max:g} Hz, fewest at {at(self.ppw_at)}; Courant {self.courant:.2f} "
+                f"(limit {self.courant_limit}) at {at(self.courant_at)}, dt {self.dt:.3g} s, "
+                f"stable up to {self.dt_limit:.3g} s; {len(self.warnings)} warning(s))")
+
+
+def check_discretization(coords_e, v_slow_e, v_fast_e, *, n_order, dt, f_max, ppw,
+                         origin, dh):
+    """Per element: the fewest GLL points per shortest wavelength (``n_order``
+    shortest wavelengths over the element's longest edge) and the Courant number on its
+    smallest GLL spacing. ``coords_e`` are the element-node coordinates ``(z, [y,] x)``,
+    each ``(E, ngll, ...)``; ``v_slow_e`` / ``v_fast_e`` the slowest and the fastest wave
+    speed at the element nodes; ``origin`` the model's first node in grid indices
+    ``(z, [y,] x)`` and ``dh`` the grid spacing, for the locations. Returns a
+    :class:`SEMCheck`."""
+    import torch
+    from sweep._float64 import float64_device
+
+    ndim = len(coords_e)
+    E = coords_e[0].shape[0]
+    work = float64_device(coords_e[0].device)           # the CPU on MPS (no float64 there)
+    pts = torch.stack([c.reshape(E, *c.shape[1:]).to(work).double() for c in coords_e], -1)
+    gap_min = None
+    edge = None
+    for ax in range(1, ndim + 1):                       # the element's local axes
+        n = pts.shape[ax]
+        d = (pts.narrow(ax, 1, n - 1) - pts.narrow(ax, 0, n - 1)).norm(dim=-1)
+        g = d.reshape(E, -1).min(1).values
+        gap_min = g if gap_min is None else torch.minimum(gap_min, g)
+        e = (pts.narrow(ax, n - 1, 1) - pts.narrow(ax, 0, 1)).norm(dim=-1).reshape(E, -1)
+        e = e.max(1).values
+        edge = e if edge is None else torch.maximum(edge, e)
+    v_slow = v_slow_e.reshape(E, -1).to(work).double().min(1).values
+    v_fast = v_fast_e.reshape(E, -1).to(work).double().max(1).values
+    ppw_e = n_order * (v_slow / f_max) / edge
+    cour_e = v_fast * dt / gap_min
+    limit = COURANT_LIMIT[ndim]
+    dt_limit = float(limit * (gap_min / v_fast).min())
+
+    def centre(e):
+        c = pts[e].reshape(-1, ndim).mean(0) / dh       # (z, [y,] x) in grid indices
+        c = [float(c[a]) - origin[a] for a in range(ndim)]
+        return tuple(reversed(c))                       # (ix, [iy,] iz)
+
+    e_ppw, e_cour = int(ppw_e.argmin()), int(cour_e.argmax())
+    out = SEMCheck(points_per_wavelength=float(ppw_e[e_ppw]), ppw_at=centre(e_ppw),
+                   courant=float(cour_e[e_cour]), courant_at=centre(e_cour),
+                   courant_limit=limit, dt=float(dt), dt_limit=dt_limit, f_max=float(f_max),
+                   warnings=[])
+    if out.points_per_wavelength < ppw:
+        n_bad = int((ppw_e < ppw).sum())
+        out.warnings.append(
+            f"{n_bad} element(s) have fewer than {ppw:g} GLL points per shortest wavelength at "
+            f"{f_max:g} Hz (fewest {out.points_per_wavelength:.1f}, the element at grid "
+            f"{tuple(round(v) for v in out.ppw_at)}): refine dh or lower the frequency")
+    if out.courant > 0.9 * limit:
+        out.warnings.append(
+            f"dt = {dt:.3g} s gives Courant {out.courant:.2f} (the element at grid "
+            f"{tuple(round(v) for v in out.courant_at)}), near or above the leapfrog's limit "
+            f"{limit} (n_order 4): dt <= {0.9 * dt_limit:.3g} s keeps a 10% margin")
+    return out

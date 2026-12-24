@@ -407,6 +407,7 @@ class ElasticVRR(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="momentum-stress",
                   grid="sg", purpose="forward", parameterization="reflectivity", ndim=2)
     # Read in the step with getattr(..., None) and attached only sometimes.

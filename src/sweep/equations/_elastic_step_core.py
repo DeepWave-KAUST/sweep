@@ -20,6 +20,7 @@ from ._invariants import once
 from ._free_surface import (
     FS_MOD_SXX,
     FS_NEARSURF_O2,
+    fs_tangential_modulus,
     overwrite_surface_row,
     get_o2_pd as _get_o2_pd,
     fs_deriv_edges as _fs_deriv_edges,
@@ -242,7 +243,7 @@ def elastic_stress_substep(
         # sigma_zz=0).  Top or bottom surface row (the image-method mirror alone
         # leaves the surface sigma_xx ~mu/lambda too big).
         _dt_coef = once(invariants, "dt*fs_coef",
-                        lambda: dt * (4.0 * lame_mu * (lame_lambda + lame_mu) / lame_lambda_2mu))
+                        lambda: dt * fs_tangential_modulus(lame_lambda, lame_mu, lame_lambda_2mu))
         _sxx_surf = sxx_pre_fs + _dt_coef * vx_x
         for side in z_sides:
             sxx = overwrite_surface_row(sxx, _sxx_surf, top_halo, axis=-2, side=side)
@@ -250,7 +251,7 @@ def elastic_stress_substep(
         # x-normal analogue (x<->z swap): at sigma_xx=0 the surface sigma_zz uses
         # the modified coefficient times d vz/dz.
         _dt_coef_x = once(invariants, "dt*fs_coef",
-                          lambda: dt * (4.0 * lame_mu * (lame_lambda + lame_mu) / lame_lambda_2mu))
+                          lambda: dt * fs_tangential_modulus(lame_lambda, lame_mu, lame_lambda_2mu))
         _szz_surf = szz_pre_fs + _dt_coef_x * vz_z
         for side in x_sides:
             szz = overwrite_surface_row(szz, _szz_surf, top_halo, axis=-1, side=side)

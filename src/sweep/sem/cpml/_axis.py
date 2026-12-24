@@ -101,6 +101,50 @@ def vs_axis_profile(coord, lo, hi, *, side_low, side_high,
     return a.to(dtype=dtype), b.to(dtype=dtype)
 
 
+def gradient_on_lines(f, x, ibool, dim):
+    """:func:`gradient_along` on a mesh with explicit connectivity, where nodes
+    lie on no grid lines: ``df/dx`` at every global node of the arrays ``f``
+    and ``x`` (``(n_global,)``) from its nearest neighbours below and above in
+    ``x`` among the nodes next to it on the element GLL lines along ``dim`` of
+    ``ibool`` (``(E, ngll, ngll)``: 1 the η lines, 2 the ξ lines, ``(1, 2)`` both,
+    for elements turned any way), with
+    :func:`gradient_along`'s arithmetic (first order where one side has
+    none). On a structured mesh these neighbours are the grid line's, and the
+    result is :func:`gradient_along`'s. For a profile that depends on ``x``
+    alone, as the C-PML's do, any neighbours make a divided difference."""
+    dims = (dim,) if np.ndim(dim) == 0 else tuple(dim)
+    ng = ibool.shape[dims[0]]
+    a = np.concatenate([np.take(ibool, range(ng - 1), axis=d).reshape(-1) for d in dims])
+    b = np.concatenate([np.take(ibool, range(1, ng), axis=d).reshape(-1) for d in dims])
+    i, j = np.concatenate([a, b]), np.concatenate([b, a])
+    n = f.shape[0]
+    lower, upper = x[j] < x[i], x[j] > x[i]
+    x_lo = np.full(n, -np.inf, dtype=x.dtype)
+    np.maximum.at(x_lo, i[lower], x[j[lower]])
+    x_hi = np.full(n, np.inf, dtype=x.dtype)
+    np.minimum.at(x_hi, i[upper], x[j[upper]])
+    j_lo = np.full(n, -1)
+    sel = lower & (x[j] == x_lo[i])
+    j_lo[i[sel]] = j[sel]
+    j_hi = np.full(n, -1)
+    sel = upper & (x[j] == x_hi[i])
+    j_hi[i[sel]] = j[sel]
+    has_lo, has_hi = j_lo >= 0, j_hi >= 0
+    out = np.zeros_like(f)
+    both = has_lo & has_hi
+    k, lo, hi = np.flatnonzero(both), j_lo[both], j_hi[both]
+    dx1, dx2 = x[k] - x[lo], x[hi] - x[k]
+    a_ = -(dx2) / (dx1 * (dx1 + dx2))
+    b_ = (dx2 - dx1) / (dx1 * dx2)
+    c_ = dx1 / (dx2 * (dx1 + dx2))
+    out[k] = a_ * f[lo] + b_ * f[k] + c_ * f[hi]
+    k = np.flatnonzero(has_hi & ~has_lo)
+    out[k] = (f[j_hi[k]] - f[k]) / (x[j_hi[k]] - x[k])
+    k = np.flatnonzero(has_lo & ~has_hi)
+    out[k] = (f[k] - f[j_lo[k]]) / (x[k] - x[j_lo[k]])
+    return out
+
+
 def gradient_along(f, x, axis):
     """``df/dx`` along ``axis`` of the NumPy arrays ``f`` and ``x`` (same shape), each grid
     line with its own coordinates: ``np.gradient(f_line, x_line)`` line by line, with its

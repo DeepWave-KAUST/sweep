@@ -249,6 +249,7 @@ class AcousticVTI1st(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="forward", parameterization=None, ndim=2)
 
@@ -482,6 +483,7 @@ class AcousticVTI1st3D(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="acoustic", symmetry="vti", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="forward", parameterization=None, ndim=3)
 

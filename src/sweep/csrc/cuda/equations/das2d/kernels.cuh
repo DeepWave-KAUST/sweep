@@ -155,10 +155,13 @@ void das2d_first_derivatives_cell(
     float* tmp_txx_z_b = tmp_txx_z + b * spatial_size;
     float* tmp_tzz_x_b = tmp_tzz_x + b * spatial_size;
 
-    float dsxx_dx = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
-    float dszz_dz = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
-    float dtxx_dz = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
-    float dtzz_dx = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
+    // Indexed taps (staggered.cuh SGradAddr): 2-3% faster here than the
+    // base-pointer form on A100.
+    constexpr SGradAddr A = SGradAddr::Indexed;
+    float dsxx_dx = sgradient<2, Order, X, DIFF_FORWARD, A>(f.sxx, ix, 0, iz, grad_ctx);
+    float dszz_dz = sgradient<2, Order, Z, DIFF_FORWARD, A>(f.szz, ix, 0, iz, grad_ctx);
+    float dtxx_dz = sgradient<2, Order, Z, DIFF_FORWARD, A>(f.txx, ix, 0, iz, grad_ctx);
+    float dtzz_dx = sgradient<2, Order, X, DIFF_FORWARD, A>(f.tzz, ix, 0, iz, grad_ctx);
 
     // Interior fast-path: in PML-free region, axh/bxh/azh/bzh vanish, the
     // aux fields stay zero, and tmp_*_b just stores the raw gradient.
@@ -436,10 +439,24 @@ void das2d_first_derivatives_nopml_cell(
     float* tmp_txx_z_b = tmp_txx_z + b * spatial_size;
     float* tmp_tzz_x_b = tmp_tzz_x + b * spatial_size;
 
-    tmp_sxx_x_b[idx] = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
-    tmp_szz_z_b[idx] = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
-    tmp_txx_z_b[idx] = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
-    tmp_tzz_x_b[idx] = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
+    if constexpr (Order == -1) {
+        // Run-time order: as before the base-pointer change (staggered.cuh).
+        tmp_sxx_x_b[idx] = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
+        tmp_szz_z_b[idx] = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
+        tmp_txx_z_b[idx] = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
+        tmp_tzz_x_b[idx] = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
+    } else {
+        // All four derivatives before the first store: nvcc then issues every
+        // tap load up front instead of splitting them around a store.
+        const float sxx_x = sgradient<2, Order, X, DIFF_FORWARD>(f.sxx, ix, 0, iz, grad_ctx);
+        const float szz_z = sgradient<2, Order, Z, DIFF_FORWARD>(f.szz, ix, 0, iz, grad_ctx);
+        const float txx_z = sgradient<2, Order, Z, DIFF_FORWARD>(f.txx, ix, 0, iz, grad_ctx);
+        const float tzz_x = sgradient<2, Order, X, DIFF_FORWARD>(f.tzz, ix, 0, iz, grad_ctx);
+        tmp_sxx_x_b[idx] = sxx_x;
+        tmp_szz_z_b[idx] = szz_z;
+        tmp_txx_z_b[idx] = txx_z;
+        tmp_tzz_x_b[idx] = tzz_x;
+    }
 }
 
 template<int Order>
@@ -503,10 +520,13 @@ void das2d_reverse_strain_nopml_cell(
     const float* tmp_tzz_x_b = tmp_tzz_x + b * spatial_size;
     const float* rho_b = rho + b * spatial_size;
 
-    float dxx_sxx = sgradient<2, Order, X, DIFF_BACKWARD>(tmp_sxx_x_b, ix, 0, iz, grad_ctx);
-    float dzz_szz = sgradient<2, Order, Z, DIFF_BACKWARD>(tmp_szz_z_b, ix, 0, iz, grad_ctx);
-    float dzz_txx = sgradient<2, Order, Z, DIFF_BACKWARD>(tmp_txx_z_b, ix, 0, iz, grad_ctx);
-    float dxx_tzz = sgradient<2, Order, X, DIFF_BACKWARD>(tmp_tzz_x_b, ix, 0, iz, grad_ctx);
+    // Indexed taps (staggered.cuh SGradAddr): with the base-pointer form nvcc
+    // issues all z taps, then all x taps, and this kernel runs 5% slower (A100).
+    constexpr SGradAddr A = SGradAddr::Indexed;
+    float dxx_sxx = sgradient<2, Order, X, DIFF_BACKWARD, A>(tmp_sxx_x_b, ix, 0, iz, grad_ctx);
+    float dzz_szz = sgradient<2, Order, Z, DIFF_BACKWARD, A>(tmp_szz_z_b, ix, 0, iz, grad_ctx);
+    float dzz_txx = sgradient<2, Order, Z, DIFF_BACKWARD, A>(tmp_txx_z_b, ix, 0, iz, grad_ctx);
+    float dxx_tzz = sgradient<2, Order, X, DIFF_BACKWARD, A>(tmp_tzz_x_b, ix, 0, iz, grad_ctx);
 
     float inv_rho = 1.f / rho_b[idx];
     float shear_xz = dzz_txx + dxx_tzz;

@@ -28,6 +28,7 @@ def _cmd_info(args) -> int:
     print(f"  re-host     {'yes' if e.redistributable else 'no'}")
     print(f"  default     {e.default}")
     print(f"  tags        {', '.join(e.tags)}")
+    print(f"\n{e.header}")
     return 0
 
 
@@ -39,7 +40,7 @@ def _cmd_download(args) -> int:
         kw["downsample"] = args.downsample[0] if len(args.downsample) == 1 else tuple(args.downsample)
     try:
         out = load(args.name, args.variant, **kw)
-    except (OSError, ImportError) as e:  # no source answered / a missing optional dependency
+    except (OSError, ImportError, ValueError) as e:  # no source answered / missing dependency / shots or events required
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(f"downloaded {out['name']}:{out['variant']}")

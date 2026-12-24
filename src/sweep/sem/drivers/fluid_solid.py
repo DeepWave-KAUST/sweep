@@ -21,8 +21,8 @@ import torch
 from ..cdrive import (AC_CPML_FIELDS, EL_CPML_FLAT, Alloc, check_filled,
                       dd_grads, dims, fill, give, grads_or_none, illum_alloc,
                       illum_receiver, illum_source, memory_mode,
-                      need_backward, put, refuse_c_create_graph, roll, swap,
-                      take)
+                      need_backward, put, refuse_c_create_graph, roll,
+                      src_series, swap, take)
 
 _FS_CONSTS = ("ibool", "D", "wJ", "w1d", "ixx", "ixz", "iex", "iez",
               "ac_mask_e", "el_mask_e", "dirichlet_idx",
@@ -87,6 +87,7 @@ def _fs_forward_input(c, mats, wavelet, mode, B=1):
     A = Alloc(dev, B * ng, nt)
     s = _C.SemFluidSolidForwardInput()
     fill(s, c, _FS_CONSTS)
+    src_series(s, c)
     if cp:
         fill(s, c, _FS_CPML)
     else:
@@ -176,6 +177,7 @@ def _fs_backward_input(c, mats, wavelet, carry, grads, B=1, own=None):
     A = Alloc(dev, B * ng, nt)
     b = _C.SemFluidSolidBackwardInput()
     fill(b, c, _FS_CONSTS)
+    src_series(b, c)
     if cp:
         fill(b, c, _FS_CPML)
     else:

@@ -311,6 +311,65 @@ and this project adheres to
   locates and stamps points on it (a moment tensor on a shared face split by
   solid angle) and `FluidSolidInterface3D.detect` finds its fluid-solid faces,
   so the existing displacement-form classes run on it unchanged.
+- A model per shot, `(nshots, *spatial)`, for every finite-difference equation
+  except `ViscoElastic` and the Born equations other than `ElasticBorn`, in
+  2-D and 3-D, with `impl="c"` and `impl="eager"` (it was 2-D `Acoustic`,
+  `Elastic`, `ElasticBorn`, `ViscoAcoustic` and `Biot`). Shot `b` runs in
+  `model[b]`: the record equals the single-shot run bit for bit with
+  `impl="c"`, and the gradient comes back per shot.
+  `hessian_vector_products` batches its directions for these equations too.
+- `PropSEM(source_type=[[...], [...], ...])`: a source type per source, for sources of
+  different types fired in one run (mode B), each with its row of an `(nsrc, nt)` wavelet; a
+  force at an angle is two sources at one point, a moment tensor a stress source per
+  component. Eager everywhere but the domain-decomposed driver; `impl="c"` on the 2-D
+  displacement kernels (acoustic potential and SH, elastic, fluid-solid; bare or C-PML, any
+  `memory`) and on the 3-D acoustic (bare, or C-PML on one GPU), elastic and
+  velocity-stress kernels, flat or under a topography, which rebuild each step's source
+  pattern from every source's wavelet sample, mostly in the launch that clears the step's
+  scratch (no wavelet gradient there). They read the caller's wavelets, 32 steps at a time
+  in a buffer of nsrc x 32 values, and keep no copy: changed in place between the forward and
+  the backward they are refused. On an A100 a wavelet per source costs what a shared
+  one does at a few sources; at 10 000 it costs 2-10 us a step more in each 2-D march,
+  forward or reverse (101 x 201 to 401 x 801), and 40-90 us in 3-D (33^3 to 81^3), where a
+  point source loads 125 nodes. The shared-wavelet path is unchanged.
+- `AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed`: `equation_options={"cpml_form": ...}`.
+  `"element"`, the new default, keeps the C-PML's inner memories at each layer element's GLL
+  points, updated from that element's own flux, and takes the layer's divergence in the weak
+  form, as SPECFEM2D does; `"nodal"` is the former form. On SPECFEM2D's Tape (2007) SH
+  example (12 km elements, a 3-element layer) it reflects 1.8e-3 against an echo-free box
+  (nodal 5.5e-3, SPECFEM2D 1.9e-3) and lies within 8.9e-5 of SPECFEM2D's records (nodal
+  3.6e-3); on fine elements the two forms absorb alike. Gradient against central differences
+  to 5e-9, boundary saving (full and rim), checkpointing and shot batches against the full
+  tape to 1e-10. On `impl="c"` too, single GPU: the 2-D acoustic C-PML kernels take an
+  element branch, within 5e-6 (records) and 3e-5 / 3e-4 (acoustic / SH gradients) of eager
+  float64 under the full tape, boundary saving (full, rim, bf16, int8) and shot batches, the
+  nodal form's levels; its save-all keeps the w_sum tape. On an A100 a step takes 0.66-0.71
+  of the nodal form's forward and 0.77-0.82 forward+backward from 301x601 nodes with 4 shots
+  up (2401x4801: 1.87 -> 1.32 and 6.12 -> 4.89 ms), as fast on small grids, and in less GPU
+  memory: the nodal form's mesh-wide buffers are not allocated (401x801, forward peak: 117.6
+  -> 107.6 MB, 513 -> 338 MB with 16 shots). The DD strips have no element kernels: SEM DD
+  builds the nodal form when `cpml_form` is not given and refuses `"element"`. The
+  fluid-solid and visco-acoustic forms stay nodal. Core C ABI 7 -> 8: the 2-D acoustic C-PML
+  input structs end with `elem_row`, `elem_ab` and `elem_psi` (forward) / `elem_lpsi`
+  (backward), empty on the nodal form.
+- `sweep.datasets`: every entry has a `header`, returned by `load` and by `info(name).header`: what
+  the data are, how they were processed, what the wavelet holds, and the units. The first `load` of
+  records prints the processing card.
+- `sweep.datasets` gains `viking`, the Mobil AVO Viking Graben Line 12 field
+  data: 1001 raw shot gathers (120 channels, 6 s at 4 ms) and the far-field source
+  signature (1 ms), with their geometry and without a velocity model; `fields=` and
+  `shots=` limit what is read. The files come from Zenodo, else Hugging Face,
+  pinned by sha256.
+- `sweep.datasets` gains `romanche` (3568 marine shots with offsets to 12 km, multiples removed),
+  `sudbury-ln182` (500 land vibroseis shots) and `kentland` (1298 land vibroseis shots), CC-BY-4.0, with
+  positions and without a velocity model. `romanche` and `sudbury-ln182` download only the shots asked for.
+- `sweep.datasets` gains three open data sets:
+  `utah-forge` (land vibroseis gathers, 166 2-D and 1106 3-D shots, with
+  positions, elevations and the RMS velocity), `poland-line-001` (251 2-D land
+  vibroseis shots with surveyed positions and statics) and `subridge` (a
+  global-scale anisotropic model of 21 elastic constants, and its SPECFEM3D_GLOBE
+  seismograms). Only the shots, events and stations asked for are fetched from
+  the FORGE and SubRidge archives, by HTTP byte range.
 - `impl="c"`, `Acoustic3D`: `CUDAOptions(step_launch="fused")` too. The fused
   3-D forward runs the CPML shell kernel over every cell (a cell outside every
   band takes the interior kernel's arithmetic there) in v0.3.5's 32x4x2 block;
@@ -343,6 +402,80 @@ and this project adheres to
   gives a value that follows the PML width, for use with `max_vel` = the
   model's maximum velocity; on Acoustic and Elastic from 20 cells on it
   reflects 3–1000 times less than the defaults. `spml` refuses the argument.
+- `Acoustic1st3D`: the 3-D variable-density first-order acoustic equation
+  (`p`, `vx`, `vy`, `vz`; `pml_type='cpmls'`), on eager and on `impl='c'`
+  (CUDA core and host core) with the same coverage as `Acoustic1st`: forward,
+  the `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint
+  memory. No free surface, no recursive checkpointing on `impl='c'`, no
+  source-wavelet gradient on `impl='c'`.
+- `Acoustic1st` runs on `impl='c'` (CUDA core and host core): forward, the
+  `vp` and `rho` gradients, full / boundary-saving / chunk-checkpoint memory,
+  `pml_type='cpmls'`. Records and gradients match a float64 restatement of the
+  eager step to <= 5e-7 (rel L2) at orders 4 and 8, sources and receivers at
+  the edges of the model included. `pml_type='spml'` stays on eager
+  (`impl='auto'` picks eager for it; an explicit `impl='c'` falls back with a
+  warning), as do recursive checkpointing (refused at construction) and the
+  source-wavelet gradient (refused).
+- **SEM meshes graded with depth.** `PropSEM(interfaces=..., interface_elements=...)` takes
+  element-row counts that sum to other than the model's `(nz - 1) / n_order`: the rows of a
+  layer are then taller (or shorter) than the model's. `sweep.sem.suggest_grading(velocity,
+  dh)` picks flat layers whose rows grow with the slowest wave speed, at most `growth` times
+  from layer to layer, keeping the resolution the model's rows give at the slowest speed (or,
+  with `f_max`, `ppw` GLL points per wavelength). A linear gradient from 1500 to 4500 m/s keeps
+  68 of 90 rows; the time step is unchanged, as the smallest GLL spacing stays the lateral one.
+  The grid model's mean over each node's share (below) keeps every grid row in the model and
+  in the gradient; the absorbing layers keep the model's element height. Records against the
+  uniform mesh 3.7e-7 with the model given at the GLL nodes, 3.4e-5 read from the grid
+  (float64, a resolved case), the gradient against central differences
+  8e-11 (Richardson), CUDA against eager to
+  fp32 round-off (2-D and 3-D). Notebook 62 and the user guide's *Graded meshes*. The
+  multi-GPU decomposition takes a graded mesh on one strip only (the single-GPU CUDA path of
+  the 3-D acoustic classes).
+- **SEM doubling layers.** `PropSEM(interface_coarsening=...)` gives each layer between
+  `interfaces` its element width in model elements, top-down (1, 2, 4, ...). Where a layer is
+  twice as wide as the one above, its first row is a row of doubling bricks, the 2-D section
+  of SPECFEM3D's superbrick (upside down where a layer is half as wide), and every node is
+  shared by the elements that touch it: no hanging nodes, no constraints.
+  `suggest_grading(coarsen=True)` widens a layer as much as it makes its rows taller, so the
+  time step stays; a brick's half rows halve it where the rows keep the model's height
+  (`check_discretization` says so). On three layers of 81 x 161 nodes of 10 m, 602 elements
+  instead of 1568 and 8.5 s instead of 18 s a shot (eager, CPU, float64); the records differ
+  from the uniform mesh's by 1.9%, and from a converged reference by 8.2% against the uniform
+  mesh's 7.1%. With one medium, 3.4e-4. The gradient matches central differences to 1.1e-12
+  (Richardson). The doubled meshes are Quad9 meshes with explicit connectivity
+  (`sweep.sem.mesh.conforming`), which every 2-D curved-mesh class runs on `impl='eager'`,
+  fluid-solid faces on the bricks' slanted sides included, and every 2-D class with CUDA
+  kernels on `impl='c'` (records and gradient eager's to 1e-5 in float32) except the Biot
+  ones, whose kernels keep four copies of a node (`impl=None` runs them on eager).
+  Plane-wave incidence, `return_wavefield`, the multi-GPU decomposition and 3-D refuse them. Notebook 63 and the
+  user guide's *Doubling layers*.
+- **SPECFEM2D input.** `sweep.sem.io.read_specfem2d(path)` reads a SPECFEM2D case
+  (`Par_file`, `SOURCE`, `STATIONS`; the internal mesher's `interfaces.dat` or an external
+  mesh with 4 or 9 control nodes and elements turned any way; materials, a tomographic
+  material, or `MODEL = gll`; free surface and C-PML flags), and `case.to_sweep()` sets it up
+  on the new `PropSEM.from_mesh`: fluids, solids and both, eager and CUDA; SH waves, eager and
+  CUDA, and `ATTENUATION_VISCOELASTIC`, eager, in models without fluid. The case is one sweep
+  call, as SPECFEM2D runs it:
+  `run.propagator()(run.wavelet, run.sources, run.receivers, models=run.models)`.
+  `run.seismograms()` gives SPECFEM2D's records as sweep computes them, with the graph to the
+  models, and `run.specfem_seismograms()` reads those SPECFEM2D wrote in `OUTPUT_FILES/`,
+  under the same names and on the same samples. Against SPECFEM2D 8.1.0 in double precision,
+  with no absorbing layer: 4e-14 to 2e-13 on its mesher with topography, a fluid layer and a
+  tomography file, 3e-14 for SH and 6e-14 with attenuation on a distorted external mesh, 5e-6
+  there with a moment tensor (a convention on the source's inverse Jacobian). With the C-PML,
+  after its first echo: 5e-5 to 3e-4, SH 1.2e-3. `stacey="cpml"` runs a case's Stacey edges as
+  a C-PML on the same sides, grown outside the case on SPECFEM2D's mesher. What is not
+  reproduced raises `SpecfemUnsupported` naming it. Notebook 64 and the user guide's
+  *SPECFEM2D input*.
+- The potential form's C-PML step (`AcousticPotentialSEM2D`, and so SH) takes κ at a node as
+  the geometric over the lumped mass, the harmonic mean over its fluid elements, in place of
+  one element's κ: where the material changes across an element edge, as on an imported mesh,
+  it ran another scheme inside the model (2.6e-2 on SH records); elsewhere it changes nothing
+  but rounding.
+- **`PropSEM.check_discretization(models)`** reports the fewest GLL points per shortest
+  wavelength in any element and the largest Courant number, with the elements' places, and
+  warns below `ppw` points or above 90% of the leapfrog's Courant limit (measured at
+  `n_order=4`: 0.6 in 2-D, 0.45 in 3-D).
 - SEM: `sweep.sem.equations.find(...)` lists the equation classes that meet
   conditions on what they do rather than on their names: `physics`,
   `symmetry`, `attenuation`, `formulation`, `ndim`, `mesh` (`"flat"` or
@@ -407,6 +540,19 @@ and this project adheres to
   (order 4, 1000 steps, one shot) takes 0.079 s with the full tape (2.0 GB) and
   0.14 s with `BoundarySaving()` (1.0 GB), against 0.42 s on eager (compiled,
   its default checkpointing; 0.49 GB).
+- Eager backend: `register_gradient(...)` and `imaging()` run under
+  `memory=BoundarySaving()`. The boundary-saving backward calls `fn` at each
+  step with the rebuilt forward fields and the adjoint fields, and keeps no
+  full tape. For `ElasticBorn` on 420 x 720 cells with `fn` reading four
+  fields, 5000 steps take 1.8 GB on a V100 (1.8 GB for the plain gradient);
+  the full tape takes 16 GB at 400 steps. The registered gradients and the
+  images match `Full()` to fp32 rounding on every model cell, and `adjoint`
+  means the same in both. The forward fields that `fn` receives further into
+  the absorbing layer than the saved ring are not exact, so a `fn` that mixes
+  cells across the grid (a P/S split by FFT) should zero or crop them first;
+  the memory guide has the measurements. Gradient mode used to raise under
+  `BoundarySaving()`, and `imaging()` used to keep the full tape there.
+  `Ckpt()` still raises in gradient mode.
 
 ### Changed
 - **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from
@@ -508,6 +654,19 @@ and this project adheres to
   and `Qmu` are in its `CUSTOM_REAL`, `tau_s` and `f_c_source` in double precision in either
   build, so the size of `tau_s` cannot tell the build (`read_specfem_mesh` passes the solver
   data's precision).
+- `datasets.load("marmousi", preset="vp_smooth")` and `load("overthrust", preset="smooth")` select a model
+  of the embedded demos. The loaders took it as `name`, which `load` could not pass on because its own first
+  argument has that name. A `vs_*` or `rho_*` preset is returned as `vs` or `rho`, not as `vp`.
+  `Entry.loader(name=...)`, which sweepx calls, works as in 0.3.7.
+- `impl='eager'`, `free_surface=`: the surface row of the model gradient was
+  wrong in float32 where the records are weak. The surface-row modulus
+  `4 mu (lam+mu) / (lam+2mu)` was formed in Pa, so its backward divided the
+  adjoint by ~1e10 (~1e19 in `ElasticBorn`) and fell below float32's smallest
+  number. At a unit wavelet `ElasticBorn`'s `dvp` gradient was exactly zero on
+  that row and `dvs` off by half; `DASMu3D` was off by 1-3% and `DASMu` by
+  5e-4; `Elastic`, `Elastic3D`, `ElasticCurvilinear` and `Biot` went the same
+  way at weaker wavelets. The moduli are now scaled by a power of two first.
+  Records, and gradients that did not underflow, keep their bits.
 - `DASMu`, `DASMu3D`: the integrated strains (`exx`, `ezz`, `exz`; in 3-D also
   `eyy`, `exy`, `eyz`) were accepted as `source_type`, but nothing in the step
   reads them back, so the source excited no wave and the record was zero away
@@ -597,6 +756,25 @@ and this project adheres to
   2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
   CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
   a 3-D one about 1%.
+- `impl="c"`, `Acoustic` and `Acoustic3D`, `compute_adcig`: the
+  subsurface-offset cube paired the adjoint field with the forward field two
+  time steps earlier (the level the reconstruction had just written, which in
+  3-D also lacked that step's source), a `2 dt` time lag in the imaging
+  condition. It now takes the forward field of the adjoint's own time sample,
+  the one the record's sample was read off. The cube moves by 0.24 (2-D
+  Marmousi, 2 shots) and 0.18 (3-D, 64^3), relative, and equals gathers summed
+  on the eager backend to 1e-5. Gradients and illumination are bit-identical,
+  with the cube on or off.
+- Eager `register_gradient(...)` and `imaging()` with more than one shot in a
+  call raised a `RuntimeError` in the backward (the per-shot images did not
+  reshape to the model). A model the shots share now gets the sum over the
+  shots, the same as one shot per call with the gradient accumulating; a
+  per-shot model `(shots, nz, nx)` gets each shot's own. Under `memory=Full()`
+  a per-shot model also failed in the forward, run without the per-shot
+  layout. With several shots `fn` must return one term per shot, in the
+  fields' shape `(shots, 1, *grid)`; a term without the shot axis would be
+  added once per shot and raises a `ValueError` instead. One shot per call is
+  unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients
@@ -777,6 +955,26 @@ and this project adheres to
   process; records and gradients are bit-identical.
 
 ### Changed
+- SEM: the source patterns of more than eight 2-D or 3-D point sources are built in a few
+  tensor ops over all of them instead of a dozen per source (bitwise the same loads), and
+  all source and receiver indices are turned into metres at once (bitwise the same
+  coordinates). While a shot's sources stand, `PropSEM(impl="c")` keeps their summed loads
+  on the host, on the nodes they load (up to 25 MB at 10 000 3-D elastic sources; nothing at
+  eight or fewer), or, with a wavelet per source, the kernels' table of them on the GPU. On
+  an A100 a 300-step call with a shared wavelet at 10 000 sources takes 110-330 us a step
+  instead of 0.6-4.8 ms, in the GPU memory it took before; with one source it takes what it
+  took.
+- **`AcousticPotentialSEM2D`, `ElasticSHSEM2DDeformed`: the C-PML's flux memories are per
+  element by default** (`cpml_form="element"`, see Added). Records and gradients move by the
+  two forms' difference once waves reach the layer (6e-4 of the records on a 10 m, 8-element
+  layer); `equation_options={"cpml_form": "nodal"}` gives the former results. SEM DD keeps
+  the nodal form.
+- `impl='c'`: the staggered-grid derivative on the GPU reads its stencil from one base
+  pointer per cell instead of computing an address for every tap. Up to 1.24x faster a step
+  at order 8 on large grids (elastic forward and backward 1.10-1.19x on an A100), unchanged
+  at order 10 and above. Records and gradients are identical to the bit, except the
+  `DASElastic` / `DASElastic3D` gradients, which differ from run to run in any case. No C
+  interface change; rebuild the core to get it.
 - **`Acoustic` (2-D) on `impl='c'`: one launch a step for the sources and
   receivers.**  The forward's source injection and receiver sampling, and the
   backward's adjoint-source injection and source-wavelet sampling, each ran as
@@ -863,6 +1061,11 @@ and this project adheres to
   `band_idx` keeps its own order) and `band_edge` (the copy, `(nt, B, n)`
   fp32); their memory-ring fields stay and must be empty. A core built from
   an older tree is refused.
+- `location_interp`: the grid points and weights of off-grid sources and
+  receivers are computed on whole arrays instead of point by point, with the
+  same points in the same order and the same weights to the bit. Building
+  them for 32 shots x 320 receivers with `'hicks'` took 2.3 s of host time on
+  every call; it now takes 0.02 s.
 - SEM: `PropSEM(ElasticSHSEM2DDeformed)` with `impl=None` on a CUDA device
   now runs `impl='c'` (it ran eager), and with a C-PML its default memory there
   is `BoundarySaving()`. Wavefield snapshots, a `PlaneWave` source and second
@@ -882,6 +1085,22 @@ and this project adheres to
   equation" section with a table of what each class runs on `impl='c'` (boundary
   saving, shot batch, domain decomposition, illumination). Links into the old
   page's sections point to their new pages.
+- **SEM: a grid model is read onto the GLL nodes as the mean of its bilinear (3-D trilinear)
+  interpolant over each node's share of the mesh**, not as its value at the node. Along each
+  line of nodes the shares tile the line, each as wide as its node's quadrature weight, so
+  through the transpose every grid sample collects exactly its share of the gradient on a flat
+  mesh, whatever the size of the elements (0.89 to 1.09 times in a doubling brick). Read at the
+  nodes, which crowd towards the element faces, the sample mid-element collected 1.42 times its
+  share per axis and its neighbours 0.75 times, a checkerboard of the element size in every
+  SEM gradient. A step between grid rows no longer moves its reflection with where it falls
+  between the nodes (against a converged reference, 6-22% off and up to 3.2 ms late before,
+  4-6% within 0.4 ms now). The shares are not centred on their nodes (by up to 0.0134 of the
+  element at `n_order=4`), so a smooth model's records move by 1e-4 (acoustic) to 5e-4
+  (elastic) against the same model given at the GLL nodes, more on taller elements.
+  GLL-native models are untouched. The multi-GPU strips read through the same tables,
+  bitwise. User guide: *Reading a grid model*.
+- `PropSEM(interface_elements=...)` without `interfaces` is refused; it was ignored. Counts
+  that do not sum to the model's rows are no longer refused: they grade the mesh.
 - Docs: the pure-qP VTI / TTI derivation page moved from the user guide
   (Core concepts → Equations) to the API reference as
   `api/equations/acoustic_vti.md`, where it now also carries the class

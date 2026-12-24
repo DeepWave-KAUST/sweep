@@ -130,8 +130,12 @@ def test_the_gradient_in_the_tilt_at_zero_tilt_is_the_derivative():
     rec = ((2.2, 6.7, 2.0), (10.9, 3.1, 3.3), (13.4, 9.6, 1.7))
     loss = lambda models: _call(p, models, src=src, rec=rec).square().sum()
     loss(ms).backward()
+    # off the outermost layer, which the absorbing pad reads (its gradient is cut). The
+    # step's edge is one cell in: a node whose share box only grazes the step would get a
+    # tilt below the 1e-7 under which thomsen_to_cij3d gives the VTI values exactly, and
+    # the differences would miss it; here every node the step reaches gets 0.3 of it or more
     d = torch.zeros(SHAPE, dtype=F64)
-    d[2:-2, 2:-2, 2:-2] = 1.0                  # off the outermost layers
+    d[1:-1, 1:-1, 1:-1] = 1.0
     analytic = float((ms[6].grad * d).sum())
     assert analytic != 0.0
     errs = []

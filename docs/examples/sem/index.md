@@ -6,8 +6,8 @@ forward and one gradient, then eight short notebooks, each on
 one part of the API, from the mesh to 3-D and to anisotropic and porous rocks.
 The examples after them compare topography against the finite-difference
 solvers, run FWI on Marmousi (one model and every shot's window in one batched
-call), and then turn to marine receivers, illumination, attenuation and plane
-waves. A model larger than one GPU holds runs across several with
+call), and then turn to marine receivers, illumination, attenuation, plane
+waves and a mesh graded with depth. A model larger than one GPU holds runs across several with
 `sweep.sem.dd`; the script page
 [SEM · multi-GPU domain decomposition](../sem_dd.md) runs one 3-D shot that way.
 The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
@@ -248,6 +248,41 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
     hydrophones and sea-floor geophones.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/61_sem_seafloor3d.ipynb)
+
+-   ![SEM graded mesh](../../figures/gallery/62_sem_graded_mesh.png){ loading=lazy }
+
+    **Graded mesh · taller element rows where the rock is faster**
+
+    ---
+
+    `suggest_grading` grows the element rows with the wave speed: the same records and a
+    gradient on the model grid with fewer elements, and `check_discretization` before the run.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/62_sem_graded_mesh.ipynb)
+
+-   ![SEM doubling layers](../../figures/gallery/63_sem_doubling_layers.png){ loading=lazy }
+
+    **Doubling layers · wider elements where the rock is faster**
+
+    ---
+
+    `suggest_grading(coarsen=True)` widens the elements with the wave speed, joined by rows of
+    doubling bricks: the same records with fewer elements, a gradient on the model grid, and
+    the time step kept.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/63_sem_doubling_layers.ipynb)
+
+-   ![SEM SPECFEM2D input](../../figures/gallery/64_sem_specfem2d_input.png){ loading=lazy }
+
+    **SPECFEM2D input · reading a case and running it as it is**
+
+    ---
+
+    `read_specfem2d` reads a SPECFEM2D directory and runs it on `PropSEM.from_mesh`: the
+    records laid over SPECFEM2D's own, a gradient on the same mesh, a case with Stacey
+    edges run as a C-PML grown outside it, SH waves and attenuation.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/64_sem_specfem2d_input.ipynb)
 
 -   ![SEM whole Earth](../../figures/gallery/105_sem_global_prem.png){ loading=lazy }
 

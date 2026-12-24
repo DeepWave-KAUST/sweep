@@ -14,7 +14,7 @@ import torch
 from ..cdrive import (Alloc, check_filled, dd_grads, dims, fill, give,
                       grads_or_none, illum_alloc, illum_receiver, illum_source,
                       memory_mode, need_backward, put, refuse_c_create_graph,
-                      roll, swap, take)
+                      roll, src_series, swap, take)
 
 _AC2D_CONSTS = ("ibool", "D", "wJ", "w1d", "ixx", "ixz", "iex", "iez", "mask_e",
                 "inv_Mg", "a_x", "b_x", "dbx_dx", "a_z", "b_z", "dbz_dz",
@@ -45,7 +45,35 @@ def _ac2d_mode(c, need_bwd):
     keeps the w_sum tape alone instead of the four state tapes."""
     from ..prop_c import _WSUM_TAPE_2D
     mode = memory_mode(c, need_bwd)
-    return mode, mode == "tape" and _WSUM_TAPE_2D
+    # the element form keeps the w_sum tape alone: its memories are not node fields
+    return mode, mode == "tape" and (_WSUM_TAPE_2D or "elem_row" in c)
+
+
+def _assembly_fields(s, c, A):
+    """The assembled ``gx gz kx kz gax gaz`` of a struct, as one block. The
+    element form assembles ``kx kz`` alone (its psi lives on the band
+    elements): the other four go over empty."""
+    if "elem_row" in c:
+        put(s, ("gx", "gz", "gax", "gaz"), A.empty)
+        g = A.block(2)
+        s.kx, s.kz = g
+    else:
+        g = A.block(6)
+        (s.gx, s.gz, s.kx, s.kz, s.gax, s.gaz) = g
+    return g
+
+
+def _elem_fields(c, A, B):
+    """``(elem_row, elem_ab, memories)`` of ``cpml_form="element"``: the
+    consts' two tables and a zeroed ``(2, B, nbe, ngll^2)`` buffer (psi in the
+    forward, its adjoint in the backward); three empty tensors on the nodal
+    form."""
+    if "elem_row" not in c:
+        return (torch.empty(0, dtype=torch.int32, device=A.dev), A.empty, A.empty)
+    ab = c["elem_ab"]
+    mem = torch.zeros(2, B, ab.shape[1], ab.shape[2], dtype=torch.float32,
+                      device=A.dev)
+    return c["elem_row"], ab, mem
 
 
 def _ac2d_forward_input(c, mats, wavelet, mode, B=1, Bm=1, wtape=False):
@@ -61,15 +89,17 @@ def _ac2d_forward_input(c, mats, wavelet, mode, B=1, Bm=1, wtape=False):
     A = Alloc(dev, B * ng, nt)
     s = _C.SemAcousticCpmlForwardInput()
     fill(s, c, _AC2D_CONSTS)
+    src_series(s, c)
     s.B, s.Bm = B, Bm
     s.inv_rho, s.inv_M, s.kappa_node = mats
     s.wavelet = wavelet
-    put(s, ("chi", "chi_prev", "chi_next") + _AC2D_MEM
-        + tuple(f + "_n" for f in _AC2D_MEM), A.zeros)
+    # the element form keeps psi on its band elements (elem_psi)
+    psi = ("psi_x", "psi_z", "psi_x_n", "psi_z_n") if "elem_row" in c else ()
+    put(s, [f for f in ("chi", "chi_prev", "chi_next") + _AC2D_MEM
+            + tuple(f + "_n" for f in _AC2D_MEM) if f not in psi], A.zeros)
     # never read or written by the 2-D entries (checked by NaN-poisoning them)
-    put(s, ("apsi_x", "apsi_z", "w_sum"), A.empty)
-    g6 = A.block(6)
-    (s.gx, s.gz, s.kx, s.kz, s.gax, s.gaz) = g6
+    put(s, ("apsi_x", "apsi_z", "w_sum") + psi, A.empty)
+    g6 = _assembly_fields(s, c, A)
     s.seis = torch.zeros(*((B,) if B > 1 else ()), c["n_rec"], nt,
                          dtype=torch.float32, device=dev)
     s.bs, s.band_split = int(mode == "ring"), 0
@@ -92,6 +122,7 @@ def _ac2d_forward_input(c, mats, wavelet, mode, B=1, Bm=1, wtape=False):
         # grads_T images inv_rho from chi^k)
         put(s, ("save_wavefield", "save_w_sum") if wtape else _AC2D_STATE_TAPES,
             A.hist)
+    s.elem_row, s.elem_ab, s.elem_psi = _elem_fields(c, A, B)
     s.illum = illum_alloc(c, A)
     dims(s, c, 2)
     return check_filled(s), g6
@@ -109,6 +140,7 @@ def _ac2d_backward_input(c, mats, wavelet, carry, grad_syn, B=1, Bm=1,
     A = Alloc(dev, B * ng, nt)
     b = _C.SemAcousticCpmlBackwardInput()
     fill(b, c, _AC2D_CONSTS)
+    src_series(b, c)
     b.B, b.Bm = B, Bm
     b.inv_rho, b.inv_M, b.kappa_node = mats
     b.wavelet = wavelet
@@ -124,10 +156,12 @@ def _ac2d_backward_input(c, mats, wavelet, carry, grad_syn, B=1, Bm=1,
             b.chi_hi, b.chi_lo = b.fin_chi.clone(), b.fin_chi_prev.clone()
         # the C-PML memories the reverse step reads: zero, never written
         (b.r_psi_x, b.r_psi_z, b.r_zeta_x, b.r_zeta_z) = A.block(4)
-    g6 = A.block(6)
-    (b.gx, b.gz, b.kx, b.kz, b.gax, b.gaz) = g6
+    g6 = _assembly_fields(b, c, A)
+    # the adjoints of the four assemblies the element form does not make
+    gb = ("gbx", "gbz", "gbax", "gbaz")
+    put(b, gb, A.empty if "elem_row" in c else A.zeros)
     put(b, ("gA", "gB", "gchi_k", "apx", "apz", "w_sum", "gw",
-            "gbx", "gbz", "gbkx", "gbkz", "gbax", "gbaz", "grad_inv_Mg")
+            "gbkx", "gbkz", "grad_inv_Mg")
         + tuple("l" + f for f in _AC2D_MEM)
         + tuple("l" + f + "_n" for f in _AC2D_MEM), A.zeros)
     # the transpose-gather outputs, re-zeroed twice per reverse step; the
@@ -143,6 +177,7 @@ def _ac2d_backward_input(c, mats, wavelet, carry, grad_syn, B=1, Bm=1,
         setattr(b, nm, torch.zeros(*lead, *t.shape, dtype=torch.float32, device=dev))
     b.grad_wavelet = torch.zeros(*((B,) if B > 1 else ()), nt,
                                  dtype=torch.float32, device=dev)
+    b.elem_row, b.elem_ab, b.elem_lpsi = _elem_fields(c, A, B)
     b.illum = illum_alloc(c, A)
     dims(b, c, 2)
     return check_filled(b), g6, l3

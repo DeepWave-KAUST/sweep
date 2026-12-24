@@ -222,6 +222,58 @@ def fill(s, c, keys):
         setattr(s, k, c[k])
 
 
+# Per-source wavelets (sem_types.h, the src_* fields of SemForwardInput): the
+# table the sem2d and sem3d loops rewrite the source patterns from every step. A consts
+# dict without it -- every caller but a per-source PropSEM call -- leaves the
+# fields empty, which is the shared-wavelet path as it always was.
+SRC_SERIES = ("src_dst", "src_ptr", "src_w", "src_k", "src_wav")
+# steps of the wavelets the loops keep time-major at a time (``src_blk``)
+SRC_BLOCK = 32
+
+
+def src_wavelets(wavelet):
+    """The ``src_wav`` part of the per-source table: the (nsrc, nt) wavelets as
+    float32 on cuda, the caller's own memory where they are that already (a copy
+    would hold nsrc * nt more values for as long as the graph lives)."""
+    t = wavelet.detach().to("cuda", torch.float32).contiguous()
+    return {"src_wav": t,
+            "src_wav_version": None if t.is_inference() else t._version}
+
+
+def src_series(s, c):
+    """Set the per-source table of the consts dict ``c`` on ``s``, or empty,
+    and the scratch block its loop transposes the wavelets into."""
+    wav = c.get("src_wav")
+    if wav is None:
+        empty = torch.empty(0, dtype=torch.float32, device=c["ibool"].device)
+        put(s, SRC_SERIES + ("src_blk",), empty)
+        return
+    if c["src_wav_version"] is not None and wav._version != c["src_wav_version"]:
+        raise RuntimeError(
+            "the per-source wavelet was changed in place after the forward; the "
+            "backward reads it again, so its gradient would be wrong. Pass "
+            "wavelet.clone() to the forward, or change it after the backward.")
+    fill(s, c, SRC_SERIES)
+    nsrc, nt = wav.shape
+    s.src_blk = torch.empty(nsrc * min(SRC_BLOCK, nt), dtype=torch.float32,
+                            device=wav.device)
+
+
+def source_csr(dst, w, k, dev):
+    """The index part of the per-source table (``SRC_SERIES`` but ``src_wav``)
+    from its stamp entries: ``dst`` the flat target of each (field * n_global +
+    node), ``w`` its weight, ``k`` its source. The non-zero weights grouped by
+    target, in the given order within one target, on ``dev``. ``src_k``, one an entry,
+    is int32; the flat targets stay int64 (three fields pass 2^31 from 895^3 nodes)."""
+    keep = w != 0
+    dst, order = torch.sort(dst[keep], stable=True)
+    w, k = w[keep][order], k[keep][order]
+    dst, counts = torch.unique_consecutive(dst, return_counts=True)
+    ptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
+    return {"src_dst": dst.to(dev, torch.int64), "src_ptr": ptr.to(dev, torch.int64),
+            "src_w": w.to(dev, torch.float32), "src_k": k.to(dev, torch.int32)}
+
+
 def put(s, names, make):
     """``s.<name> = make()`` for every name; a tensor ``make`` is shared as is."""
     for nm in names:

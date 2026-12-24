@@ -93,7 +93,8 @@ class ViscoAcousticPotentialSEM2D(AcousticPotentialSEM2D):
                        velocities=velocities, fit=fit)
         s_U, _ = g.p
         base = AcousticPotentialSEM2D.build(mesh, vp_e * s_U.sqrt(), rho_e,
-                                            dirichlet=dirichlet, domain=domain, cpml=cpml)
+                                            dirichlet=dirichlet, domain=domain, cpml=cpml,
+                                            cpml_form="nodal")
         eq = cls(**{f.name: getattr(base, f.name) for f in fields(base) if f.init})
         sel = (eq._mask_e.expand(vp_e.shape) > 0).reshape(-1)
         at_nodes = lambda t: (node_field(mesh.ibool, mesh.n_global, t, sel)

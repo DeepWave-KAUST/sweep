@@ -241,6 +241,7 @@ class ElasticTTI2nd(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="elastic", symmetry="tti", attenuation=None, formulation="displacement",
                   grid="node", purpose="forward", parameterization=None, ndim=2)
 

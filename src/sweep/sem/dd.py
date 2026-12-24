@@ -51,7 +51,7 @@ import torch
 from .drivers.acoustic3d import (_SEMAcoustic3DCpmlDDC, _AC3D_RINGS,  # noqa: F401
                                  _AC3D_TAPES)
 from .backward_scale import apply_scaled, call_scale
-from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run
+from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run, source_csr, src_wavelets
 from .drivers.acoustic2d import _SEMAcousticCpmlDDC
 from .drivers.elastic2d import _SEMElasticCpmlDDC
 from .drivers.fluid_solid import _SEMFluidSolidDDC
@@ -376,9 +376,9 @@ class _CompactEq3D:
     50.7 B/node: `ibool` 15.1, `x_e/y_e/z_e` 22.8, `x/y/z_global` 12).
     Everything a strip needs is produced per strip inside `_parts3d`:
 
-    * material -- a strip-local trilinear interpolation on coordinates read
-      from the layout's axes through the strip's own connectivity (the global
-      `x_e` is `x_axis[ibool % nx]`, exactly), one value per node;
+    * material -- the propagator's grid -> node map on the layout's axes,
+      sliced to the strip (the global `x_e` is `x_axis[ibool % nx]`,
+      exactly), one value per node;
     * `c_max` -- each strip's max of its interpolant, max-reduced (exact);
     * inverse mass -- the repeated addition of one value per node, which is
       what `index_add_` does on this mesh because the GLL weights are
@@ -555,70 +555,54 @@ def _strip_source_pattern(src_node, nxg, nxl, x0, x1c, n_rows, dev):
 
 
 def _strip_interp_tables(src, x0, x1c):
-    """Index/fraction tables for THIS strip's NODE GRID -- 1-D, per axis.
+    """The grid -> node tables of THIS strip's NODE GRID -- 1-D, per axis.
 
-    The trilinear interpolant is separable and the strip's nodes are a regular
-    (nz_g, ny_g, nx_l) grid, so the tables carry ``nz_g + ny_g + nx_l``
-    numbers, not ``E * ngll^3`` of them. Per element-node they were the
-    largest single term a rank held: **70 B per global node** in three int64
-    index arrays and three float32 fraction arrays, the same tables the
-    propagator used to hold globally.
-
-    The coordinates are the global layout's own axes -- the mesh's ``x_e`` is
-    ``x_global[ibool]`` and ``x_global`` is a meshgrid of ``x_axis``, so a
-    node's coordinate IS its axis entry, bitwise -- and the clamp / floor /
-    fraction arithmetic is the propagator's ``_build_grid_to_gll``, unchanged.
-    So is its pad rule: the third table is, per axis, which nodes lie outside
-    the model, whose gradient ``_strip_interp_c2`` drops.
+    The map is separable and the strip's nodes are a regular (nz_g, ny_g,
+    nx_l) grid, so the tables are O(nz_g + ny_g + nx_l) numbers: per axis,
+    ``(rows, w)`` of the propagator's own ``_axis_taps`` on the layout's axes
+    (the mesh's ``x_e`` is ``x_global[ibool]`` and ``x_global`` a meshgrid of
+    ``x_axis``, so a node's coordinate IS its axis entry, bitwise). They are
+    built for the whole axis -- a node's share reaches across the cut to its
+    neighbour -- and the x ones sliced to the strip's columns, so the strip's
+    values are the propagator's, bitwise (``_grid_to_nodes``). With them, per
+    axis, which nodes lie outside the model, whose gradient
+    ``_strip_interp_c2`` drops (the propagator's pad rule).
     """
-    from .prop_base import _outside_model
+    from .prop_base import _axis_taps
     dh, pad0, shape = src.dh, src.pad0, src.grid_shape
     lay = src.mesh
-    coords = [lay.z_axis, lay.y_axis, lay.x_axis[x0:x1c + 1]]   # z, y, x
-    i0s, fs, offs = [], [], []
-    for ax, ce in enumerate(coords):
-        n = shape[ax]
-        raw = ce.reshape(-1) / dh - pad0[ax]
-        offs.append(_outside_model(raw, n))
-        c = raw.clamp(0, n - 1)
-        i0 = c.floor().long().clamp(0, n - 2)
-        i0s.append(i0)
-        fs.append((c - i0).to(src.dtype))
+    dev = lay.x_axis.device
+    taps, offs = [], []
+    for ax, ce in enumerate((lay.z_axis, lay.y_axis, lay.x_axis)):   # z, y, x
+        rows, w, out = _axis_taps(ce, dh, pad0[ax], shape[ax], dev, src.dtype, lay.n_order)
+        if ax == 2:
+            rows, w, out = rows[:, x0:x1c + 1], w[:, x0:x1c + 1], out[x0:x1c + 1]
+        taps.append((rows, w))
+        offs.append(out)
     # resolved here, where the tables are cached, so a call never syncs on it
-    return i0s, fs, (offs if any(bool(o.any()) for o in offs) else None)
+    return taps, (offs if any(bool(o.any()) for o in offs) else None)
 
 
 def _strip_interp_c2(src, tables, dims_l):
-    """Interpolate the grid model onto THIS strip's nodes, once per node.
+    """The grid model on THIS strip's nodes, once per node.
 
-    Bitwise what the per-element-node path produced. Every node's value is
-    the same eight products accumulated in the same corner order, and the
-    weight is the same ``(w_z * w_y) * w_x`` association -- the factors depend
-    on one axis each, so broadcasting them multiplies the identical floats.
-    The old path then read one element copy of each node; all ``k`` copies
-    carry the same value, so the node grid needs no copies at all.
+    Bitwise what the propagator's ``_interp_to_gll`` gives these nodes: the
+    same tables applied in the same order (``_grid_to_nodes``, x first, then
+    y, then z), elementwise, so the strip's slice of the x tables yields its
+    slice of the values. Every element copy of a node carries the same value,
+    so the node grid needs no copies at all.
 
-    The corner gather narrows the STRIP axis first
-    (``index_select(2, ix)`` before dim 1 and dim 0). That is not a style
-    choice: selecting z first would make the intermediate the full domain's
-    (nz_l, ny_m, nx_m), a px-invariant transient, and the whole saving of
-    this function would go with it.
+    The x axis goes first for memory too: it narrows the full model to the
+    STRIP's columns (``index_select(2, ...)``) before y and z, so no
+    intermediate is the full domain's, a px-invariant transient that would
+    take the whole saving of this function with it.
 
     Returns ``(vp2 on the strip's local nodes, this strip's max of vp)``.
     """
+    from .prop_base import _grid_to_nodes
     grid = src.model.to(device=src._prop.dev, dtype=src.dtype)
-    (iz, iy, ix), (fz, fy, fx), offs = tables
-    import itertools
-    out = None
-    for cz, cy, cx in itertools.product((0, 1), repeat=3):
-        wz = (1.0 - fz) if cz == 0 else fz
-        wy = (1.0 - fy) if cy == 0 else fy
-        wx = (1.0 - fx) if cx == 0 else fx
-        w = (wz[:, None, None] * wy[None, :, None]) * wx[None, None, :]
-        term = w * (grid.index_select(2, ix + cx)
-                        .index_select(1, iy + cy)
-                        .index_select(0, iz + cz))
-        out = term if out is None else out + term
+    taps, offs = tables
+    out = _grid_to_nodes(grid, taps)
     if offs is not None and out.requires_grad:
         # the pad is a constant of the model, as in PropSEM._interp_to_gll
         oz, oy, ox = offs
@@ -1406,9 +1390,31 @@ class SEMModelParallel:
                 + ", ".join(e.__name__ for e in _FAMILIES)
                 + f" (all C-PML); got {prop.equation.__name__}")
         self.fam = _FAMILIES[prop.equation]
+        if getattr(prop, "_eq_options", {}).get("cpml_form") == "element":
+            raise NotImplementedError(
+                "SEM DD has no strip kernels for cpml_form='element': run it on "
+                "one GPU, or pass equation_options={'cpml_form': 'nodal'}")
+        # the potential forms build cpml_form='element' by default; the strips run
+        # the nodal form, which DD therefore builds when the caller named none
+        import inspect as _inspect
+        self._nodal_default = (
+            "cpml_form" in _inspect.signature(prop.equation.build).parameters
+            and "cpml_form" not in getattr(prop, "_eq_options", {}))
         if prop.abcn_elements <= 0:
             raise NotImplementedError("SEM DD phase 1 expects a C-PML rim "
                                       "(abcn > 0)")
+        if getattr(prop, "_graded", False) and topo.px > 1:
+            # one strip (the single-GPU impl='c' path of the 3-D acoustic classes) slices
+            # the global mesh and is checked against eager; cut strips are not yet
+            raise NotImplementedError(
+                "SEM DD on a graded mesh (interface_elements summing to other than the "
+                "model's rows) runs one strip only; px > 1 is not supported yet")
+        mesh = getattr(prop, "_mesh", None)
+        if mesh is not None and not getattr(type(mesh), "structured", True):
+            raise NotImplementedError(
+                "SEM DD cuts the mesh into strips of element columns; a mesh with explicit "
+                "connectivity (doubling layers, interface_coarsening) has none -- run it on "
+                "one GPU")
         if not torch.cuda.is_available():
             raise RuntimeError("SEM DD runs the impl='c' stepped loop: CUDA "
                                "is required")
@@ -1679,7 +1685,7 @@ class SEMModelParallel:
         # not grow PML at internal cuts.
         eq_l = AcousticPotentialSEM2D.build(
             s.ml, eq_g.vp_e[s.eids].detach(), eq_g.rho_e[s.eids].detach(),
-            cpml=None, dirichlet=eq_g.dirichlet)
+            cpml=None, dirichlet=eq_g.dirichlet, cpml_form="nodal")
         prof = {nm: s.sl(getattr(cp_g, nm))
                 for nm in ("a_x", "b_x", "dbx_dx", "a_z", "b_z", "dbz_dz")}
         c = {
@@ -1836,6 +1842,12 @@ class SEMModelParallel:
             raise NotImplementedError(
                 "compute_illumination is not wired on domain decomposition; run the "
                 "shot on one GPU (impl='c') or on impl='eager'.")
+        if ((getattr(p, "_src_each", None) is not None
+             or torch.as_tensor(wavelet).dim() != 1) and not self._one_strip()):
+            raise NotImplementedError(
+                "domain decomposition takes one source type and one (nt,) wavelet "
+                "per shot; a source_type or a wavelet per source runs on one GPU "
+                "(impl='c') or on impl='eager'.")
         p._set_nt(wavelet)
         # Flat 3-D acoustic: build the compact source instead of the global
         # equation. Same numbers (the consts contract test pins bit-identity),
@@ -1849,7 +1861,16 @@ class SEMModelParallel:
                 and tuple(m1.shape) == tuple(p.shape)):
             eq_g = _CompactEq3D.build(p, m1)
         else:
-            eq_g, _ = p._resolve_model_batch(models)
+            if self._nodal_default:
+                p._eq_options["cpml_form"] = "nodal"
+            try:
+                eq_g, _ = p._resolve_model_batch(models)
+            finally:
+                if self._nodal_default:
+                    p._eq_options.pop("cpml_form", None)
+            if getattr(eq_g, "cpml_form", "nodal") != "nodal":
+                raise NotImplementedError(
+                    "SEM DD has no strip kernels for cpml_form='element'")
         return self.run(eq_g, wavelet, source, receivers, p._memory,
                         p._bs_store, p._bs_store_elem)
 
@@ -1886,15 +1907,8 @@ class SEMModelParallel:
             # point stamps (PropSEM's route): one summed pattern of Lagrange
             # weights on the global node grid -- 4 B/node, px-invariant, and
             # only the stamps' own elements are ever numbered
-            if self.fam.ndim != 3:
-                raise NotImplementedError("stamped sources: 3-D acoustic only")
-            mesh = eq_g.mesh
-            g = (_hex8_elem_nodes(source.elem, mesh.nex, mesh.ney, mesh.nez,
-                                  self.prop.n_order, dev)
-                 if isinstance(eq_g, _CompactEq3D)
-                 else mesh.ibool[source.elem.to(mesh.ibool.device)]
-                 .reshape(source.n, -1).to(dev, torch.long))
-            v = torch.zeros(mesh.n_global, dtype=torch.float32, device=dev)
+            g = self._stamp_nodes(eq_g, source, dev)
+            v = torch.zeros(eq_g.mesh.n_global, dtype=torch.float32, device=dev)
             v.index_add_(0, g.reshape(-1), source.w.reshape(-1))
             return (v,)
         if isinstance(eq_g, _CompactEq3D):
@@ -1915,6 +1929,53 @@ class SEMModelParallel:
                 for _ in range(self.fam.ncomp)]
         pats[self.fam.src_field][int(source)] = 1.0
         return tuple(pats)
+
+    def _stamp_nodes(self, eq_g, source, dev):
+        """The global node ids ``(n, ngll^3)`` of point :class:`_Stamps`."""
+        if self.fam.ndim != 3:
+            raise NotImplementedError("stamped sources: 3-D acoustic only")
+        mesh = eq_g.mesh
+        if isinstance(eq_g, _CompactEq3D):
+            return _hex8_elem_nodes(source.elem, mesh.nex, mesh.ney, mesh.nez,
+                                    self.prop.n_order, dev)
+        return (mesh.ibool[source.elem.to(mesh.ibool.device)]
+                .reshape(source.n, -1).to(dev, torch.long))
+
+    def _one_strip(self):
+        """One strip in one process: the single-GPU route of PropSEM and
+        SEMCudaPropagator, where the strip numbers the nodes as the global
+        mesh does."""
+        return not self._dist and self.topo.px == 1
+
+    def _per_source(self, eq_g, wav, source, table, dev):
+        """A wavelet per source: ``(table, wavelet, patterns)`` the strip loop
+        takes -- the per-source table of sem3d_types.h (its src_* fields), a
+        ones (nt,) wavelet and a zeroed pattern, which the loop rewrites every
+        step. ``table`` is a full one (SEMCudaPropagator's, kinds and payloads
+        applied) against an (nt,) ones ``wav``; without it ``wav`` is the
+        (nsrc, nt) wavelet of the point :class:`_Stamps` ``source``. On one
+        strip only: across a cut the rows would be split between the strips."""
+        if not self._one_strip() or self.fam.ndim != 3:
+            raise NotImplementedError(
+                "a wavelet per source runs on the 3-D acoustic strip driver with "
+                "one strip (impl='c' on one GPU); domain decomposition takes one "
+                "(nt,) wavelet per shot")
+        if wav.requires_grad:
+            raise NotImplementedError(
+                "impl='c' does not return the gradient of a wavelet per source "
+                "(the model gradients it does); detach the wavelet or use "
+                "impl='eager'.")
+        if table is None:
+            if not isinstance(source, _Stamps) or source.n != wav.shape[0]:
+                raise ValueError(
+                    f"a ({wav.shape[0]}, nt) wavelet takes as many point stamps")
+            g = self._stamp_nodes(eq_g, source, dev)
+            k = torch.arange(source.n, device=dev).repeat_interleave(g.shape[1])
+            table = {**source_csr(g.reshape(-1), source.w.reshape(-1), k, dev),
+                     **src_wavelets(wav)}
+            wav = torch.ones(wav.shape[1], device=dev, dtype=torch.float32)
+        pats = (torch.zeros(eq_g.mesh.n_global, dtype=torch.float32, device=dev),)
+        return table, wav, pats
 
     def _receiver_ids(self, receivers, dev):
         """``(receivers, nrec)``: point :class:`_Stamps` pass through, node ids
@@ -1981,7 +2042,7 @@ class SEMModelParallel:
         return out if ncomp > 1 else out[..., 0]
 
     def run(self, eq_g, wavelet, source, receivers, memory=None,
-            bs_store_dtype=None, bs_store_dtype_elem=None):
+            bs_store_dtype=None, bs_store_dtype_elem=None, source_table=None):
         """One shot on a BUILT equation ``eq_g`` -- what :meth:`forward` does
         after resolving the model, and how the low-level
         :class:`~sweep.sem.prop_c.SEMCudaPropagator` (which holds a built
@@ -1991,6 +2052,10 @@ class SEMModelParallel:
         ``(n_global,)`` patterns in source-field order; ``receivers`` global
         node ids or a :class:`_Stamps`. Returns ``(nt, nrec)``
         (``(nt, nrec, ncomp)`` on the elastic and fluid-solid paths).
+        A ``(nsrc, nt)`` wavelet with as many point stamps, or ``source_table``
+        (the per-source table of sem3d_types.h, with an (nt,) ones wavelet),
+        gives every source its own time function, on one strip of the 3-D
+        acoustic driver.
 
         Refuse -> normalise -> build the strips -> check the cuts -> step ->
         gather, one method each, in that order: the refusals have to precede
@@ -2004,10 +2069,16 @@ class SEMModelParallel:
         self._bs_edge = bool(bs and kind and bsm._EXACT_EDGE)
         dev = torch.device("cuda")
         wav = torch.as_tensor(wavelet, device=dev, dtype=torch.float32)
-        pats = self._source_patterns(eq_g, source, dev)
+        table = None
+        if wav.dim() == 2 or source_table is not None:
+            table, wav, pats = self._per_source(eq_g, wav, source, source_table, dev)
+        else:
+            pats = self._source_patterns(eq_g, source, dev)
         rec, nrec = self._receiver_ids(receivers, dev)
         parts, mats = (self._parts3d(eq_g, pats, rec) if self.fam.ndim == 3
                        else self._parts(eq_g, pats, rec))
+        if table is not None:            # one strip: its numbering is the mesh's
+            parts[0].c.update(table)
         # the strip Function keeps its tapes or rings only when need_bwd is
         # set: decided here, as its forward cannot see an outer no_grad
         need_bwd = backward_will_run(wav, mats)

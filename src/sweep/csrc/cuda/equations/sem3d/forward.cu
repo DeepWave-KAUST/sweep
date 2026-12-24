@@ -10,6 +10,7 @@
 #include "sem3d.h"
 #include "kernels.cuh"
 #include "../sem2d/kernels.cuh"
+#include "../sem2d/src_refresh.h"
 
 namespace sem3d {
 
@@ -70,11 +71,13 @@ void acoustic3d_forward(const Sem3dForwardInputCore& in) {
     const int rb = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
     const int db = kdir > 0 ? (kdir + TPB - 1) / TPB : 0;
     const size_t ngb = static_cast<size_t>(ngB) * sizeof(float);
+    const sem2d::SemSrcRefresh src = sem2d::sem_src_refresh(in, nt, ngB, &in.src_pattern);
 
     for (int n = 0; n < nt; ++n) {
         // u_next = 2u - u_prev + dt2 inv_M (pat w - c^2 K0 u): K0 u lands in
-        // u_next (scratch until newmark writes it), then K = c^2 o K0 u
-        cudaMemsetAsync(u_next, 0, ngb, stream);
+        // u_next (scratch until newmark writes it), then K = c^2 o K0 u. A
+        // wavelet per source rewrites the step's pattern in the same launch.
+        src.zero(n, true, stream, {{u_next, ngb}});
         if (def)
             SWEEP_LAUNCH_ON(sem3d_acoustic_stiffness_deformed, grid, m, shmem, stream,
                 u, ibool, D, wJ, Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz,
@@ -230,6 +233,10 @@ void acoustic3d_cpml_dd_step(const Sem3dCpmlForwardInputCore& in, int64_t n) {
     sem3d_check_slab(in);
     if (in.bs != 0) sem2d::sem3d_check_no_memory_rings(in, "acoustic3d_cpml_dd_step");
     const SemSlabs sl = sem3d_slabs(in);
+    // a wavelet per source: the step's pattern, ahead of the update that reads
+    // it (the assembly launch before this call takes no step index)
+    sem2d::sem_src_refresh(in, nt, ng, &in.src_pattern)
+        .march(static_cast<int>(n), false, stream);
     SEM3D_LAUNCH_SLAB(slab, sem3d_acoustic_cpml_step_newmark, nb, TPB, 0, stream,
         in.gx.data_ptr<float>(), in.gy.data_ptr<float>(), in.gz.data_ptr<float>(),
         in.kx.data_ptr<float>(), in.ky.data_ptr<float>(), in.kz.data_ptr<float>(),
@@ -387,6 +394,8 @@ void elastic3d_forward(const Sem3dElasticForwardInputCore& in) {
     const int nb = (ng + TPB - 1) / TPB;
     const int rb = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
     const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
+    const sem2d::SemSrcRefresh src = sem2d::sem_src_refresh(in, nt, ng, &in.pat_x,
+                                                            &in.pat_y, &in.pat_z);
 
     for (int n = 0; n < nt; ++n) {
     // columnar metric (sem3d_types.h). Set only by prop_c.metric_consts, and
@@ -394,9 +403,7 @@ void elastic3d_forward(const Sem3dElasticForwardInputCore& in) {
     const bool col = in.columnar != 0;
     const float c_ixx = static_cast<float>(in.col_ixx);
     const float c_iey = static_cast<float>(in.col_iey);
-        cudaMemsetAsync(Kx, 0, ngb, stream);
-        cudaMemsetAsync(Ky, 0, ngb, stream);
-        cudaMemsetAsync(Kz, 0, ngb, stream);
+        src.zero(n, true, stream, {{Kx, ngb}, {Ky, ngb}, {Kz, ngb}});
         if (def)
             SEM3D_LAUNCH_SLAB(col, sem3d_elastic_stiffness_deformed,
                               grid, m, shmem, stream,
@@ -526,11 +533,11 @@ void elastic_vs3d_forward(const Sem3dVsForwardInputCore& in) {
         cudaMemcpyAsync(s_vy, vy, ngb, cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(s_vz, vz, ngb, cudaMemcpyDeviceToDevice, stream);
     }
+    const sem2d::SemSrcRefresh src = sem2d::sem_src_refresh(in, nt, ng, &in.pat_x,
+                                                            &in.pat_y, &in.pat_z);
     for (int n = t0; n < t1; ++n) {
-        cudaMemsetAsync(Rx, 0, ngb, stream);
-        cudaMemsetAsync(Ry, 0, ngb, stream);
-        cudaMemsetAsync(Rz, 0, ngb, stream);
-        if (cp) cudaMemsetAsync(P, 0, 9 * ngb, stream);
+        src.zero(n, true, stream, {{Rx, ngb}, {Ry, ngb}, {Rz, ngb},
+                                   {cp ? P : nullptr, 9 * ngb}});
         if (def)
             SWEEP_LAUNCH_ON(sem3d_vs_sigma_div_deformed, grid, m, sh_v, stream,
                 sig, ax, bx, ay, by, az, bz, wJ,

@@ -12,6 +12,7 @@
 
 #include "sem2d.h"
 #include "kernels.cuh"
+#include "src_refresh.h"
 
 namespace sem2d {
 
@@ -62,8 +63,10 @@ void acoustic_forward(const SemForwardInputCore& in) {
     const int dir_blocks = kdir > 0 ? (kdir + TPB - 1) / TPB : 0;
     const int rec_blocks = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, ng, &in.src_pattern);
     for (int n = 0; n < nt; ++n) {
-        cudaMemsetAsync(K, 0, static_cast<size_t>(ng) * sizeof(float), stream);
+        // K = 0, and with per-source wavelets this step's pattern, one launch
+        src.zero(n, true, stream, {{K, static_cast<size_t>(ng) * sizeof(float)}});
         SWEEP_LAUNCH_ON(sem2d_acoustic_stiffness, E, m, shmem, stream,
             chi_now, ibool, D, inv_rho, wJ, ixx, ixz, iex, iez, mask_e, K, ngll, E);
         SWEEP_LAUNCH_ON(sem2d_acoustic_newmark, nm_blocks, TPB, 0, stream,
@@ -134,9 +137,9 @@ void elastic_forward(const SemElasticForwardInputCore& in) {
     const int rb = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
     const size_t ngb = static_cast<size_t>(ng) * sizeof(float);
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, ng, &in.pat_x, &in.pat_z);
     for (int n = 0; n < nt; ++n) {
-        cudaMemsetAsync(Kux, 0, ngb, stream);
-        cudaMemsetAsync(Kuz, 0, ngb, stream);
+        src.zero(n, true, stream, {{Kux, ngb}, {Kuz, ngb}});   // + this step's patterns
         SWEEP_LAUNCH_ON(sem2d_elastic_stiffness, E, m, shmem, stream,
             ux, uz, ibool, D, lam, mu, lam2mu, wJ, ixx, ixz, iex, iez, mask_e, Kux, Kuz, ngll, E);
         SWEEP_LAUNCH_ON(sem2d_elastic_newmark, nb, TPB, 0, stream,
@@ -248,8 +251,23 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
     const SemBandEdge e_chi = sem_edge(bs, in.band_edge_idx, in.band_edge, bkind, nt, B,
                                        "acoustic_cpml_forward");
     const int bb = nband > 0 ? (nband + 255) / 256 : 0;
+    // cpml_form="element" (sem_types.h): psi on the band elements, in place
+    const bool elem = in.elem_row.numel() > 0;
+    const int nbe = elem ? static_cast<int>(in.elem_ab.numel() / (4 * m)) : 0;
+    const int* erow = elem ? in.elem_row.data_ptr<int32_t>() : nullptr;
+    const float* eab = elem ? in.elem_ab.data_ptr<float>() : nullptr;
+    float* epsi = (elem && nbe > 0) ? in.elem_psi.data_ptr<float>() : nullptr;
+    if (elem) {
+        SWEEP_CHECK(in.elem_row.numel() == E && in.elem_ab.numel() == 4LL * nbe * m
+                    && in.elem_psi.numel() == 2LL * B * nbe * m,
+                    "acoustic_cpml_forward: element form needs elem_row (E,), "
+                    "elem_ab (4, nbe, m) and elem_psi (2, B, nbe, m)");
+        SWEEP_CHECK(!ssave, "acoustic_cpml_forward: the element form saves the "
+                    "w_sum tape, not the psi/zeta tapes");
+    }
 
     const size_t shmem = static_cast<size_t>(7 * m) * sizeof(float);
+    const size_t eshmem = static_cast<size_t>(5 * m) * sizeof(float);
     const int TPB = 256;
     const int nb = (ng + TPB - 1) / TPB;
     const int rb = nrec > 0 ? (nrec + TPB - 1) / TPB : 0;
@@ -263,13 +281,47 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
                           && gax == gx + 4 * ngB && gaz == gx + 5 * ngB);
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
-    for (int n = 0; n < nt; ++n) {
-        if (contig6) {
-            cudaMemsetAsync(gx, 0, 6 * ngb, stream);
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.src_pattern);
+    for (int n = 0; elem && n < nt; ++n) {
+        // kx = kz = 0, and with per-source wavelets this step's pattern
+        if (kz == kx + ngB) {
+            src.zero(n, true, stream, {{kx, 2 * ngb}});
         } else {
-            cudaMemsetAsync(gx, 0, ngb, stream);  cudaMemsetAsync(gz, 0, ngb, stream);
-            cudaMemsetAsync(kx, 0, ngb, stream);  cudaMemsetAsync(kz, 0, ngb, stream);
-            cudaMemsetAsync(gax, 0, ngb, stream); cudaMemsetAsync(gaz, 0, ngb, stream);
+            src.zero(n, true, stream, {{kx, ngb}, {kz, ngb}});
+        }
+        SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_elem_div_f, gE, m, eshmem, stream,
+            chi, epsi, erow, eab, nbe, ibool, D, inv_rho, w1d, ixx, ixz, iex, iez,
+            mask_e, kx, kz, ngll, E, ng, msr);
+        const size_t o = static_cast<size_t>(n) * ngB;
+        SEM2D_LAUNCH_WS(wsave, sem2d_acoustic_cpml_elem_newmark_f,
+            gN, TPB, 0, stream,
+            kx, kz, inv_Mg, ax, bx, az, bz, zeta_x, zeta_z, chi, chi_prev,
+            kappa, inv_M, pattern, wavelet, n, dt2,
+            chi_next, zeta_x_n, zeta_z_n,
+            save ? save_wf + o : nullptr, wsave ? save_ws + o : nullptr,
+            ng, msn, ws);
+        if (kdir > 0)   // psi lives on elements: dirichlet pins chi and zeta
+            SWEEP_LAUNCH_ON(sem2d_dirichlet_fill5, gD, TPB, 0, stream,
+                chi_next, zeta_x_n, zeta_z_n, zeta_x_n, zeta_z_n,
+                save ? save_wf + o : nullptr, nullptr, nullptr, nullptr, nullptr,
+                didx, kdir, ng);
+        if (illum)
+            SWEEP_LAUNCH_ON(sem2d_illum_src, gN, TPB, 0, stream, chi_next, chi, chi_prev, 1.f / dt2, illum, ng);
+        if (nrec > 0)
+            SWEEP_LAUNCH_ON(sem2d_record, gR, TPB, 0, stream, chi_next, rec_G, rec_W, seis, n, nt, nrec, m, ng);
+        if (bs && nband > 0)
+            sem2d_band_save(chi_next, band_g, h_chi, n, nband, TPB, stream, B, ng,
+                            e_chi);
+        float* t = chi_prev; chi_prev = chi; chi = chi_next; chi_next = t;
+        float* a; a = zeta_x; zeta_x = zeta_x_n; zeta_x_n = a;
+        a = zeta_z; zeta_z = zeta_z_n; zeta_z_n = a;
+    }
+    for (int n = 0; !elem && n < nt; ++n) {
+        if (contig6) {   // + this step's pattern with per-source wavelets
+            src.zero(n, true, stream, {{gx, 6 * ngb}});
+        } else {
+            src.zero(n, true, stream, {{gx, ngb}, {gz, ngb}, {kx, ngb}, {kz, ngb},
+                                       {gax, ngb}, {gaz, ngb}});
         }
         SWEEP_LAUNCH_ON(sem2d_acoustic_cpml_grads_f, gE, m, shmem, stream,
             chi, psi_x, psi_z, ax, az, ibool, D, inv_rho, w1d, ixx, ixz, iex, iez,
@@ -325,6 +377,7 @@ void acoustic_cpml_forward(const SemAcousticCpmlForwardInputCore& in) {
 // the struct fields are re-pointed between calls. B == 1, no boundary saving
 // (DD phase 1 keeps the save-all tape per rank).
 void acoustic_cpml_dd_grads(const SemAcousticCpmlForwardInputCore& in) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_grads: no DD kernels for cpml_form=\"element\"");
     sweep::DeviceGuard guard(in.chi.device_index());
     cudaStream_t stream = sweep::current_stream();
     const int E = in.n_elements, ng = in.n_global, ngll = in.ngll;
@@ -356,6 +409,7 @@ void acoustic_cpml_dd_grads(const SemAcousticCpmlForwardInputCore& in) {
 }
 
 void acoustic_cpml_dd_step(const SemAcousticCpmlForwardInputCore& in, int64_t n) {
+    SWEEP_CHECK(in.elem_row.numel() == 0, "acoustic_cpml_dd_step: no DD kernels for cpml_form=\"element\"");
     sweep::DeviceGuard guard(in.chi.device_index());
     cudaStream_t stream = sweep::current_stream();
     const int E = in.n_elements, ng = in.n_global, ngll = in.ngll;
@@ -534,9 +588,9 @@ void elastic_cpml_forward(const SemElasticCpmlForwardInputCore& in) {
     const dim3 gE(E, B), gN(nb, B), gR(rb, B), gP(pb, B);
     double* illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.pat_x, &in.pat_z);
     for (int n = 0; n < nt; ++n) {
-        cudaMemsetAsync(Acc_x, 0, ngb, stream);
-        cudaMemsetAsync(Acc_z, 0, ngb, stream);
+        src.zero(n, true, stream, {{Acc_x, ngb}, {Acc_z, ngb}});   // + this step's patterns
         SWEEP_LAUNCH_ON(sem2d_elastic_cpml_element, gE, m, shmem, stream,
             ux, uz, ux_prev, uz_prev, ibool, D, lam, mu, lam2mu, wJ, wrhoJ,
             ixx, ixz, iex, iez, mask_e, cf,
@@ -1245,6 +1299,7 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
     const dim3 gPP(npp > 0 ? (npp + TPB - 1) / TPB : 0, B);
     double* fs_illum = in.illum.numel() ? in.illum.data_ptr<double>() : nullptr;
 
+    const SemSrcRefresh src = sem_src_refresh(in, nt, static_cast<int64_t>(B) * ng, &in.pat_chi, &in.pat_x, &in.pat_z);
     for (int n = 0; n < nt; ++n) {
         float* pml_tn = pml_tape ? pml_tape + static_cast<size_t>(n) * B * npp * 3 : nullptr;
         // 1. fluid residual: stretched (CPML) or bare stiffness, + S^ac
@@ -1266,7 +1321,9 @@ void fluid_solid_forward(const SemFluidSolidForwardInputCore& in) {
             SWEEP_LAUNCH_ON(sem2d_acoustic_stiffness, E, m, sh_ac, stream,
                 chi, ibool, D, ac_ir, wJ, ixx, ixz, iex, iez, ac_me, Kchi, ngll, E);
         }
-        cudaMemsetAsync(s_ac, 0, ngb, stream);
+        // S^ac = 0, and with per-source wavelets this step's patterns (read
+        // from 2-3 on)
+        src.zero(n, true, stream, {{s_ac, ngb}});
         if (nifc > 0)
             SWEEP_LAUNCH_ON(sem2d_ifc_ac, gI, TPB, 0, stream, ux, uz, ifc_g, ifc_w, ifc_nx, ifc_nz, s_ac, nifc, ng);
         if (npp > 0)

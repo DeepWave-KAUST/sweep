@@ -1254,6 +1254,218 @@ __global__ void sem2d_acoustic_cpml_grads_T(
     atomicAdd(&lapz[g0], la_pz);
 }
 
+// ---- acoustic C-PML, element form (see kernels.cuh) ---------------------------
+__global__ void sem2d_acoustic_cpml_elem_div_f(
+    const float* __restrict__ chi, float* __restrict__ psi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ kx, float* __restrict__ kz, int ngll, int E, int ng, int ms) {
+    const int e = blockIdx.x;
+    if (e >= E) return;
+    const int m = ngll * ngll, tid = threadIdx.x;
+    if (tid >= m) return;
+    const int bat = blockIdx.y;
+    {
+        const size_t fo = static_cast<size_t>(bat) * ng;
+        chi += fo; kx += fo; kz += fo;
+        inv_rho += static_cast<size_t>(bat) * ms;
+    }
+    const int a = tid / ngll, b = tid % ngll, off = e * m + tid;
+    extern __shared__ float sh[];
+    float* s_c  = sh;
+    float* s_xb = sh + m;      float* s_xa = sh + 2 * m;
+    float* s_zb = sh + 3 * m;  float* s_za = sh + 4 * m;
+    const int g0 = ibool[off];
+    s_c[tid] = chi[g0];
+    __syncthreads();
+    float cxi = 0.f, cet = 0.f;
+    for (int gi = 0; gi < ngll; ++gi) {
+        cxi += D[b*ngll+gi] * s_c[a*ngll+gi];
+        cet += D[a*ngll+gi] * s_c[gi*ngll+b];
+    }
+    const float ex=ixx[off], ez=ixz[off], nx=iex[off], nz=iez[off], ir=inv_rho[off];
+    const float w = w1d[a] * w1d[b] / (ex*nz - ez*nx);   // = w_J[off]
+    float gxv = ir * (ex*cxi + nx*cet);                   // q_x
+    float gzv = ir * (ez*cxi + nz*cet);                   // q_z
+    const int r = row[e];
+    if (psi != nullptr && r >= 0) {
+        const size_t pe = static_cast<size_t>(nbe) * m;          // one (nbe, m) plane
+        const size_t pb = static_cast<size_t>(gridDim.y) * pe;   // x -> z
+        const size_t i = static_cast<size_t>(bat) * pe + static_cast<size_t>(r) * m + tid;
+        const size_t j = static_cast<size_t>(r) * m + tid;
+        const float pxn = ab[j] * psi[i] + ab[pe + j] * gxv;
+        const float pzn = ab[2*pe + j] * psi[pb + i] + ab[3*pe + j] * gzv;
+        psi[i] = pxn;
+        psi[pb + i] = pzn;
+        gxv += pxn;
+        gzv += pzn;
+    }
+    s_xb[tid] = w * ex * gxv;  s_xa[tid] = w * nx * gxv;
+    s_zb[tid] = w * ez * gzv;  s_za[tid] = w * nz * gzv;
+    __syncthreads();
+    float rkx = 0.f, rkz = 0.f;
+    for (int gi = 0; gi < ngll; ++gi) {
+        const float dgb = D[gi*ngll+b], dga = D[gi*ngll+a];
+        rkx += dgb * s_xb[a*ngll+gi] + dga * s_xa[gi*ngll+b];
+        rkz += dgb * s_zb[a*ngll+gi] + dga * s_za[gi*ngll+b];
+    }
+    const float mk = mask_e[e];
+    atomicAdd(&kx[g0], mk * rkx);
+    atomicAdd(&kz[g0], mk * rkz);
+}
+
+template <bool WSAVE>
+__global__ void sem2d_acoustic_cpml_elem_newmark_f(
+    const float* __restrict__ kx, const float* __restrict__ kz,
+    const float* __restrict__ inv_Mg,
+    const float* __restrict__ a_x, const float* __restrict__ b_x,
+    const float* __restrict__ a_z, const float* __restrict__ b_z,
+    const float* __restrict__ zeta_x, const float* __restrict__ zeta_z,
+    const float* __restrict__ chi, const float* __restrict__ chi_prev,
+    const float* __restrict__ kappa_node, const float* __restrict__ inv_M,
+    const float* __restrict__ pattern, const float* __restrict__ wavelet,
+    int n, float dt2,
+    float* __restrict__ chi_next,
+    float* __restrict__ zeta_x_n, float* __restrict__ zeta_z_n,
+    float* __restrict__ s_chi, float* __restrict__ s_ws,   // save rows, may be null
+    int ng, int msn, int wst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    {   // offsets as in sem2d_acoustic_cpml_step_newmark_f
+        const int bat = blockIdx.y;
+        const size_t fo = static_cast<size_t>(bat) * ng;
+        kx += fo; kz += fo; zeta_x += fo; zeta_z += fo;
+        chi += fo; chi_prev += fo; pattern += fo;
+        chi_next += fo; zeta_x_n += fo; zeta_z_n += fo;
+        if (s_chi) s_chi += fo;
+        if (WSAVE && s_ws) s_ws += fo;
+        const size_t mo = static_cast<size_t>(bat) * msn;
+        kappa_node += mo; inv_M += mo;
+        wavelet += static_cast<size_t>(bat) * wst;
+    }
+    const float im = inv_Mg[i];
+    const float tx = -kx[i] * im, tz = -kz[i] * im;
+    const float bxv = b_x[i], bzv = b_z[i];
+    float ws;
+    if (bxv == 0.f && bzv == 0.f) {
+        // zeta is fed by b t alone and starts at zero: it is zero here for
+        // all time, and both rotation buffers keep the zero unwritten
+        ws = tx + tz;
+    } else {
+        const float zx = zeta_x[i], zz = zeta_z[i];
+        const float axv = a_x[i], azv = a_z[i];
+        ws = (1.f + bxv) * tx + axv * zx + (1.f + bzv) * tz + azv * zz;
+        zeta_x_n[i] = bxv * tx + axv * zx;
+        zeta_z_n[i] = bzv * tz + azv * zz;
+    }
+    const float cn = 2.f*chi[i] - chi_prev[i]
+                   + dt2 * (kappa_node[i]*ws + inv_M[i]*pattern[i]*wavelet[n]);
+    chi_next[i] = cn;
+    if (s_chi) s_chi[i] = cn;
+    if (WSAVE && s_ws) s_ws[i] = ws;
+}
+sem2d_acoustic_cpml_elem_newmark_f_fn const sem2d_acoustic_cpml_elem_newmark_f_by_flag[2] = {
+    &sem2d_acoustic_cpml_elem_newmark_f<false>, &sem2d_acoustic_cpml_elem_newmark_f<true>};
+
+__global__ void sem2d_acoustic_cpml_elem_wsum(
+    const float* __restrict__ kx, const float* __restrict__ kz,
+    const float* __restrict__ inv_Mg, const float* __restrict__ b_x,
+    const float* __restrict__ b_z, float* __restrict__ w_sum, int ng) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const size_t fo = static_cast<size_t>(blockIdx.y) * ng;
+    const float im = inv_Mg[i];
+    w_sum[fo + i] = -im * ((1.f + b_x[i]) * kx[fo + i] + (1.f + b_z[i]) * kz[fo + i]);
+}
+
+__global__ void sem2d_acoustic_cpml_elem_step_T(
+    const float* __restrict__ gw, const float* __restrict__ lzeta_x,
+    const float* __restrict__ lzeta_z, const float* __restrict__ inv_Mg,
+    const float* __restrict__ b_x, const float* __restrict__ b_z,
+    float* __restrict__ lkx, float* __restrict__ lkz, int ng) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const size_t fo = static_cast<size_t>(blockIdx.y) * ng;
+    const float im = inv_Mg[i], g = gw[fo + i];
+    const float bxv = b_x[i], bzv = b_z[i];
+    lkx[fo + i] = -im * ((1.f + bxv) * g + bxv * lzeta_x[fo + i]);
+    lkz[fo + i] = -im * ((1.f + bzv) * g + bzv * lzeta_z[fo + i]);
+}
+
+__global__ void sem2d_acoustic_cpml_elem_T(
+    const float* __restrict__ chi, const float* __restrict__ lkx,
+    const float* __restrict__ lkz, float* __restrict__ lpsi,
+    const int* __restrict__ row, const float* __restrict__ ab, int nbe,
+    const int* __restrict__ ibool, const float* __restrict__ D,
+    const float* __restrict__ inv_rho, const float* __restrict__ w1d,
+    const float* __restrict__ ixx, const float* __restrict__ ixz,
+    const float* __restrict__ iex, const float* __restrict__ iez,
+    const float* __restrict__ mask_e,
+    float* __restrict__ lchi, float* __restrict__ grad_inv_rho,
+    int ngll, int E, int ng, int ms) {
+    const int e = blockIdx.x;
+    if (e >= E) return;
+    const int m = ngll * ngll, tid = threadIdx.x;
+    if (tid >= m) return;
+    const int bat = blockIdx.y;
+    {
+        const size_t fo = static_cast<size_t>(bat) * ng;
+        chi += fo; lkx += fo; lkz += fo; lchi += fo;
+        inv_rho += static_cast<size_t>(bat) * ms;
+        grad_inv_rho += static_cast<size_t>(bat) * m * E;
+    }
+    const int a = tid / ngll, b = tid % ngll, off = e * m + tid;
+    const int g0 = ibool[off];
+    const float mk = mask_e[e];
+    extern __shared__ float sh[];
+    float* s_c  = sh;          float* s_lx = sh + m;   float* s_lz = sh + 2 * m;
+    float* s_pxi = sh + 3 * m; float* s_pet = sh + 4 * m;
+    s_c[tid]  = chi[g0];
+    s_lx[tid] = mk * lkx[g0];
+    s_lz[tid] = mk * lkz[g0];
+    __syncthreads();
+    float lx_xi = 0.f, lx_et = 0.f, lz_xi = 0.f, lz_et = 0.f, cxi = 0.f, cet = 0.f;
+    for (int gi = 0; gi < ngll; ++gi) {
+        const float db = D[b*ngll+gi], da = D[a*ngll+gi];
+        lx_xi += db * s_lx[a*ngll+gi]; lx_et += da * s_lx[gi*ngll+b];
+        lz_xi += db * s_lz[a*ngll+gi]; lz_et += da * s_lz[gi*ngll+b];
+        cxi   += db * s_c[a*ngll+gi];  cet   += da * s_c[gi*ngll+b];
+    }
+    const float ex=ixx[off], ez=ixz[off], nx=iex[off], nz=iez[off], ir=inv_rho[off];
+    const float w = w1d[a] * w1d[b] / (ex*nz - ez*nx);   // = w_J[off]
+    // adjoint of g = q + psi (the weak divergence's transpose)
+    float lqx = w * (ex*lx_xi + nx*lx_et);
+    float lqz = w * (ez*lz_xi + nz*lz_et);
+    const int r = row[e];
+    if (r >= 0) {
+        // psi^n = a psi^{n-1} + b q: its adjoint is the carry plus lg; it
+        // passes a of it back to psi^{n-1} and b of it to q
+        const size_t pe = static_cast<size_t>(nbe) * m;
+        const size_t pb = static_cast<size_t>(gridDim.y) * pe;
+        const size_t i = static_cast<size_t>(bat) * pe + static_cast<size_t>(r) * m + tid;
+        const size_t j = static_cast<size_t>(r) * m + tid;
+        const float tx = lpsi[i] + lqx, tz = lpsi[pb + i] + lqz;
+        lpsi[i] = ab[j] * tx;
+        lpsi[pb + i] = ab[2*pe + j] * tz;
+        lqx += ab[pe + j] * tx;
+        lqz += ab[3*pe + j] * tz;
+    }
+    // q = inv_rho grad chi^k
+    const float dchidx = ex*cxi + nx*cet, dchidz = ez*cxi + nz*cet;
+    grad_inv_rho[off] += dchidx*lqx + dchidz*lqz;
+    s_pxi[tid] = ir * (ex*lqx + ez*lqz);
+    s_pet[tid] = ir * (nx*lqx + nz*lqz);
+    __syncthreads();
+    float lc = 0.f;
+    for (int gi = 0; gi < ngll; ++gi)
+        lc += D[gi*ngll+b] * s_pxi[a*ngll+gi] + D[gi*ngll+a] * s_pet[gi*ngll+b];
+    atomicAdd(&lchi[g0], lc);
+}
+
 // combine (node): Newmark^T grads + finalise chi/memory adjoints.
 __global__ void sem2d_acoustic_cpml_combine(
     const float* __restrict__ gA, const float* __restrict__ gB, const float* __restrict__ lchi_G,
@@ -1923,6 +2135,56 @@ __global__ void sem2d_elastic_newmark_force(
     const float im = inv_M[i];
     ux_next[i] = 2.f * ux[i] - ux_prev[i] + dt2 * im * (f_x[i] - Acc_x[i]);
     uz_next[i] = 2.f * uz[i] - uz_prev[i] + dt2 * im * (f_z[i] - Acc_z[i]);
+}
+
+__global__ void sem2d_src_refresh(
+    const int64_t* __restrict__ dst, const int64_t* __restrict__ ptr,
+    const float* __restrict__ w, const int32_t* __restrict__ k,
+    const float* __restrict__ ws,
+    float* __restrict__ p0, float* __restrict__ p1, float* __restrict__ p2,
+    int64_t span, int U, SemZeroList z, int zblocks)
+{
+    if (static_cast<int>(blockIdx.x) < zblocks) {
+        // unrolled over the ranges: a runtime index into the by-value list
+        // would copy it to every thread's local memory (and through L2)
+        const int64_t stride = static_cast<int64_t>(zblocks) * blockDim.x;
+        const int64_t t = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+#pragma unroll
+        for (int r = 0; r < 6; ++r) {
+            if (r >= z.count) break;
+            float* __restrict__ q = z.p[r];
+            const int64_t nr = z.n[r];
+            int64_t head = 0;
+            if ((reinterpret_cast<uintptr_t>(q) & 15) == 0) {   // float4 body
+                float4* __restrict__ q4 = reinterpret_cast<float4*>(q);
+                const int64_t n4 = nr >> 2;
+                for (int64_t i = t; i < n4; i += stride)
+                    q4[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+                head = n4 << 2;
+            }
+            for (int64_t i = head + t; i < nr; i += stride) q[i] = 0.f;
+        }
+        return;
+    }
+    const int u = (blockIdx.x - zblocks) * blockDim.x + threadIdx.x;
+    if (u >= U) return;
+    float s = 0.f;
+    for (int64_t j = ptr[u]; j < ptr[u + 1]; ++j)
+        s += w[j] * ws[k[j]];
+    const int64_t d = dst[u], f = d / span, o = d - f * span;
+    float* p = f == 0 ? p0 : (f == 1 ? p1 : p2);
+    p[o] = s;
+}
+
+__global__ void sem2d_src_block(
+    const float* __restrict__ wav, float* __restrict__ blk,
+    int S, int nt, int t0, int T)
+{
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= S) return;
+    const float* __restrict__ row = wav + static_cast<int64_t>(s) * nt + t0;
+    const int m = nt - t0 < T ? nt - t0 : T;
+    for (int t = 0; t < m; ++t) blk[static_cast<int64_t>(t) * S + s] = row[t];
 }
 
 __global__ void sem2d_fs_pat_wav(
