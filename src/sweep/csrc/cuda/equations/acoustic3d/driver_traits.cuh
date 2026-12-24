@@ -508,8 +508,8 @@ struct Driver {
             ctx
         );
         // Strip source cells back to w^{it-1} - s^{it} (the restore wrote the
-        // sourced w^{it-1}); see the 2-D twin.  Before the strip imaging, the
-        // illumination and the ADCIG, which all read u_next below.
+        // sourced w^{it-1}); see the 2-D twin.  Before the strip imaging and
+        // the illumination, which read u_next below.
         SWEEP_LAUNCH(sub_source_in_restore_strip_3d, s.source_config.grid, s.source_config.block,
             for_view.u_next,
             p.forward_source.data_ptr<float>(),
@@ -556,7 +556,7 @@ struct Driver {
         // Illumination only when asked for -- its buffers are bound then and
         // only then (the 2-D twin's guard); with ADCIG alone this used to
         // accumulate into a pair of zeros the driver had allocated and Python
-        // dropped.  The ADCIG cube rides the same time levels on its own toggle.
+        // dropped.  The ADCIG cube has its own toggle and its own forward level.
         if (rtm_out != nullptr && p.compute_illumination) {
             // The three time levels calculate_grad_utt_3d_band just used, so
             // boundary saving reports the same pseudo-Hessian the full store
@@ -577,8 +577,12 @@ struct Driver {
             int nlag = rtm_out->adcig.size(0);
             int Bloc = rtm_out->adcig.size(1) * rtm_out->adcig.size(2);
             int max_lag = (nlag - 1) / 2;
+            // The forward field of the adjoint's own time sample: the adjoint
+            // just took the residual of sample it, read off w^{it+1}, which is
+            // u_prev here.  (u_next, w^{it-1}, is two steps earlier and still
+            // lacks this step's source; this used to image it.)
             SWEEP_LAUNCH(accumulate_adcig_3d, s.launch_config.grid, s.launch_config.block,
-                for_view.u_next,
+                forward.u_prev_t.data_ptr<float>(),
                 adjoint.u_now_t.data_ptr<float>(),
                 rtm_out->adcig.data_ptr<float>(),
                 nlag, max_lag, Bloc, s.nx, s.ny, s.nz

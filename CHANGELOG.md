@@ -227,6 +227,19 @@ and this project adheres to
   (order 4, 1000 steps, one shot) takes 0.079 s with the full tape (2.0 GB) and
   0.14 s with `BoundarySaving()` (1.0 GB), against 0.42 s on eager (compiled,
   its default checkpointing; 0.49 GB).
+- Eager backend: `register_gradient(...)` and `imaging()` run under
+  `memory=BoundarySaving()`. The boundary-saving backward calls `fn` at each
+  step with the rebuilt forward fields and the adjoint fields, and keeps no
+  full tape. For `ElasticBorn` on 420 x 720 cells with `fn` reading four
+  fields, 5000 steps take 1.8 GB on a V100 (1.8 GB for the plain gradient);
+  the full tape takes 16 GB at 400 steps. The registered gradients and the
+  images match `Full()` to fp32 rounding on every model cell, and `adjoint`
+  means the same in both. The forward fields that `fn` receives further into
+  the absorbing layer than the saved ring are not exact, so a `fn` that mixes
+  cells across the grid (a P/S split by FFT) should zero or crop them first;
+  the memory guide has the measurements. Gradient mode used to raise under
+  `BoundarySaving()`, and `imaging()` used to keep the full tape there.
+  `Ckpt()` still raises in gradient mode.
 
 ### Changed
 - **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from
@@ -369,6 +382,25 @@ and this project adheres to
   2.3e-4 (1.1e-3 with 6 cells). That cell now takes the CPML branch, and the
   CPU core's interior box is one cell smaller. A 2-D step is up to 0.6% slower,
   a 3-D one about 1%.
+- `impl="c"`, `Acoustic` and `Acoustic3D`, `compute_adcig`: the
+  subsurface-offset cube paired the adjoint field with the forward field two
+  time steps earlier (the level the reconstruction had just written, which in
+  3-D also lacked that step's source), a `2 dt` time lag in the imaging
+  condition. It now takes the forward field of the adjoint's own time sample,
+  the one the record's sample was read off. The cube moves by 0.24 (2-D
+  Marmousi, 2 shots) and 0.18 (3-D, 64^3), relative, and equals gathers summed
+  on the eager backend to 1e-5. Gradients and illumination are bit-identical,
+  with the cube on or off.
+- Eager `register_gradient(...)` and `imaging()` with more than one shot in a
+  call raised a `RuntimeError` in the backward (the per-shot images did not
+  reshape to the model). A model the shots share now gets the sum over the
+  shots, the same as one shot per call with the gradient accumulating; a
+  per-shot model `(shots, nz, nx)` gets each shot's own. Under `memory=Full()`
+  a per-shot model also failed in the forward, run without the per-shot
+  layout. With several shots `fn` must return one term per shot, in the
+  fields' shape `(shots, 1, *grid)`; a term without the shot axis would be
+  added once per shot and raises a `ValueError` instead. One shot per call is
+  unchanged.
 - SEM, `impl='c'`: the gradients in the elastic and poroelastic moduli lost
   the per-step increments below FLT_MIN (1.18e-38), which the CUDA core,
   built with `--use_fast_math`, flushes to zero. Per pascal these gradients

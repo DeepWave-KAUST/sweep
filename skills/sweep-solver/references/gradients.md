@@ -61,7 +61,7 @@ The backward needs the forward wavefield. Choose how it is kept with
 
 | Strategy | Memory | Time | Default for | Notes |
 |---|---|---|---|---|
-| `Full()` | whole history (`nt` x grid), largest | fastest backward | `impl='c'` `ViscoAcoustic`, `DASZhao3D` | needed for eager snapshots and eager `register_gradient(mode="gradient")` |
+| `Full()` | whole history (`nt` x grid), largest | fastest backward | `impl='c'` `ViscoAcoustic`, `DASZhao3D` | needed for eager snapshots |
 | `BoundarySaving(storage="gpu")` | CPML-ring strips per step | ~1 extra forward | `impl='c'` (others) | reconstructs the wavefield backwards in time |
 | `BoundarySaving(storage="cpu", pinned_memory=True)` / `"disk"` | ring in host RAM / files | slower | | `disk_dir=`, `disk_async_read=True` for disk; `impl='c'` on a CPU device refuses both (its ring is already in RAM) |
 | `BoundarySaving(storage_dtype="bf16"\|"fp16"\|"int8")` | 2x / ~2x / ~4x smaller ring | | | lossy: perturbs the gradient; validate before use |
@@ -191,17 +191,26 @@ wavefields keyed by field name, on the padded grid). `mode="imaging"` leaves `.g
 is read with `solver.imaging(wavelet, sources, receivers, models=..., observed=obs)` (returns
 `{name: image}`). `solver.clear_gradients()` removes registrations.
 
-- **`mode="gradient"` requires `memory=Full()`**: the hooks read every
-  step's forward wavefield off the full tape. `register_gradient` raises `ValueError` on a
-  propagator built with `Ckpt()` (the eager default) or `BoundarySaving()`. Older versions
-  **silently ignored** the registration under checkpointing and returned the ordinary autograd
-  gradient, and kept the whole tape anyway under boundary saving.
+- **`mode="gradient"` requires `memory=Full()` or `memory=BoundarySaving()`**.
+  `register_gradient` raises `ValueError` on a propagator built with `Ckpt()` (the eager
+  default). Older versions **silently ignored** the registration under checkpointing and
+  returned the ordinary autograd gradient.
+- Under `Full()` the hooks read every step's fields off the full tape (16 GB for `ElasticBorn`
+  420 x 720 at 400 steps). Under `BoundarySaving()` `fn` is called inside the boundary-saving
+  backward, step by step, with no full tape (1.8 GB at 5000 steps). Inside the model both give
+  the same gradient to fp32 rounding. The forward fields `fn` receives deeper in the absorbing
+  layer than the saved ring are not exact: zero or crop them before an FFT or another
+  operation that mixes cells across the grid (user guide, memory page, `#bs-custom-gradient`).
+- `fn` returns one term per shot, in the fields' shape `(shots, 1, *grid)`. With several shots
+  in one call a shared model gets the sum over the shots, a per-shot model `(shots, nz, nx)`
+  each shot's own; a term without the shot axis raises `ValueError`.
 - It applies to a call that records the registered model's gradient (grad mode on, the model
   requires grad); the other models and the wavelet keep their autograd gradients. A call that
   records nothing (`torch.no_grad()`, or no registered model requiring grad) runs the standard
   path. A recording call with `adj=True` or `return_wavefield=True` raises.
-- `imaging()` keeps its own tape whatever `memory` is, and runs under `torch.no_grad()` (not
-  under `torch.inference_mode()`).
+- `imaging()` runs in the boundary-saving backward under `BoundarySaving()` and keeps its own
+  full tape under `Full()` or `Ckpt()`. It runs under `torch.no_grad()` (not under
+  `torch.inference_mode()`).
 - Not available on `impl='c'` (`AttributeError`).
 
 ## 7. Precision
