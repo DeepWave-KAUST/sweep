@@ -115,6 +115,15 @@ def test_load_selects_an_embedded_preset():
             datasets.load(name, preset="nope")
 
 
+def test_embedded_loaders_accept_the_old_name_keyword():
+    """sweepx calls ``info(...).loader(name=<preset>)``, the keyword up to 0.3.7."""
+    marmousi = datasets.info("marmousi", "2d-demo").loader
+    for preset in ("vp_smooth", "vs_true"):
+        np.testing.assert_array_equal(marmousi(name=preset)["vp"], datasets.load_marmousi(preset))
+    d = datasets.info("overthrust", "2d-demo").loader(name="smooth")
+    np.testing.assert_array_equal(d["vp"], datasets.load_overthrust_2d("smooth"))
+
+
 def test_backcompat_helpers():
     assert datasets.load_marmousi("vp_true").shape == (281, 1361)
     assert datasets.load_marmousi("vs_smooth").shape == (281, 1361)
