@@ -105,7 +105,7 @@ def _par_value(text: str):
 
 
 def check_par_file(par: dict, path="Par_file"):
-    """Refuse (:class:`~sweep.sem.globe.specfem.SpecfemUnsupported`) a SPECFEM3D_GLOBE
+    """Refuse (:class:`~sweep.sem.io.SpecfemUnsupported`) a SPECFEM3D_GLOBE
     Par_file sweep would not run as SPECFEM does: a parameter this reader does not know, one
     whose only supported value is its default set to another, fewer than six chunks, or
     ``EXACT_MASS_MATRIX_FOR_ROTATION`` with ``ROTATION``."""
@@ -272,7 +272,7 @@ def read_specfem_globe(run_dir: str) -> SpecfemGlobeCase:
     Every Par_file parameter is one this reader acts on, one that does not change the records
     of a forward run, or one that must keep its default: another value of the last kind, or a
     parameter the reader does not know, raises
-    :class:`~sweep.sem.globe.specfem.SpecfemUnsupported` naming it
+    :class:`~sweep.sem.io.SpecfemUnsupported` naming it
     (:func:`check_par_file`)."""
     data = os.path.join(run_dir, "DATA")
     par_path = os.path.join(data, "Par_file")

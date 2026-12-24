@@ -132,8 +132,6 @@ is built on it.
 
 ::: sweep.sem.globe.specfem_run.check_par_file
 
-::: sweep.sem.globe.SpecfemUnsupported
-
 ::: sweep.sem.globe.specfem.SpecfemMesh
 
 ::: sweep.sem.globe.specfem_locate

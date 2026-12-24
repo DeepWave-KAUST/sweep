@@ -555,6 +555,11 @@ and this project adheres to
   `Ckpt()` still raises in gradient mode.
 
 ### Changed
+
+- Core C ABI 8 -> 9: the whole-Earth entries `sem3d_globe_forward` / `sem3d_globe_backward`
+  are appended after the first-order acoustic ones. A core built before it is refused at load;
+  rebuild with `python -m sweep.build`.
+
 - **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from
   the formulas, with a cancellation in the convolution weights fixed.** In `sem.cpml.elastic`
   the recursive-convolution weights (Xie et al. 2014) are computed in a cancellation-free

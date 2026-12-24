@@ -26,9 +26,7 @@ import torch
 
 from ..mesh.hexn import HexMesh, hex_mesh_from_nodes, merge_coincident_points
 from .constants import EARTH_R, GRAV, RHOAV
-
-class SpecfemUnsupported(NotImplementedError):
-    """A SPECFEM input that asks for something sweep does not run as SPECFEM does."""
+from ..io.specfem import SpecfemUnsupported  # noqa: F401  (one class for the 2-D and the whole-Earth readers)
 
 
 #: SPECFEM's region codes and the inner core's fictitious-element flag
