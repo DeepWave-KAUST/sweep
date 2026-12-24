@@ -10,6 +10,13 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- A model per shot, `(nshots, *spatial)`, for every finite-difference equation
+  except `ViscoElastic` and the Born equations other than `ElasticBorn`, in
+  2-D and 3-D, with `impl="c"` and `impl="eager"` (it was 2-D `Acoustic`,
+  `Elastic`, `ElasticBorn`, `ViscoAcoustic` and `Biot`). Shot `b` runs in
+  `model[b]`: the record equals the single-shot run bit for bit with
+  `impl="c"`, and the gradient comes back per shot.
+  `hessian_vector_products` batches its directions for these equations too.
 - `PropSEM(source_type=[[...], [...], ...])`: a source type per source, for sources of
   different types fired in one run (mode B), each with its row of an `(nsrc, nt)` wavelet; a
   force at an angle is two sources at one point, a moment tensor a stress source per

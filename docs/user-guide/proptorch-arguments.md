@@ -275,8 +275,12 @@ record = prop(wavelet, sources, receivers, models=None, return_wavefield=False)
     ```
 
     !!! note "One model per shot"
-        2-D `Acoustic` and `Elastic` also take `(nshots, nz, nx)`, one model
-        per shot. Other equations and 3-D raise `NotImplementedError`.
+        A model may also carry a leading shot axis, `(nshots, nz, nx)` or
+        `(nshots, nz, ny, nx)`: shot `b` runs in `model[b]` and its gradient
+        comes back per shot. Every finite-difference equation takes it except
+        `ViscoElastic` and the Born equations other than `ElasticBorn`, which
+        raise `NotImplementedError`. Domain decomposition runs one shot per
+        call, so it has no such form.
 
 - **return_wavefield**{: #return_wavefield } (*bool*, default `False`) –
   With `True`, the call returns `(record, snapshots)`. `snapshot_times=` or
