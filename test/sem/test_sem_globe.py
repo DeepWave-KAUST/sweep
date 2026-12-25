@@ -1581,3 +1581,29 @@ def test_cmt_parameters_reproduce_the_solution_and_differentiate_the_source():
     info = r0.info["sources"][0]
     with pytest.raises(ValueError, match="offset"):
         simulate(eq, [moved], st, dt=dt, nt=2, sources_located=[(info["elem"], info["loc"])])
+
+
+@pytest.mark.parametrize("chunk", [None, 8])
+def test_tiled_step_reproduces_the_whole_mesh_step(chunk):
+    """The step over element tiles (sweep.sem.globe.tiles; TI elements in tiles of their
+    own, the last tile of each kind short) is the whole-mesh step: with attenuation, TI,
+    gravity, rotation and an ocean, the records and the gradients w.r.t. rho, kappa and mu
+    agree to fp64 rounding, on the full tape and through the checkpointed rollout."""
+    from sweep.propagator.options import EagerOptions
+    from sweep.sem.globe.tiles import tiled
+    mesh, fluid, p, kw, cmt, st, dt = _dd_case()
+    out = []
+    for n_tile in (0, 100):
+        leaves = [p[k].detach().clone().requires_grad_() for k in ("rho", "kappa", "mu")]
+        eq = GlobeSEM3D.build(mesh, fluid, *leaves, **kw)
+        if n_tile:
+            eq = tiled(eq, n_tile, compile=False)
+            assert len(eq._tiles) > 3 and any(t._all_aniso for t in eq._tiles)
+        rec = simulate(eq, [cmt], st, dt=dt, nt=24, impl="eager", checkpoint_chunk=chunk,
+                       eager_options=EagerOptions(use_compile=False))
+        (rec.seis ** 2).sum().backward()
+        out.append((rec.data, [l.grad for l in leaves]))
+    (d0, g0), (d1, g1) = out
+    assert np.abs(d1 - d0).max() <= 1e-11 * np.abs(d0).max()
+    for a, b in zip(g0, g1):
+        assert float((b - a).norm() / a.norm()) < 1e-10
