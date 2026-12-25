@@ -616,7 +616,30 @@ class GlobeSEM3D:
         sxz = mu * (gzx + gxz)
         syz = mu * (gzy + gyz)
         all_aniso = getattr(self, "_all_aniso", False)
-        if self._aniso_el is not None or all_aniso:   # compute_element_tiso / _aniso: one order for both
+        ti_axis = getattr(self, "_ti_axis", None)
+        if ti_axis is not None:          # a tile of TI elements only (tiles.py): the law about
+            # the axis n in closed form, c = (A-2N) dd + N (dd + dd) + (F-A+2N)(d nn + nn d)
+            # + (L-N)(d n n ...) + (A+C-2F-4L) nnnn -- the same tensor as the rotated c_ij
+            kh, mh, eta, nx, ny, nz = ti_axis
+            A, C = kh + (4.0 / 3.0) * mh, self.kappa + (4.0 / 3.0) * mu
+            F = eta * (A - 2.0 * mu)
+            exy, exz, eyz = 0.5 * (gxy + gyx), 0.5 * (gzx + gxz), 0.5 * (gzy + gyz)
+            enx = gxx * nx + exy * ny + exz * nz
+            eny = exy * nx + gyy * ny + eyz * nz
+            enz = exz * nx + eyz * ny + gzz * nz
+            enn, tr = enx * nx + eny * ny + enz * nz, gxx + gyy + gzz
+            l0 = A - 2.0 * mh
+            a1, a2 = F - l0, 2.0 * (mu - mh)
+            d0 = l0 * tr + a1 * enn
+            q = a1 * tr + (A + C - 2.0 * F - 4.0 * mu) * enn
+            m2 = 2.0 * mh
+            sxx = d0 + m2 * gxx + q * nx * nx + 2.0 * a2 * enx * nx
+            syy = d0 + m2 * gyy + q * ny * ny + 2.0 * a2 * eny * ny
+            szz = d0 + m2 * gzz + q * nz * nz + 2.0 * a2 * enz * nz
+            sxy = m2 * exy + q * nx * ny + a2 * (enx * ny + eny * nx)
+            sxz = m2 * exz + q * nx * nz + a2 * (enx * nz + enz * nx)
+            syz = m2 * eyz + q * ny * nz + a2 * (eny * nz + enz * ny)
+        elif self._aniso_el is not None or all_aniso:   # compute_element_tiso / _aniso: one order for both
             el = self._aniso_el
             c = dict(zip(CIJ, self._cij_rows))
             k = lambda i, j: c[(i - 1, j - 1)]

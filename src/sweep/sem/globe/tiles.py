@@ -8,8 +8,9 @@ card's L2 cache; the tiles' residuals are scattered into one force. The stages a
 once and called per tile (tiles of one size share the kernels), so the step is a Python loop:
 it is meant for the chunks that :mod:`sweep.sem.ckpt_rollout` replays as CUDA graphs.
 
-Anisotropic (TI) elements get tiles of their own, whose stress is ``c : eps`` for every
-element, without the isotropic law and the indexed copy of the whole-mesh step.
+TI elements get tiles of their own, whose stress is the law about the symmetry axis in closed
+form (five moduli and the axis read per point, not the 21 rotated ``c_ij``); fully anisotropic
+elements likewise, with ``c : eps`` from their ``c_ij``.
 """
 from __future__ import annotations
 
@@ -256,16 +257,35 @@ def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlob
     t.__class__ = TiledGlobeSEM3D
     E = eq._ib.shape[0]
     dev = eq._ib.device
+    # (elements, their positions among the c_ij rows or None, the TI arrays or None)
     groups = []
     if eq._aniso_el is None:
-        groups.append((torch.arange(E, device=dev), None))
+        groups.append((torch.arange(E, device=dev), None, None))
     else:
         mask = torch.ones(E, dtype=torch.bool, device=dev)
         mask[eq._aniso_el] = False
-        groups.append((mask.nonzero().reshape(-1), None))
-        groups.append((eq._aniso_el, torch.arange(eq._aniso_el.numel(), device=dev)))
+        groups.append((mask.nonzero().reshape(-1), None, None))
+        n_ti = 0
+        if eq.ti is not None:             # TI: the moduli and the axis, not the 21 c_ij
+            ti, att = eq.ti, eq.attenuation
+            el = ti.elements
+            n_ti = int(el.numel())
+            muh = (ti.muh if att is None else
+                   ti.muh * att.scale_factor[el] * att.one_minus_sum_beta[el])
+            # the axis from the Bond matrix's third column, (n_i n_i | n_j n_k): its sign is free
+            b = ti.bond.double()
+            P = torch.stack([b[..., 0, 2], b[..., 5, 2], b[..., 4, 2],
+                             b[..., 5, 2], b[..., 1, 2], b[..., 3, 2],
+                             b[..., 4, 2], b[..., 3, 2], b[..., 2, 2]], -1).reshape(b.shape[:-2] + (3, 3))
+            k = P.diagonal(dim1=-2, dim2=-1).argmax(-1, keepdim=True)
+            n = torch.gather(P, -1, k.unsqueeze(-2).expand(P.shape[:-1] + (1,))).squeeze(-1)
+            n = (n / n.norm(dim=-1, keepdim=True)).to(eq._wJ.dtype)
+            groups.append((el, None, (ti.kappah, muh, ti.eta, n[..., 0], n[..., 1], n[..., 2])))
+        if eq._aniso_el.numel() > n_ti:   # fully anisotropic: their c_ij rows
+            groups.append((eq._aniso_el[n_ti:],
+                           torch.arange(n_ti, eq._aniso_el.numel(), device=dev), None))
     tiles = []
-    for el, pos in groups:
+    for el, pos, ti_arr in groups:
         for lo in range(0, int(el.numel()), n_tile):
             e = el[lo: lo + n_tile]
             sub = copy.copy(eq)
@@ -278,6 +298,8 @@ def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlob
             sub._all_aniso = pos is not None
             sub._cij_rows = (None if pos is None else
                              tuple(r[pos[lo: lo + n_tile]].contiguous() for r in eq._cij_rows))
+            sub._ti_axis = (None if ti_arr is None else
+                            tuple(x[lo: lo + n_tile].contiguous() for x in ti_arr))
             if eq._mem:
                 # constant in an element (a 1-D Q model): one number per element
                 one = bool((eq._c_ratio == eq._c_ratio[:, :, :1, :1, :1]).all())

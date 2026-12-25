@@ -1598,7 +1598,7 @@ def test_tiled_step_reproduces_the_whole_mesh_step(chunk):
         eq = GlobeSEM3D.build(mesh, fluid, *leaves, **kw)
         if n_tile:
             eq = tiled(eq, n_tile, compile=False)
-            assert len(eq._tiles) > 3 and any(t._all_aniso for t in eq._tiles)
+            assert len(eq._tiles) > 3 and any(t._ti_axis is not None for t in eq._tiles)
         rec = simulate(eq, [cmt], st, dt=dt, nt=24, impl="eager", checkpoint_chunk=chunk,
                        eager_options=EagerOptions(use_compile=False))
         (rec.seis ** 2).sum().backward()
