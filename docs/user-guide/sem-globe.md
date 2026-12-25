@@ -406,7 +406,9 @@ theirs = run.specfem_seismograms()          # SPECFEM's seismograms (nrec, nt, 3
 parameter) a Par_file sweep would not run as SPECFEM does: every parameter is one it acts
 on, one that does not change the records of a forward run, or one that must keep its default
 (`USE_LDDRK`, `ABSORBING_CONDITIONS`, `NTSTEP_BETWEEN_OUTPUT_SAMPLE`, a movie run, ...), and
-one it does not know is refused too. `to_sweep` then reads the databases. `run.eq` is the
+one it does not know is refused too. The list is that of SPECFEM3D_GLOBE v8.1.0's Par_file; a
+parameter a later version adds is refused by name until it is sorted into one of the three.
+`to_sweep` then reads the databases. `run.eq` is the
 `GlobeSEM3D`, `run.sources` and `run.stations` the case's, `run.specfem_mesh` the mesh with
 SPECFEM's arrays on it, and `run.propagator(impl=...)` the `GlobeProp` that `run.simulate`
 calls (`nt=` for a shorter record, `devices=` for several GPUs); without seismograms in
@@ -534,6 +536,8 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 | point force (FORCESOLUTION, Gaussian, 100 km deep), eager fp64 | 1.8e-13 | 2.1e-12 |
 | point force, Ricker, eager fp64 | 3.4e-13 | 1.9e-12 |
 | point force, Gaussian / Ricker, `impl='c'` | 5.3e-6 / 2.8e-6 | 7.5e-5 / 1.8e-5 |
+| monochromatic CMT source (`USE_MONOCHROMATIC_CMT_SOURCE`, 200 s), eager fp64 | 2.2e-13 | 1.8e-12 |
+| monochromatic CMT source, `impl='c'` | 3.0e-6 | 2.9e-5 |
 
 ![sweep and SPECFEM3D_GLOBE records on the same mesh](../figures/sem_global_vs_specfem.png)
 
@@ -586,9 +590,10 @@ to one quantity that the two codes evaluate from the same formula in different w
   `Q = 80`, 1e-11 at 600 and 8e-9 at its clamp of 9000 (panel i, against 50-digit
   arithmetic). sweep takes `Re(√z)²`, the same number without the subtraction, to 1e-16.
 
-With SPECFEM's value of each in sweep's place, one at a time, the three runs agree with it
-to 2e-13 in median (4e-13, 1.4e-12 and 1.7e-12 at most), as the elastic run does.
-On CUDA (fp32, 1e-5) only the first two show.
+Each was confirmed by a run with SPECFEM's value in sweep's place, one at a time, in a copy
+of the code (the module has no switch for them): the three runs then agree with SPECFEM to
+2e-13 in median (4e-13, 1.4e-12 and 1.7e-12 at most), as the elastic run does. On CUDA (fp32,
+1e-5) only the first two show.
 
 With topography SPECFEM needs `NEX ≥ 48`, and at 48 its own mesh distorts (a Jacobian
 eigenvalue ratio of 1e-3) and the run blows up, so these two run at `NEX = 64` on 24 slices,

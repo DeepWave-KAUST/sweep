@@ -1504,6 +1504,10 @@ def test_read_specfem_globe(tmp_path):
         (tmp_path / "DATA" / "Par_file").write_text(par.replace("NCHUNKS = 6\n", "") + line)
         with pytest.raises(SpecfemUnsupported, match=word):
             read_specfem_globe(str(tmp_path))
+    # the Par_file's monochromatic switch reaches the sources
+    (tmp_path / "DATA" / "Par_file").write_text(par + "USE_MONOCHROMATIC_CMT_SOURCE = .true.\n")
+    assert all(c.monochromatic for c in read_specfem_globe(str(tmp_path)).sources)
+    assert not any(c.monochromatic for c in case.sources)
     (tmp_path / "DATA" / "Par_file").write_text(par.replace("1D_isotropic_prem", "s362ani"))
     with pytest.raises(ValueError, match="MODEL"):
         read_specfem_globe(str(tmp_path)).to_sweep(model="prem")
