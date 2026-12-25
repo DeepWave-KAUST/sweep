@@ -267,10 +267,11 @@ def _forward_struct(c, A, Af, leaves, tape_rows, part=False, illum=False):
     return s
 
 
-def _backward_struct(c, A, Af, leaves, wav_s, f, gseis, sb):
+def _backward_struct(c, A, Af, leaves, wav_s, f, gseis, sb, grad_pat=False):
     """The backward input over the forward struct ``f`` (run again with its tape on):
     the leaves (without the wavelet), the scaled wavelet, the adjoint state and
-    the gradient buffers zeroed, the records' cotangents ``gseis`` scaled by ``sb``."""
+    the gradient buffers zeroed, the records' cotangents ``gseis`` scaled by ``sb``;
+    ``grad_pat``: accumulate the source patterns' gradient as well."""
     import sweep._C as _C
     nt, dev = c["nt"], A.dev
     b = _C.Sem3dGlobeBackwardInput()
@@ -302,6 +303,7 @@ def _backward_struct(c, A, Af, leaves, wav_s, f, gseis, sb):
     b.grad_lam, b.grad_mu, b.grad_lam2mu = (torch.zeros_like(t) for t in leaves[:3])
     b.grad_ifc_rho = torch.zeros_like(leaves[8])
     b.grad_wavelet = torch.zeros(nt, device=dev)
+    put(b, ("grad_pat_x", "grad_pat_y", "grad_pat_z"), A.zeros if grad_pat else A.empty)
     dims(b, c, 3, **_ints(c))
     b.rot_two_omega = c["rot_two_omega"]
     b.grad_every = c.get("grad_every", 1)
@@ -455,7 +457,9 @@ def default_chunk(c):
 class _GlobeC(torch.autograd.Function):
     @staticmethod
     def forward(ctx, lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
-                ocean_rmo, wavelet, c):
+                ocean_rmo, wavelet, pat_x, pat_y, pat_z, c):
+        # the patterns are c's pat_* (the kernels read those); these arguments carry
+        # autograd to them
         import sweep._C as _C
         leaves = (lam, mu, lam2mu, inv_M, f_inv_M, glx, gly, glz, ifc_rho, att_c, ti_dc,
                   ocean_rmo, wavelet)
@@ -513,7 +517,8 @@ class _GlobeC(torch.autograd.Function):
         wav_s = leaves[-1] * sa
         f = _forward_struct(c, A, Af, leaves[:-1] + (wav_s,), K)
         f.n_rec = 0                     # the chunks run again only to fill the tape: no records
-        b = _backward_struct(c, A, Af, leaves[:-1], wav_s, f, (gsx, gsy, gsz), sb)
+        gpat = any(ctx.needs_input_grad[13:16])
+        b = _backward_struct(c, A, Af, leaves[:-1], wav_s, f, (gsx, gsy, gsz), sb, gpat)
         names = _state_names(c)
         starts = list(range(0, nt, K))
         seq = [[ck] for ck in reversed(ckpts)]
@@ -531,7 +536,9 @@ class _GlobeC(torch.autograd.Function):
         for t, g in zip(leaves, grads):
             out.append(g.reshape(t.shape).to(t.dtype) if (g is not None and t.requires_grad)
                        else None)
-        return tuple(out) + (None,)
+        gp = [(g * un if need else None) for g, need in
+              zip((b.grad_pat_x, b.grad_pat_y, b.grad_pat_z), ctx.needs_input_grad[13:16])]
+        return tuple(out) + tuple(gp) + (None,)
 
 
 def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1,
@@ -539,8 +546,10 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1,
     """Seismograms ``(sx, sy, sz)``, each ``(nrec, nt)`` fp32, of ``eq`` driven by
     ``patterns · wavelet`` with step ``dt`` -- on the GPU, differentiable (through
     autograd from ``eq``'s own tensors) in the moduli, the masses, ``∇ln ρ``, the
-    CMB/ICB densities and the wavelet (with attenuation through ``mu_U`` and the
-    memory-variable rates as well; with gravity and rotation as SPECFEM). ``ckpt``: the chunk length (default
+    CMB/ICB densities, the wavelet and the three ``(n_global,)`` patterns (with
+    attenuation through ``mu_U`` and the memory-variable rates as well; with gravity and
+    rotation as SPECFEM). The patterns' gradient costs one more pass over the nodes a
+    step, and only when a pattern requires it. ``ckpt``: the chunk length (default
     :func:`default_chunk`, which balances the checkpoints against one chunk's tape);
     ``grad_every``: the gradients' time integrals sampled every so many steps (the module
     note; 1: every step). ``illumination``: a
@@ -551,13 +560,14 @@ def run_globe_c(eq, stamps, patterns, wavelet, dt, *, ckpt=None, grad_every=1,
     ``"host"`` in pinned host memory (see :class:`_HostCheckpoints`; the same checkpoints,
     bit for bit)."""
     nt = int(wavelet.shape[0])
-    c = globe_consts(eq, stamps, patterns, nt, dt)
+    f32 = lambda t: t.to(torch.device("cuda"), torch.float32).contiguous().reshape(-1)
+    pats = [f32(p) for p in patterns]       # c's pat_* are these, detached: one copy
+    c = globe_consts(eq, stamps, pats, nt, dt)
     c["ckpt"] = ckpt
     c["grad_every"] = check_gradient_every(grad_every)
     c["ckpt_storage"] = _check_storage(checkpoint_storage)
     c["illum"] = illumination is not None
-    f32 = lambda t: t.to(torch.device("cuda"), torch.float32).contiguous().reshape(-1)
-    out = apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), c)
+    out = apply_recorded(_GlobeC, *globe_c_leaves(eq), f32(wavelet), *pats, c)
     if illumination is not None:
         illumination.add_solid(eq, c.pop("illum_acc"))
     return out

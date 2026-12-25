@@ -265,6 +265,21 @@ __global__ void globe_grad_wavelet(
     }
 }
 
+// grad_pat[i] += w^k rs[i] for the three components (the load of step k is pat w^k): run
+// only when the caller asks for the patterns' gradient
+__global__ void globe_grad_pattern(
+    const float* __restrict__ rsx, const float* __restrict__ rsy, const float* __restrict__ rsz,
+    const float* __restrict__ wav, int k, float* __restrict__ gpx, float* __restrict__ gpy,
+    float* __restrict__ gpz, int ng)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng) return;
+    const float w = wav[k];
+    gpx[i] += w * rsx[i];
+    gpy[i] += w * rsy[i];
+    gpz[i] += w * rsz[i];
+}
+
 // the adjoint drift: l -= K
 __global__ void globe_adj_drift(float* __restrict__ l, const float* __restrict__ K, int n)
 {
@@ -783,6 +798,10 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
     float* gMu = in.grad_mu.data_ptr<float>();
     float* gM = in.grad_inv_M.data_ptr<float>();
     float* gW = in.grad_wavelet.data_ptr<float>();
+    const bool gpat = in.grad_pat_x.numel() > 0;
+    float* gP[3] = {gpat ? in.grad_pat_x.data_ptr<float>() : nullptr,
+                    gpat ? in.grad_pat_y.data_ptr<float>() : nullptr,
+                    gpat ? in.grad_pat_z.data_ptr<float>() : nullptr};
     const bool att = a.att.L > 0;
     const bool tapeK = in.save_Kx.numel() > 0;
     const float* svK[3] = {tapeK ? in.save_Kx.data_ptr<float>() : nullptr,
@@ -888,6 +907,9 @@ void globe_backward(const Sem3dGlobeBackwardInputCore& in)
         if (rot) globe_adj_coriolis_launch(l2[0], l2[1], Q[0], Q[1], rfac, a.ng, st);
         globe_grad_wavelet<<<blocks(a.ng), TPB, 0, st>>>(a.pat[0], a.pat[1], a.pat[2], rs[0],
                                                          rs[1], rs[2], k, gW, a.ng);
+        if (gpat)
+            globe_grad_pattern<<<blocks(a.ng), TPB, 0, st>>>(rs[0], rs[1], rs[2], a.wav, k,
+                                                             gP[0], gP[1], gP[2], a.ng);
     };
     // grad (lam2mu, lam, mu) and grad dc += the imaging of u^k with the adjoint y = -rs
     // over the solid elements [e0, e1) and the anisotropic list's [l0, l1)

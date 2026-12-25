@@ -12,6 +12,8 @@ rotation, ellipticity, topography and the ocean load).
 * :class:`GlobeSEM3D` -- the coupled solver; :func:`simulate` runs it from
   CMTSOLUTION sources to North/East/up seismograms at stations, eager or CUDA
   (``impl='c'``), differentiable either way.
+* :class:`CMTParameters` -- a CMT source whose moment tensor, time shift, half duration and
+  position are tensors, for the gradient of a record with respect to the source.
 
 See ``docs/user-guide/sem.md`` ("Whole Earth").
 """
@@ -30,7 +32,7 @@ from .mesher import (SPECFEM_DOUBLINGS, cubed_sphere_mesh, doubling_template, ra
 from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
 from .simulate import GlobeProp, GlobeRecord, simulate
 from .solver import GlobeSEM3D, specfem_grad_ln_rho
-from .sources import (CMTSolution, ForceSolution, Station, cmt_source_array,
+from .sources import (CMTParameters, CMTSolution, ForceSolution, Station, cmt_source_array,
                       force_source_array, heaviside_stf, read_cmtsolution, read_forcesolution,
                       read_stations, source_time_function, source_timing)
 from .specfem import (SpecfemMesh, SpecfemUnsupported, read_attenuation_bin, read_par_file, read_seismograms,
@@ -42,7 +44,7 @@ from .specfem_run import SpecfemGlobeCase, SpecfemGlobeRun, read_specfem_globe
 __all__ = [
     "EARTH_R", "RCMB", "RICB", "latlon_to_xyz", "local_nez", "moment_tensor_to_cartesian",
     "cubed_sphere_mesh", "SPECFEM_DOUBLINGS", "doubling_template", "radial_layers", "time_step", "prem_iso", "prem_on_mesh",
-    "GlobeRecord", "simulate", "GlobeIllumination", "GlobeSEM3D", "specfem_grad_ln_rho", "CMTSolution", "Station",
+    "GlobeRecord", "simulate", "GlobeIllumination", "GlobeSEM3D", "specfem_grad_ln_rho", "CMTSolution", "CMTParameters", "Station",
     "cmt_source_array", "heaviside_stf", "read_cmtsolution", "read_stations", "source_timing",
     "read_seismograms", "read_specfem_mesh", "specfem_locate", "specfem_attenuation",
     "GlobeAttenuation", "q_attenuation", "fit_tau_e", "relaxation_times", "memory_coefficients",

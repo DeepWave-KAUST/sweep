@@ -10,6 +10,19 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **Differentiable CMT source parameters** (`sweep.sem.globe`): `CMTParameters(cmt)` makes the
+  moment tensor, the time shift, the half duration and a north/east/up offset of a CMT
+  autograd leaves, and `simulate` / `GlobeProp` take it in place of the `CMTSolution`: one
+  `backward()` then gives the source's gradients together with the model's, with
+  `impl='eager'` and `impl='c'`, on one device. Eager runs one source per entry of the
+  source's load, so the adjoint field at the source's nodes reaches the moment and the
+  position; the CUDA backward returns the gradient of the load patterns (one more pass over
+  the nodes a step, only when asked for). At the reference values the record is the
+  `CMTSolution`'s to rounding; the eager gradients match central differences to 1e-6, and the
+  CUDA ones match eager's to 1e-4. `impl='c'` runs one time function, so with several sources
+  it refuses a gradient of their time shifts or half durations. Notebook
+  `114_sem_global_source_gradient`: a perturbed CMT (moment, origin time, position) recovered
+  from twelve records in 30 iterations.
 - **`GlobeProp`, the whole-Earth solver built once** (`sweep.sem.globe`):
   `prop = GlobeProp(eq, dt=, impl=)` then `prop(cmts, stations, nt=)` per run, with the
   stations' elements and weights and the sources' loads kept between calls, and `eq=` for
@@ -607,7 +620,7 @@ and this project adheres to
 
 ### Changed
 
-- Core C ABI 8 -> 9: the whole-Earth entries `sem3d_globe_forward` / `sem3d_globe_backward`
+- Core C ABI 8 -> 10: the whole-Earth entries `sem3d_globe_forward` / `sem3d_globe_backward`
   are appended after the first-order acoustic ones. A core built before it is refused at load;
   rebuild with `python -m sweep.build`.
 

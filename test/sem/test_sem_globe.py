@@ -1511,3 +1511,73 @@ def test_read_specfem_globe(tmp_path):
     (tmp_path / "DATA" / "Par_file").write_text(par.replace("1D_isotropic_prem", "s362ani"))
     with pytest.raises(ValueError, match="MODEL"):
         read_specfem_globe(str(tmp_path)).to_sweep(model="prem")
+
+
+def test_cmt_parameters_reproduce_the_solution_and_differentiate_the_source():
+    """CMTParameters at the reference values runs the CMTSolution's record (to rounding), with
+    and without the per-node source mode a load gradient needs; the gradient of a misfit with
+    respect to the moment, the time shift, the half duration and the offset matches central
+    differences (Richardson) on an elliptical Earth."""
+    from sweep.sem.globe import CMTParameters, EarthShape
+    mesh, region = cubed_sphere_mesh(4, n_order=2, shape=EarthShape(ellipticity=True))
+    p = prem_on_mesh(mesh)
+    eq = GlobeSEM3D.build(mesh, region == 2, p["rho"], p["kappa"], p["mu"])
+    dt = time_step(mesh, torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"]))
+    cmt = CMTSolution("toy", 0.0, 20.0, 10.0, 20.0, 150.0, 1e18, -1e18, 2e17, 5e17, -3e17, 1e17)
+    st = [Station("XX", "A", -10.0, 45.0, 0.0, 0.0), Station("XX", "B", 35.0, 0.0, 0.0, 0.0)]
+    nt = 120
+    run = lambda src: simulate(eq, [src], st, dt=dt, nt=nt)
+    rel = lambda x, y: float(np.linalg.norm(x - y) / np.linalg.norm(y))
+    with torch.no_grad():
+        plain = run(cmt).data
+        assert rel(run(CMTParameters(cmt, requires_grad=False)).data, plain) < 1e-13
+        truth = CMTParameters(cmt, requires_grad=False)
+        truth.moment.mul_(torch.tensor([1.1, 0.9, 1.2, 0.8, 1.0, 1.3], dtype=torch.float64))
+        truth.time_shift.add_(1.5)
+        truth.half_duration.mul_(1.2)
+        truth.offset.copy_(torch.tensor([20e3, -10e3, 8e3], dtype=torch.float64))
+        d = torch.as_tensor(run(truth).data)
+    assert rel(d.numpy(), plain) > 0.05
+
+    def chi(src):
+        r = run(src)
+        return 0.5 * ((r.seis - d) ** 2).sum(), r
+
+    src = CMTParameters(cmt)
+    c0, r0 = chi(src)
+    c0.backward()
+    assert rel(r0.data, plain) < 1e-13                     # the per-node source mode's record
+    steps = {"time_shift": 0.1, "half_duration": 0.1, "offset": 200.0}
+    checks = [("time_shift", None), ("half_duration", None)] + [("offset", i) for i in range(3)]
+    for name, i in checks:
+        g = getattr(src, name).grad.reshape(-1)[0 if i is None else i].item()
+        fd = []
+        for h in (steps[name], steps[name] / 2):
+            cs = []
+            for s in (1.0, -1.0):
+                q = CMTParameters(cmt, requires_grad=False)
+                with torch.no_grad():
+                    getattr(q, name).reshape(-1)[0 if i is None else i] += s * h
+                    cs.append(chi(q)[0].item())
+            fd.append((cs[0] - cs[1]) / (2 * h))
+        rich = (4 * fd[1] - fd[0]) / 3
+        assert g == pytest.approx(rich, rel=1e-6), (name, i, g, fd)
+    # the record is linear in the moment: one direction, one central difference
+    v = torch.tensor([0.3, -0.5, 0.2, 0.7, -0.1, 0.4], dtype=torch.float64) * 1e15
+    with torch.no_grad():
+        cs = []
+        for s in (1.0, -1.0):
+            q = CMTParameters(cmt, requires_grad=False)
+            q.moment.add_(s * v)
+            cs.append(chi(q)[0].item())
+    assert float(src.moment.grad @ v) == pytest.approx((cs[0] - cs[1]) / 2, rel=1e-8)
+    # what the c kernels' one time function and a fixed source element cannot do
+    two = [CMTParameters(cmt), CMTParameters(cmt)]
+    with pytest.raises(NotImplementedError, match="one source at a time"):
+        simulate(eq, two, st, dt=dt, nt=2, impl="c")
+    moved = CMTParameters(cmt, requires_grad=False)
+    with torch.no_grad():
+        moved.offset[0] = 1.0
+    info = r0.info["sources"][0]
+    with pytest.raises(ValueError, match="offset"):
+        simulate(eq, [moved], st, dt=dt, nt=2, sources_located=[(info["elem"], info["loc"])])

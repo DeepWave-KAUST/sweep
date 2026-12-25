@@ -14,6 +14,7 @@ own 3-D models through its databases). The notebooks [A whole Earth](../notebook
 [with rotation](../notebooks/sem/109_sem_global_rotation.ipynb),
 [on an elliptical Earth with oceans](../notebooks/sem/110_sem_global_shape_ocean.ipynb) and
 [sensitivity kernels by autograd](../notebooks/sem/111_sem_global_kernels.ipynb) run one;
+[a CMT recovered by its gradient](../notebooks/sem/114_sem_global_source_gradient.ipynb) differentiates the source;
 [a cut-away movie](../notebooks/sem/113_sem_global_cutaway_movie.ipynb) shows the waves inside it.
 
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
@@ -692,6 +693,36 @@ about 3 GB, so even checkpointed 6800 steps are too many; its gradients agree wi
 to 1e-4 on the coarse whole Earth of the tests.
 
 ![K_mu, SPECFEM and sweep](../figures/sem_global_kernel_vs_specfem.png)
+
+### Gradients with respect to the source
+
+`CMTParameters` turns a CMT into tensors: the six moment-tensor components (N·m, in the
+`(r, θ, φ)` frame of the reference point), the time shift, the half duration, and an offset
+of the position (North, East, up, in metres). `simulate` and `GlobeProp` take it in place of
+the `CMTSolution`, and one `backward()` gives the source's gradients next to the model's:
+
+```python
+from sweep.sem.globe import CMTParameters
+
+src = CMTParameters(cmt)                       # leaves at the catalogue's values
+rec = simulate(eq, [src], stations, dt=dt, nt=nt, impl="c")
+chi = 0.5 * ((rec.seis - observed) ** 2).sum()
+chi.backward()
+src.moment.grad, src.time_shift.grad, src.half_duration.grad, src.offset.grad
+```
+
+At the catalogue's values the record is the `CMTSolution`'s to rounding. The position enters
+through the source's element and its reference coordinates there, so the gradient is the
+derivative inside the element that holds the point; across an element face the load changes
+basis functions, which no derivative sees. With `impl='eager'` each entry of the source's
+load is a source of its own, and the adjoint field at those nodes reaches the moment and the
+position; with `impl='c'` the backward returns the gradient of the load patterns, one more
+pass over the nodes a step and only when a source asks for it. Both run on one device.
+`impl='c'` runs one time function for all the sources, so with several it refuses a gradient
+of their time shifts or half durations. On the coarse Earth of the tests the eager gradients
+match central differences to 1e-6 and the CUDA ones match eager's to 1e-4.
+[The notebook](../notebooks/sem/114_sem_global_source_gradient.ipynb) recovers a perturbed CMT
+(moment, origin time and position) from twelve records by gradient descent.
 
 ## On CUDA
 
