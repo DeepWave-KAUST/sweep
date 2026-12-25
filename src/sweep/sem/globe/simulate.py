@@ -1,0 +1,390 @@
+"""Running a global simulation: CMT sources in, North/East/up displacement
+seismograms out, on the time axis SPECFEM uses."""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+
+import numpy as np
+import torch
+
+from ..propagator import SEMPropagator
+from .illumination import EagerSinks, GlobeIllumination
+from .solver import GlobeSEM3D, NodeLoad
+from .sources import (ForceSolution, cmt_source_array, force_source_array, source_time_function,
+                      source_timing, station_receivers)
+
+
+@dataclass
+class _GlobePropagator(SEMPropagator):
+    """:class:`SEMPropagator` with precomputed element loads ``[(elem, F (3, n,n,n))]``
+    instead of point stamps."""
+    source_arrays: list = field(default_factory=list)
+    snapshot_field: str = "displacement"
+
+    def _snapshot(self, state, recv, layouts):
+        """The whole Earth's displacement or velocity (:meth:`GlobeSEM3D.whole_earth`)."""
+        return self.eq.whole_earth(state, self.snapshot_field)
+
+    def _build_source_patterns(self, n_global, device, dtype):
+        ib = self.eq.mesh.ibool
+        pats = [torch.zeros(n_global, dtype=dtype, device=device) for _ in range(3)]
+        for e, F in self.source_arrays:
+            for c in range(3):
+                pats[c].index_add_(0, ib[e].reshape(-1), F[c].reshape(-1).to(device, dtype))
+        return pats
+
+    def _source_term(self, per_source, device, dtype):
+        """One wavelet: the loads on their elements' nodes, as
+        :class:`~sweep.sem.globe.solver.NodeLoad` terms the step adds to its force (three
+        ``(n,)`` arrays multiplied by the wavelet each step took 0.12 of the 2 ms of an fp32
+        step on SPECFEM's NEX = 32 mesh)."""
+        if per_source:
+            return super()._source_term(per_source, device, dtype)
+        ib = self.eq.mesh.ibool
+        idx = torch.cat([ib[e].reshape(-1) for e, _ in self.source_arrays]).to(device)
+        return [NodeLoad(idx, torch.cat([F[c].reshape(-1) for _, F in self.source_arrays])
+                         .to(device, dtype)) for c in range(3)], None
+
+    def _build_per_source_patterns(self, device, dtype):
+        ib = self.eq.mesh.ibool
+        G = torch.stack([ib[e].reshape(-1) for e, _ in self.source_arrays]).to(device)
+        W = [torch.stack([F[c].reshape(-1) for _, F in self.source_arrays]).to(device, dtype)
+             for c in range(3)]
+        return G, W
+
+
+# The EagerOptions simulate(impl='eager') runs with when given none; None is
+# EagerOptions()'s defaults, so the step is compiled, as on PropSEM and PropTorch.
+# test/conftest.py sets an uncompiled one: compiling every test's step would cost
+# the CPU CI hours.
+_DEFAULT_EAGER_OPTIONS = None
+
+# EagerOptions fields of PropTorch's stepper that the whole-Earth step has no use for
+_FOREIGN_EAGER_OPTIONS = {
+    "store_last_wavefield": "simulate returns the whole Earth's snapshots through snapshot_times=",
+    "cpml_strips": "the whole Earth has no C-PML",
+    "steps_per_call": "simulate compiles one step a call",
+    "compile_cpp_wrapper": "simulate compiles its step without it",
+    "compile_combo_kernels": "simulate compiles its step without it",
+}
+
+
+def _resolve_eager_options(eager_options, checkpoint_chunk, device):
+    """``eager_options`` (an ``EagerOptions`` or its dict, ``None`` its defaults) as the
+    ``EagerOptions`` to run with; options the step would ignore are refused."""
+    from ...propagator.options import EAGER_DEFAULTS, EagerOptions, options_to_dict
+    if eager_options is None:
+        return dataclasses.replace(_DEFAULT_EAGER_OPTIONS or EagerOptions())
+    opts = EagerOptions(**options_to_dict(eager_options))
+    for name, why in _FOREIGN_EAGER_OPTIONS.items():
+        if getattr(opts, name) != getattr(EAGER_DEFAULTS, name):
+            raise NotImplementedError(f"EagerOptions({name}=...) is PropTorch's: {why}.")
+    if (opts.use_compile and checkpoint_chunk and torch.device(device).type == "cuda"
+            and opts.compile_mode in ("reduce-overhead", "max-autotune")):
+        raise ValueError(
+            f"EagerOptions(compile_mode={opts.compile_mode!r}) replays the compiled step as "
+            "CUDA graphs that reuse their output buffers, which checkpoint_chunk needs kept: "
+            "use compile_mode='default' or 'max-autotune-no-cudagraphs'.")
+    return opts
+
+
+@dataclass
+class GlobeRecord:
+    """Seismograms of one simulation: ``data[r, k]`` = (North, East, up) displacement
+    (m) of station ``r`` at ``time[k]`` (s, relative to the CMT origin)."""
+    time: np.ndarray
+    data: np.ndarray
+    stations: list
+    t0: float
+    seis: torch.Tensor = None         # data as a tensor, differentiable
+    info: dict = field(default_factory=dict)
+    # simulate(illumination=...): this call's source illumination S = sum_t |u_tt|^2 on the
+    # build mesh's nodes, (n,) float64 (sweep.sem.globe.illumination); None when off
+    illumination: torch.Tensor = None
+
+
+def _world_size():
+    """The number of ``torch.distributed`` ranks (``devices='dist'``)."""
+    import torch.distributed as dist
+    if not (dist.is_available() and dist.is_initialized()):
+        raise RuntimeError("devices='dist' needs torch.distributed initialised (a script "
+                           "started by torchrun)")
+    return dist.get_world_size()
+
+
+class GlobeProp:
+    """The whole-Earth solver on one equation, built once and called per run::
+
+        prop = GlobeProp(eq, dt=dt, impl="c")
+        rec = prop(cmts, stations, nt=nt)             # a GlobeRecord
+
+    The arguments are :func:`simulate`'s, split between what belongs to the solver (here:
+    ``dt``, ``impl``, ``source_jacobian``, ``extrapolate``, ``eager_options``,
+    ``checkpoint_chunk``, ``checkpoint_storage``, ``devices``, ``gradient_every``) and what belongs to a run (the call: the sources, the
+    stations, ``nt``, ``sources_located``, ``receivers_located``, ``snapshot_times``,
+    ``snapshot_field``, ``illumination``). ``impl=None`` takes the CUDA kernels for an fp32 equation on a CUDA
+    device and a run without snapshots, eager otherwise.
+
+    The stations' elements and interpolation weights and the sources' loads depend on the
+    mesh alone and are kept from one call to the next while the stations (the sources) are
+    the same. ``prop(..., eq=other)`` runs another equation on the same mesh -- the next
+    model of an inversion -- with them."""
+
+    def __init__(self, eq: GlobeSEM3D, *, dt: float, impl: str | None = None,
+                 source_jacobian: str = "exact", extrapolate: float = 1.1, eager_options=None,
+                 checkpoint_chunk=None, devices=None, gradient_every=1,
+                 checkpoint_storage: str = "device"):
+        from .cdriver import check_gradient_every
+        if impl not in (None, "eager", "c"):
+            raise ValueError(f"impl must be 'eager', 'c' or None, not {impl!r}")
+        if isinstance(devices, str) and devices != "dist":
+            raise ValueError(f"devices must be a list of devices or 'dist', not {devices!r}")
+        self.eq, self.dt, self.impl = eq, float(dt), impl
+        self.source_jacobian, self.extrapolate = source_jacobian, extrapolate
+        self.eager_options, self.checkpoint_chunk, self.devices = eager_options, checkpoint_chunk, devices
+        self.gradient_every = check_gradient_every(gradient_every)
+        many = isinstance(devices, str) or (devices is not None and len(devices) > 1)
+        if self.gradient_every != 1 and impl == "eager" and many:
+            raise ValueError("gradient_every > 1 with impl='eager' runs on one device (the full "
+                             "tape); the decomposed run has it with impl='c'")
+        if checkpoint_storage not in ("device", "host"):
+            raise ValueError(f"checkpoint_storage must be 'device' or 'host', not {checkpoint_storage!r}")
+        if checkpoint_storage != "device" and impl == "eager":
+            raise ValueError("checkpoint_storage='host' needs impl='c'")
+        self.checkpoint_storage = checkpoint_storage
+        self._sources = self._receivers = None         # (key, located, value) of the last call
+
+    def _same_mesh(self, mesh):
+        mine = self.eq.mesh
+        return (mesh.ibool.shape == mine.ibool.shape
+                and torch.equal(mesh.ibool.to(mine.ibool.device), mine.ibool)
+                and torch.equal(mesh.x_e.to(mine.x_e), mine.x_e))
+
+    def _source_arrays(self, cmts, located):
+        key = tuple(repr(c) for c in cmts)
+        if self._sources is None or self._sources[0] != key or self._sources[1] is not located:
+            arrays, info = [], []
+            for k, c in enumerate(cmts):
+                at = None if located is None else located[k]
+                if isinstance(c, ForceSolution):
+                    e, F, inf = force_source_array(self.eq.mesh, c, located=at)
+                else:
+                    e, F, inf = cmt_source_array(self.eq.mesh, c, jacobian=self.source_jacobian,
+                                                 located=at)
+                arrays.append((e, F))
+                info.append(inf)
+            self._sources = (key, located, (arrays, info))
+        return self._sources[2]
+
+    def _station_receivers(self, stations, located):
+        key = tuple((s.latitude, s.longitude, s.elevation, s.burial) for s in stations)
+        if self._receivers is None or self._receivers[0] != key or self._receivers[1] is not located:
+            self._receivers = (key, located, station_receivers(
+                self.eq.mesh, stations, extrapolate=self.extrapolate, located=located))
+        return self._receivers[2]
+
+    def __call__(self, cmts, stations, *, nt: int, sources_located=None, receivers_located=None,
+                 snapshot_times=None, snapshot_field=None, illumination=None,
+                 eq: GlobeSEM3D | None = None):
+        """Run ``nt`` steps from rest and return the :class:`GlobeRecord` (with
+        ``snapshot_times`` also the snapshots), as :func:`simulate`."""
+        if snapshot_field is not None and snapshot_times is None:
+            raise ValueError("snapshot_field needs snapshot_times")
+        illum = None
+        if illumination is True:
+            illum = GlobeIllumination()
+        elif illumination:
+            if not isinstance(illumination, GlobeIllumination):
+                raise TypeError("illumination must be True or a GlobeIllumination, not "
+                                f"{type(illumination).__name__}")
+            illum = illumination
+        if snapshot_field not in (None, "displacement", "velocity"):
+            raise ValueError(f"snapshot_field must be 'displacement' or 'velocity', not {snapshot_field!r}")
+        if eq is None:
+            eq = self.eq
+        elif eq is not self.eq and not self._same_mesh(eq.mesh):
+            raise ValueError("eq= must be an equation on the mesh this GlobeProp was built on "
+                             "(the same elements, node numbers and node positions)")
+        dt, devices, gradient_every = self.dt, self.devices, self.gradient_every
+        checkpoint_storage = self.checkpoint_storage
+        eager_options, checkpoint_chunk = self.eager_options, self.checkpoint_chunk
+        ref = eq.mass
+        impl = self.impl
+        if impl is None:
+            impl = ("c" if ref.device.type == "cuda" and ref.dtype == torch.float32
+                    and snapshot_times is None and eager_options is None else "eager")
+        if gradient_every != 1 and impl == "eager" and (isinstance(devices, str)
+                                                        or (devices is not None and len(devices) > 1)):
+            raise ValueError("gradient_every > 1 with impl='eager' runs on one device (the full "
+                             "tape); the decomposed run has it with impl='c'")
+        if checkpoint_storage != "device" and impl != "c":
+            raise ValueError("checkpoint_storage='host' needs impl='c'")
+        arrays, src_info = self._source_arrays(cmts, sources_located)
+        stamps, nez, rec_info = self._station_receivers(stations, receivers_located)
+        t0, hdur, tshift = source_timing(cmts, dt)
+        t = np.arange(nt) * dt - t0
+        stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
+        wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
+                                  device=ref.device)
+        prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=list(range(len(cmts))),
+                                receivers=stamps, source_kinds=["array"] * len(cmts),
+                                source_payloads=[None] * len(cmts),
+                                receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays,
+                                snapshot_field=snapshot_field or "displacement")
+        snaps = None
+        ranks = isinstance(devices, str)
+        many = ranks or (devices is not None and len(devices) > 1)
+        if impl == "c":
+            from .cdriver import run_globe_c
+            if snapshot_times is not None:
+                raise ValueError("snapshot_times needs impl='eager'")
+            if eager_options is not None:
+                raise ValueError("eager_options can only be used with impl='eager'")
+            if len(cmts) > 1 and not np.allclose(stf, stf[0]):
+                raise NotImplementedError("impl='c' takes one source time function; these sources "
+                                          "have different ones")
+            pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
+            w1 = wavelet if wavelet.dim() == 1 else wavelet[0]
+            if many:
+                from .dd import column_parts, run_dd, run_dd_ranks
+                kw = dict(checkpoint_chunk=checkpoint_chunk, impl="c", patterns=pats,
+                          gradient_every=gradient_every, illumination=illum,
+                          checkpoint_storage=checkpoint_storage)
+                if ranks:
+                    ps, pf = column_parts(eq, _world_size())
+                    seis = run_dd_ranks(eq, ps, pf, arrays, stamps, w1, dt, nt, **kw)
+                else:
+                    ps, pf = column_parts(eq, len(devices))
+                    seis = run_dd(eq, devices, ps, pf, arrays, stamps, w1, dt, nt, **kw)
+                seis = seis.to(ref.device)
+            else:
+                sx, sy, sz = run_globe_c(eq, stamps, pats, w1, dt, ckpt=checkpoint_chunk,
+                                         grad_every=gradient_every, illumination=illum,
+                                         checkpoint_storage=checkpoint_storage)
+                seis = torch.stack([sx, sy, sz], -1).transpose(0, 1)          # (nt, nrec, 3)
+        elif impl == "eager" and many:
+            from .dd import column_parts, rank_device, run_dd, run_dd_ranks
+            if snapshot_times is not None:
+                raise ValueError("snapshot_times needs one device")
+            if ranks:
+                world = _world_size()
+                opts = _resolve_eager_options(eager_options, checkpoint_chunk, rank_device())
+                ps, pf = column_parts(eq, world)
+                seis = run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt,
+                                    compile_options=opts if opts.use_compile else None,
+                                    checkpoint_chunk=checkpoint_chunk, illumination=illum)
+            else:
+                opts = _resolve_eager_options(eager_options, checkpoint_chunk, devices[0])
+                ps, pf = column_parts(eq, len(devices))
+                seis = run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt,
+                              compile_options=opts if opts.use_compile else None,
+                              checkpoint_chunk=checkpoint_chunk, illumination=illum)
+            seis = seis.to(ref.device)
+        elif impl == "eager":
+            opts = _resolve_eager_options(eager_options, checkpoint_chunk, wavelet.device)
+            if illum is not None and checkpoint_chunk:
+                raise ValueError("illumination with impl='eager' on one device accumulates in the "
+                                 "step's hook, which checkpoint_chunk does not run: use "
+                                 "checkpoint_chunk=None, impl='c' or devices=")
+            sinks = EagerSinks() if illum is not None else None
+            out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
+                               checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times,
+                               illumination=sinks, gradient_every=gradient_every)
+            seis, snaps = (out if snapshot_times is not None else (out, None))
+            if illum is not None:
+                illum.add_solid(eq, sinks.source())
+        else:
+            raise ValueError(f"impl must be 'eager' or 'c', not {impl!r}")
+        nez_t = torch.as_tensor(nez, dtype=seis.dtype, device=seis.device)
+        seis_nez = torch.einsum("rij,trj->rti", nez_t, seis)              # (nrec, nt, 3)
+        data = seis_nez.detach().cpu().double().numpy()
+        record = GlobeRecord(time=(np.arange(nt) + 1) * dt - t0, data=data, stations=list(stations),
+                             t0=t0, seis=seis_nez,
+                             info={"sources": src_info, "receivers": rec_info, "hdur": hdur},
+                             illumination=None if illum is None else illum.last)
+        return (record, snaps) if snapshot_times is not None else record
+
+
+def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = "eager",
+             source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
+             sources_located=None,
+             eager_options=None, checkpoint_chunk=None, snapshot_times=None, snapshot_field=None,
+             devices=None, gradient_every=1, illumination=None, checkpoint_storage="device"):
+    """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
+    point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
+    ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
+    :func:`~sweep.sem.globe.sources.source_timing`); step ``n`` applies the time
+    functions at ``n dt - t0`` and records the displacement at ``(n + 1) dt - t0``, so
+    ``record.data[:, k]`` is SPECFEM's sample ``k + 1``.
+
+    ``impl``: ``"eager"`` (PyTorch, any dtype and device) or ``"c"`` (the CUDA kernels,
+    fp32, checkpointed every ``checkpoint_chunk`` steps; one source time function).
+    Both are differentiable: ``record.seis`` is the ``(nrec, nt, 3)`` North/East/up
+    tensor, with the graph back to the equation's tensors.
+
+    ``eager_options`` (``impl='eager'`` only): an ``EagerOptions`` (or its dict), as
+    ``PropSEM(eager_options=...)``; ``None`` takes its defaults, so the step runs
+    compiled by :func:`torch.compile` (the first call on a mesh pays the compilation,
+    cached on disk for later runs); ``EagerOptions(use_compile=False)`` runs it as it is.
+
+    ``sources_located``: per source ``(elem, (ξ, η, γ))`` on ``eq.mesh`` (the solid mesh) to use
+    instead of locating it -- a source on a layer boundary belongs to either side (SPECFEM's
+    choice: :func:`~sweep.sem.globe.specfem.specfem_locate`); ``receivers_located`` the same for
+    the stations, as ``(elems, locs)``.
+
+    ``devices``: the Earth cut into lateral column parts
+    (:mod:`~sweep.sem.globe.dd`), with the records and the gradients as on one device.
+    A list of devices steps one part on each from this process (one thread launches
+    every part's work: it buys memory, and speed only where the steps keep the devices
+    busy); ``"dist"``, in a script started by ``torchrun`` with ``torch.distributed``
+    initialised, steps one part per rank -- on its current CUDA device under NCCL, on the
+    CPU under gloo -- and every rank gets the whole record and, after a backward of a loss
+    of it on every rank, the whole gradient (eager on CUDA, a forward without a gradient
+    and a ``checkpoint_chunk`` gradient replay each rank's chunks of steps as CUDA graphs).
+    ``None`` (or one device) runs where ``eq`` is.
+
+    ``gradient_every``: the gradients' time integrals -- every parameter's but the source
+    time function's -- are sampled every ``gradient_every`` steps of the adjoint run (the
+    steps ``k % gradient_every == 0`` of the whole run, each weighted by
+    ``gradient_every``), SPECFEM3D_GLOBE's ``NTSTEP_BETWEEN_COMPUTE_KERNELS``: the adjoint
+    fields still step every step, only the gradient's accumulation runs less often. The
+    integrand (a strain times an adjoint strain) has the band of the data squared, so a few
+    samples per shortest period lose nothing; ``1`` (the default) samples every step and is
+    the plain run. ``impl='c'``: the imaging kernels run on the sampled steps only (one
+    device or decomposed). ``impl='eager'`` (one device, the full tape): the step reads the
+    model through tensors that carry its value and ``gradient_every`` times its gradient on
+    the sampled steps, and no gradient on the others, so autograd integrates the same sum
+    (:meth:`~sweep.sem.propagator.SEMPropagator.forward`).
+
+    ``snapshot_times`` (``impl='eager'``, one device): the steps ``n`` after which to
+    snapshot the whole Earth, at time ``(n + 1) dt - t0``; ``snapshot_field``
+    ``"displacement"`` (the default) or ``"velocity"``, at the nodes of the mesh ``eq`` was
+    built on (:meth:`GlobeSEM3D.whole_earth`: the outer core's from its potential).
+
+    ``illumination``: ``True``, or a :class:`~sweep.sem.globe.illumination.GlobeIllumination`
+    to sum several calls into, accumulates the source illumination ``S = sum_t |u_tt|^2``
+    (Shin et al.'s pseudo-Hessian diagonal, SPECFEM's ``Hessian1``) as the forward steps,
+    on every path -- eager, ``impl='c'``, decomposed -- without touching the records or the
+    gradients; ``record.illumination`` is this call's ``S`` on the build mesh's nodes,
+    ``(n,)`` float64 (zero in the outer core). Eager on one device it needs the step's hook,
+    so no ``checkpoint_chunk``. See :mod:`sweep.sem.globe.illumination`.
+
+    ``checkpoint_storage`` (``impl='c'``): ``"device"`` (the default) keeps the
+    checkpoints of the gradient's chunks on the GPU, ``"host"`` in pinned host memory --
+    the same checkpoints bit for bit, the GPU then holding only one chunk's tape (about half
+    the backward's memory at the default ``checkpoint_chunk``; a shorter chunk moves more
+    of it to the host). Each checkpoint is copied out once in the forward and back once
+    in the backward, ordered with the steps on their stream.
+
+    One call of a :class:`GlobeProp`, which keeps the stations' and the sources' set-up for
+    further runs. Returns a :class:`GlobeRecord`, and with ``snapshot_times`` also the snapshots
+    ``(nsnap, 3, n)``.
+    """
+    prop = GlobeProp(eq, dt=dt, impl=impl, source_jacobian=source_jacobian, extrapolate=extrapolate,
+                     eager_options=eager_options, checkpoint_chunk=checkpoint_chunk, devices=devices,
+                     gradient_every=gradient_every, checkpoint_storage=checkpoint_storage)
+    return prop(cmts, stations, nt=nt, sources_located=sources_located,
+                receivers_located=receivers_located, snapshot_times=snapshot_times,
+                snapshot_field=snapshot_field, illumination=illumination)

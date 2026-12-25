@@ -157,12 +157,17 @@ class _Rollout:
             return scatter_point_sources(src_G, src_W, wk[:, j], like)
         return [p * wk[j] for p in self.source]
 
+    def _sample(self, field, G):
+        # index_select, not field[G]: its derivative is index_add (atomic), where advanced
+        # indexing's is index_put with accumulate, which sorts the indices on CUDA (a
+        # dozen radix-sort kernels per step of the backward chunk)
+        return (field.reshape(-1).index_select(0, G.reshape(-1)).view(G.shape) * self.rec_W).sum(1)
+
     def _k_steps(self, st, wk):
         recs = []
         for j in range(self.K):
             st = self.step(st, self._source_term(wk, j), self.dt)
-            recs.append(torch.stack([(st[i].reshape(-1)[self.rec_GI[i]] * self.rec_W).sum(1)
-                                     for i in self.recv], -1))
+            recs.append(torch.stack([self._sample(st[i], self.rec_GI[i]) for i in self.recv], -1))
         return st, torch.stack(recs)
 
     def _fwd_chunk(self):

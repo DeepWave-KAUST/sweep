@@ -235,9 +235,11 @@ const char* const ENTRY_NAMES[SWEEP_ENTRY_COUNT] = {
     "acoustic1st3d_backward",
     "acoustic1st3d_backward_bs",
     "acoustic1st3d_backward_ckpt",
-    "acoustic1st3d_backward_recursive_ckpt"
+    "acoustic1st3d_backward_recursive_ckpt",
+    "sem3d_globe_forward",
+    "sem3d_globe_backward"
 };
-const int ENTRY_KINDS[SWEEP_ENTRY_COUNT] = { 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1 };
+const int ENTRY_KINDS[SWEEP_ENTRY_COUNT] = { 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 3, 3 };
 
 void fill_err(char* err, int cap, const char* what)
 {
@@ -269,9 +271,17 @@ const char* const SEM2_STRUCTS[SEM2_END - SEM2_FIRST] = {
     "Sem3dBiotForwardInputCore",
     "Sem3dBiotBackwardInputCore"
 };
+// A third run, appended after the first-order acoustic entries: the whole Earth.
+constexpr int SEM3_FIRST = SWEEP_ENTRY_SEM3D_GLOBE_FORWARD;
+constexpr int SEM3_END = SWEEP_ENTRY_SEM3D_GLOBE_BACKWARD + 1;
+const char* const SEM3_STRUCTS[SEM3_END - SEM3_FIRST] = {
+    "Sem3dGlobeForwardInputCore",
+    "Sem3dGlobeBackwardInputCore"
+};
 inline bool is_sem_entry(int entry)
 {
-    return (entry >= SEM_FIRST && entry < SEM_END) || (entry >= SEM2_FIRST && entry < SEM2_END);
+    return (entry >= SEM_FIRST && entry < SEM_END) || (entry >= SEM2_FIRST && entry < SEM2_END)
+        || (entry >= SEM3_FIRST && entry < SEM3_END);
 }
 const char* const SEM_STRUCTS[SEM_END - SEM_FIRST] = {
     "SemForwardInputCore",
@@ -372,6 +382,8 @@ void sem_dispatch(int entry, const void* in, int64_t arg)
         case SWEEP_ENTRY_SEM2D_BIOT_BACKWARD: sem2d::biot2d_backward(*static_cast<const Sem2dBiotBackwardInputCore*>(in)); return;
         case SWEEP_ENTRY_SEM3D_BIOT_FORWARD: sem3d::biot3d_forward(*static_cast<const Sem3dBiotForwardInputCore*>(in)); return;
         case SWEEP_ENTRY_SEM3D_BIOT_BACKWARD: sem3d::biot3d_backward(*static_cast<const Sem3dBiotBackwardInputCore*>(in)); return;
+        case SWEEP_ENTRY_SEM3D_GLOBE_FORWARD: sem3d::globe_forward(*static_cast<const Sem3dGlobeForwardInputCore*>(in)); return;
+        case SWEEP_ENTRY_SEM3D_GLOBE_BACKWARD: sem3d::globe_backward(*static_cast<const Sem3dGlobeBackwardInputCore*>(in)); return;
         default: SWEEP_CHECK(false, "sweep_sem_call: entry ", entry, " is not a SEM entry");
     }
 }
@@ -619,6 +631,7 @@ const char* sweep_entry_struct(int entry)
 {
     if (entry >= SEM_FIRST && entry < SEM_END) return SEM_STRUCTS[entry - SEM_FIRST];
     if (entry >= SEM2_FIRST && entry < SEM2_END) return SEM2_STRUCTS[entry - SEM2_FIRST];
+    if (entry >= SEM3_FIRST && entry < SEM3_END) return SEM3_STRUCTS[entry - SEM3_FIRST];
     return nullptr;
 }
 

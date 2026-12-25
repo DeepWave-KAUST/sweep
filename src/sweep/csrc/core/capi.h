@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define SWEEP_CORE_ABI_VERSION 8
+#define SWEEP_CORE_ABI_VERSION 9
 SWEEP_CAPI int sweep_core_abi_version(void);
 
 // Layout probe for the ctypes mirror (sweep/_core_abi.py): sizeof / offsetof
@@ -215,7 +215,9 @@ enum SweepEntry {
     SWEEP_ENTRY_ACOUSTIC1ST3D_BACKWARD_BS = 176,
     SWEEP_ENTRY_ACOUSTIC1ST3D_BACKWARD_CKPT = 177,
     SWEEP_ENTRY_ACOUSTIC1ST3D_BACKWARD_RECURSIVE_CKPT = 178,
-    SWEEP_ENTRY_COUNT = 179
+    SWEEP_ENTRY_SEM3D_GLOBE_FORWARD = 179,
+    SWEEP_ENTRY_SEM3D_GLOBE_BACKWARD = 180,
+    SWEEP_ENTRY_COUNT = 181
 };
 SWEEP_CAPI int sweep_entry_count(void);
 SWEEP_CAPI const char* sweep_entry_name(int entry);   // NULL when out of range

@@ -111,6 +111,7 @@ nav:
               - Physics: user-guide/sem-physics.md
               - Domain decomposition: user-guide/sem-parallel.md
               - Validation: user-guide/sem-validation.md
+              - Whole Earth: user-guide/sem-globe.md
           - Domain decomposition: user-guide/parallel.md
       - Data and tools:
           - Datasets:
@@ -218,6 +219,15 @@ nav:
               - Graded mesh · taller rows where the rock is faster: notebooks/sem/62_sem_graded_mesh.ipynb
               - Doubling layers · wider elements where the rock is faster: notebooks/sem/63_sem_doubling_layers.ipynb
               - SPECFEM2D input · reading a case and running it as it is: notebooks/sem/64_sem_specfem2d_input.ipynb
+              - Whole Earth · PREM seismograms on a cubed sphere: notebooks/sem/105_sem_global_prem.ipynb
+              - Whole Earth · seismograms with attenuation: notebooks/sem/106_sem_global_attenuation.ipynb
+              - Whole Earth · seismograms with transverse isotropy: notebooks/sem/107_sem_global_transverse_isotropy.ipynb
+              - Whole Earth · seismograms with gravity: notebooks/sem/108_sem_global_gravity.ipynb
+              - Whole Earth · seismograms with rotation: notebooks/sem/109_sem_global_rotation.ipynb
+              - Whole Earth · an elliptical Earth with oceans: notebooks/sem/110_sem_global_shape_ocean.ipynb
+              - Whole Earth · sensitivity kernels by autograd: notebooks/sem/111_sem_global_kernels.ipynb
+              - Whole Earth · a mesh with SPECFEM's doublings: notebooks/sem/112_sem_global_mesh_doubling.ipynb
+              - Whole Earth · a cut-away movie of the waves: notebooks/sem/113_sem_global_cutaway_movie.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/imaging/08_rtm_acoustic_marmousi.ipynb

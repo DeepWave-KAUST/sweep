@@ -467,3 +467,130 @@ struct Sem3dBiotBackwardInput {
     int g0_k = 0, g0_n = 0, g1_k = 0, g1_n = 0, g2_k = 0, g2_n = 0, g3_k = 0, g3_n = 0;
     int t0 = 0, t1 = 0;
 };
+
+// The coupled solid-fluid Earth (sweep.sem.globe.GlobeSEM3D): displacement on the
+// solid sub-mesh (any ibool, full per-node inv_J), SPECFEM3D_GLOBE's non-gravitating
+// outer-core potential chi on the fluid sub-mesh (u = grad chi + chi grad ln rho,
+// p = -rho chi_dd, mass rho/kappa), the CMB/ICB quadrature points pairing a fluid
+// node with a solid node (ifc_wn = weight * normal outward from the fluid). Leapfrog,
+// fluid first. Chunked: runs steps [t0, t1) (t1 = 0: all nt); records and the
+// wavelet keep the global step index. The state stays in ux.. / chi, chi_prev
+// between chunks (updated in place). save_* (OPTIONAL, K rows) take u^n, chi^n at
+// the start of every step n of the chunk, row n - t0. See sem3d/globe.cu.
+struct Sem3dGlobeForwardInput {
+    torch::Tensor ibool, D, wJ, ixx, ixy, ixz, iex, iey, iez, igx, igy, igz;  // solid (E, ngll^3)
+    torch::Tensor lam, mu, lam2mu, inv_M;            // (E, ngll^3) x3, (n_global,)
+    torch::Tensor pat_x, pat_y, pat_z, wavelet, rec_G, rec_W;
+    torch::Tensor f_ibool, f_wJ, fxx, fxy, fxz, fex, fey, fez, fgx, fgy, fgz;  // fluid (E_f, ngll^3)
+    torch::Tensor f_inv_M, glx, gly, glz;            // (n_fluid,); gl* empty = no grad ln rho term
+    torch::Tensor ifc_s, ifc_f;                      // (n_ifc,) int64 solid / fluid node
+    torch::Tensor ifc_wnx, ifc_wny, ifc_wnz, ifc_rho;   // (n_ifc,)
+    torch::Tensor ux, uy, uz, vx, vy, vz, Kx, Ky, Kz;   // (n_global,) v: half-step velocity
+    torch::Tensor chi, chi_v, Kf, af;                // (n_fluid,)
+    torch::Tensor seis_x, seis_y, seis_z;            // (n_rec, nt)
+    torch::Tensor save_ux, save_uy, save_uz, save_chi;   // (K, n) OPTIONAL
+    // attenuation (n_sls > 0; all empty otherwise): c_l = f_l / (1 - sum beta) mu_U
+    // (n_sls, E, ngll^3), the step coefficients (n_sls,) x3; the memory variables R
+    // (n_sls, 5, E, ngll^3) and the previous deviatoric strain e (5, E, ngll^3),
+    // carried in and out; with the tape on also the solid force of each step (K, n_global)
+    torch::Tensor att_c, att_alpha, att_beta, att_gamma, att_R, att_e;
+    torch::Tensor save_Kx, save_Ky, save_Kz;
+    // anisotropic elements (n_ti > 0; empty otherwise): their solid indices (n_ti,)
+    // int32 and dc = c - c_iso (21, n_ti, ngll^3), c11 c12 .. c66
+    torch::Tensor ti_elements, ti_dc;
+    // Cowling gravity (gravity = 1; empty otherwise): rho_t (-g) r^ (3, n_global),
+    // rho_t H (6, n_global; xx yy zz xy xz yz), and per CMB/ICB point the factor of u.n
+    // over the weight (n_ifc,); gl* then hold -(-g/vp^2) r^ on the fluid nodes
+    torch::Tensor grav_g, grav_H, grav_mgw;
+    // rotation (rot_two_omega = 2 Omega != 0; empty otherwise): the fluid's memory
+    // arrays A, B (E_f, ngll^3), carried in and out; with the tape on also the fluid
+    // force of each step (K, n_fluid)
+    torch::Tensor rot_A, rot_B, save_Kf;
+    // ocean load (n_ocean > 0; empty otherwise): the surface nodes (n_ocean,) int64,
+    // their unit normals and 1 / (M + water) (n_ocean,); with the tape on also the
+    // normal force over the mass of each step (K, n_ocean)
+    torch::Tensor ocean_nodes, ocean_nx, ocean_ny, ocean_nz, ocean_rmo, save_ocean_fnc;
+    // the source illumination accumulator (sweep.sem.globe.illumination; EMPTY = off):
+    // (n_global,) float64, additive; every step adds |a^n|^2 at each solid node, a^n the
+    // acceleration the kick takes (Coriolis and ocean terms included), globe_illum.cu
+    torch::Tensor illum;
+    double dt = 0.0; double rot_two_omega = 0.0;
+    int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
+    int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
+    int ndim = 3, batch = 1;
+    int t0 = 0, t1 = 0;
+    int n_sls = 0, n_ti = 0, gravity = 0, n_ocean = 0;
+    // domain decomposition (sweep.sem.globe.dd): dd_phase 1 .. 5 runs one phase of step
+    // dd_step (in [t0, t1); tape rows from t0) on a part whose outer elements -- those
+    // touching a node another part holds -- come first in its tables: the solid elements
+    // [0, dd_e_outer), the fluid ones [0, dd_f_outer), the anisotropic list's entries
+    // [0, dd_ti_outer); its inner solid elements are split at dd_e_split (the list at
+    // dd_ti_split) between the two exchanges. 1 the fluid's force into Kf over the outer
+    // fluid elements and the coupling (Kf complete on the shared nodes: the caller sends
+    // their shares), 2 over the inner fluid elements and the solid's force into K over
+    // the solid elements [0, dd_e_split), 3 (the shares of Kf summed) the fluid update
+    // and the coupling into K (K complete on the shared nodes: sent), 4 the solid's force
+    // over [dd_e_split, n_elements), 5 (K summed) the solid update and the record; 6 is
+    // 5 and then 1 of the next step. 2 and 4 touch no shared node of what is in flight,
+    // so they run while the shares travel. save_Kf takes the summed Kf with or without
+    // rotation. 0: [t0, t1)
+    int dd_phase = 0, dd_step = 0;
+    int dd_e_outer = 0, dd_f_outer = 0, dd_ti_outer = 0, dd_e_split = 0, dd_ti_split = 0;
+};
+
+// Backward of Sem3dGlobeForwardInput over the steps [t0, t1) in reverse, from the
+// chunk's tape save_*. The adjoint state carries between chunks: l*1 = adjoint of
+// u^{k+1} before the record of step k is added, l*2 = dt x the adjoint of the
+// half-step velocity v^{k+1/2}, p1 / p2 the same for chi (zeros before the last
+// chunk). The gradients accumulate.
+struct Sem3dGlobeBackwardInput {
+    torch::Tensor ibool, D, wJ, ixx, ixy, ixz, iex, iey, iez, igx, igy, igz;
+    torch::Tensor lam, mu, lam2mu, inv_M;
+    torch::Tensor pat_x, pat_y, pat_z, wavelet, rec_G, rec_W;
+    torch::Tensor f_ibool, f_wJ, fxx, fxy, fxz, fex, fey, fez, fgx, fgy, fgz;
+    torch::Tensor f_inv_M, glx, gly, glz;
+    torch::Tensor ifc_s, ifc_f, ifc_wnx, ifc_wny, ifc_wnz, ifc_rho;
+    torch::Tensor grad_sx, grad_sy, grad_sz;         // (n_rec, nt) upstream
+    torch::Tensor save_ux, save_uy, save_uz, save_chi;   // the chunk's tape
+    torch::Tensor lx1, ly1, lz1, lx2, ly2, lz2, p1, p2;  // adjoint state (carried)
+    torch::Tensor rsx, rsy, rsz, Kx, Ky, Kz, yx, yy, yz;   // solid scratch (n_global,)
+    torch::Tensor Kf, af, rf, afb;                   // fluid scratch (n_fluid,)
+    torch::Tensor grad_lam, grad_mu, grad_lam2mu, grad_inv_M;
+    torch::Tensor grad_f_inv_M, grad_glx, grad_gly, grad_glz, grad_ifc_rho, grad_wavelet;
+    // attenuation (n_sls > 0): as the forward, the chunk's force tape save_K*, the
+    // adjoint of R^k (att_rho) and beta_l x the adjoint of R^{k+1} (att_B), both
+    // (n_sls, 5, E, ngll^3) and carried, and grad_att_c (n_sls, E, ngll^3)
+    torch::Tensor att_c, att_alpha, att_beta, att_gamma;
+    torch::Tensor save_Kx, save_Ky, save_Kz;
+    torch::Tensor att_rho, att_B, grad_att_c;
+    torch::Tensor ti_elements, ti_dc, grad_ti_dc;    // anisotropic elements, as the forward
+    torch::Tensor grav_g, grav_H, grav_mgw;          // gravity, as the forward
+    // rotation: the chunk's fluid force tape and the adjoints of A, B (carried)
+    torch::Tensor save_Kf, rot_bA, rot_bB;
+    // ocean load: as the forward, its tape and the gradient of ocean_rmo
+    torch::Tensor ocean_nodes, ocean_nx, ocean_ny, ocean_nz, ocean_rmo, save_ocean_fnc;
+    torch::Tensor grad_ocean_rmo;
+    double dt = 0.0; double rot_two_omega = 0.0;
+    int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
+    int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
+    int ndim = 3, batch = 1;
+    int t0 = 0, t1 = 0;
+    int n_sls = 0, n_ti = 0, gravity = 0, n_ocean = 0;
+    // domain decomposition: dd_phase 1 .. 5 runs one phase of the adjoint of step
+    // dd_step, the elements ordered as in the forward -- 1 up to the solid's adjoint
+    // right-hand side rs on this part's copy of a node (the caller sends the shares of
+    // the shared nodes), 2 the work of the solid elements [dd_e_outer, dd_e_split),
+    // 3 (rs summed) the outer ones' and the fluid's rf (sent), 4 the inner fluid elements'
+    // work and the solid elements' [dd_e_split, n_elements), 5 (rf summed) the outer
+    // fluid elements' and the adjoint drift -- the forward's tape holding the summed
+    // forces (save_K*, save_Kf); 6 is 5 and then 1 of the step before. 0: [t0, t1) in
+    // reverse
+    int dd_phase = 0, dd_step = 0;
+    int dd_e_outer = 0, dd_f_outer = 0, dd_ti_outer = 0, dd_e_split = 0, dd_ti_split = 0;
+    // the gradients' time integrals (every leaf's but the wavelet's) sampled every
+    // grad_every steps: their kernels run on the steps k % grad_every == 0 (k the step
+    // of the whole run) with the weight grad_every, SPECFEM3D_GLOBE's
+    // NTSTEP_BETWEEN_COMPUTE_KERNELS; the adjoint fields and grad_wavelet (a value per
+    // step) step every step. 1: every step
+    int grad_every = 1;
+};

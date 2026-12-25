@@ -10,6 +10,307 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **`GlobeProp`, the whole-Earth solver built once** (`sweep.sem.globe`):
+  `prop = GlobeProp(eq, dt=, impl=)` then `prop(cmts, stations, nt=)` per run, with the
+  stations' elements and weights and the sources' loads kept between calls, and `eq=` for
+  another model on the same mesh. `impl=None` takes the CUDA kernels for an fp32 equation on
+  CUDA, eager otherwise. `simulate` is one call of it and is unchanged.
+- **A SPECFEM3D_GLOBE run directory as it is** (`sweep.sem.globe`):
+  `case = read_specfem_globe(run_dir)` reads a run's Par_file, source, stations and the time
+  axis of its seismograms, and refuses (`SpecfemUnsupported`) a Par_file sweep would not run
+  as SPECFEM does: a parameter that must keep its default set to another (`USE_LDDRK`,
+  absorbing boundaries, a movie run, ...) or one it does not know. `run = case.to_sweep()`
+  reads the mesh and the model and builds the equation with what the Par_file switches on
+  (attenuation, transverse isotropy or full anisotropy, gravity, rotation, the ocean load,
+  ellipticity, topography); `run.simulate(impl=)` runs it, `run.propagator()` gives its
+  `GlobeProp`, and `run.specfem_seismograms()` SPECFEM's seismograms on the same samples.
+  `conventions="specfem"` (the default) takes SPECFEM's side where the two codes choose
+  differently, `"sweep"` sweep's own; `model="prem"` evaluates PREM instead of reading the
+  stored values. `test/sem/specfem_compare/run_compare_globe.py RUN_DIR OUT.npz` is the
+  script behind the user guide's comparison tables, built on it. `read_par_file`,
+  `read_solver_output`, `read_attenuation_bin` and `SpecfemMesh` are now exported from
+  `sweep.sem.globe`, and the user guide's "From a SPECFEM3D_GLOBE run" says where each
+  Par_file switch goes.
+- **`sweep.sem.globe.simulate(gradient_every=S)`** (`impl='c'`, one device or decomposed):
+  the gradients' time integrals -- every parameter's but the source time function's -- are
+  sampled every `S` steps of the adjoint run (the steps `k % S == 0` of the whole run, each
+  weighted by `S`; SPECFEM3D_GLOBE's `NTSTEP_BETWEEN_COMPUTE_KERNELS`). The adjoint fields
+  still step every step; the imaging kernels, the force read from the tape for the mass
+  gradient and the other gradient kernels run on the sampled steps only. The integrand has the
+  band of the data squared, so a few samples per shortest period lose nothing. `S = 1` (the
+  default) is the previous adjoint to the bit. `run_dd(gradient_every=)`,
+  `run_dd_ranks(gradient_every=)`, `run_globe_c(grad_every=)` and `GlobeCParts(grad_every=)`
+  take it too, and `GlobeProp(gradient_every=)`. `impl='eager'` has the same switch on one device with the full tape
+  (`SEMPropagator.forward(gradient_every=)`, any SEM equation): the sampled steps read the
+  model through tensors carrying its value and `S` times its gradient, the other steps
+  through detached ones, so the forward is unchanged to the bit and autograd sums the same
+  sampled integral; checkpointed, boundary-saved and decomposed eager runs refuse `S > 1`.
+- **Monochromatic CMT sources and given source elements** (`sweep.sem.globe`):
+  `read_cmtsolution(path, monochromatic=True)` reads SPECFEM's `USE_MONOCHROMATIC_CMT_SOURCE`
+  (the half duration a period, a sine tapered in over the first 200 s, the run from `t = 0`);
+  `simulate(sources_located=)` puts each source in a given element -- a source on a layer
+  boundary (PREM's 15 km one) belongs to either side, and the side's moduli set its radiation
+  (10 % in surface-wave amplitude for a 15 km source on SPECFEM's NEX32 mesh, where SPECFEM keeps
+  the lower element of the nearest GLL node and extrapolates; sweep's own locator takes the
+  element that holds the point).
+- **The 410/650 km topography of the s362ani family on sweep's own whole-Earth mesh**
+  (`sweep.sem.globe`): `EarthShape(internal_topography=InternalTopography.transition_zone(subtopo))`
+  moves the 400 and 670 km element faces of `cubed_sphere_mesh` by a model's `topo410` /
+  `topo650` as SPECFEM3D_GLOBE's `add_topography_410_650` does (linearly in the radius between
+  220 and 771 km, read at the geographic colatitude; `subtopo` is the model's own
+  `model_s362ani_subtopo`, km and positive down -- the evaluator stays outside sweep),
+  `InternalTopography.from_interfaces` any interfaces. The models are still read at the
+  spherical radii (`labels['r_ref']`), so their discontinuities move with the faces; the
+  surface topography and the ellipticity come after, in SPECFEM's order. On a mesh with no
+  internal topography nothing changes, to the bit. Against SPECFEM's NEX = 64 synthetics of
+  `s362ani_prem_crust1.0` (S362ANI's own topography: 410 km 10 km deeper and 650 km 18 km
+  shallower than PREM's 400 and 670 on average), whose S waves sem.globe's flat 400/670
+  mesh had lagging by 1-2 s, see the user guide's whole-Earth section.
+- **The Moho of a 3-D crust model on sweep's own whole-Earth mesh** (`sweep.sem.globe`):
+  `EarthShape(moho=MohoStretching(depth))` stretches the crust and upper-mantle elements as
+  SPECFEM3D_GLOBE's `moho_stretching_honor_crust` does (`depth(lat, lon)` the model's smoothed
+  Moho in metres, clamped to 5-90 km; a Moho deeper than the mesh's Moho face takes the face,
+  one shallower than 15 km the 15 km radius, linearly in the radius to the surface and 220 km;
+  `middle_crust=None` leaves shallow Mohos alone). As in SPECFEM the 27 anchors move and the
+  other GLL nodes follow by the Q2 map, the models are read after this stretch and before the
+  others (`labels['r_ref']`), and the elements carry SPECFEM's `elem_in_crust` /
+  `elem_in_mantle` flags (`labels`). Unlike SPECFEM it applies without the topography as well.
+  A mesh without it is unchanged, to the bit.
+- **SPECFEM's crust element faces on sweep's own whole-Earth mesh** (`sweep.sem.globe`):
+  `cubed_sphere_mesh(..., honor_moho=False)` takes layers without PREM's Moho and 80 km faces,
+  as SPECFEM3D_GLOBE meshes its models with a 3-D crust: `SPECFEM_RMOHO_FICTITIOUS` (35 km),
+  `SPECFEM_R80_FICTITIOUS` (120 km) and `specfem_crust_faces(ner)` (the split of the crust
+  into layers thickening downwards that its mesher makes; `SPECFEM_RMIDDLE_CRUST_FICTITIOUS`, 14.9975 km, for its two crust layers,
+  which is also the `middle_crust` of its Moho stretching). Every mesh now carries each
+  element's layer bounds (`labels['layer_bounds']`, before any stretching) for evaluating a
+  model inside the mesh layers as SPECFEM does, and `labels['honors_moho']`. Without the flag a
+  layer list missing those faces is refused; meshes with them are unchanged, to the bit.
+- **`sweep.sem.globe.simulate(checkpoint_storage="host")`** (`impl='c'`, one device or
+  decomposed; `GlobeProp(checkpoint_storage=)` too): the checkpoints of the backward's chunks
+  are kept in pinned host memory, sent on a side stream in the forward and prefetched in the
+  backward. The same checkpoints; on a NEX = 16 Earth with attenuation and a 30-minute record
+  the peak GPU memory of a gradient goes from 44.2 to 25.4 GiB, the backward takes the same
+  time and the forward 10 % more.
+- **Source illumination of the whole Earth** (`sweep.sem.globe`): `simulate(...,
+  illumination=True)` (or a `GlobeIllumination` summed over several calls; a `GlobeProp` call
+  takes it too) accumulates Shin et
+  al. (2001)'s pseudo-Hessian diagonal `S = Σ_t |ü|²` as the forward steps -- eager, `impl='c'`
+  and decomposed over devices or ranks alike -- and `record.illumination` holds it on the nodes
+  of the mesh the equation was built on, `(n,)` float64 (the outer core's nodes zero). On CUDA
+  the kick of each update variant (plain, Coriolis, ocean load) runs as its copy in
+  `globe_illum.cu` with `|a^n|²` added in double, so the records and the gradients are the ones
+  without it to the bit and nothing extra runs when it is off (`Sem3dGlobeForwardInput.illum`,
+  empty = off). The 2-D `IlluminationSink` takes kick-drift forms (`u_x` with a `v_x`): the
+  half-step velocity's difference over the step is the acceleration.
+- **Whole-Earth snapshots** (`simulate(snapshot_times=..., snapshot_field=...)`): the
+  displacement or velocity of the whole Earth after the given steps at the nodes of the mesh,
+  the outer core's from its potential (`GlobeSEM3D.whole_earth`: `∇χ + χ∇ln ρ`, the
+  `w|J|`-weighted mean at shared nodes); eager, one device. They used to be the solid's
+  displacement alone. `SEMPropagator` takes its snapshots through `_snapshot`, which a
+  subclass may override (the other equations' snapshots are unchanged). Notebook
+  `113_sem_global_cutaway_movie`: the 1994 Bolivia earthquake through PREM as a cut-away
+  movie.
+- **Whole-Earth SEM, `sweep.sem.globe`**: the solid crust, mantle and inner core
+  in displacement and the fluid outer core in SPECFEM3D_GLOBE's potential
+  (`u = ∇χ + χ∇ln ρ`, `p = −ρχ̈`), coupled across the CMB and the ICB, on an
+  unstructured hex mesh. `cubed_sphere_mesh` (six chunks around a central cube,
+  PREM's discontinuities as element boundaries; `doubling=SPECFEM_DOUBLINGS` halves the
+  lateral resolution three times on the way down, as SPECFEM),
+  `read_specfem_mesh` (SPECFEM3D_GLOBE's `DATABASES_MPI`, all slices and regions
+  merged), `prem_on_mesh`, `GlobeSEM3D` and `simulate` (CMTSOLUTION sources to
+  North/East/up seismograms at STATIONS, SPECFEM's time axis), eager and CUDA
+  (`impl='c'`, fp32, a checkpointed discrete adjoint), differentiable in `ρ`,
+  `κ`, `μ` at every GLL node. On SPECFEM3D_GLOBE's own NEX = 32 mesh with its
+  conventions the 30-minute records of 129 stations agree with its
+  double-precision run to 3e-12; the CUDA step takes 1 ms there. Any 3-D model
+  enters as values on the GLL nodes. `simulate(impl='eager')` compiles its step
+  with `torch.compile` by default, as `PropSEM` (`eager_options=`;
+  `EagerOptions(use_compile=False)` runs it uncompiled). Notebook
+  `105_sem_global_prem`, user guide "Whole Earth".
+- **Faster whole-Earth steps on CUDA** (`impl='c'`): gravity computed within the
+  stiffness kernel's pass (a kernel of its own had cost as much as the stiffness), the
+  three standard linear solids' memory variables loaded together (the adjoint of the
+  attenuation 2.8 times faster), the stations recorded one warp each, the checkpoint tape
+  keeping each step's force (one stiffness evaluation less per backward step), and the
+  stations' locations kept on the mesh (0.5 s less on every later `simulate`). On
+  SPECFEM's NEX = 32 mesh a step went from 0.78 to 0.73 ms elastic and from 2.42 to
+  1.94 ms with the full 1-D physics, a gradient step from 3.64 to 3.17 ms elastic and from
+  12.6 to 8.4 ms with the full physics; the elastic gradient keeps the force on its tape
+  (30 minutes: 18.6 GiB, was 14.5 GiB). The TI (and fully anisotropic) elements' `Δc : ε`
+  and its gradient are now part of the stiffness and imaging kernels' pass, in an
+  instantiation of each kernel that runs the TI elements alone (the driver passes the other
+  elements after the TI list), instead of kernels of their own that gathered, differentiated
+  and scattered again: on SPECFEM's NEX = 64 one-crust mesh with every term (43% of the
+  solid elements TI) a step went from 7.19 to 6.72 ms (SPECFEM under MPS on the same card:
+  6.85 ms), on the NEX = 32 PREM mesh from 1.95 to 1.89 ms and a full-physics gradient step
+  from 8.16 to 7.89 ms.
+- **Faster compiled eager whole-Earth step in fp64** (`impl='eager'`). Compiled, the
+  step's derivatives of the gathered displacement, the metric and the stress were one fused
+  kernel that in fp64 needed more registers than a thread has and spilled (18 of the 20 ms
+  of an elastic step on an A100); the derivative along the contiguous axis is now a GEMM in
+  fp64, whose input makes Inductor write the gathered field once. The gravity's `ρHs`, a
+  product of node values, is assembled as `Σ_e w|J|` times `ρHs` instead of element by
+  element, which had pushed the divergence's kernel over the same limit. On SPECFEM's
+  NEX = 32 mesh an fp64 step went from 19.9 to 3.8 ms elastic and from 44.9 to 9.2 ms with
+  the full 1-D physics, an elastic fp64 gradient step from 46 to 13.6 ms; fp32 keeps its speed.
+- **Faster compiled eager whole-Earth step with memory variables** (`impl='eager'`):
+  each attenuation memory variable is a state field of its own
+  (`GlobeSEM3D.init_state`: `5 L` fields `R_lj` and the five strain components, no
+  longer two `(L, 5, ...)`/`(5, ...)` arrays), so their update joins the stress's kernel,
+  which reads them anyway, instead of reading them all again; `simulate`'s sources are
+  `NodeLoad`s on their elements' nodes that the step adds to its force, instead of three
+  whole arrays scaled by the wavelet every step; and the CMB/ICB pressure goes into the
+  force's buffer. On SPECFEM's NEX = 32 mesh an fp32 step went from 3.6 to 2.3 ms with
+  the memory variables, from 4.6 to 3.5 ms with the full 1-D physics and from 2.0 to
+  1.9 ms elastic; fp64 from 7.3 to 4.9, 9.2 to 7.6 and 3.8 to 3.6 ms. Without checkpoints
+  the full physics' fp64 gradient keeps 0.93 GiB a step on its tape (was 0.68 GiB).
+- **Mesh doubling of the whole-Earth mesh** (`cubed_sphere_mesh(nex, doubling=...)`):
+  the element layer under each given radius is a conforming 2:1 transition, 28
+  hexahedra per 2 x 2 coarse cells (`doubling_template`) whose four side faces
+  carry one symmetric pattern, so the six chunks meet at their edges whatever their
+  orientation. With `SPECFEM_DOUBLINGS` (under the Moho, 1650 km and 3860 km deep)
+  `nex = 32` has 38 560 elements instead of 327 680; against SPECFEM at `NEX = 64`
+  the records converge (median relative L2 below 150 s: 4.3e-3 at `nex = 32`, where
+  SPECFEM's own `NEX = 32` is at 5.9e-3; 1.3e-4 at `nex = 64`).
+- **Shear attenuation of the whole Earth** (`sweep.sem.globe.attenuation`):
+  SPECFEM3D_GLOBE's three standard linear solids per GLL node, eager and CUDA
+  (memory variables in the stress and their discrete adjoint, checkpointed).
+  `q_attenuation` fits `Q_mu` over the band by least squares (SPECFEM fits by a
+  simplex search; the two `Q(ω)` agree within 0.4 %), `specfem_period_band(nex)` gives its band, `memory=False` is its
+  `PARTIAL_PHYS_DISPERSION_ONLY`, `specfem_attenuation` reads a run's files. On
+  SPECFEM's NEX = 32 mesh with its relaxation times the 30-minute records agree with its
+  double-precision run to 2e-10 with and without the memory variables. Notebook
+  `106_sem_global_attenuation`.
+- **Transverse isotropy of the whole Earth** (`sweep.sem.globe.anisotropy`):
+  SPECFEM3D_GLOBE's radial-axis TI (the 21 `c_ij` of the Love parameters rotated
+  to each node's radial frame), eager and CUDA, with attenuation too,
+  differentiable in `kappa`, `mu`, `kappah`, `muh` and `eta`. `prem_ti_on_mesh`
+  (PREM's TI upper mantle), `specfem_transverse` (a run's own arrays). On
+  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
+  run to 2e-12, with attenuation to 2e-10. Notebook
+  `107_sem_global_transverse_isotropy`.
+- **Gravity of the whole Earth** (`sweep.sem.globe.gravity`): SPECFEM3D_GLOBE's
+  `GRAVITY` (Cowling: the background field of PREM's density acts on the solid,
+  the outer core and the CMB/ICB coupling; the potential's perturbation is
+  neglected), `g(r)` the exact integral of PREM's density polynomials, eager and CUDA, with attenuation and
+  TI too. `GlobeSEM3D.build(..., gravity=True)`, `gravity_tables()`. On
+  SPECFEM's NEX = 32 mesh the 30-minute records agree with its double-precision
+  run to 4e-4, the accuracy of SPECFEM's own `g(r)` (the integral of a spline through 640
+  samples of the density, up to 1.8e-3 off). Notebook `108_sem_global_gravity`.
+- **Rotation of the whole Earth**: SPECFEM3D_GLOBE's `ROTATION`, the Coriolis
+  term in the solid (from the half-step velocity) and the outer core's memory
+  arrays, eager and CUDA (its discrete adjoint too), with gravity, attenuation
+  and TI. `GlobeSEM3D.build(..., rotation=True)` (`Ω = 2π / 24 h`, or a rate in
+  rad/s). On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
+  double-precision run to 1.2e-12, with gravity to 4e-4. Notebook
+  `109_sem_global_rotation`.
+- **Ellipticity, topography and the ocean load of the whole Earth**
+  (`sweep.sem.globe.shape`, `sweep.sem.globe.ocean`): `EarthShape(ellipticity=,
+  topography=)` (`ε(r)` of PREM's density by Radau's approximation to Clairaut's
+  equation; SPECFEM's ETOPO grid read by `read_topography`) stretches `cubed_sphere_mesh(..., shape=)` as SPECFEM's mesher
+  and places sources and stations on it; `ocean_load(mesh, topo)` is its `OCEANS`
+  (eager and CUDA, with its adjoint). `specfem_shape` / `specfem_ocean_load` read a
+  run's. On SPECFEM's NEX = 32 mesh the 30-minute records agree with its
+  double-precision run to 1.4e-12 with the ocean load and to 7e-5 with ellipticity
+  (SPECFEM's own `ε(r)` is 8e-4 off at the surface, and on its mesh sweep's stations and
+  sources sit up to 11 m in radius from its own).
+- **Full anisotropy of the whole Earth**: `GlobeSEM3D.build(..., anisotropy=)` takes
+  21 `c_ij` per GLL node (SPECFEM's `ANISOTROPIC_3D_MANTLE`; on the inner core its
+  hexagonal `ANISOTROPIC_INNER_CORE`), with SPECFEM's attenuation shifts of the
+  tensor, eager and CUDA, differentiable in the `c_ij`. `read_specfem_mesh` reads a
+  run's TI arrays or `c_ij` by what its databases hold, so SPECFEM's 3-D models
+  (with 3-D Q) run on its mesh as they are.
+- **Point forces of the whole Earth**: `simulate` takes `ForceSolution` sources
+  (`read_forcesolution`, SPECFEM's FORCESOLUTION) with its five force time
+  functions and start times; on SPECFEM's NEX = 32 mesh they agree with its run to
+  2e-12. The whole-Earth gradients (`impl='c'`) agree with SPECFEM3D_GLOBE's
+  adjoint kernels (`K_μ`, `K_κ`, `K_ρ`) to 1e-4 and better on its mesh.
+- **The whole Earth on several GPUs**: `simulate(..., devices=[...])` cuts the Earth into
+  lateral column parts (`sweep.sem.globe.dd`), one per device, from one process (for
+  memory), and `devices="dist"` runs one part per `torchrun` process with NCCL point-to-point
+  sums of the shared nodes (for speed); eager and CUDA, records and gradients as on one
+  device (eager to fp64 rounding, CUDA within its own run-to-run spread), every rank getting
+  the whole record and the whole gradient. The CUDA time loop runs its steps and its adjoint
+  steps in phases (`dd_phase` of the globe input structs) so that the shares are summed
+  between them. On four A100s the full physics at NEX = 32 runs 3 times faster than on one
+  (eager fp64; `impl='c'` with the overlap below), an elastic step 2 (forward) to 2.4
+  (gradient) times with the overlap. Against SPECFEM on its NEX = 64 mesh with every 1-D
+  term, eager fp64 on four cards agrees to 3.8e-14 in median, as on one.
+- **The whole Earth on several GPUs overlaps its sums with the work on the inner
+  elements** (`impl='c'`, `devices="dist"`), as SPECFEM does: every part's elements are
+  reordered outer first (those with a node another part holds), a phase stops once the outer
+  elements have made a sum's shares complete, and the shares travel while the inner elements'
+  phase runs (the inner solid elements split between the step's two sums), in the step and in
+  its adjoint step (`dd_phase` 1-6 of the globe input structs, with the element ranges
+  `dd_e_outer`, `dd_f_outer`, `dd_ti_outer`, `dd_e_split`, `dd_ti_split`). The messages are
+  NCCL's own point-to-point calls, made directly (`sweep.sem.globe.nccl`, the library torch
+  loaded) on a stream of the highest priority, with the gathers and the adds on it too: a
+  `torch.distributed` call costs 60-100 µs of CPU, a small part's whole step, and at the
+  default priority the messages waited for the inner kernels' blocks. NEX 32 elastic on A100
+  PCIe cards, each rank pinned to its card's NUMA node, ms per step on 1 / 2 / 4 cards: forward
+  0.73 / 0.43 / 0.37 (was 0.73 / 0.50-0.65 / 0.79), gradient 3.1 / 1.8 / 1.3 (was 3.2 / 2.4 /
+  2.9). Records and gradients agree with one card as one card agrees with itself.
+- **The eager whole Earth on several GPUs replays its steps as CUDA graphs** (`impl='eager'`,
+  `devices="dist"` on CUDA ranks). A forward without a gradient and a checkpointed gradient
+  (`checkpoint_chunk`) capture each rank's chunk of steps once and replay it, as the one-card
+  checkpointed rollout does: the forward chunk (the sources read off the wavelet at a step
+  counter on the device, the steps with the sums' NCCL messages inside, the stations, the
+  checkpoint) and the backward chunk (restore, recompute, `torch.autograd.grad`,
+  accumulate). The part is sliced from the whole equation once a call, its tensors that
+  carry the gradient swapped for leaves, and one `autograd.grad` through the slicing gives
+  the whole equation's gradient (the parts were sliced again every chunk). The sums are
+  NCCL's own point-to-point calls made directly (`sweep.sem.globe.nccl`, now fp32 and fp64,
+  queued on the step's stream). Launched from Python every step with `torch.distributed`'s
+  messages, a NEX 32 part's step had become longer than its GPU work, so more cards made the
+  elastic step slower. A100 PCIe, SPECFEM's NEX 32 mesh, fp32, each rank pinned to its card's
+  NUMA node, ms per step on 1 / 2 / 4 cards before -> after: elastic forward 1.19 / 1.70 /
+  2.03 -> 1.19 / 0.72 / 0.48, elastic gradient 4.54 / 6.11 / 6.69 -> 4.54 / 2.90 / 2.07, full
+  physics forward 3.15 / 2.16 / 2.22 -> 3.15 / 1.78 / 1.03, full gradient 12.2 / 11.0 / 9.88
+  -> 12.2 / 6.54 / 3.96 (NEX 64 and fp64 in the user guide). Slicing the part once a call
+  saves the full-physics gradient about 40 ms a chunk on sweep's NEX 32 mesh; capturing adds
+  about 0.1 s to a forward call and 1-2 s to a gradient. Records and gradients agree with one
+  card to fp64 rounding (sweep's NEX 16 mesh, full physics, 300 s, two and four ranks: 3e-13
+  and 5e-13 per station in median, where one card differs from itself by 2.7e-13). A rank
+  that cannot capture its chunks (a host synchronisation in a step) makes every rank run
+  them from Python as before, after one warning; `sweep.sem.globe.dd.USE_CUDA_GRAPHS = False`
+  turns the graphs off. The full tape (`checkpoint_chunk=None`) still steps from Python.
+- **The compiled eager fp32 whole-Earth gradient is 3.6 times faster** (elastic, SPECFEM's
+  NEX = 32 mesh, A100: 25.4 -> 7.1 ms a step): the backward of the displacement's gradient
+  fused into one kernel that spilled its registers, so the derivative along the contiguous
+  axis is a GEMM wherever a gradient flows through it (as in fp64), with TF32 off; the
+  forward without a graph keeps its multiply-adds. The full-physics gradients are still
+  slower than they should be (5 and 8 times their forward in fp32 and fp64).
+- **The compiled eager whole-Earth step is 1.1 to 2.4 times faster** (`impl='eager'`;
+  SPECFEM's NEX = 32 mesh on an A100, ms a step before -> after): fp32 elastic 1.88 -> 1.19,
+  full physics 3.53 -> 3.13, elastic gradient 7.14 -> 4.57, full gradient 18.2 -> 12.2
+  (`impl='c'` 0.72, 1.94, 3.16, 8.20); fp64 3.54 -> 2.22, 7.56 -> 5.86, 12.8 -> 11.0,
+  61.7 -> 25.8. The gathers and the scatter skip Inductor's bounds check on every indirect
+  load (`aten._unsafe_index` on an int32 copy of `ibool`) and the GLL derivative matrix
+  enters the kernels as constants, which takes the fused stiffness kernel from 207 to 128
+  registers a thread (0.98 -> 0.47 ms) and lets fp64 take all three reference derivatives
+  as multiply-adds without a graph; in fp32 the derivative of a GLL contraction is the
+  contraction with `Dᵀ` (`_GLLContract`, a derivative rule of the operator), so the backward
+  needs no GEMM, while fp64, whose transposed kernels would spill, keeps autograd's
+  derivative and the GEMM along ξ where a gradient flows; the TI elements' 21 `c_ij` are
+  separate tensors (a row selected from the stacked one cost a `select_backward` of all 21
+  rows) and `λ + 2μ`, `λ` and the memory variables' `c_l` are formed from `κ` and `μ` in the
+  step, so the checkpointed backward sums fewer per-step gradients; the metric's nine terms
+  are contiguous arrays. The checkpointed rollout (`memory=Ckpt`, any SEM equation) samples
+  its receivers with `index_select`, whose derivative scatters with atomics where advanced
+  indexing's sorted the indices every step. The records and gradients agree with the step
+  before to rounding (fp64 1e-15 and 1e-14); the first call compiles 15-25% longer, and the
+  full physics' fp64 tape takes 1.08 GiB a step without checkpoints (was 0.93).
+- The whole-Earth time loop steps in kick-drift form (`v += Δt ü`, `u += Δt v`),
+  eager and CUDA: the same leapfrog in exact arithmetic, but in fp32 the
+  two-level form lost the long periods over many steps (a 30-minute run at a
+  quarter of SPECFEM's step was off by 0.6 % below 250 s). The CUDA records on
+  SPECFEM's mesh moved from 1.7e-4 to 1.0e-5 of SPECFEM's.
+- **`sweep.sem.mesh.hexn.HexMesh`**: an unstructured hex mesh of any order
+  (connectivity plus node positions, the metric from the GLL nodes, coincident
+  nodes merged by a KD-tree, faces matched by their nodes). `SEMPropagator`
+  locates and stamps points on it (a moment tensor on a shared face split by
+  solid angle) and `FluidSolidInterface3D.detect` finds its fluid-solid faces,
+  so the existing displacement-form classes run on it unchanged.
 - A model per shot, `(nshots, *spatial)`, for every finite-difference equation
   except `ViscoElastic` and the Born equations other than `ElasticBorn`, in
   2-D and 3-D, with `impl="c"` and `impl="eager"` (it was 2-D `Acoustic`,
@@ -254,6 +555,11 @@ and this project adheres to
   `Ckpt()` still raises in gradient mode.
 
 ### Changed
+
+- Core C ABI 8 -> 9: the whole-Earth entries `sem3d_globe_forward` / `sem3d_globe_backward`
+  are appended after the first-order acoustic ones. A core built before it is refused at load;
+  rebuild with `python -m sweep.build`.
+
 - **The 2-D elastic C-PML coefficients and the 2-D visco-elastic memories re-expressed from
   the formulas, with a cancellation in the convolution weights fixed.** In `sem.cpml.elastic`
   the recursive-convolution weights (Xie et al. 2014) are computed in a cancellation-free
@@ -293,6 +599,66 @@ and this project adheres to
   `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
+- **`reduce_angles(specfem_nudge=True)`** reproduces SPECFEM's `reduce`, which moves a point on
+  the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; sweep's
+  default leaves the point where it was asked for. Stations at longitude 0 and at the north
+  pole were the last unexplained differences of the SPECFEM comparison (1e-7, and 4e-5 at a
+  station 11 km from the source).
+- **`specfem_locate` decides a slice-boundary tie by the least extrapolation.** A station two
+  slices reach to rounding (1e-9 m; IU.XMAS, IU.CASY and IU.QSPA on the NEX = 64 meshes) was
+  taken in whichever slice came out closer in floating point, as in SPECFEM -- a choice the
+  two codes make differently, after which the records differ by the inter-element jump
+  (1.5e-4 of the record at IU.XMAS, 1e-13 at the other stations of the same elements). It now
+  takes the candidate with the smallest `max |ξ, η, γ|` among those within `tie_m` (1e-6 m) of
+  the closest.
+- **Gravity and the CMB/ICB coupling of SPECFEM meshes of other reference models**
+  (`sweep.sem.globe`): the outer core's CMB/ICB densities `specfem_interface_rho(MODEL)` gave
+  IASP91's to sea99 (its reference SEA1D keeps PREM's) and PREM's to 1066A and CCREM (they have
+  their own), took a `MODEL` with a crust suffix (`1D_ref_onecrust`) for PREM, and took
+  `s362ani_prem` (s362ani on PREM) for 1D_REF; and gravity always clamped the fluid's `-g/vp^2`
+  3 km inside PREM's CMB/ICB and read
+  `g` for the coupling there, while the mesh's core boundaries are the reference model's (IASP91's
+  CMB at 3482 km, SEA1D's at 3485.7 km). `GlobeSEM3D.build(interface_radii=)` and
+  `gravity_tables(cmb=, icb=)` take them; `specfem_interface_radii(MODEL)` gives SPECFEM's. With
+  SPECFEM's gravity numerics, a compat run on its 1D_iasp91 / 1D_sea99 meshes went from
+  1.1e-5 / 1.6e-4 to 1.7e-13 (median relative L2, full 1-D physics but topography).
+- **sweep's own whole-Earth mesh with one crust element layer, on an elliptical Earth with
+  topography and the ocean load** (`sweep.sem.globe`): `cubed_sphere_mesh(..., shape=)` refused a
+  mesh whose layers leave out PREM's 15 km discontinuity -- one crust element layer from the
+  Moho up, as SPECFEM meshes models with `ONE_CRUST` -- because it took the elements' PREM
+  layers before the stretching by the rule of two crusts. `layer_of_elements(mesh, one_crust=True)` lets a crust element span both crust
+  layers; `prem_on_mesh` / `prem_ti_on_mesh` read PREM on such a mesh with `one_crust=True` and
+  refuse its two crusts, on a stretched mesh too (from the layers and radii kept before the
+  stretching). The stretch puts the anchors of SPECFEM's own NEX = 64 mesh where SPECFEM puts
+  them to 0.25 mm, and `ocean_load` gives its water to 6e-8. On one-crust meshes of nex 32 to 64
+  (the doublings 1650 and 3860 km deep) with TI PREM and one crust, against SPECFEM3D_GLOBE's
+  NEX = 64 runs with and without ellipticity, topography and the ocean load (285 stations, 60
+  minutes, 150-500 s, the same time step): on ETOPO4 smoothed over 1.5 degrees the records with
+  the three differ from SPECFEM's as little as without them (2.5e-3 at nex 48) and the change
+  they make (6 % of the record, 2.4 s rms of time shift) agrees to 1.7 % (0.05 s); on ETOPO4
+  itself the two meshes sample its 50-100 km relief differently and the change agrees to 4-8 %.
+  The ellipsoid and ETOPO4 lower the stable step by 2.1 % (the thinnest crust element 24.4 ->
+  23.6 km under the deep oceans); a flat shape (zero topography, no ellipticity) leaves the
+  mesh, the sources and the stations as they are without one, to the bit. Three fixes on the
+  way: the topography was read at the geographic position of non-dimensional points, which
+  `radial_angles` divided by the radius once more, so a node within 4 km of the plane x = 0
+  or z = 0 read it up to 0.036 degrees away (190 m off SPECFEM's mesh); a spherical `EarthShape` (`one_crust=True`
+  alone) was dropped instead of kept for the gravity tables; and `station_receivers` refused a
+  station more than 0.05 outside its element although it extrapolates to
+  `|xi| <= extrapolate` (1.1, SPECFEM's bound) -- an island station above a coarse mesh's own
+  surface.
+- **Whole-Earth gravity and ellipticity of 3-D crust models** (`sweep.sem.globe`): SPECFEM3D_GLOBE
+  sets `ONE_CRUST` for every model with a 3-D crust (s362ani's family, PREM plus crust2.0, ...),
+  and its PREM density then gives the lower crust the upper crust's density in `g(r)`, in its
+  gravity tables and in its ellipticity profile. sweep always used PREM's two crusts: on
+  SPECFEM's mesh of s362ani with crust2.0, with gravity, the records differed from SPECFEM's by
+  9e-4 after 30 minutes (median of 127 stations, both in double precision; 3.5e-7 now). `EarthShape(one_crust=...)`, set by
+  `specfem_shape` from the run's `MODEL` (`specfem_one_crust`), reaches the gravity tables,
+  the ellipticity and `specfem_grad_ln_rho`; sweep's own meshes keep two crusts.
+- `read_attenuation_bin` reads a single-precision SPECFEM build's `attenuation.bin`: `tau_e`
+  and `Qmu` are in its `CUSTOM_REAL`, `tau_s` and `f_c_source` in double precision in either
+  build, so the size of `tau_s` cannot tell the build (`read_specfem_mesh` passes the solver
+  data's precision).
 - `datasets.load("marmousi", preset="vp_smooth")` and `load("overthrust", preset="smooth")` select a model
   of the embedded demos. The loaders took it as `name`, which `load` could not pass on because its own first
   argument has that name. A `vs_*` or `rho_*` preset is returned as `vs` or `rho`, not as `vp`.

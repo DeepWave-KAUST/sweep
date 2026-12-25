@@ -284,4 +284,93 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/64_sem_specfem2d_input.ipynb)
 
+-   ![SEM whole Earth](../../figures/gallery/105_sem_global_prem.png){ loading=lazy }
+
+    **Whole Earth · PREM seismograms on a cubed sphere**
+
+    ---
+
+    `sweep.sem.globe`: a cubed-sphere mesh with PREM, the solid mantle and
+    inner core coupled to the fluid outer core, and the deep 1994 Bolivia
+    earthquake recorded along a profile to 175°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/105_sem_global_prem.ipynb)
+
+-   ![SEM whole Earth with attenuation](../../figures/gallery/106_sem_global_attenuation.png){ loading=lazy }
+
+    **Whole Earth · seismograms with attenuation**
+
+    ---
+
+    PREM's shear Q as three standard linear solids (SPECFEM3D_GLOBE's
+    attenuation): the same earthquake with and without it at 30°, 60° and 90°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/106_sem_global_attenuation.ipynb)
+
+-   ![SEM whole Earth with transverse isotropy](../../figures/gallery/107_sem_global_transverse_isotropy.png){ loading=lazy }
+
+    **Whole Earth · seismograms with transverse isotropy**
+
+    ---
+
+    PREM's radially anisotropic upper mantle (SPECFEM3D_GLOBE's transverse
+    isotropy): Love waves with and without it at 40°, 70° and 100°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/107_sem_global_transverse_isotropy.ipynb)
+
+-   ![SEM whole Earth with gravity](../../figures/gallery/108_sem_global_gravity.png){ loading=lazy }
+
+    **Whole Earth · seismograms with gravity**
+
+    ---
+
+    PREM's background gravity in the Cowling approximation (SPECFEM3D_GLOBE's
+    `GRAVITY`): the same earthquake with and without it at 30°, 60° and 90°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/108_sem_global_gravity.ipynb)
+
+-   ![SEM whole Earth with rotation](../../figures/gallery/109_sem_global_rotation.png){ loading=lazy }
+
+    **Whole Earth · seismograms with rotation**
+
+    ---
+
+    The Coriolis force of the Earth's rotation (SPECFEM3D_GLOBE's `ROTATION`):
+    three hours at 30°, 60° and 90° with and without it.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/109_sem_global_rotation.ipynb)
+
+-   ![SEM whole Earth on an ellipsoid with oceans](../../figures/gallery/110_sem_global_shape_ocean.png){ loading=lazy }
+
+    **Whole Earth · an elliptical Earth with oceans**
+
+    ---
+
+    SPECFEM3D_GLOBE's ellipticity and ocean load: what each changes in the records
+    at 30°, 60° and 90°.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/110_sem_global_shape_ocean.ipynb)
+
+-   ![SEM whole-Earth sensitivity kernel](../../figures/gallery/111_sem_global_kernels.png){ loading=lazy }
+
+    **Whole Earth · sensitivity kernels by autograd**
+
+    ---
+
+    One `backward()` through a whole-Earth simulation on CUDA: the shear-modulus
+    kernel of a record's energy, as SPECFEM3D_GLOBE's adjoint runs compute it.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/111_sem_global_kernels.ipynb)
+
+-   ![SEM whole-Earth mesh with doublings](../../figures/gallery/112_sem_global_mesh_doubling.png){ loading=lazy }
+
+    **Whole Earth · a mesh with SPECFEM's doublings**
+
+    ---
+
+    The cubed-sphere mesh with its lateral resolution halved three times on the way
+    down: eight times fewer elements at `nex = 32`, the same long-period records.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/112_sem_global_mesh_doubling.ipynb)
+
 </div>
