@@ -156,10 +156,9 @@ def _fluid(eq, f8, rot, dt):
     return eq.phase_fluid(f8 + rot, dt)
 
 
-def _tail(eq, f8, K, rf, src, rot, dt):
-    """From the assembled stiffness force ``K``: the CMB/ICB pressure, the sources, the
-    gravity's body term, and the kick-drift of both media -> the next eight fields and the
-    rotation's arrays."""
+def _tail_sparse(eq, f8, rf, dt):
+    """The fluid's kick-drift and the CMB/ICB pressure's load on the solid's interface
+    nodes, ``(−w n_c p)`` per component: ``(χ, χ̇, load_x, load_y, load_z)``."""
     ux, uy, uz, chi, vx, vy, vz, chiv = f8
     ifc = eq.ifc
     chi_dd = eq._inv_Mf * rf
@@ -170,18 +169,32 @@ def _tail(eq, f8, K, rf, src, rot, dt):
         udn = (ux[ifc.solid_node] * n[:, 0] + uy[ifc.solid_node] * n[:, 1]
                + uz[ifc.solid_node] * n[:, 2])
         p = eq.ifc_rho * (-chi_dd[ifc.fluid_node] + eq.gravity.ifc_minus_g * udn)
-    body = None if eq.gravity is None else eq._gravity_body(ux, uy, uz)
-    rs = []
-    for c, (Kc, b) in enumerate(zip(K, src)):
-        if body is not None:
-            Kc = Kc - body[c]
-        Kc = Kc.index_add(0, ifc.solid_node, -(eq._ifc_wn[:, c] * p))
-        if isinstance(b, NodeLoad):
-            rs.append(-(Kc.index_add(0, b.idx, -b.val)))
-        else:
-            rs.append(b - Kc)
     chiv = chiv + dt * chi_dd
-    return eq.phase_update(f8, tuple(rs), (chi + dt * chiv, chiv), rot, dt)
+    w = eq._ifc_wn
+    return chi + dt * chiv, chiv, -(w[:, 0] * p), -(w[:, 1] * p), -(w[:, 2] * p)
+
+
+def _tail_dense(eq, f8, K, src, dt):
+    """From the stiffness force ``K`` (the interface's and the point sources' loads already
+    in it), the solid's kick-drift ``(u, v)`` in one pass over the nodes: the gravity's body
+    term, the array sources ``src`` (``None``: none), the Coriolis term and the ocean load
+    (:meth:`GlobeSEM3D.phase_update`, the ocean's as a nodal array, zero off the sea floor,
+    so that no indexed update splits the kernel)."""
+    ux, uy, uz, chi, vx, vy, vz, chiv = f8
+    u = (ux, uy, uz)
+    if eq.gravity is not None:
+        K = tuple(Kc - b for Kc, b in zip(K, eq._gravity_body(ux, uy, uz)))
+    rs = tuple(-Kc if b is None else b - Kc for Kc, b in zip(K, src))
+    ax, ay, az = eq._inv_M * rs[0], eq._inv_M * rs[1], eq._inv_M * rs[2]
+    if eq._two_omega is not None:
+        ax = ax + eq._two_omega * vy
+        ay = ay - eq._two_omega * vx
+    if eq.ocean is not None:
+        nx, ny, nz = eq._oc_n
+        add = eq._oc_dm * ((ax * nx + ay * ny + az * nz) / eq._inv_M)
+        ax, ay, az = ax + add * nx, ay + add * ny, az + add * nz
+    vx, vy, vz = vx + dt * ax, vy + dt * ay, vz + dt * az
+    return ux + dt * vx, uy + dt * vy, uz + dt * vz, vx, vy, vz
 
 
 class TiledGlobeSEM3D(GlobeSEM3D):
@@ -219,16 +232,24 @@ class TiledGlobeSEM3D(GlobeSEM3D):
                 out = c["tile_grad"](sub, *s, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
                 K = _ScatterTile.apply(*K, out[0], out[1], out[2], sub._ib)
                 mem_out += out[3:]
-            nxt = c["tail"](self._flu, f8, tuple(K), rf, tuple(src), tuple(rot), dt)
-            return tuple(nxt[:8]) + tuple(mem_out) + tuple(nxt[8:])
-        for t, sub in enumerate(self._tiles):
-            mem_out += c["tile"](sub, *K, ux, uy, uz, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
-        nxt = c["tail"](self._flu, f8, K, rf, tuple(src), tuple(rot), dt)
-        return tuple(nxt[:8]) + tuple(mem_out) + tuple(nxt[8:])
+        else:
+            for t, sub in enumerate(self._tiles):
+                mem_out += c["tile"](sub, *K, ux, uy, uz, dt,
+                                     *fields[8 + t * nm: 8 + (t + 1) * nm])
+        chi, chiv, *load = c["sparse"](self._flu, f8, rf, dt)
+        dense = []
+        for Kc, lc, b in zip(K, load, src):
+            Kc.index_add_(0, self.ifc.solid_node, lc)
+            if isinstance(b, NodeLoad):
+                Kc.index_add_(0, b.idx, -b.val)
+                b = None
+            dense.append(b)
+        ux, uy, uz, vx, vy, vz = c["dense"](self._flu, f8, tuple(K), tuple(dense), dt)
+        return (ux, uy, uz, chi, vx, vy, vz, chiv) + tuple(mem_out) + tuple(rot)
 
 
 def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlobeSEM3D:
-    """``eq`` stepping its solid elements in tiles of ``n_tile`` (no gradients)."""
+    """``eq`` stepping its solid elements in tiles of ``n_tile``."""
     if eq.fluid_mesh is None:
         raise NotImplementedError("the tiled step needs the outer core")
     t = copy.copy(eq)
@@ -258,15 +279,23 @@ def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlob
             sub._cij_rows = (None if pos is None else
                              tuple(r[pos[lo: lo + n_tile]].contiguous() for r in eq._cij_rows))
             if eq._mem:
-                sub._c_ratio_l = tuple(eq._c_ratio[l][e].contiguous()
-                                       for l in range(eq.attenuation.n_sls))
+                # constant in an element (a 1-D Q model): one number per element
+                one = bool((eq._c_ratio == eq._c_ratio[:, :, :1, :1, :1]).all())
+                sub._c_ratio_l = tuple(
+                    (eq._c_ratio[l][e][:, :1, :1, :1] if one else eq._c_ratio[l][e]).contiguous()
+                    for l in range(eq.attenuation.n_sls))
             tiles.append(sub)
     t._tiles = tiles
     t._n_mem = (5 * eq.attenuation.n_sls + 5) if eq._mem else 0
     flu = copy.copy(eq)
     flu._mem = False                      # its _memory() puts the rotation's arrays at 8
     t._flu = flu
+    if eq.ocean is not None:              # the ocean load's two factors on every solid node
+        nd, n = eq.ocean.nodes, eq.ocean.normal
+        z = torch.zeros_like(eq._inv_M)
+        flu._oc_dm = z.index_add(0, nd, eq._inv_Mo - eq._inv_M[nd])
+        flu._oc_n = tuple(z.index_add(0, nd, n[:, c]) for c in range(3))
     C = torch.compile if compile else (lambda f: f)
     t._compiled = {"fluid": C(_fluid), "tile": C(_tile_rhs), "tile_grad": C(_tile_rhs_grad),
-                   "tail": C(_tail)}
+                   "sparse": C(_tail_sparse), "dense": C(_tail_dense)}
     return t
