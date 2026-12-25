@@ -724,6 +724,31 @@ match central differences to 1e-6 and the CUDA ones match eager's to 1e-4.
 [The notebook](../notebooks/sem/114_sem_global_source_gradient.ipynb) recovers a perturbed CMT
 (moment, origin time and position) from twelve records by gradient descent.
 
+SPECFEM3D_GLOBE computes the same derivatives in a run of its own (`SIMULATION_TYPE = 2`,
+written to `OUTPUT_FILES/src_frechet.*`). On its NEX = 32 mesh, isotropic PREM, 20 minutes,
+the 1994 Bolivia earthquake with a 30 s half duration, for `χ = ½ Σ ∫ s(t)² dt` (the adjoint
+sources are the records themselves) of (A) the vertical record at IU.HRV and (B) the three
+components at IU.HRV, IU.ANMO, IU.KONO and IU.CASY, against `impl='c'`:
+
+| Derivative | SPECFEM / ours, A | SPECFEM / ours, B |
+| --- | --- | --- |
+| moment tensor, six components (global frame) | 0.9989 – 1.0000 | 0.9996 – 1.0010 |
+| position, three components (global frame) | 0.996 – 1.004 | 1.001 – 1.007 |
+| time shift | 0.987 | 1.0001 |
+| half duration | 0.9993 | 1.0007 |
+
+Two conventions to mind when reading `src_frechet`. Its half-duration line is the derivative
+with respect to the Gaussian width, `half_duration / 1.628`. And its moment and position
+lines agree with ours as tensors and vectors in the global frame, but not line by line as
+derivatives with respect to `Mrr … Mtp` and North, East, depth: `save_kernels` takes the
+global quantities to the source's frame with the transpose of the rotation that takes the
+moment tensor there (`νᵀ G ν` in place of `ν G νᵀ`). The table applies the same rotation to
+our gradient. As a check with SPECFEM's forward runs alone, the record of the same CMT with
+`Mpp` only gives `∂χ/∂Mpp = ∫ s · s_pp dt / Mpp = −5.2959e-35` (A) and `−1.5382e-33` (B) per
+dyne·cm; ours are `−5.2960e-35` and `−1.5382e-33`, the file's third line `+1.2627e-33` and
+`+6.7007e-33`. What remains after the rotation is the discretisation: SPECFEM interpolates
+the nodes' strains to the source, ours is the derivative of the discrete source term.
+
 ## On CUDA
 
 `impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`,

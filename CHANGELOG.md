@@ -22,7 +22,9 @@ and this project adheres to
   CUDA ones match eager's to 1e-4. `impl='c'` runs one time function, so with several sources
   it refuses a gradient of their time shifts or half durations. Notebook
   `114_sem_global_source_gradient`: a perturbed CMT (moment, origin time, position) recovered
-  from twelve records in 30 iterations.
+  from twelve records in 30 iterations. Against SPECFEM3D_GLOBE's source derivatives
+  (`SIMULATION_TYPE = 2`) on its NEX = 32 mesh the gradients agree to a few parts in a
+  thousand (see the guide for the frame of its `src_frechet` lines).
 - **`GlobeProp`, the whole-Earth solver built once** (`sweep.sem.globe`):
   `prop = GlobeProp(eq, dt=, impl=)` then `prop(cmts, stations, nt=)` per run, with the
   stations' elements and weights and the sources' loads kept between calls, and `eq=` for
