@@ -17,7 +17,7 @@ import copy
 
 import torch
 
-from .solver import GlobeSEM3D, NodeLoad
+from .solver import GlobeSEM3D, NodeLoad, _gather
 
 
 def _tile_rhs(sub, Kx, Ky, Kz, ux, uy, uz, dt, *mem):
@@ -45,6 +45,111 @@ def _scatter3(Kx, Ky, Kz, rx, ry, rz, ib):
     Kx.index_put_(i, rx.reshape(-1), accumulate=True)
     Ky.index_put_(i, ry.reshape(-1), accumulate=True)
     Kz.index_put_(i, rz.reshape(-1), accumulate=True)
+
+
+def _gather3(ux, uy, uz, ib):
+    return _gather(ux, ib), _gather(uy, ib), _gather(uz, ib)
+
+
+def _tile_rhs_grad(sub, sx, sy, sz, dt, *mem):
+    """:func:`_tile_rhs` from the tile's gathered displacement, returning the element
+    residuals (the differentiable form: every input and output is the tile's own)."""
+    if not mem:
+        return sub.solid_force(None, None, None, assemble=False, gathered=(sx, sy, sz))
+    L = sub.attenuation.n_sls
+    R = [mem[5 * l: 5 * l + 5] for l in range(L)]
+    eprev = mem[5 * L:]
+    rx, ry, rz, e = sub.solid_force(None, None, None, R=R, want_strain=True, assemble=False,
+                                    gathered=(sx, sy, sz))
+    al, be, ga = sub.attenuation.coefficients(dt, sx.device, sx.dtype)
+    cl = [sub._c_ratio_l[l] * sub._mu_s for l in range(L)]
+    new = tuple(al[l] * R[l][j] + cl[l] * (be[l] * eprev[j] + ga[l] * e[j])
+                for l in range(L) for j in range(5))
+    return (rx, ry, rz) + new + tuple(e)
+
+
+# The gather of a tile and the scatter of its residuals, with their derivatives. Written as
+# autograd's own index ops, each tile's backward would build a whole nodal array (the
+# gather's) or copy one (the scatter's); these rules add into one array in place instead: a
+# derivative rule of the two operators, the same for every equation.
+_KER = {}
+
+
+def _ker(name):
+    if name not in _KER:
+        _KER["gather"] = torch.compile(_gather3)
+        _KER["scatter"] = torch.compile(_scatter3)
+    return _KER[name]
+
+
+class _Start(torch.autograd.Function):
+    """Three zero tokens shaped as the displacement: the chain the tiles' gathers hand the
+    displacement's gradient along (:class:`_GatherTile`)."""
+
+    @staticmethod
+    def forward(ctx, ux, uy, uz):
+        z = lambda: ux.new_zeros(()).expand(ux.shape)
+        return z(), z(), z()
+
+    @staticmethod
+    def backward(ctx, ax, ay, az):
+        return ax, ay, az
+
+
+class _GatherTile(torch.autograd.Function):
+    """``u_c[ib]`` of a tile. Its backward adds the tile's cotangents into the array that
+    arrives along the token chain, in place, and hands it on."""
+
+    @staticmethod
+    def forward(ctx, ux, uy, uz, tx, ty, tz, ib):
+        ctx.ib = ib
+        ctx.set_materialize_grads(False)
+        z = lambda: ux.new_zeros(()).expand(ux.shape)
+        return _ker("gather")(ux, uy, uz, ib) + (z(), z(), z())
+
+    @staticmethod
+    def backward(ctx, gx, gy, gz, ax, ay, az):
+        if gx is None:
+            return None, None, None, ax, ay, az, None
+        if ax is None:                    # no later tile had a cotangent
+            raise RuntimeError("a tile's gather got no accumulated cotangent")
+        _ker("scatter")(ax, ay, az, gx, gy, gz, ctx.ib)
+        return None, None, None, ax, ay, az, None
+
+
+class _GatherLast(_GatherTile):
+    """The last tile's gather: its backward starts the accumulated array."""
+
+    @staticmethod
+    def forward(ctx, ux, uy, uz, tx, ty, tz, ib):
+        ctx.ib, ctx.n = ib, ux.shape[0]
+        ctx.set_materialize_grads(False)
+        z = lambda: ux.new_zeros(()).expand(ux.shape)
+        return _ker("gather")(ux, uy, uz, ib) + (z(), z(), z())
+
+    @staticmethod
+    def backward(ctx, gx, gy, gz, ax, ay, az):
+        if gx is None:
+            return None, None, None, None, None, None, None
+        ax, ay, az = (gx.new_zeros(ctx.n) for _ in range(3))
+        _ker("scatter")(ax, ay, az, gx, gy, gz, ctx.ib)
+        return None, None, None, ax, ay, az, None
+
+
+class _ScatterTile(torch.autograd.Function):
+    """``K_c[ib] += r_c`` in place. Backward: the cotangent of ``K`` passes through, the
+    residuals' is its gather."""
+
+    @staticmethod
+    def forward(ctx, Kx, Ky, Kz, rx, ry, rz, ib):
+        ctx.ib = ib
+        _ker("scatter")(Kx, Ky, Kz, rx, ry, rz, ib)
+        ctx.mark_dirty(Kx, Ky, Kz)
+        return Kx, Ky, Kz
+
+    @staticmethod
+    def backward(ctx, gx, gy, gz):
+        return (gx, gy, gz) + _ker("gather")(gx, gy, gz, ctx.ib) + (None,)
 
 
 def _fluid(eq, f8, rot, dt):
@@ -105,6 +210,17 @@ class TiledGlobeSEM3D(GlobeSEM3D):
         ux, uy, uz = f8[:3]
         K = (torch.zeros_like(ux), torch.zeros_like(ux), torch.zeros_like(ux))
         mem_out = []
+        if torch.is_grad_enabled():      # the differentiable form (see _GatherTile)
+            tok = _Start.apply(ux, uy, uz)
+            for t, sub in enumerate(self._tiles):
+                G = _GatherLast if t == T - 1 else _GatherTile
+                out = G.apply(ux, uy, uz, *tok, sub._ib)
+                s, tok = out[:3], out[3:]
+                out = c["tile_grad"](sub, *s, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
+                K = _ScatterTile.apply(*K, out[0], out[1], out[2], sub._ib)
+                mem_out += out[3:]
+            nxt = c["tail"](self._flu, f8, tuple(K), rf, tuple(src), tuple(rot), dt)
+            return tuple(nxt[:8]) + tuple(mem_out) + tuple(nxt[8:])
         for t, sub in enumerate(self._tiles):
             mem_out += c["tile"](sub, *K, ux, uy, uz, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
         nxt = c["tail"](self._flu, f8, K, rf, tuple(src), tuple(rot), dt)
@@ -151,6 +267,6 @@ def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlob
     flu._mem = False                      # its _memory() puts the rotation's arrays at 8
     t._flu = flu
     C = torch.compile if compile else (lambda f: f)
-    t._compiled = {"fluid": C(_fluid), "tile": C(_tile_rhs), "scatter": C(_scatter3),
+    t._compiled = {"fluid": C(_fluid), "tile": C(_tile_rhs), "tile_grad": C(_tile_rhs_grad),
                    "tail": C(_tail)}
     return t

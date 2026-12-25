@@ -586,7 +586,7 @@ class GlobeSEM3D:
         piece, keeps the multiply-adds, which are 8% faster there."""
         return self._split_phases and fx.dtype == torch.float64
 
-    def solid_force(self, ux, uy, uz, R=None, want_strain=False, assemble=True):
+    def solid_force(self, ux, uy, uz, R=None, want_strain=False, assemble=True, gathered=None):
         """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``; with memory variables
         ``R`` (``R[l][j]``, SLS ``l``, component ``j``) they are subtracted from the
         stress, and ``want_strain`` also returns the deviatoric strain's five components
@@ -599,7 +599,8 @@ class GlobeSEM3D:
             return (Ixx * a + Iex * b + Igx * c, Ixy * a + Iey * b + Igy * c,
                     Ixz * a + Iez * b + Igz * c)
 
-        sx, sy, sz = _gather(ux, ib), _gather(uy, ib), _gather(uz, ib)
+        sx, sy, sz = (gathered if gathered is not None else
+                      (_gather(ux, ib), _gather(uy, ib), _gather(uz, ib)))
         gxx, gxy, gxz = grad(sx)
         gyx, gyy, gyz = grad(sy)
         gzx, gzy, gzz = grad(sz)
