@@ -586,7 +586,7 @@ class GlobeSEM3D:
         piece, keeps the multiply-adds, which are 8% faster there."""
         return self._split_phases and fx.dtype == torch.float64
 
-    def solid_force(self, ux, uy, uz, R=None, want_strain=False):
+    def solid_force(self, ux, uy, uz, R=None, want_strain=False, assemble=True):
         """``K u`` assembled on the solid nodes, ``(Kx, Ky, Kz)``; with memory variables
         ``R`` (``R[l][j]``, SLS ``l``, component ``j``) they are subtracted from the
         stress, and ``want_strain`` also returns the deviatoric strain's five components
@@ -614,12 +614,17 @@ class GlobeSEM3D:
         sxy = mu * (gxy + gyx)
         sxz = mu * (gzx + gxz)
         syz = mu * (gzy + gyz)
-        if self._aniso_el is not None:   # compute_element_tiso / _aniso: one order for both
+        all_aniso = getattr(self, "_all_aniso", False)
+        if self._aniso_el is not None or all_aniso:   # compute_element_tiso / _aniso: one order for both
             el = self._aniso_el
             c = dict(zip(CIJ, self._cij_rows))
             k = lambda i, j: c[(i - 1, j - 1)]
-            dxx, dyy, dzz = gxx[el], gyy[el], gzz[el]
-            exy, exz, eyz = gxy[el] + gyx[el], gzx[el] + gxz[el], gzy[el] + gyz[el]
+            if all_aniso:                # a tile of anisotropic elements only (tiles.py)
+                dxx, dyy, dzz = gxx, gyy, gzz
+                exy, exz, eyz = gxy + gyx, gzx + gxz, gzy + gyz
+            else:
+                dxx, dyy, dzz = gxx[el], gyy[el], gzz[el]
+                exy, exz, eyz = gxy[el] + gyx[el], gzx[el] + gxz[el], gzy[el] + gyz[el]
             rows = {}
             for name, (a, b, cc, d, e, f) in {
                     "xx": ((1, 1), (1, 6), (1, 2), (1, 5), (1, 4), (1, 3)),
@@ -630,12 +635,16 @@ class GlobeSEM3D:
                     "yz": ((1, 4), (4, 6), (2, 4), (4, 5), (4, 4), (3, 4))}.items():
                 rows[name] = (k(*a) * dxx + k(*b) * exy + k(*cc) * dyy + k(*d) * exz
                               + k(*e) * eyz + k(*f) * dzz)
-            sxx = sxx.index_copy(0, el, rows["xx"])
-            syy = syy.index_copy(0, el, rows["yy"])
-            szz = szz.index_copy(0, el, rows["zz"])
-            sxy = sxy.index_copy(0, el, rows["xy"])
-            sxz = sxz.index_copy(0, el, rows["xz"])
-            syz = syz.index_copy(0, el, rows["yz"])
+            if all_aniso:
+                sxx, syy, szz = rows["xx"], rows["yy"], rows["zz"]
+                sxy, sxz, syz = rows["xy"], rows["xz"], rows["yz"]
+            else:
+                sxx = sxx.index_copy(0, el, rows["xx"])
+                syy = syy.index_copy(0, el, rows["yy"])
+                szz = szz.index_copy(0, el, rows["zz"])
+                sxy = sxy.index_copy(0, el, rows["xy"])
+                sxz = sxz.index_copy(0, el, rows["xz"])
+                syz = syz.index_copy(0, el, rows["yz"])
         if R is not None:            # SPECFEM's stress_attenuation_contrib, one SLS at a time
             for Rl in R:
                 sxx = sxx - Rl[0]
@@ -662,10 +671,8 @@ class GlobeSEM3D:
             # rho H s, on the nodes: assembled, sum_e w|J| rho H s = (sum_e w|J|) rho H s.
             # Element by element (as SPECFEM) its six gathers joined the divergence's kernel,
             # which in fp64 then spilled its registers (20 of 29 ms a step).
-            Hxx, Hyy, Hzz, Hxy, Hxz, Hyz = (Hv[k] for k in range(6))
-            W = self._wJ_node
-            body = (W * (ux * Hxx + uy * Hxy + uz * Hxz), W * (ux * Hxy + uy * Hyy + uz * Hyz),
-                    W * (ux * Hxz + uy * Hyz + uz * Hzz))
+            if assemble:
+                body = self._gravity_body(ux, uy, uz)
 
         def div(qx, qy, qz):
             fx = wJ * (Ixx * qx + Ixy * qy + Ixz * qz)
@@ -674,6 +681,13 @@ class GlobeSEM3D:
                     + _DTeta(D, wJ * (Iex * qx + Iey * qy + Iez * qz))
                     + _DTgam(D, wJ * (Igx * qx + Igy * qy + Igz * qz)))
 
+        if not assemble:                 # the element residuals, for a tile (tiles.py)
+            r = (div(sxx, syx, szx), div(sxy, syy, szy), div(sxz, syz, szz))
+            if not want_strain:
+                return r
+            third = (1.0 / 3.0) * (gxx + gyy + gzz)
+            return r + ((gxx - third, gyy - third, 0.5 * (gxy + gyx), 0.5 * (gzx + gxz),
+                         0.5 * (gzy + gyz)),)
         idx = ib.reshape(-1)
         out = []
         # the equation of u_c takes the column c of sigma (sigma_dc, d = x, y, z)
@@ -687,6 +701,13 @@ class GlobeSEM3D:
         third = (1.0 / 3.0) * (gxx + gyy + gzz)             # compute_element_deviatoric_strain
         e = (gxx - third, gyy - third, 0.5 * (gxy + gyx), 0.5 * (gzx + gxz), 0.5 * (gzy + gyz))
         return out[0], out[1], out[2], e
+
+    def _gravity_body(self, ux, uy, uz):
+        """``(Σ_e w|J|) ρ H s`` on the solid nodes (see :meth:`solid_force`)."""
+        Hxx, Hyy, Hzz, Hxy, Hxz, Hyz = (self.gravity.solid_H[k] for k in range(6))
+        W = self._wJ_node
+        return (W * (ux * Hxx + uy * Hxy + uz * Hxz), W * (ux * Hxy + uy * Hyy + uz * Hyz),
+                W * (ux * Hxz + uy * Hyz + uz * Hzz))
 
     def fluid_force(self, chi, urot=None):
         """``∫ ∇w · (∇χ + χ ∇ln ρ)`` assembled on the fluid nodes. ``urot``: the

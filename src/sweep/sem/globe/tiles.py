@@ -1,0 +1,156 @@
+"""The whole-Earth step over element tiles (prototype, forward only).
+
+The compiled step (:mod:`~sweep.sem.globe.solver`) runs each kernel over the whole mesh, and
+what one kernel hands the next -- the nine fluxes of the stress, the strain -- goes out to the
+card's memory and comes back. Here the solid elements are cut into tiles of ``n_tile`` elements
+and each tile runs the same kernels on its own arrays, so those intermediates stay in the
+card's L2 cache; the tiles' residuals are scattered into one force. The stages are compiled
+once and called per tile (tiles of one size share the kernels), so the step is a Python loop:
+it is meant for the chunks that :mod:`sweep.sem.ckpt_rollout` replays as CUDA graphs.
+
+Anisotropic (TI) elements get tiles of their own, whose stress is ``c : eps`` for every
+element, without the isotropic law and the indexed copy of the whole-mesh step.
+"""
+from __future__ import annotations
+
+import copy
+
+import torch
+
+from .solver import GlobeSEM3D, NodeLoad
+
+
+def _tile_rhs(sub, Kx, Ky, Kz, ux, uy, uz, dt, *mem):
+    """A tile's element residuals added into ``K`` in place (the scatter then shares the
+    divergence's kernel) and, with memory variables ``mem`` (``5 L`` of them and the previous
+    strain's five), their update."""
+    if not mem:
+        _scatter3(Kx, Ky, Kz, *sub.solid_force(ux, uy, uz, assemble=False), sub._ib)
+        return ()
+    L = sub.attenuation.n_sls
+    R = [mem[5 * l: 5 * l + 5] for l in range(L)]
+    eprev = mem[5 * L:]
+    rx, ry, rz, e = sub.solid_force(ux, uy, uz, R=R, want_strain=True, assemble=False)
+    al, be, ga = sub.attenuation.coefficients(dt, ux.device, ux.dtype)
+    cl = [sub._c_ratio_l[l] * sub._mu_s for l in range(L)]
+    new = tuple(al[l] * R[l][j] + cl[l] * (be[l] * eprev[j] + ga[l] * e[j])
+                for l in range(L) for j in range(5))
+    _scatter3(Kx, Ky, Kz, rx, ry, rz, sub._ib)
+    return new + tuple(e)
+
+
+def _scatter3(Kx, Ky, Kz, rx, ry, rz, ib):
+    """``K_c[ib] += r_c`` in place."""
+    i = (ib.reshape(-1),)
+    Kx.index_put_(i, rx.reshape(-1), accumulate=True)
+    Ky.index_put_(i, ry.reshape(-1), accumulate=True)
+    Kz.index_put_(i, rz.reshape(-1), accumulate=True)
+
+
+def _fluid(eq, f8, rot, dt):
+    return eq.phase_fluid(f8 + rot, dt)
+
+
+def _tail(eq, f8, K, rf, src, rot, dt):
+    """From the assembled stiffness force ``K``: the CMB/ICB pressure, the sources, the
+    gravity's body term, and the kick-drift of both media -> the next eight fields and the
+    rotation's arrays."""
+    ux, uy, uz, chi, vx, vy, vz, chiv = f8
+    ifc = eq.ifc
+    chi_dd = eq._inv_Mf * rf
+    if eq.gravity is None:
+        p = -eq.ifc_rho * chi_dd[ifc.fluid_node]
+    else:
+        n = ifc.normal
+        udn = (ux[ifc.solid_node] * n[:, 0] + uy[ifc.solid_node] * n[:, 1]
+               + uz[ifc.solid_node] * n[:, 2])
+        p = eq.ifc_rho * (-chi_dd[ifc.fluid_node] + eq.gravity.ifc_minus_g * udn)
+    body = None if eq.gravity is None else eq._gravity_body(ux, uy, uz)
+    rs = []
+    for c, (Kc, b) in enumerate(zip(K, src)):
+        if body is not None:
+            Kc = Kc - body[c]
+        Kc = Kc.index_add(0, ifc.solid_node, -(eq._ifc_wn[:, c] * p))
+        if isinstance(b, NodeLoad):
+            rs.append(-(Kc.index_add(0, b.idx, -b.val)))
+        else:
+            rs.append(b - Kc)
+    chiv = chiv + dt * chi_dd
+    return eq.phase_update(f8, tuple(rs), (chi + dt * chiv, chiv), rot, dt)
+
+
+class TiledGlobeSEM3D(GlobeSEM3D):
+    """:class:`GlobeSEM3D` stepping its solid elements tile by tile (:func:`tiled`)."""
+
+    def init_state(self, dt, device, dtype):
+        zs = lambda: torch.zeros(self.mesh.n_global, device=device, dtype=dtype)
+        zf = lambda: torch.zeros(self.fluid_node.numel(), device=device, dtype=dtype)
+        state = (zs(), zs(), zs(), zf(), zs(), zs(), zs(), zf())
+        for sub in self._tiles:
+            state += tuple(torch.zeros(tuple(sub._ib.shape), device=device, dtype=dtype)
+                           for _ in range(self._n_mem))
+        if self._two_omega is not None:
+            ef = tuple(self.fluid_mesh.ibool.shape)
+            state += (torch.zeros(ef, device=device, dtype=dtype),
+                      torch.zeros(ef, device=device, dtype=dtype),
+                      torch.zeros((), device=device, dtype=torch.float64))
+        return state
+
+    def step(self, fields, src, dt):
+        f8 = tuple(fields[:8])
+        nm, T = self._n_mem, len(self._tiles)
+        rot_in = tuple(fields[8 + T * nm:])
+        c = self._compiled
+        rf, rot = c["fluid"](self._flu, f8, rot_in, dt)
+        ux, uy, uz = f8[:3]
+        K = (torch.zeros_like(ux), torch.zeros_like(ux), torch.zeros_like(ux))
+        mem_out = []
+        for t, sub in enumerate(self._tiles):
+            mem_out += c["tile"](sub, *K, ux, uy, uz, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
+        nxt = c["tail"](self._flu, f8, K, rf, tuple(src), tuple(rot), dt)
+        return tuple(nxt[:8]) + tuple(mem_out) + tuple(nxt[8:])
+
+
+def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlobeSEM3D:
+    """``eq`` stepping its solid elements in tiles of ``n_tile`` (no gradients)."""
+    if eq.fluid_mesh is None:
+        raise NotImplementedError("the tiled step needs the outer core")
+    t = copy.copy(eq)
+    t.__class__ = TiledGlobeSEM3D
+    E = eq._ib.shape[0]
+    dev = eq._ib.device
+    groups = []
+    if eq._aniso_el is None:
+        groups.append((torch.arange(E, device=dev), None))
+    else:
+        mask = torch.ones(E, dtype=torch.bool, device=dev)
+        mask[eq._aniso_el] = False
+        groups.append((mask.nonzero().reshape(-1), None))
+        groups.append((eq._aniso_el, torch.arange(eq._aniso_el.numel(), device=dev)))
+    tiles = []
+    for el, pos in groups:
+        for lo in range(0, int(el.numel()), n_tile):
+            e = el[lo: lo + n_tile]
+            sub = copy.copy(eq)
+            sub._ib = eq._ib[e].contiguous()
+            sub._I = tuple(x[e].contiguous() for x in eq._I)
+            sub._wJ = eq._wJ[e].contiguous()
+            sub.kappa = eq.kappa[e].contiguous()
+            sub._mu_s = eq._mu_s[e].contiguous()
+            sub._aniso_el = None
+            sub._all_aniso = pos is not None
+            sub._cij_rows = (None if pos is None else
+                             tuple(r[pos[lo: lo + n_tile]].contiguous() for r in eq._cij_rows))
+            if eq._mem:
+                sub._c_ratio_l = tuple(eq._c_ratio[l][e].contiguous()
+                                       for l in range(eq.attenuation.n_sls))
+            tiles.append(sub)
+    t._tiles = tiles
+    t._n_mem = (5 * eq.attenuation.n_sls + 5) if eq._mem else 0
+    flu = copy.copy(eq)
+    flu._mem = False                      # its _memory() puts the rotation's arrays at 8
+    t._flu = flu
+    C = torch.compile if compile else (lambda f: f)
+    t._compiled = {"fluid": C(_fluid), "tile": C(_tile_rhs), "scatter": C(_scatter3),
+                   "tail": C(_tail)}
+    return t
