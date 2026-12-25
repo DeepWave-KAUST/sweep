@@ -52,27 +52,34 @@ def _gather3(ux, uy, uz, ib):
     return _gather(ux, ib), _gather(uy, ib), _gather(uz, ib)
 
 
-def _tile_rhs_grad(sub, sx, sy, sz, dt, *mem):
-    """:func:`_tile_rhs` from the tile's gathered displacement, returning the element
-    residuals (the differentiable form: every input and output is the tile's own)."""
+def _tile_rhs_grad(sub, ux, uy, uz, ex, ey, ez, dt, *mem):
+    """:func:`_tile_rhs` in its differentiable form, returning the element residuals. The
+    displacement comes detached, its gather in the stress's kernel as without gradients;
+    ``e`` (zeros, :class:`_Tap`) stands for the gathered displacement in the derivative, so
+    every array a gradient comes back for is the tile's own."""
+    ib = sub._ib
+    s = (_gather(ux, ib) + ex, _gather(uy, ib) + ey, _gather(uz, ib) + ez)
     if not mem:
-        return sub.solid_force(None, None, None, assemble=False, gathered=(sx, sy, sz))
+        return sub.solid_force(None, None, None, assemble=False, gathered=s)
     L = sub.attenuation.n_sls
     R = [mem[5 * l: 5 * l + 5] for l in range(L)]
     eprev = mem[5 * L:]
     rx, ry, rz, e = sub.solid_force(None, None, None, R=R, want_strain=True, assemble=False,
-                                    gathered=(sx, sy, sz))
-    al, be, ga = sub.attenuation.coefficients(dt, sx.device, sx.dtype)
+                                    gathered=s)
+    al, be, ga = sub.attenuation.coefficients(dt, ux.device, ux.dtype)
     cl = [sub._c_ratio_l[l] * sub._mu_s for l in range(L)]
     new = tuple(al[l] * R[l][j] + cl[l] * (be[l] * eprev[j] + ga[l] * e[j])
                 for l in range(L) for j in range(5))
     return (rx, ry, rz) + new + tuple(e)
 
 
-# The gather of a tile and the scatter of its residuals, with their derivatives. Written as
-# autograd's own index ops, each tile's backward would build a whole nodal array (the
-# gather's) or copy one (the scatter's); these rules add into one array in place instead: a
-# derivative rule of the two operators, the same for every equation.
+# The gathers of the displacement and the scatter of the residuals, with their derivatives.
+# Written as autograd's own index ops, each gather's backward would build a whole nodal array
+# and the engine add them up; here the displacement's gradient is one array handed along a
+# chain of tokens (zeros shaped as the displacement, they carry no values) and added into in
+# place: it starts as the update's own gradient w.r.t. the displacement (_Join), takes each
+# tile's and the interface's share (_Tap, _GatherAt), and leaves at _Start. A derivative rule
+# of the two operators, the same for every equation; the physics is differentiated by autograd.
 _KER = {}
 
 
@@ -83,58 +90,69 @@ def _ker(name):
     return _KER[name]
 
 
+def _zeros_like_expanded(x, shape):
+    return x.new_zeros(()).expand(shape)
+
+
 class _Start(torch.autograd.Function):
-    """Three zero tokens shaped as the displacement: the chain the tiles' gathers hand the
-    displacement's gradient along (:class:`_GatherTile`)."""
+    """The chain's first tokens; its backward hands the accumulated gradient to ``u``."""
 
     @staticmethod
     def forward(ctx, ux, uy, uz):
-        z = lambda: ux.new_zeros(()).expand(ux.shape)
-        return z(), z(), z()
+        return tuple(_zeros_like_expanded(ux, ux.shape) for _ in range(3))
 
     @staticmethod
     def backward(ctx, ax, ay, az):
         return ax, ay, az
 
 
-class _GatherTile(torch.autograd.Function):
-    """``u_c[ib]`` of a tile. Its backward adds the tile's cotangents into the array that
-    arrives along the token chain, in place, and hands it on."""
+class _Tap(torch.autograd.Function):
+    """Three zeros shaped as ``ib`` standing for ``u_c[ib]`` in a derivative (the values
+    are gathered where they are used), and the next tokens. Backward: the stand-ins'
+    cotangents added at ``ib`` into the array on the chain, in place."""
+    values = False
 
-    @staticmethod
-    def forward(ctx, ux, uy, uz, tx, ty, tz, ib):
-        ctx.ib = ib
-        ctx.set_materialize_grads(False)
-        z = lambda: ux.new_zeros(()).expand(ux.shape)
-        return _ker("gather")(ux, uy, uz, ib) + (z(), z(), z())
-
-    @staticmethod
-    def backward(ctx, gx, gy, gz, ax, ay, az):
-        if gx is None:
-            return None, None, None, ax, ay, az, None
-        if ax is None:                    # no later tile had a cotangent
-            raise RuntimeError("a tile's gather got no accumulated cotangent")
-        _ker("scatter")(ax, ay, az, gx, gy, gz, ctx.ib)
-        return None, None, None, ax, ay, az, None
-
-
-class _GatherLast(_GatherTile):
-    """The last tile's gather: its backward starts the accumulated array."""
-
-    @staticmethod
-    def forward(ctx, ux, uy, uz, tx, ty, tz, ib):
+    @classmethod
+    def _forward(cls, ctx, ux, uy, uz, ib):
         ctx.ib, ctx.n = ib, ux.shape[0]
         ctx.set_materialize_grads(False)
-        z = lambda: ux.new_zeros(()).expand(ux.shape)
-        return _ker("gather")(ux, uy, uz, ib) + (z(), z(), z())
+        out = (_ker("gather")(ux, uy, uz, ib) if cls.values else
+               tuple(_zeros_like_expanded(ux, ib.shape) for _ in range(3)))
+        return out + tuple(_zeros_like_expanded(ux, ux.shape) for _ in range(3))
+
+    @staticmethod
+    def forward(ctx, ux, uy, uz, tx, ty, tz, ib):
+        return _Tap._forward(ctx, ux, uy, uz, ib)
 
     @staticmethod
     def backward(ctx, gx, gy, gz, ax, ay, az):
-        if gx is None:
-            return None, None, None, None, None, None, None
-        ax, ay, az = (gx.new_zeros(ctx.n) for _ in range(3))
-        _ker("scatter")(ax, ay, az, gx, gy, gz, ctx.ib)
+        if gx is not None:
+            if ax is None:                # nothing on the chain yet
+                ax, ay, az = (gx.new_zeros(ctx.n) for _ in range(3))
+            _ker("scatter")(ax, ay, az, gx, gy, gz, ctx.ib)
         return None, None, None, ax, ay, az, None
+
+
+class _GatherAt(_Tap):
+    """``u_c[ib]`` itself (the interface's nodes), with :class:`_Tap`'s backward."""
+    values = True
+
+    @staticmethod
+    def forward(ctx, ux, uy, uz, tx, ty, tz, ib):
+        return _GatherAt._forward(ctx, ux, uy, uz, ib)
+
+
+class _Join(torch.autograd.Function):
+    """``u`` for the update at the chain's end: what comes back for it starts the chain."""
+
+    @staticmethod
+    def forward(ctx, ux, uy, uz, tx, ty, tz):
+        ctx.set_materialize_grads(False)
+        return ux.view_as(ux), uy.view_as(uy), uz.view_as(uz)
+
+    @staticmethod
+    def backward(ctx, gx, gy, gz):
+        return None, None, None, gx, gy, gz
 
 
 class _ScatterTile(torch.autograd.Function):
@@ -153,11 +171,11 @@ class _ScatterTile(torch.autograd.Function):
         return (gx, gy, gz) + _ker("gather")(gx, gy, gz, ctx.ib) + (None,)
 
 
-def _fluid(eq, f8, rot, dt):
-    return eq.phase_fluid(f8 + rot, dt)
+def _fluid(eq, f8, rot, dt, u_ifc=None):
+    return eq.phase_fluid(f8 + rot, dt, u_ifc)
 
 
-def _tail_sparse(eq, f8, rf, dt):
+def _tail_sparse(eq, f8, rf, dt, u_ifc=None):
     """The fluid's kick-drift and the CMB/ICB pressure's load on the solid's interface
     nodes, ``(−w n_c p)`` per component: ``(χ, χ̇, load_x, load_y, load_z)``."""
     ux, uy, uz, chi, vx, vy, vz, chiv = f8
@@ -167,8 +185,9 @@ def _tail_sparse(eq, f8, rf, dt):
         p = -eq.ifc_rho * chi_dd[ifc.fluid_node]
     else:
         n = ifc.normal
-        udn = (ux[ifc.solid_node] * n[:, 0] + uy[ifc.solid_node] * n[:, 1]
-               + uz[ifc.solid_node] * n[:, 2])
+        sx, sy, sz = (u_ifc if u_ifc is not None else
+                      (ux[ifc.solid_node], uy[ifc.solid_node], uz[ifc.solid_node]))
+        udn = sx * n[:, 0] + sy * n[:, 1] + sz * n[:, 2]
         p = eq.ifc_rho * (-chi_dd[ifc.fluid_node] + eq.gravity.ifc_minus_g * udn)
     chiv = chiv + dt * chi_dd
     w = eq._ifc_wn
@@ -220,24 +239,30 @@ class TiledGlobeSEM3D(GlobeSEM3D):
         nm, T = self._n_mem, len(self._tiles)
         rot_in = tuple(fields[8 + T * nm:])
         c = self._compiled
-        rf, rot = c["fluid"](self._flu, f8, rot_in, dt)
         ux, uy, uz = f8[:3]
         K = (torch.zeros_like(ux), torch.zeros_like(ux), torch.zeros_like(ux))
         mem_out = []
-        if torch.is_grad_enabled():      # the differentiable form (see _GatherTile)
+        if torch.is_grad_enabled():      # the differentiable form (see _Tap)
             tok = _Start.apply(ux, uy, uz)
+            out = _GatherAt.apply(ux, uy, uz, *tok, self.ifc.solid_node)
+            u_ifc, tok = out[:3], out[3:]
+            ud = (ux.detach(), uy.detach(), uz.detach())
+            fd = ud + f8[3:]
+            rf, rot = c["fluid_grad"](self._flu, fd, rot_in, dt, u_ifc)
             for t, sub in enumerate(self._tiles):
-                G = _GatherLast if t == T - 1 else _GatherTile
-                out = G.apply(ux, uy, uz, *tok, sub._ib)
-                s, tok = out[:3], out[3:]
-                out = c["tile_grad"](sub, *s, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
+                out = _Tap.apply(ux, uy, uz, *tok, sub._ib)
+                e, tok = out[:3], out[3:]
+                out = c["tile_grad"](sub, *ud, *e, dt, *fields[8 + t * nm: 8 + (t + 1) * nm])
                 K = _ScatterTile.apply(*K, out[0], out[1], out[2], sub._ib)
                 mem_out += out[3:]
+            chi, chiv, *load = c["sparse_grad"](self._flu, fd, rf, dt, u_ifc)
+            f8 = _Join.apply(ux, uy, uz, *tok) + f8[3:]
         else:
+            rf, rot = c["fluid"](self._flu, f8, rot_in, dt)
             for t, sub in enumerate(self._tiles):
                 mem_out += c["tile"](sub, *K, ux, uy, uz, dt,
                                      *fields[8 + t * nm: 8 + (t + 1) * nm])
-        chi, chiv, *load = c["sparse"](self._flu, f8, rf, dt)
+            chi, chiv, *load = c["sparse"](self._flu, f8, rf, dt)
         dense = []
         for Kc, lc, b in zip(K, load, src):
             Kc.index_add_(0, self.ifc.solid_node, lc)
@@ -319,5 +344,6 @@ def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlob
         flu._oc_n = tuple(z.index_add(0, nd, n[:, c]) for c in range(3))
     C = torch.compile if compile else (lambda f: f)
     t._compiled = {"fluid": C(_fluid), "tile": C(_tile_rhs), "tile_grad": C(_tile_rhs_grad),
-                   "sparse": C(_tail_sparse), "dense": C(_tail_dense)}
+                   "sparse": C(_tail_sparse), "dense": C(_tail_dense),
+                   "fluid_grad": C(_fluid), "sparse_grad": C(_tail_sparse)}
     return t

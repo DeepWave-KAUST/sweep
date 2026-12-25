@@ -763,15 +763,17 @@ class GlobeSEM3D:
         K = _assemble(chi, ib.reshape(-1), r.reshape(-1))
         return K if urot is None else (K, plain)
 
-    def fluid_residual(self, ux, uy, uz, chi, urot=None):
+    def fluid_residual(self, ux, uy, uz, chi, urot=None, u_ifc=None):
         """The fluid's right-hand side ``s_f − K_f`` on its nodes (the CMB/ICB's ``u·n``
         less the force), and the rotation's plain ``(∂_x χ, ∂_y χ)`` (else ``None``).
         On a partition (:mod:`~sweep.sem.globe.dd`) a node shared with another holds
         this partition's share until the shares are summed."""
         ifc = self.ifc
         g0 = None
-        un = (self._ifc_wn[:, 0] * ux[ifc.solid_node] + self._ifc_wn[:, 1] * uy[ifc.solid_node]
-              + self._ifc_wn[:, 2] * uz[ifc.solid_node])
+        # u_ifc: the displacement already taken at the interface's solid nodes (tiles.py)
+        sx, sy, sz = (u_ifc if u_ifc is not None else
+                      (ux[ifc.solid_node], uy[ifc.solid_node], uz[ifc.solid_node]))
+        un = self._ifc_wn[:, 0] * sx + self._ifc_wn[:, 1] * sy + self._ifc_wn[:, 2] * sz
         s_f = torch.zeros_like(chi).index_add(0, ifc.fluid_node, un)
         if urot is None:
             Kf = self.fluid_force(chi)
@@ -850,7 +852,7 @@ class GlobeSEM3D:
         array or a :class:`NodeLoad`."""
         g0 = None
         if self.fluid_mesh is not None:
-            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
+            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot, u_ifc)
             chi_dd = self._inv_Mf * rf
         else:
             chi_dd = chi
@@ -877,7 +879,7 @@ class GlobeSEM3D:
         co, si = torch.cos(th).to(A.dtype), torch.sin(th).to(A.dtype)
         return (A * co + B * si, -A * si + B * co), co, si
 
-    def phase_fluid(self, fields, dt):
+    def phase_fluid(self, fields, dt, u_ifc=None):
         """The step's first phase: the fluid's right-hand side (:meth:`fluid_residual`) at
         ``fields``, and with rotation the outer core's memory arrays stepped by this
         step's ``∇χ`` -> ``(r_f, (A, B, count))`` (``r_f`` ``None`` without a fluid, the
@@ -886,7 +888,7 @@ class GlobeSEM3D:
         rf = g0 = None
         if self.fluid_mesh is not None:
             ux, uy, uz, chi = fields[:4]
-            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot)
+            rf, g0 = self.fluid_residual(ux, uy, uz, chi, urot, u_ifc)
         if urot is None:
             return rf, ()
         k = self._memory(fields)[2]
