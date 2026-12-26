@@ -13,6 +13,12 @@ and this project adheres to
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
   each node); that reduction runs in int32 there.
+- `PropSEM(ViscoElasticSEM2DDeformed, ...)` with several shots on MPS, eager, compiled or not: the
+  forward raised `RuntimeError: DispatchKey Undefined doesn't correspond to a device`
+  (`Tensor.new_tensor` under `vmap`). One shot, and the CPU, were not affected.
+- `ViscoElasticSEM2DDeformed` with a C-PML, eager: the gradient of a single shot did not compile on
+  the CPU or MPS and ran uncompiled with a warning (torch 2.11: the backward of `index_copy` does
+  not get through Inductor). The step no longer uses it; the uncompiled values are unchanged.
 
 ## [0.3.8] - 2026-12-25
 
