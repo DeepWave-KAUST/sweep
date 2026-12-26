@@ -1,22 +1,40 @@
-"""The whole-Earth step over element tiles (prototype, forward only).
+"""The whole-Earth step over element tiles (a prototype: the GPU, fp32, the checkpointed rollout).
 
 The compiled step (:mod:`~sweep.sem.globe.solver`) runs each kernel over the whole mesh, and
 what one kernel hands the next -- the nine fluxes of the stress, the strain -- goes out to the
 card's memory and comes back. Here the solid elements are cut into tiles of ``n_tile`` elements
 and each tile runs the same kernels on its own arrays, so those intermediates stay in the
-card's L2 cache; the tiles' residuals are scattered into one force. The stages are compiled
-once and called per tile (tiles of one size share the kernels), so the step is a Python loop:
-it is meant for the chunks that :mod:`sweep.sem.ckpt_rollout` replays as CUDA graphs.
+card's L2 cache; the tiles' residuals are added into one force in place. The stages are
+compiled once and called per tile (tiles of one size share the kernels), so the step is a
+Python loop of some tens of calls: it is meant for the chunks that
+:mod:`sweep.sem.ckpt_rollout` replays as CUDA graphs (``checkpoint_chunk``), where the loop
+costs nothing; stepped one by one it is slower than the whole-mesh step.
 
-TI elements get tiles of their own, whose stress is the law about the symmetry axis in closed
-form (five moduli and the axis read per point, not the 21 rotated ``c_ij``); fully anisotropic
-elements likewise, with ``c : eps`` from their ``c_ij``.
+What else differs from the whole-mesh step, all to read fewer bytes a step:
+
+- TI elements get tiles of their own, whose stress is the law about the symmetry axis in
+  closed form (five moduli and the axis read per point, not the 21 rotated ``c_ij``); fully
+  anisotropic elements likewise, with ``c : eps`` from their ``c_ij``;
+- the attenuation's factors are one number per element where they are constant in it;
+- the update is one kernel: the interface's and the point sources' loads go into the force
+  in place first, the ocean load is a nodal array;
+- in a gradient the displacement's cotangent is one array added into in place (:class:`_Tap`).
+
+    eq = tiled(GlobeSEM3D.build(...), n_tile=2000)
+    simulate(eq, cmts, stations, dt=dt, nt=nt, impl="eager", checkpoint_chunk=20,
+             eager_options=EagerOptions(use_compile=False))     # the stages compile themselves
+
+The state's layout is the tiles' own (the memory variables per tile), so a state is not
+interchangeable with the whole-mesh equation's. Measured on an RTX 6000 Ada only; the tile
+size that fits the L2 (about 4000 elements elastic, 2000 with attenuation there) is the
+card's. No second derivatives.
 """
 from __future__ import annotations
 
 import copy
 
 import torch
+from torch.autograd.function import once_differentiable
 
 from .solver import GlobeSEM3D, NodeLoad, _gather
 
@@ -102,6 +120,7 @@ class _Start(torch.autograd.Function):
         return tuple(_zeros_like_expanded(ux, ux.shape) for _ in range(3))
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, ax, ay, az):
         return ax, ay, az
 
@@ -125,6 +144,7 @@ class _Tap(torch.autograd.Function):
         return _Tap._forward(ctx, ux, uy, uz, ib)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, gx, gy, gz, ax, ay, az):
         if gx is not None:
             if ax is None:                # nothing on the chain yet
@@ -151,6 +171,7 @@ class _Join(torch.autograd.Function):
         return ux.view_as(ux), uy.view_as(uy), uz.view_as(uz)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, gx, gy, gz):
         return None, None, None, gx, gy, gz
 
@@ -167,6 +188,7 @@ class _ScatterTile(torch.autograd.Function):
         return Kx, Ky, Kz
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, gx, gy, gz):
         return (gx, gy, gz) + _ker("gather")(gx, gy, gz, ctx.ib) + (None,)
 
