@@ -256,7 +256,11 @@ class TiledGlobeSEM3D(GlobeSEM3D):
                       torch.zeros((), device=device, dtype=torch.float64))
         return state
 
-    def step(self, fields, src, dt):
+    def step(self, fields, src, dt, sum_fluid=None, sum_solid=None):
+        """One step. On a part of a decomposed Earth (:mod:`sweep.sem.globe.dd`)
+        ``sum_fluid`` and ``sum_solid`` add the other parts' shares at the nodes they hold
+        too: to the fluid's right-hand side before the fluid's kick, and to the solid's
+        stiffness force (the interface's and the sources' loads in it) before the update."""
         f8 = tuple(fields[:8])
         nm, T = self._n_mem, len(self._tiles)
         rot_in = tuple(fields[8 + T * nm:])
@@ -271,6 +275,8 @@ class TiledGlobeSEM3D(GlobeSEM3D):
             ud = (ux.detach(), uy.detach(), uz.detach())
             fd = ud + f8[3:]
             rf, rot = c["fluid_grad"](self._flu, fd, rot_in, dt, u_ifc)
+            if sum_fluid is not None:
+                rf = sum_fluid(rf)
             for t, sub in enumerate(self._tiles):
                 out = _Tap.apply(ux, uy, uz, *tok, sub._ib)
                 e, tok = out[:3], out[3:]
@@ -281,6 +287,8 @@ class TiledGlobeSEM3D(GlobeSEM3D):
             f8 = _Join.apply(ux, uy, uz, *tok) + f8[3:]
         else:
             rf, rot = c["fluid"](self._flu, f8, rot_in, dt)
+            if sum_fluid is not None:
+                rf = sum_fluid(rf)
             for t, sub in enumerate(self._tiles):
                 mem_out += c["tile"](sub, *K, ux, uy, uz, dt,
                                      *fields[8 + t * nm: 8 + (t + 1) * nm])
@@ -292,16 +300,23 @@ class TiledGlobeSEM3D(GlobeSEM3D):
                 Kc.index_add_(0, b.idx, -b.val)
                 b = None
             dense.append(b)
+        if sum_solid is not None:
+            K = sum_solid(K)
         ux, uy, uz, vx, vy, vz = c["dense"](self._flu, f8, tuple(K), tuple(dense), dt)
         return (ux, uy, uz, chi, vx, vy, vz, chiv) + tuple(mem_out) + tuple(rot)
 
 
-def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlobeSEM3D:
-    """``eq`` stepping its solid elements in tiles of ``n_tile``."""
+def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True,
+          sum_solid=None) -> TiledGlobeSEM3D:
+    """``eq`` stepping its solid elements in tiles of ``n_tile``. Decomposed with one part
+    per rank (``devices='dist'``), every part steps its own tiles of ``n_tile``.
+    ``sum_solid`` (:mod:`sweep.sem.globe.dd`, for a part): sums a nodal array's shares over
+    the parts."""
     if eq.fluid_mesh is None:
         raise NotImplementedError("the tiled step needs the outer core")
     t = copy.copy(eq)
     t.__class__ = TiledGlobeSEM3D
+    t._tile_opts = (int(n_tile), bool(compile))
     E = eq._ib.shape[0]
     dev = eq._ib.device
     # (elements, their positions among the c_ij rows or None, the TI arrays or None)
@@ -359,6 +374,10 @@ def tiled(eq: GlobeSEM3D, n_tile: int = 4000, compile: bool = True) -> TiledGlob
     flu = copy.copy(eq)
     flu._mem = False                      # its _memory() puts the rotation's arrays at 8
     t._flu = flu
+    if eq.gravity is not None and sum_solid is not None:
+        # the update adds the gravity's body term after the parts' sum: its nodal weight
+        # (the sum of w|J| over the elements at a node) must be the whole Earth's
+        flu._wJ_node = sum_solid(eq._wJ_node)
     if eq.ocean is not None:              # the ocean load's two factors on every solid node
         nd, n = eq.ocean.nodes, eq.ocean.normal
         z = torch.zeros_like(eq._inv_M)

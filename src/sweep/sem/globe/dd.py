@@ -58,6 +58,7 @@ import torch
 from ..ckpt_rollout import _end_failed_capture, _warmup_stream, swap_grad_tensors
 from ..illumination import IlluminationSink
 from ..mesh.hexn import submesh
+from ..host_ckpt import _HostCheckpoints
 from .illumination import assemble_parts
 from .solver import GlobeInterface, GlobeSEM3D, NodeLoad
 
@@ -642,6 +643,10 @@ class _Runner:
         self.illum_on = False
         self.sinks = None
         self.illum_parts = None
+        # a tiled equation (sweep.sem.globe.tiles) with one part per rank: every part steps
+        # its own tiles, the sums between the tiled step's stages
+        self.tile = getattr(eq, "_tile_opts", None) if ranks else None
+        self._wJ_sum = None
 
     @property
     def devices(self):
@@ -662,8 +667,26 @@ class _Runner:
         return illumination.add_solid(eq, whole)
 
     def parts(self, eq):
-        """The parts this process steps of ``eq`` (an equation shaped as the whole one)."""
-        return [plan.part(eq) for plan in self.plans]
+        """The parts this process steps of ``eq`` (an equation shaped as the whole one);
+        of a tiled one, tiled."""
+        parts = [plan.part(eq) for plan in self.plans]
+        if self.tile is not None:
+            from .tiles import tiled
+            for part in parts:
+                part.eq = tiled(part.eq, *self.tile, sum_solid=self._whole_weight)
+        return parts
+
+    def _whole_weight(self, w):
+        """The part's nodal weight ``w`` summed over the ranks (once a run: the mesh's)."""
+        if self._wJ_sum is None:
+            with torch.no_grad():
+                self._wJ_sum = self.exchange("solid", [(w.detach().clone(),)])[0][0]
+        return self._wJ_sum
+
+    def sums(self):
+        """``(sum_fluid, sum_solid)`` of the tiled step (:meth:`TiledGlobeSEM3D.step`)."""
+        ex = self.exchange
+        return (lambda rf: ex("fluid", [(rf,)])[0][0], lambda K: ex("solid", [tuple(K)])[0])
 
     def init_states(self, parts):
         return [part.eq.init_state(self.dt, part.device, self.dtype) for part in parts]
@@ -712,7 +735,8 @@ class _Runner:
         the step's ``|a^n|^2``."""
         dt, L = self.dt, len(parts)
         per_source = wav[0].dim() == 2
-        comp = [self.phases(k, part.eq) for k, part in enumerate(parts)]
+        tile = self.tile is not None
+        comp = [] if tile else [self.phases(k, part.eq) for k, part in enumerate(parts)]
         plain = [(part.eq.phase_fluid, part.eq.phase_solid, part.eq.phase_update) for part in parts]
         rec = [[] for _ in parts]
         sinks = None
@@ -723,7 +747,8 @@ class _Runner:
                 self.illum_parts = [sk.src for sk in self.sinks]
             sinks = self.sinks
         for n in range(n0, n1):
-            use = [comp[k] if settled[k].compiled(n, states[k]) else plain[k] for k in range(L)]
+            use = [] if tile else [comp[k] if settled[k].compiled(n, states[k]) else plain[k]
+                                   for k in range(L)]
             src = []
             for k in range(L):
                 lds, which = self.loads[k]
@@ -732,12 +757,15 @@ class _Runner:
                     src.append([NodeLoad(l.idx, l.val * s) for l in lds])
                 else:
                     src.append([l * wav[k][n] for l in lds])
-            fl = [use[k][0](states[k], dt) for k in range(L)]
-            rf = self.exchange("fluid", [(f[0],) for f in fl])
-            sl = [use[k][1](states[k], rf[k][0], src[k], dt) for k in range(L)]
-            rs = self.exchange("solid", [tuple(x[0]) for x in sl])
             old = states
-            states = [use[k][2](states[k], rs[k], sl[k][1], fl[k][1], dt) for k in range(L)]
+            if tile:                    # one part (ranks): the sums inside its step
+                states = [parts[0].eq.step(states[0], src[0], dt, *self.sums())]
+            else:
+                fl = [use[k][0](states[k], dt) for k in range(L)]
+                rf = self.exchange("fluid", [(f[0],) for f in fl])
+                sl = [use[k][1](states[k], rf[k][0], src[k], dt) for k in range(L)]
+                rs = self.exchange("solid", [tuple(x[0]) for x in sl])
+                states = [use[k][2](states[k], rs[k], sl[k][1], fl[k][1], dt) for k in range(L)]
             if sinks is not None:
                 for k in range(L):
                     sinks[k].after_step(old[k], states[k])
@@ -847,7 +875,13 @@ class _PartRollout:
         dev, dtype = runner.plans[0].device, runner.dtype
         self.device, self.dtype, self.dt = dev, dtype, runner.dt
         self.exchange, self.eq, self.leaves, self.need_grad = runner.exchange, eq, leaves, need_grad
-        self.fns = runner.phases(0, eq)
+        self.tile = runner.tile is not None
+        self.fns = None if self.tile else runner.phases(0, eq)
+        self.sums = runner.sums()
+        # the gradient's checkpoints in pinned host memory (sweep.sem.host_ckpt)
+        self.host = (_HostCheckpoints() if need_grad and dev.type == "cuda"
+                     and getattr(runner, "checkpoint_storage", "device") == "host" else None)
+        self.host_ckpts = []
         self.nt = nt = runner.nt
         self.K = K = max(1, min(int(chunk), nt))
         self.nc = -(-nt // K)
@@ -868,7 +902,8 @@ class _PartRollout:
         self.illum = (torch.zeros(eq.mesh.n_global, dtype=torch.float64, device=dev)
                       if runner.illum_on else None)
         if need_grad:
-            self.ckpt = [s.new_zeros((self.nc,) + s.shape) for s in self.init]
+            self.ckpt = ([] if self.host is not None else
+                         [s.new_zeros((self.nc,) + s.shape) for s in self.init])
             # as _Run's: the rotation's step count (a scalar) carries no gradient
             self.st_in = [s.clone().requires_grad_(s.is_floating_point() and s.dim() > 0)
                           for s in self.init]
@@ -894,15 +929,18 @@ class _PartRollout:
                             for c in range(3)], -1)
 
     def _k_steps(self, st, wk, illum_w=None):
-        fluid, solid, update = self.fns
         dt, ex, recs = self.dt, self.exchange, []
         for j in range(self.K):
-            rf, rot = fluid(st, dt)
-            (rf,) = ex("fluid", [(rf,)])[0]
-            rs, rest = solid(st, rf, self._source(wk, j), dt)
-            (rs,) = ex("solid", [tuple(rs)])
             old = st
-            st = update(st, rs, rest, rot, dt)
+            if self.tile:
+                st = self.eq.step(st, self._source(wk, j), dt, *self.sums)
+            else:
+                fluid, solid, update = self.fns
+                rf, rot = fluid(st, dt)
+                (rf,) = ex("fluid", [(rf,)])[0]
+                rs, rest = solid(st, rf, self._source(wk, j), dt)
+                (rs,) = ex("solid", [tuple(rs)])
+                st = update(st, rs, rest, rot, dt)
             if illum_w is not None:         # (forward chunk) the step's weight: 1, or 0 past nt
                 a2 = sum(((st[c] - old[c]) / dt).double() ** 2 for c in (4, 5, 6))
                 self.illum.add_(illum_w[j] * a2)
@@ -912,7 +950,7 @@ class _PartRollout:
 
     def _fwd_chunk(self):
         with torch.no_grad():
-            if self.need_grad:
+            if self.need_grad and self.host is None:
                 for ck, s in zip(self.ckpt, self.state):
                     ck.index_copy_(0, self.c.view(1), s.unsqueeze(0))
             idx = self.t + self.arK
@@ -929,7 +967,7 @@ class _PartRollout:
 
     def _bwd_chunk(self):
         with torch.no_grad():
-            for si, ck in zip(self.st_in, self.ckpt):
+            for si, ck in zip(self.st_in, self.ckpt):       # host: run_backward fills st_in
                 si.copy_(ck.index_select(0, self.c.view(1)).squeeze(0))
             idx = self.c * self.K + self.arK
             self.wk.copy_(self.wav.index_select(-1, idx))
@@ -1048,7 +1086,17 @@ class _PartRollout:
         with torch.no_grad():
             self.wav[..., :self.nt].copy_(wavelet)
             self.reset()
-        self._replay(self.g_f, self._fwd_chunk)
+        if self.host is None:
+            self._replay(self.g_f, self._fwd_chunk)
+        else:
+            # each chunk's entry state leaves through a staging buffer on a side stream
+            # while the chunk steps (ckpt_rollout._Rollout.run_forward)
+            with torch.cuda.device(self.device):
+                for _ in range(self.nc):
+                    with torch.no_grad():
+                        self.host_ckpts.append(self.host.put(0, self.state))
+                    self.g_f.replay() if self.g_f is not None else self._fwd_chunk()
+                self.host.end_forward()
         return None if self.seis is None else self.seis[:self.nt].clone()
 
     def run_backward(self, gseis):
@@ -1061,7 +1109,17 @@ class _PartRollout:
             for b in (*self.cot, *self.g_leaves, self.g_wav):
                 b.zero_()
             self.c.fill_(self.nc - 1)
-        self._replay(self.g_b, self._bwd_chunk)
+        if self.host is None:
+            self._replay(self.g_b, self._bwd_chunk)
+            return
+        with torch.cuda.device(self.device):
+            seq = [[ck] for ck in reversed(self.host_ckpts)]
+            self.host_ckpts = []
+            for (ck,) in self.host.replay(seq):     # the next one loads while this chunk runs
+                with torch.no_grad():
+                    for si, v in zip(self.st_in, ck):
+                        si.copy_(v)
+                self.g_b.replay() if self.g_b is not None else self._bwd_chunk()
 
     def release(self):
         """Free the graphs' private pools and the checkpoints."""
@@ -1070,6 +1128,7 @@ class _PartRollout:
                 g.reset()
         self.g_f = self.g_b = None
         self.ckpt = self.state = self.init = None
+        self.host = self.host_ckpts = None
 
 
 class _Run(torch.autograd.Function):
@@ -1311,8 +1370,9 @@ def run_dd(eq, devices, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_opti
     (:func:`~sweep.sem.globe.simulate.simulate`). ``illumination``: a
     :class:`~sweep.sem.globe.illumination.GlobeIllumination` that takes the run's source
     illumination, each part's accumulated on its own nodes and put together on the whole,
-    or ``None``. ``checkpoint_storage`` (``impl='c'``): ``"device"`` or ``"host"``, where
-    the chunks' checkpoints are kept (:func:`~sweep.sem.globe.cdriver.run_globe_c`)."""
+    or ``None``. ``checkpoint_storage`` (``impl='c'``; eager with one part per rank,
+    :func:`run_dd_ranks`): ``"device"`` or ``"host"``, where the chunks' checkpoints are
+    kept (:func:`~sweep.sem.globe.cdriver.run_globe_c`)."""
     runner = _Runner(eq, devices, ps, pf, arrays, stamps, dt, nt, compile_options)
     _grad_every(runner, impl, gradient_every)
     runner.illum_on = illumination is not None
@@ -1367,8 +1427,10 @@ def run_dd_ranks(eq, ps, pf, arrays, stamps, wavelet, dt, nt, *, compile_options
                      ids=[rank], ranks=True)
     _grad_every(runner, impl, gradient_every)
     runner.illum_on = illumination is not None
-    if checkpoint_storage != "device" and impl != "c":
-        raise ValueError("checkpoint_storage='host' needs impl='c'")
+    if (checkpoint_storage != "device" and impl != "c"
+            and not (checkpoint_chunk and runner.graphs())):
+        raise ValueError("checkpoint_storage='host' with impl='eager' needs CUDA ranks and a "
+                         "checkpoint_chunk")
     runner.checkpoint_storage = checkpoint_storage
     params = _tensors(eq)
     if impl == "c":

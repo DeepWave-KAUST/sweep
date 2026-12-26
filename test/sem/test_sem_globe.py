@@ -601,11 +601,15 @@ def _dd_case(stations=_DD_STATIONS, device="cpu"):
     return mesh, fluid, p, kw, cmt, st, dt
 
 
-def _dd_run(case, nt=24, **kw_sim):
-    """``(records, d/d(rho, kappa, mu) of their sum of squares, the equation)``."""
+def _dd_run(case, nt=24, n_tile=0, **kw_sim):
+    """``(records, d/d(rho, kappa, mu) of their sum of squares, the equation)``; ``n_tile``:
+    the step over element tiles of that size (sweep.sem.globe.tiles), uncompiled."""
     mesh, fluid, p, kw, cmt, st, dt = case
     leaves = [p[k].detach().clone().requires_grad_() for k in ("rho", "kappa", "mu")]
     eq = GlobeSEM3D.build(mesh, fluid, *leaves, **kw)
+    if n_tile:
+        from sweep.sem.globe.tiles import tiled
+        eq = tiled(eq, n_tile, compile=False)
     rec = simulate(eq, [cmt], st, dt=dt, nt=nt, **kw_sim)
     (rec.seis ** 2).sum().backward()
     return rec.data, [l.grad for l in leaves], eq
@@ -663,12 +667,13 @@ def _ranks_worker(rank, world, port, ref, out):
         dist.init_process_group("gloo", rank=rank, world_size=world)
         one, *g_one = torch.load(ref)
         case = _dd_case(_DD_STATIONS[:1] + [("E", -13.0, -68.0)])
-        for chunk in (None, 8):
-            dd, g_dd, eq = _dd_run(case, devices="dist", checkpoint_chunk=chunk,
+        for n_tile, chunk in ((0, None), (0, 8), (60, None), (60, 8)):
+            dd, g_dd, eq = _dd_run(case, devices="dist", checkpoint_chunk=chunk, n_tile=n_tile,
                                    eager_options=EagerOptions(use_compile=False))
             per_station, per_part = _dd_errors(one.numpy(), g_one, dd, g_dd, eq, case[1], world)
-            assert (per_station < 1e-12).all(), (chunk, per_station)
-            assert max(per_part) < 1e-12, (chunk, per_part)
+            tol = 1e-10 if n_tile else 1e-12       # the tiles add a node's shares in their order
+            assert (per_station < tol).all(), (n_tile, chunk, per_station)
+            assert max(per_part) < tol, (n_tile, chunk, per_part)
     except Exception:
         outcome = traceback.format_exc()
     finally:
@@ -684,7 +689,8 @@ def test_ranks_reproduce_the_whole_earth(tmp_path):
     gradient, as one process does -- with the whole graph and checkpointed. The source
     and both stations are in one part, so the other rank's loss reads constants only:
     its backward still has to send the adjoint across, and the gradient on its part,
-    which only the messages carry, is checked on its own scale."""
+    which only the messages carry, is checked on its own scale. The same with the step
+    over element tiles: each rank steps its part's tiles, the sums between their stages."""
     import socket
     import torch.multiprocessing as mp
     one, g_one, _ = _dd_run(_dd_case(_DD_STATIONS[:1] + [("E", -13.0, -68.0)]))
@@ -752,6 +758,17 @@ def _cuda_ranks_worker(rank, world, port, ref, out):
         assert (np.abs(rec.data - one.numpy()).max((1, 2)) < 1e-12 * np.abs(one.numpy()).max((1, 2))).all()
         check("compiled", checkpoint_chunk=8, eager_options=EagerOptions())
         assert replays == [True, True], replays
+        # the step over element tiles, each rank its part's, and the checkpoints in pinned
+        # host memory: the same records and gradients (a node's shares added in the tiles' order)
+        for what, kw in (("tiles", {}), ("tiles, host", {"checkpoint_storage": "host"}),
+                         ("host", {"checkpoint_storage": "host", "n_tile": 0})):
+            del replays[:]
+            rec, g_dd, eq = _dd_run(case, devices="dist", checkpoint_chunk=8,
+                                    **{"n_tile": 60, "eager_options": plain, **kw})
+            per_station, per_part = _dd_errors(one.numpy(), g_one, rec, g_dd, eq, case[1], world)
+            assert (per_station < 1e-10).all(), (what, per_station)
+            assert max(per_part) < 1e-10, (what, per_part)
+            assert replays == [] if "host" in what else replays == [True, True], (what, replays)
         # a rank whose step cannot be captured (a host sync): every rank runs its chunks
         # from Python, with the same result, and the process is left as it was
         phase = G.phase_update
