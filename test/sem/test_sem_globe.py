@@ -1607,3 +1607,28 @@ def test_tiled_step_reproduces_the_whole_mesh_step(chunk):
     assert np.abs(d1 - d0).max() <= 1e-11 * np.abs(d0).max()
     for a, b in zip(g0, g1):
         assert float((b - a).norm() / a.norm()) < 1e-10
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned host checkpoints need CUDA")
+@pytest.mark.parametrize("n_tile", [0, 100])
+def test_eager_host_checkpoints_match_device(n_tile):
+    """checkpoint_storage='host' of the eager checkpointed rollout (the whole-mesh and the
+    tiled step): the checkpoints leave for pinned host memory between the chunks and come
+    back in the backward, and the records and the gradients are those of the device's."""
+    from sweep.propagator.options import EagerOptions
+    from sweep.sem.globe.tiles import tiled
+    mesh, fluid, p, kw, cmt, st, dt = _dd_case(device="cuda")
+    out = []
+    for storage in ("device", "host"):
+        leaves = [p[k].detach().clone().requires_grad_() for k in ("rho", "kappa", "mu")]
+        eq = GlobeSEM3D.build(mesh, fluid, *leaves, **kw)
+        if n_tile:
+            eq = tiled(eq, n_tile, compile=False)
+        rec = simulate(eq, [cmt], st, dt=dt, nt=30, impl="eager", checkpoint_chunk=8,
+                       checkpoint_storage=storage, eager_options=EagerOptions(use_compile=False))
+        (rec.seis ** 2).sum().backward()
+        out.append((rec.data, [l.grad for l in leaves]))
+    (d0, g0), (d1, g1) = out
+    assert np.abs(d1 - d0).max() <= 1e-11 * np.abs(d0).max()
+    for a, b in zip(g0, g1):
+        assert float((b - a).norm() / a.norm()) < 1e-10

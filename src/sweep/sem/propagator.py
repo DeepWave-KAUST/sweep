@@ -1733,6 +1733,7 @@ class SEMPropagator:
         checkpoint_chunk: int | None = None,
         illumination=None,
         gradient_every: int = 1,
+        checkpoint_storage: str = "device",
     ):
         """Run the time loop.
 
@@ -1813,7 +1814,8 @@ class SEMPropagator:
         if checkpoint_chunk:
             return self._run_checkpointed(
                 source_spec, like, source_wavelet, rec_G, rec_W, recv, layouts,
-                snap_at is not None, memory, compile_options, checkpoint_chunk)
+                snap_at is not None, memory, compile_options, checkpoint_chunk,
+                checkpoint_storage)
         if memory == "boundary":
             return self._run_boundary_saved(
                 source_spec, source_wavelet, rec_G, rec_W, recv,
@@ -1988,7 +1990,8 @@ class SEMPropagator:
         return self._compiled_step
 
     def _run_checkpointed(self, source_spec, like, wavelet, rec_G, rec_W, recv,
-                          layouts, want_snapshots, memory, compile_options, chunk):
+                          layouts, want_snapshots, memory, compile_options, chunk,
+                          storage="device"):
         """The ``checkpoint_chunk`` route: one state kept per ``chunk`` steps,
         the tape rebuilt chunk by chunk in backward -- see
         :mod:`sweep.sem.ckpt_rollout`. ``recv`` IS the output order."""
@@ -2013,7 +2016,7 @@ class SEMPropagator:
                                        compile_options, size=self.grid_label)
 
         return run_checkpointed(self.eq, step_of, source, wavelet, rec_GI, rec_W,
-                                recv, self.dt, self.nt, int(chunk))
+                                recv, self.dt, self.nt, int(chunk), storage)
 
     def _run_boundary_saved(self, source_spec, wavelet, rec_G, rec_W, recv,
                             want_snapshots, compile_options, store_dtype):

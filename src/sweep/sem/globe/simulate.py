@@ -158,8 +158,6 @@ class GlobeProp:
                              "tape); the decomposed run has it with impl='c'")
         if checkpoint_storage not in ("device", "host"):
             raise ValueError(f"checkpoint_storage must be 'device' or 'host', not {checkpoint_storage!r}")
-        if checkpoint_storage != "device" and impl == "eager":
-            raise ValueError("checkpoint_storage='host' needs impl='c'")
         self.checkpoint_storage = checkpoint_storage
         self._sources = self._receivers = None         # (key, located, value) of the last call
 
@@ -236,10 +234,11 @@ class GlobeProp:
                                                         or (devices is not None and len(devices) > 1)):
             raise ValueError("gradient_every > 1 with impl='eager' runs on one device (the full "
                              "tape); the decomposed run has it with impl='c'")
-        if checkpoint_storage != "device" and impl != "c":
-            raise ValueError("checkpoint_storage='host' needs impl='c'")
         ranks = isinstance(devices, str)
         many = ranks or (devices is not None and len(devices) > 1)
+        if checkpoint_storage != "device" and impl != "c" and (many or not checkpoint_chunk):
+            raise ValueError("checkpoint_storage='host' with impl='eager' needs one device "
+                             "and a checkpoint_chunk")
         params = any(isinstance(c, CMTParameters) for c in cmts)
         load_grad = False
         if params:
@@ -362,7 +361,8 @@ class GlobeProp:
             sinks = EagerSinks() if illum is not None else None
             out = prop.forward(wavelet, compile_options=opts if opts.use_compile else None,
                                checkpoint_chunk=checkpoint_chunk, snapshot_times=snapshot_times,
-                               illumination=sinks, gradient_every=gradient_every)
+                               illumination=sinks, gradient_every=gradient_every,
+                               checkpoint_storage=checkpoint_storage)
             seis, snaps = (out if snapshot_times is not None else (out, None))
             if illum is not None:
                 illum.add_solid(eq, sinks.source())
@@ -451,7 +451,8 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``(n,)`` float64 (zero in the outer core). Eager on one device it needs the step's hook,
     so no ``checkpoint_chunk``. See :mod:`sweep.sem.globe.illumination`.
 
-    ``checkpoint_storage`` (``impl='c'``): ``"device"`` (the default) keeps the
+    ``checkpoint_storage`` (``impl='c'``, or ``impl='eager'`` on one device with a
+    ``checkpoint_chunk``): ``"device"`` (the default) keeps the
     checkpoints of the gradient's chunks on the GPU, ``"host"`` in pinned host memory --
     the same checkpoints bit for bit, the GPU then holding only one chunk's tape (about half
     the backward's memory at the default ``checkpoint_chunk``; a shorter chunk moves more

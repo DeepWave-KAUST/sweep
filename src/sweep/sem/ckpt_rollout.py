@@ -33,6 +33,7 @@ import warnings
 import torch
 
 from ._assembly import scatter_point_sources
+from .host_ckpt import _HostCheckpoints
 
 # Capture the chunks as CUDA graphs on CUDA devices (False: run them as they are).
 USE_CUDA_GRAPHS = True
@@ -120,8 +121,12 @@ class _Rollout:
     """The static buffers of one call and, on CUDA, its two captured chunks."""
 
     def __init__(self, eqs, step, leaves, source, wavelet, rec_GI, rec_W, recv, dt, nt,
-                 chunk, need_grad):
+                 chunk, need_grad, storage="device"):
         self.step, self.leaves, self.dt, self.need_grad = step, leaves, dt, need_grad
+        # checkpoints in pinned host memory: the chunks hand them over between replays
+        self.host = (_HostCheckpoints() if storage == "host" and need_grad
+                     and rec_W.device.type == "cuda" else None)
+        self.host_ckpts = []
         self.what = type(eqs).__name__
         self.K = K = int(chunk)
         self.nc = -(-nt // K)
@@ -139,7 +144,8 @@ class _Rollout:
         self.c = torch.zeros((), dtype=torch.long, device=dev)
         self.arK = torch.arange(K, device=dev)
         if need_grad:
-            self.ckpt = [s.new_zeros((self.nc,) + s.shape) for s in self.init]
+            self.ckpt = ([] if self.host is not None else
+                         [s.new_zeros((self.nc,) + s.shape) for s in self.init])
             self.st_in = [s.clone().requires_grad_(True) for s in self.init]
             self.wk = self.wav.new_zeros(wavelet.shape[:-1] + (K,)).requires_grad_(True)
             self.cot = [torch.zeros_like(s) for s in self.init]
@@ -172,7 +178,7 @@ class _Rollout:
 
     def _fwd_chunk(self):
         with torch.no_grad():
-            if self.need_grad:
+            if self.need_grad and self.host is None:
                 for ck, s in zip(self.ckpt, self.state):
                     ck.index_copy_(0, self.c.view(1), s.unsqueeze(0))
             idx = self.t + self.arK
@@ -187,7 +193,7 @@ class _Rollout:
 
     def _bwd_chunk(self):
         with torch.no_grad():
-            for si, ck in zip(self.st_in, self.ckpt):
+            for si, ck in zip(self.st_in, self.ckpt):       # host: run_backward fills st_in
                 si.copy_(ck.index_select(0, self.c.view(1)).squeeze(0))
             idx = self.c * self.K + self.arK
             self.wk.copy_(self.wav.index_select(-1, idx))
@@ -289,7 +295,17 @@ class _Rollout:
             for l, v in zip(self.leaves, leaf_values):
                 l.copy_(v)
             self.reset()
-        self._replay(self.g_f, self._fwd_chunk)
+        if self.host is None:
+            self._replay(self.g_f, self._fwd_chunk)
+        else:
+            # each chunk's entry state leaves through a staging buffer on a side stream
+            # while the chunk steps (see _HostCheckpoints)
+            with torch.cuda.device(self.device):
+                for _ in range(self.nc):
+                    with torch.no_grad():
+                        self.host_ckpts.append(self.host.put(0, self.state))
+                    self.g_f.replay() if self.g_f is not None else self._fwd_chunk()
+                self.host.end_forward()
         return self.seis[:self.nt].clone()
 
     def run_backward(self, gseis):
@@ -299,7 +315,17 @@ class _Rollout:
             for b in (*self.cot, *self.g_leaves, self.g_wav):
                 b.zero_()
             self.c.fill_(self.nc - 1)
-        self._replay(self.g_b, self._bwd_chunk)
+        if self.host is None:
+            self._replay(self.g_b, self._bwd_chunk)
+            return
+        with torch.cuda.device(self.device):
+            seq = [[ck] for ck in reversed(self.host_ckpts)]
+            self.host_ckpts = []
+            for (ck,) in self.host.replay(seq):     # the next one loads while this chunk runs
+                with torch.no_grad():
+                    for si, v in zip(self.st_in, ck):
+                        si.copy_(v)
+                self.g_b.replay() if self.g_b is not None else self._bwd_chunk()
 
     def release(self):
         """Free the graphs' private pools and the checkpoints."""
@@ -308,6 +334,7 @@ class _Rollout:
                 g.reset()
         self.g_f = self.g_b = None
         self.ckpt = self.state = self.init = None
+        self.host = self.host_ckpts = None
 
 
 class _CkptRolloutFn(torch.autograd.Function):
@@ -343,13 +370,16 @@ class _CkptRolloutFn(torch.autograd.Function):
         return (None, g_wav, *g_leaves)
 
 
-def run_checkpointed(eq, step_of, source, wavelet, rec_GI, rec_W, recv, dt, nt, chunk):
+def run_checkpointed(eq, step_of, source, wavelet, rec_GI, rec_W, recv, dt, nt, chunk,
+                     storage="device"):
     """The checkpointed rollout of one shot -> records ``(nt, nrec, ncomp)``.
 
     ``step_of(eq)`` returns the step function to run for an equation (its
     ``step``, or the compiled one); ``source`` is the list of source patterns of a
     shared wavelet ``(nt,)``, or ``(src_G, src_W, like)`` for a per-source one
-    ``(P, nt)``; ``rec_GI`` maps each recorded field to its gather indices."""
+    ``(P, nt)``; ``rec_GI`` maps each recorded field to its gather indices. ``storage``:
+    ``"host"`` keeps the gradient's checkpoints in pinned host memory (CUDA; the same
+    checkpoints, the device then holds one chunk's tape and two states)."""
     device, dtype = rec_W.device, rec_W.dtype
     eq.init_state(dt, device, dtype)       # model-derived operators join the caller's graph
     leaves, originals = [], []
@@ -360,7 +390,7 @@ def run_checkpointed(eq, step_of, source, wavelet, rec_GI, rec_W, recv, dt, nt, 
     if not need_grad:
         leaves, originals = [], []
     R = _Rollout(eqs, step_of(eqs), leaves, source, wavelet.detach(), rec_GI, rec_W, recv,
-                 dt, nt, chunk, need_grad)
+                 dt, nt, chunk, need_grad, storage)
     if not need_grad:
         out = R.run_forward(wavelet.detach(), ())
         R.release()
