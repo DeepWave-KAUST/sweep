@@ -14,9 +14,12 @@ import numpy as np
 import pytest
 import torch
 
+import sweep._compile as C
 from sweep.propagator import BoundarySaving, EagerOptions, Full
 from sweep.sem import ElasticSEM2DDeformed, PropSEM, ViscoElasticSEM2DDeformed
 from sweep.sem.mesh.quad9 import Quad9Mesh
+
+from conftest import requires_torch_compile
 
 SHAPE, DH, DT, NT = (61, 121), 5.0, 5e-4, 700
 F64 = torch.float64
@@ -216,3 +219,48 @@ def test_what_it_cannot_do_is_refused():
     p = _prop()
     with pytest.raises(ValueError, match="Bound Q from below"):
         p._build_eq(_elastic() + _q(p, 30.0, 1.1))
+
+
+def _record_and_gradients(dev, nshots, options):
+    """A small fp32 run with a C-PML: the record, then the gradient in each model, on the CPU."""
+    shape, dt, nt = (25, 33), 1e-3, 120
+    a = (np.pi * 10.0 * (np.arange(nt) * dt - 0.05)) ** 2
+    wavelet = torch.tensor(1e6 * (1 - 2 * a) * np.exp(-a), dtype=torch.float32, device=dev)
+    src = np.array([[10.3, 6.6], [20.2, 9.4]])[:nshots]
+    rec = np.array([[[x + s, 4.0] for x in (6.0, 14.0, 22.0)] for s in (0.0, 1.5)])[:nshots]
+    prop = PropSEM(ViscoElasticSEM2DDeformed, shape=shape, dh=10.0, dt=dt, n_order=4, abcn=8,
+                   free_surface=("top",), f_dominant=10.0, dev=dev, dtype=torch.float32,
+                   impl="eager", memory=Full(), source_type=["vz"], receiver_type=["vx", "vz"],
+                   eager_options=options)
+    models = [torch.full(shape, v, device=dev, requires_grad=True)
+              for v in (2500.0, 1400.0, 2000.0, 100.0, 80.0)]
+    out = prop(wavelet, src, rec, models=models)
+    # to unit peak: the fp32 gradients stay clear of underflow
+    (out / out.detach().abs().max()).square().sum().backward()
+    return [t.detach().cpu().double() for t in (out, *(m.grad for m in models))]
+
+
+def _assert_close(got, want, tol):
+    for i, (a, b) in enumerate(zip(got, want)):        # the record, then a gradient per model
+        assert float(b.norm()) > 0 and torch.isfinite(a).all(), i
+        assert float((a - b).norm() / b.norm()) < tol, i
+
+
+@requires_torch_compile
+def test_the_gradient_of_one_shot_compiles(monkeypatch):
+    # the backward of index_copy did not get through Inductor's decompositions (see
+    # _with_rows), so the step ran uncompiled. This backend has them and builds no kernel
+    monkeypatch.setattr(C, "_FAILED", {})
+    compiled = _record_and_gradients(
+        "cpu", 1, EagerOptions(compile_backend="aot_eager_decomp_partition"))
+    assert not C._FAILED, "the step fell back to the uncompiled one"
+    _assert_close(compiled, _record_and_gradients("cpu", 1, EagerOptions(use_compile=False)), 1e-5)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+@pytest.mark.parametrize("use_compile", [False, True], ids=["uncompiled", "compiled"])
+def test_two_shots_on_mps_match_the_cpu(use_compile):
+    # several shots run the step under vmap, where like.new_tensor(v) finds no device on MPS
+    cpu = _record_and_gradients("cpu", 2, EagerOptions(use_compile=False))
+    assert cpu[0].shape[0] == 2 and not torch.equal(cpu[0][0], cpu[0][1])
+    _assert_close(_record_and_gradients("mps", 2, EagerOptions(use_compile=use_compile)), cpu, 1e-4)
