@@ -9,6 +9,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+- `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
+  for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
+  each node); that reduction runs in int32 there.
+
 ## [0.3.8] - 2026-12-25
 
 ### Added
