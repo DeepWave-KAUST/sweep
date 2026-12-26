@@ -27,13 +27,16 @@ from __future__ import annotations
 
 import torch
 
+from .._assembly import slot_dtype
+
 
 def first_copy_slot(ibool: torch.Tensor, n_global: int) -> torch.Tensor:
     """``(n_global,)`` flat element-node slot of each node's lowest copy."""
     idx = ibool.reshape(-1)
-    slot = torch.full((n_global,), idx.numel(), dtype=torch.long, device=idx.device)
-    return slot.scatter_reduce_(0, idx, torch.arange(idx.numel(), device=idx.device),
-                                "amin")
+    dtype = slot_dtype(idx.device)
+    slot = torch.full((n_global,), idx.numel(), dtype=dtype, device=idx.device)
+    return slot.scatter_reduce_(0, idx, torch.arange(idx.numel(), dtype=dtype, device=idx.device),
+                                "amin").long()
 
 
 def last_copy_slot(ibool: torch.Tensor, n_global: int,
@@ -42,11 +45,12 @@ def last_copy_slot(ibool: torch.Tensor, n_global: int,
     among the copies where the flat ``select`` mask is true; ``-1`` where a
     node has none."""
     idx = ibool.reshape(-1)
-    arange = torch.arange(idx.numel(), device=idx.device)
-    slot = torch.full((n_global,), -1, dtype=torch.long, device=idx.device)
+    dtype = slot_dtype(idx.device)
+    arange = torch.arange(idx.numel(), dtype=dtype, device=idx.device)
+    slot = torch.full((n_global,), -1, dtype=dtype, device=idx.device)
     if select is not None:
         idx, arange = idx[select], arange[select]
-    return slot.scatter_reduce_(0, idx, arange, "amax")
+    return slot.scatter_reduce_(0, idx, arange, "amax").long()
 
 
 def node_field(ibool: torch.Tensor, n_global: int, per_element: torch.Tensor,

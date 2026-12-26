@@ -101,7 +101,7 @@ class GlobeRecord:
     seis: torch.Tensor = None         # data as a tensor, differentiable
     info: dict = field(default_factory=dict)
     # simulate(illumination=...): this call's source illumination S = sum_t |u_tt|^2 on the
-    # build mesh's nodes, (n,) float64 (sweep.sem.globe.illumination); None when off
+    # build mesh's nodes, (n,) float64, float32 on MPS (sweep.sem.globe.illumination); None when off
     illumination: torch.Tensor = None
 
 
@@ -368,7 +368,7 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     (Shin et al.'s pseudo-Hessian diagonal, SPECFEM's ``Hessian1``) as the forward steps,
     on every path -- eager, ``impl='c'``, decomposed -- without touching the records or the
     gradients; ``record.illumination`` is this call's ``S`` on the build mesh's nodes,
-    ``(n,)`` float64 (zero in the outer core). Eager on one device it needs the step's hook,
+    ``(n,)`` float64, float32 on MPS (zero in the outer core). Eager on one device it needs the step's hook,
     so no ``checkpoint_chunk``. See :mod:`sweep.sem.globe.illumination`.
 
     ``checkpoint_storage`` (``impl='c'``): ``"device"`` (the default) keeps the

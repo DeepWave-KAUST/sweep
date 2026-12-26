@@ -53,6 +53,7 @@ import numpy as np
 import torch
 
 from ..._compile import is_compiling
+from ..._float64 import accumulate_dtype, float64_device
 from .._assembly import contract
 from ..fields import FieldSpec
 from ..mesh.hexn import FACES, HexMesh, face_quadrature, match_faces, submesh
@@ -153,6 +154,24 @@ class _GLLContract(torch.autograd.Function):
         ins, out = ctx.spec.split("->")
         da, b = ins.split(",")          # "xX,ezyX->ezyx" -> "Xx,ezyX->ezyx"
         return None, _GLLContract.apply(D, G, f"{da[1]}{da[0]},{b}->{out}", ctx.Dc), None, None
+
+
+class _Reciprocal(torch.autograd.Function):
+    """``1 / m``, its backward ``-(G r) r`` rather than autograd's ``-G r²``: a node of a
+    coarse whole-Earth mesh weighs up to 1e21 kg, so ``r²`` leaves fp32's normal range
+    (1.2e-38). The CPU and CUDA keep a few digits of it as a subnormal number; MPS flushes
+    it to zero, and the gradient with respect to the density loses those nodes."""
+
+    @staticmethod
+    def forward(ctx, m):
+        r = 1.0 / m
+        ctx.save_for_backward(r)
+        return r
+
+    @staticmethod
+    def backward(ctx, G):
+        (r,) = ctx.saved_tensors
+        return -(G * r) * r
 
 
 def _mirror(f):
@@ -393,13 +412,13 @@ class GlobeSEM3D:
         # the step reads them as 21 tensors of their own: rows selected from the stacked one
         # would each take a select_backward, a zero array of all 21 rows, in a gradient
         self._cij_rows = None if self._cij is None else self._cij.unbind(0)
-        self._inv_M = 1.0 / self.mass
+        self._inv_M = _Reciprocal.apply(self.mass)
         if self.fluid_mesh is not None:
             self._Df = _deriv(self.fluid_mesh.deriv)
             self._If = _metric(self.fluid_mesh)
             self._wJf = self.fluid_mesh.w_jac
             self._ibf = self.fluid_mesh.ibool.to(torch.int32)
-            self._inv_Mf = 1.0 / self.mass_f
+            self._inv_Mf = _Reciprocal.apply(self.mass_f)
             self._gl_e = (None if (self.grad_ln_rho is None or self.gravity is not None) else
                           tuple(self.grad_ln_rho[:, c][self.fluid_mesh.ibool] for c in range(3)))
             self._fg_e = (None if self.gravity is None else
@@ -408,7 +427,7 @@ class GlobeSEM3D:
         self._ifc_wn = ifc.weight[:, None] * ifc.normal          # (P, 3)
         self._two_omega = None if self.rotation is None else 2.0 * float(self.rotation)
         if self.ocean is not None:  # SPECFEM's rmass_ocean_load: 1 / (M + water)
-            self._inv_Mo = 1.0 / (self.mass[self.ocean.nodes] + self.ocean.water)
+            self._inv_Mo = _Reciprocal.apply(self.mass[self.ocean.nodes] + self.ocean.water)
 
     # ------------------------------------------------------------------ #
     @classmethod
@@ -557,7 +576,7 @@ class GlobeSEM3D:
         component ``j``; ``l`` outer) and the five of the previous deviatoric strain
         (components xx, yy, xy, xz, yz; zz = −xx − yy), and with rotation the fluid's
         memory arrays ``A``, ``B`` ``(E_f, n, n, n)`` and the step count (a float64
-        scalar). Each memory variable is a field of its own, not a slice of one
+        scalar; float32 on MPS, exact to 2^24 steps). Each memory variable is a field of its own, not a slice of one
         ``(L, 5, ...)`` array: compiled, their update then joins the stress's kernel, which
         reads them anyway, instead of reading them all again in a kernel of its own (with
         memory variables, fp32 3.6 -> 2.4 ms a step on SPECFEM's NEX = 32 mesh)."""
@@ -573,7 +592,7 @@ class GlobeSEM3D:
                   else tuple(self.fluid_mesh.ibool.shape))
             state += (torch.zeros(ef, device=device, dtype=dtype),
                       torch.zeros(ef, device=device, dtype=dtype),
-                      torch.zeros((), device=device, dtype=torch.float64))
+                      torch.zeros((), device=device, dtype=accumulate_dtype(device)))
         return state
 
     def _div_gemm(self, fx):
@@ -918,19 +937,21 @@ def _grad_ln_rho_from_mesh(fmesh: HexMesh, rho_f):
     Computed in float64 whatever the mesh dtype: ``ln ρ`` barely changes across an
     element (PREM's outer core: 1e-3 relative), so in float32 its derivative keeps
     one or two digits, and that noise in the operator's non-symmetric part grows
-    over a long run."""
-    D, ib = fmesh.deriv.double(), fmesh.ibool
-    (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = (t.double() for t in _metric(fmesh))
-    L = torch.log(rho_f.double())
+    over a long run. On MPS, which has no float64, that work runs on the CPU
+    (:func:`~sweep._float64.float64_device`)."""
+    work = float64_device(rho_f.device)
+    D, ib = fmesh.deriv.to(work).double(), fmesh.ibool.to(work)
+    (Ixx, Ixy, Ixz, Iex, Iey, Iez, Igx, Igy, Igz) = (t.to(work).double() for t in _metric(fmesh))
+    L = torch.log(rho_f.to(work).double())
     a, b, g = _dxi(D, L), _deta(D, L), _dgam(D, L)
     comps = (Ixx * a + Iex * b + Igx * g, Ixy * a + Iey * b + Igy * g,
              Ixz * a + Iez * b + Igz * g)
-    w = fmesh.w_jac.double()
+    w = fmesh.w_jac.to(work).double()
     idx = ib.reshape(-1)
     den = torch.zeros(fmesh.n_global, dtype=w.dtype, device=w.device).index_add(
         0, idx, w.reshape(-1))
     return torch.stack([torch.zeros_like(den).index_add(0, idx, (w * c).reshape(-1)) / den
-                        for c in comps], -1).to(rho_f.dtype)
+                        for c in comps], -1).to(rho_f.dtype).to(rho_f.device)
 
 
 def specfem_grad_ln_rho(xyz, *, ellipticity: bool = False, one_crust: bool = False):

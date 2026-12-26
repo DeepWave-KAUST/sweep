@@ -87,7 +87,8 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
   327 680. `read_specfem_mesh(DATABASES_MPI)` imports SPECFEM3D_GLOBE's mesh, all slices
   of its three regions merged into one `HexMesh` (the inner core's fictitious elements
   dropped). The Jacobian comes from the GLL node positions (SPECFEM's
-  `recalc_jacobian_gll3D`); build it in float64: Earth coordinates are 6e6 m.
+  `recalc_jacobian_gll3D`); build it in float64: Earth coordinates are 6e6 m (on an Apple GPU,
+  float32: [On a Mac](#on-a-mac)).
 - **Solid.** `σ = λ tr ε I + 2μ ε` with `λ = κ − 2/3 μ`, mass `Σ ρ w|J|`.
 - **Fluid.** SPECFEM's outer core without gravity: `u = ∇χ + χ ∇ln ρ`, `p = −ρ χ̈`, mass
   `Σ (ρ/κ) w|J|`. `grad_ln_rho="mesh"` (default) differentiates `ln ρ` on the fluid
@@ -105,7 +106,7 @@ eq = GlobeSEM3D.build(mesh, region == 2, model["rho"], model["kappa"], model["mu
 - **Source illumination.** `simulate(illumination=True)` accumulates Shin et al. (2001)'s
   pseudo-Hessian diagonal `S(x) = Σ_t |ü(x, t)|²` (the three components' squares summed;
   SPECFEM's `Hessian1`) as the forward steps, on every path -- eager, `impl='c'`, decomposed
-  over devices or ranks -- and `record.illumination` holds it: `(n,)` float64 on the nodes of
+  over devices or ranks -- and `record.illumination` holds it: `(n,)` float64 (float32 on MPS) on the nodes of
   the mesh the equation was built on (the solid's sums; the outer core's nodes zero), not
   weighted by the quadrature, so `S[mesh.ibool]` is its value on every element's GLL points
   and `grad / (S + ε)` the preconditioned gradient. The solver steps in kick-drift form, so
@@ -873,3 +874,31 @@ checkpointed every 20 steps held 9.7 GiB (fp32 elastic) to 62 GiB (fp64 full phy
 with the full physics, 0.93 before the changes above), so the gradients of long eager runs need
 `checkpoint_chunk`; in fp64 the full physics' 600-s gradient fits one card at no chunk length.
 The CPU runs shared their nodes with other jobs.
+
+## On a Mac
+
+The whole Earth runs on an Apple GPU (MPS) and on the CPU with `impl="eager"`; `impl="c"` needs
+CUDA. MPS has no float64, so the mesh is built in float32:
+
+```python
+mesh, region = cubed_sphere_mesh(24, dtype=torch.float32, device="mps")
+```
+
+The forward step is compiled by default there too. Milliseconds a step on an M3 Max (torch 2.11),
+`nex = 8` without doublings (7808 elements), fp32:
+
+| | elastic | attenuation | TI | gravity | rotation | ocean load | all of them |
+|---|---|---|---|---|---|---|---|
+| uncompiled | 8.4 | 11.0 | 19.6 | 9.3 | 8.4 | 8.4 | 23.5 |
+| compiled | 3.9 | 5.7 | 4.1 | 4.1 | 3.8 | 3.9 | 5.5 |
+
+At `nex = 24` (148 608 elements) the elastic step takes 64 to 68 ms on the GPU and 280 ms on the CPU
+in fp32, 324 ms on the CPU in fp64 (compiled; uncompiled 164 ms on the GPU, 489 ms on the CPU in
+fp64): 30 minutes of record are about 22 minutes of computing on the GPU, in 8.5 GB of memory.
+
+- **Accuracy.** At `nex = 4`, 700 steps of a real-size event, fp32 on MPS is 7e-6 from the CPU's
+  fp64 in the record and 2e-5 to 5e-5 in the gradients, as far as the CPU's own fp32 is.
+- **Gradients.** The tape of every step stays in memory without `checkpoint_chunk`: 54 MB a step
+  at `nex = 8` in fp64. Pass `checkpoint_chunk` (about the square root of `nt`). The gradient with
+  TI elements runs uncompiled: Inductor (torch 2.11) fails on its backward with an assertion of its
+  own, sweep warns and gives the same result, slower.

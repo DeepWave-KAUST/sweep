@@ -599,6 +599,21 @@ and this project adheres to
   `sweep.sem.prop_c.SEMCudaPropagator.build(eq, ...)` (CUDA).
 
 ### Fixed
+- **The whole Earth on Apple GPUs (MPS)** (`sweep.sem.globe`): building the equation cast
+  `ln ρ`'s derivative to float64 on the device, which MPS does not have; that runs on the CPU
+  there now, and the rotation's step count and the illumination are float32 on MPS. The gradient
+  with respect to `rho` was 31% off on a coarse mesh on MPS, without an error: autograd's
+  derivative of `1 / mass` squares the inverse of a 1e19-1e21 kg node, a subnormal number in fp32
+  that MPS flushes to zero. The inverse masses take a derivative that does not square it
+  (`solver._Reciprocal`; the forward is unchanged). Notebooks 105 to 113 pick the Apple GPU when
+  there is one, and 111 (kernels) takes a coarser mesh and `checkpoint_chunk` off CUDA, where the
+  tape of its 24-element mesh fits no machine.
+- `torch.compile` on MPS (every SEM step): a kernel past Metal's 31 buffers is no longer
+  generated. The whole Earth with attenuation or TI, and the gradient of the elastic one, fell
+  back to the uncompiled step; compiled they are 2 to 5 times faster on an M3 Max.
+- `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
+  for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
+  each node); that reduction runs in int32 there.
 - **`reduce_angles(specfem_nudge=True)`** reproduces SPECFEM's `reduce`, which moves a point on
   the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; sweep's
   default leaves the point where it was asked for. Stations at longitude 0 and at the north
