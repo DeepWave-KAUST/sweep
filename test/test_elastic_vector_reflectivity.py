@@ -349,7 +349,7 @@ def test_sigma_xx_index_swap_uses_gamma_S_zz_not_xx():
     in sign. The post-step ``sigma_xx`` then has the sign of the
     S_zz-containing term, picking out the correct index.
     """
-    from sweep.equations.elastic_vrr import elastic_vr_step_core
+    from sweep.equations.elastic_vrr import elastic_vr_step_core, vr_coefficients
 
     # Build a small (8, 12) grid where we control gamma analytically.
     # V_P = 0 -> gamma_P_xx = gamma_P_zz = 0 trivially.
@@ -399,9 +399,7 @@ def test_sigma_xx_index_swap_uses_gamma_S_zz_not_xx():
     out = elastic_vr_step_core(
         px, pz, sxx, szz, sxz,
         *memvars,
-        vp=vp, vs=vs,
-        Rp_x=Rp_x, Rp_z=Rp_z, Rs_x=Rs_x, Rs_z=Rs_z,
-        vp_x=vp_x, vp_z=vp_z, vs_x=vs_x, vs_z=vs_z,
+        coefficients=vr_coefficients(vp, vs, Rp_x, Rp_z, Rs_x, Rs_z, vp_x, vp_z, vs_x, vs_z),
         dt=dt, h=h, b=1, pd=eq.pd, pml=pml,
         free_surface=False,
     )

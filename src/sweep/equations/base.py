@@ -117,6 +117,12 @@ class WaveEquation:
     # per rollout (``sweep.equations._invariants.once``).  Defaults to False:
     # the propagator then calls ``func`` without it.
     takes_invariants = False
+
+    # Whether ``prepare_models`` is called as ``prepare_models(models, h)``, ``h``
+    # the grid spacing ``func`` gets: for coefficients that hold a derivative of
+    # a model.  Read by the eager propagator only.
+    prepare_takes_spacing = False
+
     def second_derivative_refusal(self):
         """``None``, or ``(why, keeps_first_order_graph)`` when autograd cannot
         differentiate this equation's eager derivative again: ``why`` says why,
