@@ -24,10 +24,15 @@ What else differs from the whole-mesh step, all to read fewer bytes a step:
     simulate(eq, cmts, stations, dt=dt, nt=nt, impl="eager", checkpoint_chunk=20,
              eager_options=EagerOptions(use_compile=False))     # the stages compile themselves
 
+With one part per rank (``devices='dist'``) each rank steps its part's own tiles, the
+parts' sums between the stages (:meth:`TiledGlobeSEM3D.step`).
+
 The state's layout is the tiles' own (the memory variables per tile), so a state is not
-interchangeable with the whole-mesh equation's. Measured on an RTX 6000 Ada only; the tile
-size that fits the L2 (about 4000 elements elastic, 2000 with attenuation there) is the
-card's. No second derivatives.
+interchangeable with the whole-mesh equation's. The tile size is the card's: on an RTX 6000
+Ada the tiles that fit its L2 (about 4000 elements elastic, 2000 with attenuation) bring
+the step to the C core's time; on an A100 a kernel's start costs more than the cache
+saves, tiles of 2000 are slower than the whole-mesh step and 8000 or more give 5-20 %
+(mostly with attenuation and TI). No second derivatives.
 """
 from __future__ import annotations
 
