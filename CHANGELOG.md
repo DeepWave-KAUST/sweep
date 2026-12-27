@@ -19,6 +19,13 @@ and this project adheres to
 - `ViscoElasticSEM2DDeformed` with a C-PML, eager: the gradient of a single shot did not compile on
   the CPU or MPS and ran uncompiled with a warning (torch 2.11: the backward of `index_copy` does
   not get through Inductor). The step no longer uses it; the uncompiled values are unchanged.
+- `PropSEM` on MPS with the default `EagerOptions`: `backward()` raised `InductorError` ("no
+  'buffer' resource location available") for `ElasticSEM3D` and `AcousticElasticSEM2D`, whose
+  compiled gradient had a kernel past the 31 buffers Metal binds. `torch.compile` keeps the SEM
+  steps' kernels within them there, so the equations that fell back to the uncompiled step with a
+  warning compile too. The gradient of `BiotVSSEM3DDeformed`, one of them, is written so that torch
+  2.11 compiles it right on MPS (Inductor there adds a sum over the eight copies of a corner node
+  eight times). CPU and CUDA are unchanged.
 
 ## [0.3.8] - 2026-12-25
 

@@ -166,3 +166,23 @@ def test_torch_23_compiles_on_gpu_with_buffer_reuse_off(monkeypatch):
     C.compile_or_fallback(_step, "cuda", "the step", EagerOptions())
     assert len(calls) == 1 and calls[0]["options"] == {"allow_buffer_reuse": False}
     assert "mode" not in calls[0]
+
+
+def test_mps_kernels_are_kept_within_metals_buffers(monkeypatch):
+    """Metal binds 31 buffers to a kernel and Inductor fuses past that unless told; the
+    other devices keep the mode. Only the compile's keywords are read: no Mac is needed."""
+    config = pytest.importorskip("torch._inductor.config")
+    if not hasattr(config, "max_fusion_unique_io_buffers"):
+        pytest.skip("this torch's Inductor has no buffer limit")
+    calls = []
+    monkeypatch.setattr(C, "_FAILED", {})
+    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(torch, "compile", _recording_compile(calls))
+    options = EagerOptions()
+    C.compile_or_fallback(_step, "mps", "the step", options)
+    C.compile_or_fallback(_step, "cpu", "the step", options)
+    mps, cpu = calls
+    assert mps["options"]["max_fusion_unique_io_buffers"] < 31 and "mode" not in mps
+    assert (TE._mode_options(options.compile_mode, options.compile_dynamic).items()
+            <= mps["options"].items()), "the mode's own settings are kept"
+    assert "options" not in cpu and cpu["mode"] == options.compile_mode

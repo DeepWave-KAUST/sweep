@@ -24,6 +24,12 @@ _FAILED: dict = {}
 # minutes and prints nothing.
 _ANNOUNCED: set = set()
 
+# Metal binds at most 31 buffers to a kernel. Inductor does not count them when it fuses, so
+# a step with many state fields (memory variables), or the gradient of a plain one, became a
+# kernel Metal refuses to build. The limit leaves a few slots for what Inductor binds
+# besides the fields (symbolic sizes, an error buffer).
+_MPS_IO_BUFFERS = 28
+
 
 def compile_notice(what: str, size_of, captured=None):
     """``notice(args, kwargs)``, for a compiled step to call with its arguments before
@@ -228,6 +234,14 @@ def compiler_hint(device_type: str) -> str:
             "to let Inductor fetch one through conda.")
 
 
+def _mps_options() -> dict:
+    """Inductor options that keep a fused kernel within Metal's buffers (``{}`` on a torch
+    whose Inductor has no such limit: a kernel past them then falls back uncompiled)."""
+    from torch._inductor import config
+    name = "max_fusion_unique_io_buffers"
+    return {name: _MPS_IO_BUFFERS} if hasattr(config, name) else {}
+
+
 def compile_or_fallback(fn, device, what: str, options, size=None, captured=None):
     """``torch.compile(fn)`` with the compile settings of ``options`` (an
     :class:`~sweep.propagator.EagerOptions`), run as ``fn`` once the compiler fails.
@@ -267,6 +281,11 @@ def compile_or_fallback(fn, device, what: str, options, size=None, captured=None
     if fd.INDUCTOR_23 and inductor:
         compile_kwargs["options"] = fd._no_buffer_reuse(compile_kwargs.pop("mode"),
                                                         options.compile_dynamic)
+    elif inductor and key[0] == "mps":
+        limit = _mps_options()
+        if limit:                   # torch.compile takes a mode or options, not both
+            compile_kwargs["options"] = {
+                **fd._mode_options(compile_kwargs.pop("mode"), options.compile_dynamic), **limit}
     compiled = torch.compile(fd._with_own_code(fn) if fd.OWN_CODE_PER_COMPILE else fn,
                              **compile_kwargs)
     failures = compiler_failures()
