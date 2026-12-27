@@ -671,9 +671,10 @@ and this project adheres to
   with respect to `rho` was 31% off on a coarse mesh on MPS, without an error: autograd's
   derivative of `1 / mass` squares the inverse of a 1e19-1e21 kg node, a subnormal number in fp32
   that MPS flushes to zero. The inverse masses take a derivative that does not square it
-  (`solver._Reciprocal`; the forward is unchanged). Notebooks 105 to 113 pick the Apple GPU when
-  there is one, and 111 (kernels) takes a coarser mesh and `checkpoint_chunk` off CUDA, where the
-  tape of its 24-element mesh fits no machine.
+  (`solver._Reciprocal`; the forward is unchanged). The gradient with respect to a CMT source
+  (`CMTParameters`) no longer asks MPS for float64 in the backward. Notebooks 105 to 114 pick the
+  Apple GPU when there is one; off CUDA, where the tape of their meshes fits no machine, 111
+  (kernels) takes a coarser mesh and `checkpoint_chunk`, and 114 (source) a coarser mesh.
 - `torch.compile` on MPS (every SEM step): a kernel past Metal's 31 buffers is no longer
   generated. The whole Earth with attenuation or TI, and the gradient of the elastic one, fell
   back to the uncompiled step; compiled they are 2 to 5 times faster on an M3 Max. The gradient

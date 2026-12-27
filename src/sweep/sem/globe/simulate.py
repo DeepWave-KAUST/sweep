@@ -267,7 +267,9 @@ class GlobeProp:
         node_sources = None
         if params:
             ts_ref = min(c.cmt.time_shift for c in cmts)
-            rows = [cmt_parameters_wavelet(c, t, ts_ref, dt).to(ref.device, ref.dtype) for c in cmts]
+            # cast, then move: backward leaves the device in its own dtype (MPS has no float64)
+            rows = [cmt_parameters_wavelet(c, t, ts_ref, dt).to(ref.dtype).to(ref.device)
+                    for c in cmts]
             stf = np.stack([r.detach().cpu().numpy() for r in rows])
             if load_grad and impl == "eager":
                 # one source per load entry (node, component), its wavelet row the entry times the

@@ -362,3 +362,32 @@ def test_globe_inverse_mass_gradient_keeps_heavy_nodes():
     assert torch.equal(_Reciprocal.apply(m), 1.0 / m)
     assert torch.autograd.gradcheck(_Reciprocal.apply, m)
     assert torch.autograd.gradgradcheck(_Reciprocal.apply, m)
+
+
+@needs_gpu
+def test_globe_source_gradient_on_the_gpu_matches_the_cpu():
+    """The gradient with respect to a CMT source, fp32 on the GPU against fp64 on the CPU. The
+    source's parameters are float64 on the CPU: backward asked MPS for a float64 copy of the
+    load's gradient. A shallow source under its station, so that 100 steps record its signal."""
+    from sweep.sem.globe import (CMTParameters, CMTSolution, GlobeSEM3D, Station,
+                                 cubed_sphere_mesh, prem_on_mesh, simulate, time_step)
+    cmt = CMTSolution("x", 0.0, 8.0, -13.82, -67.25, 60.0,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    stations = [Station("XX", "A", -13.3, -66.9, 0.0, 0.0), Station("XX", "B", -14.5, -67.6, 0.0, 0.0)]
+    out, dt = [], None
+    for device, dtype in (("cpu", torch.float64), (GPU, torch.float32)):
+        mesh, region = cubed_sphere_mesh(4, n_order=2, dtype=dtype, device=device)
+        p = prem_on_mesh(mesh)
+        eq = GlobeSEM3D.build(mesh, torch.as_tensor(region == 2, device=device),
+                              p["rho"], p["kappa"], p["mu"])
+        dt = dt or float(time_step(mesh, torch.sqrt((p["kappa"] + 4 / 3 * p["mu"]) / p["rho"])))
+        src = CMTParameters(cmt)
+        with torch.no_grad():
+            src.offset.copy_(torch.tensor([15e3, -12e3, 8e3]))
+        rec = simulate(eq, [src], stations, dt=dt, nt=100,
+                       eager_options=EagerOptions(use_compile=False)).seis
+        assert float(rec.detach().abs().max()) > 1e-6                  # metres: a signal, not rounding
+        rec.square().sum().backward()
+        out.append([rec.detach().cpu().double(), *(q.grad for q in src.parameters())])
+    for name, want, got in zip(("record", "moment", "time shift", "half duration", "offset"), *out):
+        assert float((got - want).norm() / want.norm()) < 1e-3, name

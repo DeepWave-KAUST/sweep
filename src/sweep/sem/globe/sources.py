@@ -387,7 +387,8 @@ def cmt_parameters_source_array(mesh: HexMesh, params: CMTParameters, *, jacobia
     F = torch.stack([M[i][0] * grad[0] + M[i][1] * grad[1] + M[i][2] * grad[2] for i in range(3)])
     info = {"xyz_target": xd, "elem": e, "loc": tuple(xi0), "located_misfit_m": float(dist[0]),
             "M_cartesian": tuple(float(v.detach()) for v in (Mxx, Myy, Mzz, Mxy, Mxz, Myz))}
-    return e, F.to(mesh.x_e.device, mesh.x_e.dtype), info
+    # the cast before the move: backward then leaves the device in its own dtype (MPS has no float64)
+    return e, F.to(mesh.x_e.dtype).to(mesh.x_e.device), info
 
 
 def cmt_parameters_wavelet(params: CMTParameters, t, ts_ref, dt):
