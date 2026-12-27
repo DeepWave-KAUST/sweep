@@ -57,6 +57,12 @@ def kinematic_fields(eq):
         if not s.supports_receiver:
             continue
         prev = names.index(s.name + "_prev") if s.name + "_prev" in names else None
+        if prev is None and s.name.startswith("u_") and "v_" + s.name[2:] in names:
+            # a kick-drift form (the whole Earth's GlobeSEM3D): u steps by its half-step
+            # velocity v, v^{n+1/2} = v^{n-1/2} + dt a^n, so the acceleration is v's
+            # difference over the step -- v is the field differenced (and hooked)
+            out.append((names.index("v_" + s.name[2:]), None, _inv_mass(eq, s.name)))
+            continue
         if prev is None and not s.name.startswith("v_"):
             continue                           # a stress, a pressure: not a wavefield
         out.append((i, prev, _inv_mass(eq, s.name)))
@@ -91,12 +97,14 @@ def element_weights(mesh) -> torch.Tensor:
 class IlluminationSink:
     """The two accumulators of one call, on the global nodes. ``after_step``
     takes each step's (old, new) state: it adds the source term and hooks the
-    new wavefields, whose gradient in the backward is the adjoint."""
+    new wavefields, whose gradient in the backward is the adjoint (``receiver=False``:
+    the source term alone, no hooks -- the whole Earth's, which exposes only it)."""
 
-    def __init__(self, eq, dt: float, like: torch.Tensor, holder=None):
+    def __init__(self, eq, dt: float, like: torch.Tensor, holder=None, receiver: bool = True):
         self.fields = kinematic_fields(eq)
         self.dt = float(dt)
         self.holder = holder            # the Illumination: the backward's scale
+        self.receiver = receiver
         n = eq.mesh.n_global            # sums of squares over every step: fp64,
         from sweep._float64 import accumulate_dtype   # fp32 on MPS (no fp64)
         self.acc = accumulate_dtype(like.device)
@@ -113,6 +121,8 @@ class IlluminationSink:
                 else:
                     a = (new[i] - 2.0 * old[i] + old[prev]) / (dt * dt)
                 self.src += a.detach().to(self.acc) ** 2
+        if not self.receiver:
+            return
         for i, _, inv in self.fields:
             t = new[i]
             if t.requires_grad:

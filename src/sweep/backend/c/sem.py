@@ -56,6 +56,9 @@ RETURNS = {
     "sem2d_biot_backward": ('grad_wavelet',),
     "sem3d_biot_forward": ('seis',),
     "sem3d_biot_backward": ('grad_wavelet',),
+    "sem3d_globe_forward": ('seis_x', 'seis_y', 'seis_z'),
+    "sem3d_globe_backward": ('grad_lam', 'grad_mu', 'grad_lam2mu', 'grad_inv_M', 'grad_f_inv_M',
+                             'grad_glx', 'grad_gly', 'grad_glz', 'grad_ifc_rho', 'grad_wavelet'),
 }
 
 # The pybind docstrings, kept on the wrappers.
@@ -109,6 +112,8 @@ DOCS = {
     "sem2d_biot_backward": 'SEM 2D Biot poroelastic backward (adjoint; CUDA only, fp32)',
     "sem3d_biot_forward": 'SEM 3D Biot poroelastic forward (CUDA only, fp32)',
     "sem3d_biot_backward": 'SEM 3D Biot poroelastic backward (adjoint; CUDA only, fp32)',
+    "sem3d_globe_forward": 'SEM 3D coupled solid-fluid Earth forward (CUDA only, fp32)',
+    "sem3d_globe_backward": 'SEM 3D coupled solid-fluid Earth backward (adjoint; CUDA only, fp32)',
 }
 
 

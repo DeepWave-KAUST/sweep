@@ -166,3 +166,84 @@ def test_torch_23_compiles_on_gpu_with_buffer_reuse_off(monkeypatch):
     C.compile_or_fallback(_step, "cuda", "the step", EagerOptions())
     assert len(calls) == 1 and calls[0]["options"] == {"allow_buffer_reuse": False}
     assert "mode" not in calls[0]
+
+
+def test_mps_kernels_are_kept_within_metals_buffers(monkeypatch):
+    """Metal binds 31 buffers to a kernel and Inductor fuses past that unless told; the
+    other devices keep the mode. Only the compile's keywords are read: no Mac is needed."""
+    config = pytest.importorskip("torch._inductor.config")
+    if not hasattr(config, "max_fusion_unique_io_buffers"):
+        pytest.skip("this torch's Inductor has no buffer limit")
+    calls = []
+    monkeypatch.setattr(C, "_FAILED", {})
+    monkeypatch.setattr(TE, "INDUCTOR_23", False)
+    monkeypatch.setattr(torch, "compile", _recording_compile(calls))
+    options = EagerOptions()
+    C.compile_or_fallback(_step, "mps", "the step", options)
+    C.compile_or_fallback(_step, "cpu", "the step", options)
+    mps, cpu = calls
+    assert mps["options"]["max_fusion_unique_io_buffers"] < 31 and "mode" not in mps
+    assert (TE._mode_options(options.compile_mode, options.compile_dynamic).items()
+            <= mps["options"].items()), "the mode's own settings are kept"
+    assert "options" not in cpu and cpu["mode"] == options.compile_mode
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+@pytest.mark.parametrize("case", ["attenuation", "gradient"])
+def test_globe_step_compiles_on_mps(monkeypatch, case):
+    """The two steps Metal refused ("number of constant buffers exceeds maximum supported
+    (31)"): the whole Earth with memory variables, and the elastic one's gradient."""
+    from sweep.sem.globe import (CMTSolution, GlobeSEM3D, Station, cubed_sphere_mesh, prem_on_mesh,
+                                 q_attenuation, simulate, specfem_period_band)
+    monkeypatch.setattr(C, "_FAILED", {})
+    mesh, region = cubed_sphere_mesh(4, dtype=torch.float32, device="mps")
+    fluid = torch.as_tensor(region == 2, device="mps")
+    p = prem_on_mesh(mesh)
+    att = (q_attenuation(p["qmu"][~fluid], specfem_period_band(4)) if case == "attenuation" else None)
+    cmt = CMTSolution("x", 0.0, 60.0, -13.82, -67.25, 647.1,
+                      *(1e20 * m for m in (-7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)))
+    out = []
+    for compiled in (False, True):
+        mu = p["mu"].clone().requires_grad_(case == "gradient")
+        eq = GlobeSEM3D.build(mesh, fluid, p["rho"], p["kappa"], mu, attenuation=att)
+        rec = simulate(eq, [cmt], [Station("XX", "A", -13.0, -67.0, 0.0, 0.0)], dt=0.09, nt=30,
+                       eager_options=EagerOptions(use_compile=compiled)).seis
+        if case == "gradient":
+            rec.square().sum().backward()
+        out.append((mu.grad if case == "gradient" else rec).detach().cpu().double())
+    assert not C._FAILED
+    assert float((out[1] - out[0]).norm() / out[0].norm()) < 1e-4
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs an Apple GPU")
+@pytest.mark.parametrize("physics", ["elastic", "attenuation", "transverse", "gravity", "rotation", "ocean"])
+def test_globe_gradients_with_default_options_on_mps(monkeypatch, physics):
+    """The record and every model gradient of the default (compiled) run against the
+    uncompiled one. A step may fall back (Inductor 2.11 fails on some of the backwards); one
+    that compiles must be right: ``BiotVSSEM3DDeformed``'s was 12% off without an error."""
+    from sweep.sem.globe import (CMTSolution, GlobeSEM3D, Station, cubed_sphere_mesh, ocean_load,
+                                 prem_on_mesh, prem_ti_on_mesh, q_attenuation, simulate,
+                                 specfem_period_band)
+    monkeypatch.setattr(C, "_FAILED", {})
+    mesh, region = cubed_sphere_mesh(4, dtype=torch.float32, device="mps")
+    fluid = torch.as_tensor(region == 2, device="mps")
+    ti = physics == "transverse"
+    p = (prem_ti_on_mesh if ti else prem_on_mesh)(mesh)
+    names = ("rho", "kappa", "mu") + (("kappah", "muh", "eta") if ti else ())
+    cmt = CMTSolution("x", 0.0, 60.0, -13.82, -67.25, 647.1,
+                      *(1e20 * m for m in (-7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)))
+    out = []
+    for compiled in (False, True):
+        m = {k: p[k].clone().requires_grad_() for k in names}
+        kw = {"attenuation": lambda: q_attenuation(p["qmu"][~fluid], specfem_period_band(4)),
+              "transverse": lambda: {"elements": p["tiso"], **{k: m[k] for k in names[3:]}},
+              "gravity": lambda: True, "rotation": lambda: True, "ocean": lambda: ocean_load(mesh)}
+        eq = GlobeSEM3D.build(mesh, fluid, *(m[k] for k in names[:3]),
+                              **({physics: kw[physics]()} if physics in kw else {}))
+        rec = simulate(eq, [cmt], [Station("XX", "A", -13.0, -67.0, 0.0, 0.0)], dt=0.09, nt=30,
+                       eager_options=EagerOptions(use_compile=compiled)).seis
+        (rec / float(rec.detach().abs().max())).square().sum().backward()
+        out.append([t.detach().cpu().double() for t in (rec, *(m[k].grad for k in names))])
+    for name, plain, comp in zip(("record", *names), *out):
+        assert float(plain.norm()) > 0, name
+        assert float((comp - plain).norm() / plain.norm()) < 1e-4, name

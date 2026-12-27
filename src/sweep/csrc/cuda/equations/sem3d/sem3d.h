@@ -38,4 +38,8 @@ void elastic_vs3d_backward(const Sem3dVsBackwardInputCore& in);
 void biot3d_forward(const Sem3dBiotForwardInputCore& in);
 void biot3d_backward(const Sem3dBiotBackwardInputCore& in);
 
+// The coupled solid-fluid Earth (globe.cu): sweep.sem.globe.GlobeSEM3D.
+void globe_forward(const Sem3dGlobeForwardInputCore& in);
+void globe_backward(const Sem3dGlobeBackwardInputCore& in);
+
 } // namespace sem3d

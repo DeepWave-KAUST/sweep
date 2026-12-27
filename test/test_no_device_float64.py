@@ -278,3 +278,116 @@ def test_sem_specfem_import_runs_without_device_float64(name):
         for k in out:
             a, b = np.asarray(out[k]), np.asarray(ref[k])
             assert np.linalg.norm(a - b) <= 1e-4 * np.linalg.norm(b)
+
+
+# --------------------------------------------------------------------------- #
+# the whole Earth on a real GPU (eager)
+# --------------------------------------------------------------------------- #
+
+def _globe(device, dtype, physics):
+    """``(mesh, eq, leaves)``: PREM at nex = 4, elastic or with every physics term."""
+    from sweep.sem.globe import (EarthShape, GlobeSEM3D, cubed_sphere_mesh, ocean_load,
+                                 prem_ti_on_mesh, q_attenuation, specfem_period_band)
+    full = physics == "full"
+    mesh, region = cubed_sphere_mesh(4, dtype=dtype, device=device,
+                                     shape=EarthShape(ellipticity=True) if full else None)
+    fluid = torch.as_tensor(region == 2, device=device)
+    p = prem_ti_on_mesh(mesh)
+    kw = {}
+    if full:
+        kw = dict(attenuation=q_attenuation(p["qmu"][~fluid], specfem_period_band(4)),
+                  transverse={"elements": p["tiso"], "kappah": p["kappah"], "muh": p["muh"],
+                              "eta": p["eta"]},
+                  gravity=True, rotation=True, ocean=ocean_load(mesh))
+    leaves = [p[k].clone().requires_grad_() for k in ("rho", "kappa", "mu")]
+    return mesh, GlobeSEM3D.build(mesh, fluid, *leaves, **kw), leaves
+
+
+def _globe_run(eq, nt, **kw):
+    """A station above a deep source, its moment 1e20 times a real one: 60 steps in, the
+    record of a real one is 1e-21 m, and its gradient underflows fp32."""
+    from sweep.sem.globe import CMTSolution, Station, simulate
+    cmt = CMTSolution("x", 0.0, 60.0, -13.82, -67.25, 647.1,
+                      *(1e20 * m for m in (-7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)))
+    return simulate(eq, [cmt], [Station("XX", "A", -13.0, -67.0, 0.0, 0.0)], dt=0.09, nt=nt,
+                    eager_options=EagerOptions(use_compile=False), **kw)
+
+
+@needs_gpu
+@pytest.mark.parametrize("physics", ["elastic", "full"])
+def test_globe_runs_without_device_float64(physics):
+    """``∇ln ρ``, the rotation's step count and the illumination were float64 on the device."""
+    with NoDeviceFloat64():
+        _, eq, leaves = _globe(GPU, torch.float32, physics)
+        with torch.no_grad():
+            rec, snaps = _globe_run(eq, 6, illumination=True, snapshot_times=[5],
+                                    snapshot_field="velocity")
+        _globe_run(eq, 6).seis.square().sum().backward()
+    assert torch.isfinite(rec.seis).all() and torch.isfinite(snaps).all()
+    assert rec.illumination.max() > 0
+    assert all(torch.isfinite(m.grad).all() for m in leaves)
+
+
+@needs_gpu
+@pytest.mark.parametrize("physics", ["elastic", "full"])
+def test_globe_on_the_gpu_matches_the_cpu(physics):
+    """fp32 on the GPU against fp64 on the CPU: the record and all three gradients. The
+    gradient with respect to rho was 31% off on MPS (see the test below)."""
+    out = []
+    for device, dtype in (("cpu", torch.float64), (GPU, torch.float32)):
+        _, eq, leaves = _globe(device, dtype, physics)
+        rec = _globe_run(eq, 60)
+        rec.seis.square().sum().backward()
+        out.append([t.detach().cpu().double() for t in (rec.seis, *(m.grad for m in leaves))])
+    for name, want, got in zip(("record", "rho", "kappa", "mu"), *out):
+        assert float((got - want).norm() / want.norm()) < 1e-2, name
+
+
+def test_globe_inverse_mass_gradient_keeps_heavy_nodes():
+    """A node of a coarse whole Earth weighs 1e19 to 1e21 kg. ``d(1/M)/dM`` by autograd squares
+    ``1/M``, which is subnormal in fp32: MPS flushes it to zero, as the CPU does here."""
+    from sweep.sem.globe.solver import _Reciprocal
+    mass = torch.tensor([1e15, 1e19, 1e20, 1e21], requires_grad=True)
+    if not torch.set_flush_denormal(True):
+        pytest.skip("this CPU cannot flush subnormal numbers")
+    try:
+        (naive,) = torch.autograd.grad((1e25 * (1.0 / mass)).sum(), mass)
+        (got,) = torch.autograd.grad((1e25 * _Reciprocal.apply(mass)).sum(), mass)
+    finally:
+        torch.set_flush_denormal(False)
+    want = -1e25 / mass.detach().double() ** 2
+    assert (naive[1:] == 0).all()                         # what the rule is there for
+    assert torch.allclose(got.double(), want, rtol=1e-6, atol=0)
+    m = torch.tensor([0.5, 2.0, 7.0], dtype=torch.float64, requires_grad=True)
+    assert torch.equal(_Reciprocal.apply(m), 1.0 / m)
+    assert torch.autograd.gradcheck(_Reciprocal.apply, m)
+    assert torch.autograd.gradgradcheck(_Reciprocal.apply, m)
+
+
+@needs_gpu
+def test_globe_source_gradient_on_the_gpu_matches_the_cpu():
+    """The gradient with respect to a CMT source, fp32 on the GPU against fp64 on the CPU. The
+    source's parameters are float64 on the CPU: backward asked MPS for a float64 copy of the
+    load's gradient. A shallow source under its station, so that 100 steps record its signal."""
+    from sweep.sem.globe import (CMTParameters, CMTSolution, GlobeSEM3D, Station,
+                                 cubed_sphere_mesh, prem_on_mesh, simulate, time_step)
+    cmt = CMTSolution("x", 0.0, 8.0, -13.82, -67.25, 60.0,
+                      -7.59e27, 7.75e27, -1.6e26, -2.503e28, 4.2e26, -2.48e27)
+    stations = [Station("XX", "A", -13.3, -66.9, 0.0, 0.0), Station("XX", "B", -14.5, -67.6, 0.0, 0.0)]
+    out, dt = [], None
+    for device, dtype in (("cpu", torch.float64), (GPU, torch.float32)):
+        mesh, region = cubed_sphere_mesh(4, n_order=2, dtype=dtype, device=device)
+        p = prem_on_mesh(mesh)
+        eq = GlobeSEM3D.build(mesh, torch.as_tensor(region == 2, device=device),
+                              p["rho"], p["kappa"], p["mu"])
+        dt = dt or float(time_step(mesh, torch.sqrt((p["kappa"] + 4 / 3 * p["mu"]) / p["rho"])))
+        src = CMTParameters(cmt)
+        with torch.no_grad():
+            src.offset.copy_(torch.tensor([15e3, -12e3, 8e3]))
+        rec = simulate(eq, [src], stations, dt=dt, nt=100,
+                       eager_options=EagerOptions(use_compile=False)).seis
+        assert float(rec.detach().abs().max()) > 1e-6                  # metres: a signal, not rounding
+        rec.square().sum().backward()
+        out.append([rec.detach().cpu().double(), *(q.grad for q in src.parameters())])
+    for name, want, got in zip(("record", "moment", "time shift", "half duration", "offset"), *out):
+        assert float((got - want).norm() / want.norm()) < 1e-3, name

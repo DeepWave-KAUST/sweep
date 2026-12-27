@@ -29,6 +29,7 @@ element edge is an :class:`EdgeStamp` over the elements that meet there.
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections import OrderedDict
 from dataclasses import astuple, dataclass
@@ -41,6 +42,7 @@ from .mesh.quad4 import Quad4Mesh
 from .mesh.quad9 import Quad9Mesh
 from .mesh.hex8 import Hex8Mesh
 from .mesh.hex27 import Hex27Mesh
+from .mesh.hexn import HexMesh, element_jacobian_at, locate_hex_points
 from .mesh.conforming import is_conforming
 from .basis.quad9 import q2_basis_at, q2_basis_deriv_at
 from .._compile import SettledSteps, compile_or_fallback
@@ -551,6 +553,9 @@ def locate_points(mesh, points):
         return [_locate_quad(mesh, *p) for p in points]
     if isinstance(mesh, Hex8Mesh):
         return [_hex8_local(mesh, *p) for p in points]
+    if isinstance(mesh, HexMesh):
+        elem, loc, _ = locate_hex_points(mesh, np.asarray(points, dtype=np.float64).reshape(-1, 3))
+        return [(int(e),) + tuple(float(v) for v in l) for e, l in zip(elem, loc)]
     rec = _record(mesh, "_located")
     keys = [tuple(map(float, p)) for p in points]
     found = {}
@@ -750,7 +755,7 @@ def _build_point_stamps(mesh, coords):
     """Uncached :func:`build_point_stamps`."""
     loc = np.array(locate_points(mesh, coords), dtype=np.float64)
     elem = loc[:, 0].astype(np.int64)
-    if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
+    if isinstance(mesh, (Hex8Mesh, Hex27Mesh, HexMesh)):
         return _hex_stamps(mesh, elem, loc[:, 1], loc[:, 2], loc[:, 3])
     return _quad_stamps(mesh, elem, loc[:, 1], loc[:, 2])
 
@@ -814,6 +819,10 @@ def _hex_jacobian(mesh, elem, xi, eta, gam):
     if isinstance(mesh, Hex8Mesh):
         J = np.diag([0.5 * mesh.dx_e, 0.5 * mesh.dy_e, 0.5 * mesh.dz_e])
         return np.broadcast_to(J, (len(elem), 3, 3)).copy()
+    if isinstance(mesh, HexMesh):
+        return element_jacobian_at(mesh, np.asarray(elem, dtype=np.int64),
+                                   np.stack([np.asarray(t, dtype=np.float64)
+                                             for t in (xi, eta, gam)], -1))
     c = _locate_geometry(mesh)["control"][np.asarray(elem, dtype=np.int64)]
     (px, dpx), (pe, dpe), (pg, dpg) = (_q2_np(np.asarray(t, dtype=np.float64))
                                        for t in (xi, eta, gam))
@@ -1039,7 +1048,38 @@ def _build_moment_stamp3(mesh, x, y, z):
     return EdgeStamp(parts=parts, weights=[a / total for a in angles])
 
 
+def _build_moment_stamp_hexn(mesh, x, y, z):
+    """:func:`_build_moment_stamp3` on an unstructured :class:`HexMesh`: the elements
+    whose closure holds the point are the candidates around its nearest nodes that
+    locate it within the reference cube, shared by solid angle."""
+    from .mesh.hexn import _locator, _newton_gll
+    stamp = build_point_stamp(mesh, x, y, z)
+    tol = _on_edge_tol(mesh)
+    (e0, *loc0), = locate_points(mesh, [(x, y, z)])
+    if max(abs(v) for v in loc0) < 1 - tol:
+        return stamp
+    geo = _locator(mesh)
+    target = np.array([[x, y, z]], dtype=np.float64)
+    _, near = geo["tree"].query(target, k=8)
+    cand = sorted({int(e) for nd in np.atleast_1d(near[0])
+                   for e in geo["elem_of"][geo["start"][nd]:geo["start"][nd + 1]]})
+    got, ok = _newton_gll(geo["xyz_e"][cand], geo["nodes"], np.repeat(target, len(cand), 0),
+                          np.zeros((len(cand), 3)))
+    snap = lambda v: max(-1.0, min(1.0, v)) if abs(v) < 1 - tol else (1.0 if v > 0 else -1.0)
+    found = [(e, tuple(snap(v) for v in g)) for e, g, k in zip(cand, got, ok)
+             if k and np.abs(g).max() <= 1 + 10 * tol]
+    if len(found) < 2:
+        return stamp
+    angles = [_solid_angle(mesh, e, local) for e, local in found]
+    total = sum(angles)
+    parts = _hex_stamps(mesh, [e for e, _ in found],
+                        *([local[m] for _, local in found] for m in range(3)))
+    return EdgeStamp(parts=parts, weights=[a / total for a in angles])
+
+
 def _build_moment_stamp(mesh, *coords):
+    if isinstance(mesh, HexMesh):
+        return _build_moment_stamp_hexn(mesh, *coords)
     if isinstance(mesh, (Hex8Mesh, Hex27Mesh)):
         return _build_moment_stamp3(mesh, *coords)
     conforming = is_conforming(mesh)
@@ -1423,6 +1463,51 @@ class SEMEquation(Protocol):
     def step(self, fields: tuple, src, dt: float) -> tuple: ...
 
 
+def _map_grad_tensors(obj, fn, memo=None, active=None):
+    """A copy of ``obj`` in which every tensor that requires grad -- at any depth of
+    attributes, dataclass fields, tuples, lists and dicts -- is ``fn(tensor)`` (once per
+    distinct tensor); containers holding no such tensor are returned as they are, so the
+    mesh and the constants stay shared (:func:`sweep.sem.ckpt_rollout.swap_grad_tensors`'s
+    walk with a free replacement)."""
+    memo = {} if memo is None else memo
+    active = set() if active is None else active
+    if isinstance(obj, torch.Tensor):
+        if not obj.requires_grad:
+            return obj
+        if id(obj) not in memo:
+            memo[id(obj)] = fn(obj)
+        return memo[id(obj)]
+    if id(obj) in active or isinstance(obj, (str, bytes, int, float, bool, complex,
+                                             type(None), type, torch.device, torch.dtype)):
+        return obj
+    active.add(id(obj))
+    try:
+        rec = lambda x: _map_grad_tensors(x, fn, memo, active)
+        if isinstance(obj, (tuple, list)):
+            new = [rec(x) for x in obj]
+            if all(a is b for a, b in zip(new, obj)):
+                return obj
+            return type(obj)(*new) if hasattr(obj, "_fields") else type(obj)(new)
+        if isinstance(obj, dict):
+            new = {k: rec(v) for k, v in obj.items()}
+            return obj if all(new[k] is obj[k] for k in obj) else type(obj)(new)
+        if hasattr(obj, "__dict__") and not callable(obj):
+            changed = {}
+            for k, v in vars(obj).items():
+                v2 = rec(v)
+                if v2 is not v:
+                    changed[k] = v2
+            if not changed:
+                return obj
+            c = copy.copy(obj)
+            for k, v in changed.items():
+                object.__setattr__(c, k, v)
+            return c
+        return obj
+    finally:
+        active.discard(id(obj))
+
+
 # --------------------------------------------------------------------------- #
 # Generic propagator.
 # --------------------------------------------------------------------------- #
@@ -1647,6 +1732,7 @@ class SEMPropagator:
         bs_store_dtype=None,
         checkpoint_chunk: int | None = None,
         illumination=None,
+        gradient_every: int = 1,
     ):
         """Run the time loop.
 
@@ -1693,8 +1779,25 @@ class SEMPropagator:
         ``range(0, nt, k)``. ``snapshot_times`` names the steps instead (any
         order, duplicates collapse; ``snaps`` follows them ascending); the two
         are exclusive.
+
+        ``gradient_every=S`` (the full tape only) samples the model gradients' time
+        integrals every ``S`` steps: on the steps ``n % S == 0`` the step reads the
+        equation through tensors carrying the model's value and ``S`` times its gradient
+        (``m.detach() + S (m - m.detach())``), on the other steps through detached ones,
+        so the forward is the same to the bit and autograd sums ``S`` times every
+        ``S``-th step's contribution -- the eager twin of the CUDA kernels'
+        ``grad_every`` (SPECFEM3D_GLOBE's ``NTSTEP_BETWEEN_COMPUTE_KERNELS``). The
+        wavelet's gradient, a value per step, is untouched. ``1`` (the default) is the
+        plain run.
         """
         per_source = self._check_wavelet(source_wavelet)
+        S = int(gradient_every)
+        if S != gradient_every or S < 1:
+            raise ValueError(f"gradient_every must be a whole number of steps, 1 or more, "
+                             f"not {gradient_every!r}")
+        if S > 1 and (checkpoint_chunk or memory == "boundary"):
+            raise ValueError("gradient_every > 1 runs on the full tape: no checkpoint_chunk "
+                             "or memory='boundary' with it")
         compile_options = _as_eager_options(compile_options)
         snap_at = self._snapshot_steps(record_field_every, snapshot_times)
         device, dtype = self._dev_dtype()
@@ -1727,7 +1830,14 @@ class SEMPropagator:
                 if illumination is not None else None)
         seis = {i: torch.zeros(n_rec, self.nt, dtype=dtype, device=device)
                 for i in recv}
-        snaps = {i: [] for i in recv}
+        snaps = []
+        # gradient_every: the equation as the sampled steps and the others read it (after
+        # init_state, so the operators it derives from the model are in the copies)
+        eqs = [(self.eq, step_fn)]
+        if S > 1:
+            eqs = [(eq, self._step_fn(compile_options, eq)) for eq in (
+                _map_grad_tensors(self.eq, lambda t: t.detach()),
+                _map_grad_tensors(self.eq, lambda t: t.detach() + float(S) * (t - t.detach())))]
         # The first steps run uncompiled while the fields pick up requires_grad
         # (SettledSteps): compiled, each would compile a graph of its own.
         settled = SettledSteps()
@@ -1737,7 +1847,8 @@ class SEMPropagator:
             else:
                 s_val = source_wavelet[n]
                 src = [p * s_val for p in source_spec]
-            step = step_fn if settled.compiled(n, state) else self.eq.step
+            eq_n, fn_n = eqs[-1] if n % S == 0 else eqs[0]
+            step = fn_n if settled.compiled(n, state) else eq_n.step
             old, state = state, step(state, src, self.dt)
             if sink is not None:
                 sink.after_step(old, state)
@@ -1748,19 +1859,26 @@ class SEMPropagator:
                                      * rec_W).sum(dim=1)
 
             if snap_at is not None and n in snap_at:
-                for i, lay in zip(recv, layouts):
-                    snaps[i].append(state[i].clone() if lay == "global" else
-                                    element_mean(self.eq.mesh, state[i]))
+                snaps.append(self._snapshot(state, recv, layouts))
 
         # (nrec, nt) per component -> (nt, nrec, ncomp), the FD layout.
         out = torch.stack([seis[i] for i in recv], -1).transpose(0, 1)
         if snap_at is None:
             return out
         if not snap_at:                       # snapshot_times=[]: none asked for
-            return out, state[recv[0]].new_zeros((0, len(recv), self.eq.mesh.n_global))
-        # (nsnap, ncomp, n_global), at the steps of snap_at in ascending order;
-        # an element-local field as the |J|-weighted mean at each shared node
-        return out, torch.stack([torch.stack(snaps[i], 0) for i in recv], 1)
+            one = self._snapshot(state, recv, layouts)
+            return out, one.new_zeros((0,) + tuple(one.shape))
+        # (nsnap, ncomp, n_global), at the steps of snap_at in ascending order
+        return out, torch.stack(snaps, 0)
+
+    def _snapshot(self, state, recv, layouts):
+        """One snapshot of ``state`` for :meth:`forward`, ``(ncomp, n_global)``: the
+        received fields, an element-local one as the |J|-weighted mean at each shared
+        node (``stack`` copies them). A subclass may snapshot other fields (the whole
+        Earth's, in :mod:`sweep.sem.globe`)."""
+        return torch.stack([state[i] if lay == "global" else
+                            element_mean(self.eq.mesh, state[i])
+                            for i, lay in zip(recv, layouts)], 0)
 
     def _snapshot_steps(self, every, times):
         """The steps to snapshot at, as a set, or ``None`` for no snapshots."""
@@ -1848,14 +1966,19 @@ class SEMPropagator:
         return (self._build_per_source_patterns(device, dtype),
                 torch.zeros(self.eq.mesh.n_global, dtype=dtype, device=device))
 
-    def _step_fn(self, compile_options):
+    def _step_fn(self, compile_options, eq=None):
         """``eq.step``, or its ``torch.compile`` wrapper cached on the
         propagator (per compile settings) so the compilation is paid once
         across calls. A compiler that cannot build the step (CPU with g++ < 10)
         warns once and leaves it uncompiled -- see
-        :func:`sweep._compile.compile_or_fallback`."""
+        :func:`sweep._compile.compile_or_fallback`. ``eq`` (another copy of the
+        equation, ``gradient_every``'s): its step, compiled afresh, not cached."""
         if compile_options is None or not compile_options.use_compile:
-            return self.eq.step
+            return (self.eq if eq is None else eq).step
+        if eq is not None:
+            return compile_or_fallback(eq.step, self._dev_dtype()[0],
+                                       f"the {type(eq).__name__} step", compile_options,
+                                       size=self.grid_label)
         key = astuple(compile_options)
         if getattr(self, "_compiled_step", None) is None or self._compiled_key != key:
             self._compiled_step = compile_or_fallback(

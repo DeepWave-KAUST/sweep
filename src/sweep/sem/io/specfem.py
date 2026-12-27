@@ -31,7 +31,8 @@ import torch
 
 
 class SpecfemUnsupported(NotImplementedError):
-    """A SPECFEM2D input this reader cannot reproduce, named in the message."""
+    """A SPECFEM input (SPECFEM2D, SPECFEM3D_GLOBE) its reader cannot reproduce, named in the
+    message."""
 
 
 # ---------------------------------------------------------------------------------------- #
