@@ -900,5 +900,5 @@ fp64): 30 minutes of record are about 22 minutes of computing on the GPU, in 8.5
   fp64 in the record and 2e-5 to 5e-5 in the gradients, as far as the CPU's own fp32 is.
 - **Gradients.** The tape of every step stays in memory without `checkpoint_chunk`: 54 MB a step
   at `nex = 8` in fp64. Pass `checkpoint_chunk` (about the square root of `nt`). The gradient with
-  TI elements runs uncompiled: Inductor (torch 2.11) fails on its backward with an assertion of its
-  own, sweep warns and gives the same result, slower.
+  TI elements, and in some runs the elastic one, is computed uncompiled: Inductor (torch 2.11) fails
+  on the backward with an assertion of its own, sweep warns and gives the same result, slower.

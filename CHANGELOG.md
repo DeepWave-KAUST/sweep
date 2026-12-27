@@ -610,7 +610,10 @@ and this project adheres to
   tape of its 24-element mesh fits no machine.
 - `torch.compile` on MPS (every SEM step): a kernel past Metal's 31 buffers is no longer
   generated. The whole Earth with attenuation or TI, and the gradient of the elastic one, fell
-  back to the uncompiled step; compiled they are 2 to 5 times faster on an M3 Max.
+  back to the uncompiled step; compiled they are 2 to 5 times faster on an M3 Max. The gradient
+  of `BiotVSSEM3DDeformed`, which compiles there now too, is written so that torch 2.11 compiles it
+  right on MPS (Inductor there adds a sum over the eight copies of a corner node eight times: 12%
+  off, without an error). CPU and CUDA are unchanged.
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
   each node); that reduction runs in int32 there.
