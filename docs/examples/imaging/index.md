@@ -71,6 +71,73 @@ modelling and LSRTM, and angle-domain common-image gathers.
 
     [:material-notebook-outline: Open notebook](../../notebooks/imaging/34_lsrtm_qp_vti_tti.ipynb)
 
+-   ![RTM Poynting](../../figures/gallery/116_rtm_poynting.png){ loading=lazy }
+
+    **RTM · Poynting-vector imaging condition**
+
+    ---
+
+    The low-frequency RTM artefact and the direction-weighted imaging condition
+    of Yoon & Marfurt (2006), written as a `register_gradient` callback: the
+    paper's gradient-model shot, then a stack over a hard contrast, where the
+    weight removes the artefact and also the weak reflectors it overlaps.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/116_rtm_poynting.ipynb)
+
+-   ![RTM up/down](../../figures/gallery/117_rtm_updown.png){ loading=lazy }
+
+    **RTM · up/down decomposition imaging condition**
+
+    ---
+
+    Liu et al. (2011): split the source and receiver fields into down- and
+    up-going parts and correlate only the opposite pairs, as a
+    `register_gradient` callback with a Hilbert transform along depth. Shows
+    the four terms one by one, the wide-angle energy the split keeps, the
+    de-primary condition of Fei et al. (2015), and the same callback on
+    `AcousticVTI` and `AcousticTTI`.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/117_rtm_updown.ipynb)
+
+-   ![Elastic RTM PP and PS](../../figures/gallery/118_rtm_elastic_pp_ps.png){ loading=lazy }
+
+    **Elastic RTM · PP and PS images (divergence and curl)**
+
+    ---
+
+    Yan and Sava (2008): separate the reconstructed elastic fields into P and S
+    with divergence and curl inside a `register_gradient` callback and
+    correlate the modes. Compares component and mode images, corrects the PS
+    polarity before the stack, and shows the crosstalk the separation keeps.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/118_rtm_elastic_pp_ps.ipynb)
+
+-   ![TI wave-mode separation](../../figures/gallery/119_ti_wave_mode_separation.png){ loading=lazy }
+
+    **Wave-mode separation · qP and qS in TI media**
+
+    ---
+
+    Divergence and curl leave the modes mixed in a TI medium. Three classic
+    fixes on `ElasticTTI2nd` snapshots: the Fourier polarisation projection of
+    Dellinger and Etgen (1990), the local space-domain operators of Yan and
+    Sava (2009), and the vector decomposition of Zhang and McMechan (2010).
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/119_ti_wave_mode_separation.ipynb)
+
+-   ![Low-rank wave-mode separation](../../figures/gallery/120_lowrank_wave_mode_separation.png){ loading=lazy }
+
+    **Wave-mode separation · low-rank operators for heterogeneous TI**
+
+    ---
+
+    Cheng and Fomel (2014): the position-dependent polarisation projection as a
+    Fourier integral operator, made cheap by a low-rank decomposition. Their
+    VTI-over-TTI example, the vector decomposition, and rank against accuracy
+    on a smoothly varying tilted model.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/120_lowrank_wave_mode_separation.ipynb)
+
 -   ![ADCIG](../../figures/gallery/16_adcig.png){ loading=lazy }
 
     **ADCIG · Poynting (custom backward)**
