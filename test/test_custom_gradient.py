@@ -8,10 +8,13 @@
   5. several shots in one call → summed over the shots (shared model) or kept
      per shot (per-shot model)
 """
+import gc
 import os
 import subprocess
 import sys
 import textwrap
+import warnings
+import weakref
 import functools
 
 import numpy as np
@@ -267,6 +270,87 @@ def test_imaging_under_no_grad():
         again = prop.imaging(wavelet, sources, receivers, models=[vp])["vp"]
     assert image.abs().max() > 0
     assert torch.equal(again, image)
+
+
+def _live_tensors():
+    gc.collect()
+    with warnings.catch_warnings():          # isinstance wakes deprecated lazy attributes
+        warnings.simplefilter("ignore")
+        return [o for o in gc.get_objects() if isinstance(o, torch.Tensor)]
+
+
+def _bytes_of_tensors_born_since(before):
+    """Bytes of the live tensors that are not in ``before`` (id -> weak
+    reference).  What the process held already is left out: in a test session
+    that is other tests' tensors, among them the placeholders torch.compile
+    keeps for every step it has compiled, which have no memory behind them,
+    may have symbolic shapes, and are dropped whenever its caches like."""
+    def born_since(o):
+        ref = before.get(id(o))
+        return ref is None or ref() is not o        # an id is reused once its tensor is gone
+
+    return sum(o.numel() * o.element_size() for o in _live_tensors() if born_since(o))
+
+
+@pytest.mark.parametrize("case", ["imaging", "gradient", "gradient_without_backward"])
+def test_the_full_tape_hooks_free_their_tape(case):
+    """Every imaging() call under memory=Full() kept its tape, and so did every
+    recorded forward of a gradient-mode registration, backward or not: the
+    hooks of register_multi_grad_hook hold the graph nodes they are registered
+    on, a cycle the collector cannot see.  AcousticTTI on 161x301 with nt=1300,
+    a call: 2.6 GB on MPS, so a 27-shot loop ran out of memory; on CUDA 5 MB
+    once the backward has run and the whole tape, 6.9 GB, when none has.
+    What is counted is the tensors Python still holds that the calls made:
+    each leaked step keeps some (all of its fields when no backward ran to
+    release them)."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    eq, prop = build(device)
+    xcorr = lambda fwd, adj, m, dt, h: fwd["h1"] * adj["h1"]
+    prop.register_gradient("vp", xcorr, mode="imaging" if case == "imaging" else "gradient")
+    vp, wavelet, sources, receivers = _acquisition(device)
+
+    def call():
+        if case == "imaging":
+            assert prop.imaging(wavelet, sources, receivers, models=[vp])["vp"].abs().max() > 0
+            return
+        model = vp.clone().requires_grad_(True)
+        record = prop(wavelet, sources, receivers, models=[model])
+        if case == "gradient":
+            record.square().sum().backward()
+            assert model.grad.abs().max() > 0
+
+    before = {id(o): weakref.ref(o) for o in _live_tensors()}
+    call()
+    after_one = _bytes_of_tensors_born_since(before)
+    for _ in range(3):
+        call()
+    assert _bytes_of_tensors_born_since(before) == after_one
+
+
+def test_two_recorded_forwards_before_their_backwards():
+    """Freeing the tape must not cost a graph whose backward has not run yet:
+    each of two forwards recorded before either backward gets its own
+    gradient."""
+    eq, prop = build("cpu")
+    prop.register_gradient("vp", standard_imaging(eq), mode="gradient")
+    vp, wavelet, sources, receivers = _acquisition()
+    other = torch.as_tensor([[[14, 2]]])
+
+    def recorded(src):
+        model = vp.clone().requires_grad_(True)
+        return model, prop(wavelet, src, receivers, models=[model]).square().sum()
+
+    alone = []
+    for src in (sources, other):
+        model, loss = recorded(src)
+        loss.backward()
+        alone.append(model.grad)
+    (m0, l0), (m1, l1) = recorded(sources), recorded(other)
+    gc.collect()
+    l1.backward()
+    l0.backward()
+    assert _rel(alone[0], alone[1]) > 0.1
+    assert torch.equal(m0.grad, alone[0]) and torch.equal(m1.grad, alone[1])
 
 
 _RAISE_THEN_EXIT = textwrap.dedent("""
