@@ -1,17 +1,20 @@
-"""Quad9 meshes with explicit connectivity.
+"""Quad9 and Hex27 meshes with explicit connectivity.
 
-The structured meshes (:mod:`.quad9`) number their elements and nodes by row
-and column, and parts of the solver read that layout directly. A mesh whose
-element columns do not line up from one row to the next -- a doubling layer,
-where two elements sit above one, or a mesh read from a file -- carries its
-connectivity instead: the GLL node numbering (``ibool``), the element across
-each face, and the elements on each side of the domain.
+The structured meshes (:mod:`.quad9`, :mod:`.hex27`) number their elements and
+nodes by row and column, and parts of the solver read that layout directly. A
+mesh whose element columns do not line up from one row to the next -- a
+doubling layer, where two elements sit above one (four above one in 3-D), or a
+mesh read from a file -- carries its connectivity instead: the GLL node
+numbering (``ibool``), the element across each face, and the elements on each
+side of the domain.
 
 By default the elements are upright: local ξ runs towards +x and η towards +z
 (down) in every element, so that a face on the domain boundary is the element's
 face of that side, as on the structured meshes (the top boundary is made of the
 elements' top faces, and so on), and the domain is the box the sides bound.
-Interior faces may join any two faces. ``upright=False`` takes elements turned
+Interior faces may join any two faces. A hexahedral mesh is upright too, with η
+towards +y and the last local axis towards +z; its interior faces may join in any
+orientation. In 2-D ``upright=False`` takes elements turned
 any way (a mesh read from a file: Gmsh, SPECFEM2D's external meshes), only
 requiring a positive Jacobian, and a domain of any shape; its boundary has no
 sides, only the faces with no neighbour and the named sets of them the caller
@@ -26,10 +29,13 @@ layer) reads these sets and runs on either kind of mesh.
 
 The node numbering is topological. Corner vertices are numbered once, the
 interior nodes of each edge once (in one direction along the edge, from its
-lower-numbered vertex), and the interior nodes of each element once; nodes are
-then renumbered in the order the elements first reach them. The copies of a
-node in different elements must agree in their coordinates, which the build
-checks: two elements that share a face must share its middle control node.
+lower-numbered vertex), the interior nodes of each face of a hexahedron once
+(on axes that start at its lowest-numbered vertex and run first towards the
+lower-numbered of that vertex's two neighbours on the face), and the interior
+nodes of each element once; nodes are then renumbered in the order the elements
+first reach them. The copies of a node in different elements must agree in
+their coordinates, which the build checks: two elements that share a face must
+share its control nodes.
 """
 
 from __future__ import annotations
@@ -40,10 +46,12 @@ from typing import ClassVar
 import numpy as np
 import torch
 
+from .hex8 import BoundaryFaces
 from .nodes import first_copy_slot, node_values
 from .quad4 import BoundaryEdges
 
 from ..basis.gll import gll_nodes_weights, lagrange_derivative_matrix
+from ..basis.hex27 import evaluate_hex27_jacobian, evaluate_hex27_map
 from ..basis.quad9 import evaluate_q2_jacobian, evaluate_q2_map
 
 # Element faces in the order of ``neighbors``' columns, and each face's two corners in
@@ -70,8 +78,31 @@ class UprightMeshRequired(ValueError):
     way (``upright=False``)."""
 
 
+class _ExplicitConnectivity:
+    """What the two conforming meshes share: no rows and columns to read."""
+
+    structured: ClassVar[bool] = False
+
+    @property
+    def ngll(self) -> int:
+        return self.n_order + 1
+
+    @property
+    def n_elements(self) -> int:
+        return int(self.ibool.shape[0])
+
+    def __getattr__(self, name):
+        # only reached for attributes the instance does not have
+        if name in _STRUCTURED_ONLY:
+            raise StructuredMeshRequired(
+                f"this part of sweep.sem reads the mesh's element rows and columns "
+                f"({name!r}); a mesh with explicit connectivity (doubling layers) has none. "
+                f"See 'Doubling layers' in the SEM user guide for what runs on one.")
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+
 @dataclass
-class ConformingQuad9Mesh:
+class ConformingQuad9Mesh(_ExplicitConnectivity):
     """A conforming Q2 mesh of quadrilaterals with explicit connectivity: upright
     (``upright``) or turned any way.
 
@@ -120,16 +151,6 @@ class ConformingQuad9Mesh:
     # local ξ towards +x and η towards +z in every element, the domain a box
     upright: bool = True
 
-    structured: ClassVar[bool] = False
-
-    @property
-    def ngll(self) -> int:
-        return self.n_order + 1
-
-    @property
-    def n_elements(self) -> int:
-        return int(self.ibool.shape[0])
-
     @property
     def dx_e(self) -> float:
         return self.dx_band
@@ -138,14 +159,62 @@ class ConformingQuad9Mesh:
     def dz_e(self) -> float:
         return self.dz_band
 
-    def __getattr__(self, name):
-        # only reached for attributes the instance does not have
-        if name in _STRUCTURED_ONLY:
-            raise StructuredMeshRequired(
-                f"this part of sweep.sem reads the mesh's element rows and columns "
-                f"({name!r}); a mesh with explicit connectivity (doubling layers) has none. "
-                f"See 'Doubling layers' in the SEM user guide for what runs on one.")
-        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+@dataclass
+class ConformingHex27Mesh(_ExplicitConnectivity):
+    """A conforming Q2 mesh of upright hexahedra with explicit connectivity: the 3-D
+    :class:`ConformingQuad9Mesh`. The geometry fields are those of
+    :class:`~sweep.sem.mesh.hex27.Hex27Mesh`, with the same shapes and meanings;
+    ``nex``/``ney``/``nez`` do not exist (reading them raises
+    :class:`StructuredMeshRequired`).
+    """
+
+    n_order: int
+    x_max: float                      # bounding box; the mesh starts at x = y = 0
+    y_max: float
+    z_max: float
+
+    xi: torch.Tensor                  # (ngll,)
+    w_ref: torch.Tensor               # (ngll,)
+    deriv: torch.Tensor               # (ngll, ngll)
+
+    control_xyz: torch.Tensor         # (E, 3, 3, 3, 3) Q2 control nodes, (γ, η, ξ, xyz)
+    inv_J: torch.Tensor               # (E, ngll, ngll, ngll, 3, 3)
+    det_J: torch.Tensor               # (E, ngll, ngll, ngll)
+    w_jac: torch.Tensor               # (E, ngll, ngll, ngll)
+
+    ibool: torch.Tensor               # (E, ngll, ngll, ngll) int64
+    x_global: torch.Tensor            # (n_global,)
+    y_global: torch.Tensor
+    z_global: torch.Tensor
+    n_global: int
+
+    x_e: torch.Tensor                 # (E, ngll, ngll, ngll)
+    y_e: torch.Tensor
+    z_e: torch.Tensor
+
+    corners: torch.Tensor             # (E, 8) int64 vertex numbers, corner 4 c_γ + 2 c_η + c_ξ
+    neighbors: torch.Tensor           # (E, 6) int64 element across each face of FACES3; -1 none
+    boundary: BoundaryFaces           # the elements on each side, by their face of that side
+
+    # the absorbing layers' element width, depth and height (see ConformingQuad9Mesh)
+    dx_band: float
+    dy_band: float
+    dz_band: float
+
+    layer: torch.Tensor | None = None
+
+    @property
+    def dx_e(self) -> float:
+        return self.dx_band
+
+    @property
+    def dy_e(self) -> float:
+        return self.dy_band
+
+    @property
+    def dz_e(self) -> float:
+        return self.dz_band
 
 
 def is_conforming(mesh) -> bool:
@@ -416,11 +485,300 @@ def conforming_quad9(
     )
 
 
-def as_conforming(mesh, *, dx_band: float | None = None,
-                  dz_band: float | None = None) -> ConformingQuad9Mesh:
-    """The same elements as the structured Quad9 ``mesh``, numbered as a conforming
-    mesh -- for checking that the general code paths agree with the structured ones."""
+# --------------------------------------------------------------------------------------- #
+# Hex27
+# --------------------------------------------------------------------------------------- #
+# Element faces in the order of ``neighbors``' columns, each the face where one local axis
+# (0 γ, 1 η, 2 ξ: ibool's dimensions 1, 2, 3) is at its first (0) or last (1) node.
+FACES3 = ("top", "bottom", "front", "back", "left", "right")
+_FACE3 = ((0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1))
+# the physical coordinate each local axis runs along (γ: z, η: y, ξ: x), as xyz indices
+_AXIS_COORD = (2, 1, 0)
+
+
+def _corner3(ends) -> int:
+    """The corner (``corners``' column) at the local axis ends ``(γ, η, ξ)``, each 0/1."""
+    return 4 * ends[0] + 2 * ends[1] + ends[2]
+
+
+def _face3_corners(axis: int, end: int) -> np.ndarray:
+    """``(2, 2)`` corners of the face ``axis = end``, indexed by the ends of its two
+    free axes (in ibool's order)."""
+    b, c = (d for d in range(3) if d != axis)
+    out = np.empty((2, 2), dtype=np.int64)
+    for eb in (0, 1):
+        for ec in (0, 1):
+            ends = [0, 0, 0]
+            ends[axis], ends[b], ends[c] = end, eb, ec
+            out[eb, ec] = _corner3(ends)
+    return out
+
+
+def _hex_edges():
+    """The 12 edges: ``(axis, b, end_b, c, end_c, first corner, last corner)``, the edge
+    running along ``axis`` with the other two axes at the given ends."""
+    out = []
+    for a in range(3):
+        b, c = (d for d in range(3) if d != a)
+        for eb in (0, 1):
+            for ec in (0, 1):
+                ends = [0, 0, 0]
+                ends[b], ends[c] = eb, ec
+                lo = _corner3(ends)
+                ends[a] = 1
+                out.append((a, b, eb, c, ec, lo, _corner3(ends)))
+    return tuple(out)
+
+
+_EDGES3 = _hex_edges()
+
+
+def conforming_hex27(
+    control_xyz: torch.Tensor,
+    corners: torch.Tensor | np.ndarray | None = None,
+    *,
+    n_order: int = 4,
+    dx_band: float | None = None,
+    dy_band: float | None = None,
+    dz_band: float | None = None,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cpu",
+) -> ConformingHex27Mesh:
+    """Build a :class:`ConformingHex27Mesh` from each element's Q2 control nodes.
+
+    Parameters
+    ----------
+    control_xyz
+        ``(E, 3, 3, 3, 3)``: ``control_xyz[e, k, i, j]`` is the (x, y, z) of control
+        node (k, i, j) of element ``e``, ``k`` down the element (γ), ``i`` along y
+        (η) and ``j`` along x (ξ), as in
+        :func:`~sweep.sem.mesh.hex27.hex27_from_control_nodes`. The elements must
+        be upright (``x`` grows with ``j``, ``y`` with ``i``, ``z`` with ``k``).
+    corners
+        ``(E, 8)`` vertex numbers of the corners, corner ``4 c_γ + 2 c_η + c_ξ``
+        at the ends ``c`` (0 first, 1 last) of the three axes; matched from the
+        corner coordinates when ``None``.
+    dx_band, dy_band, dz_band
+        The absorbing layers' element width, depth and height; by default the
+        narrowest element on the left side, the shallowest along y on the front
+        side and the shortest on the bottom.
+    """
+    control_xyz = torch.as_tensor(control_xyz)
+    if control_xyz.ndim != 5 or tuple(control_xyz.shape[1:]) != (3, 3, 3, 3):
+        raise ValueError(f"control_xyz must have shape (E, 3, 3, 3, 3), got "
+                         f"{tuple(control_xyz.shape)}")
+    n_el = int(control_xyz.shape[0])
+    c64 = control_xyz.detach().cpu().double().numpy()
+    ck = [2 * ((c >> 2) & 1) for c in range(8)]
+    ci = [2 * ((c >> 1) & 1) for c in range(8)]
+    cj = [2 * (c & 1) for c in range(8)]
+    cpts = c64[:, ck, ci, cj]                                        # (E, 8, 3)
+    lo_c = np.array([e[5] for e in _EDGES3])
+    hi_c = np.array([e[6] for e in _EDGES3])
+    edge_len = np.linalg.norm(cpts[:, hi_c] - cpts[:, lo_c], axis=-1)       # (E, 12)
+    h_min = float(edge_len.min())
+    if not h_min > 0.0:
+        raise ValueError("an element has two corners at the same point")
+    tol = 1e-6 * h_min
+
+    # upright elements: each edge runs up its own coordinate
+    coord = np.array([_AXIS_COORD[e[0]] for e in _EDGES3])
+    run = (np.take_along_axis(cpts[:, hi_c], coord[None, :, None], 2)[..., 0]
+           - np.take_along_axis(cpts[:, lo_c], coord[None, :, None], 2)[..., 0])
+    bad = ~(run > 0).all(1)
+    if bad.any():
+        e = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"element {e} is not upright (corners {cpts[e].tolist()}): local ξ must run "
+            f"towards +x, η towards +y and γ towards +z (down) in every element")
+
+    if corners is None:
+        corners_np = _match_vertices(cpts.reshape(-1, 3), tol).reshape(n_el, 8)
+    else:
+        corners_np = np.asarray(torch.as_tensor(corners).cpu(), dtype=np.int64)
+        if corners_np.shape != (n_el, 8):
+            raise ValueError(f"corners must have shape ({n_el}, 8), got {corners_np.shape}")
+        _, corners_np = np.unique(corners_np, return_inverse=True)
+        corners_np = corners_np.reshape(n_el, 8).astype(np.int64)
+    n_vert = int(corners_np.max()) + 1
+    vpos = np.zeros((n_vert, 3))
+    vpos[corners_np.reshape(-1)] = cpts.reshape(-1, 3)
+    off = np.abs(vpos[corners_np] - cpts).max()
+    if off > tol:
+        raise ValueError(f"two corners numbered as one vertex are {off:.3g} apart")
+
+    # edges: (E, 12) by their two vertices
+    va, vb = corners_np[:, lo_c], corners_np[:, hi_c]
+    if (va == vb).any():
+        raise ValueError("an element edge joins a vertex to itself")
+    ekey = np.minimum(va, vb) * n_vert + np.maximum(va, vb)
+    edge_keys, edge_id = np.unique(ekey.reshape(-1), return_inverse=True)
+    edge_id = edge_id.reshape(n_el, 12)
+    n_edge = edge_keys.size
+
+    # faces: (E, 6) by their four vertices
+    fcorn = [_face3_corners(a, e) for a, e in _FACE3]
+    fverts = np.stack([corners_np[:, fc.reshape(-1)] for fc in fcorn], 1)       # (E, 6, 4)
+    fkey = np.sort(fverts, axis=-1).reshape(-1, 4)
+    face_keys, face_id, face_count = np.unique(fkey, axis=0, return_inverse=True,
+                                               return_counts=True)
+    face_id = face_id.reshape(n_el, 6)
+    if (face_count > 2).any():
+        k = face_keys[np.flatnonzero(face_count > 2)[0]].tolist()
+        raise ValueError(f"the face with vertices {k} belongs to more than two elements")
+    n_face = face_keys.shape[0]
+
+    # provisional node numbers: vertices, edge interiors, face interiors, element interiors
+    n, ng = n_order, n_order + 1
+    m = n - 1
+    base_e, base_f = n_vert, n_vert + n_edge * m
+    base_i = base_f + n_face * m * m
+    prov = np.empty((n_el, ng, ng, ng), dtype=np.int64)
+    if m > 0:
+        r = np.arange(m)
+        prov[:, 1:-1, 1:-1, 1:-1] = (base_i + np.arange(n_el)[:, None, None, None] * m ** 3
+                                     + r[None, :, None, None] * m * m
+                                     + r[None, None, :, None] * m + r[None, None, None, :])
+        pos = np.arange(1, n)
+        P, Q = pos[:, None], pos[None, :]                   # along the face's free axes
+        rows = np.arange(n_el)
+        for f, (a, e) in enumerate(_FACE3):
+            V = fverts[:, f]                                # (E, 4): (end_b, end_c) row-major
+            k0 = V.argmin(1)
+            p0, q0 = k0 // 2, k0 % 2
+            along_q = V[rows, 2 * p0 + 1 - q0] < V[rows, 2 * (1 - p0) + q0]
+            dp = np.where((p0 == 0)[:, None, None], P[None], n - P[None])
+            dq = np.where((q0 == 0)[:, None, None], Q[None], n - Q[None])
+            s_, t_ = (np.where(along_q[:, None, None], dq, dp),
+                      np.where(along_q[:, None, None], dp, dq))
+            sl = [slice(None)] * 4
+            sl[a + 1] = 0 if e == 0 else n
+            prov[tuple(sl)][:, 1:-1, 1:-1] = (base_f + face_id[:, f, None, None] * m * m
+                                             + (s_ - 1) * m + (t_ - 1))
+        for slot, (a, b, eb, c, ec, lo, hi) in enumerate(_EDGES3):
+            k = np.where((va[:, slot] > vb[:, slot])[:, None], n - pos[None, :], pos[None, :])
+            sl = [slice(None)] * 4
+            sl[b + 1], sl[c + 1], sl[a + 1] = (0 if eb == 0 else n), (0 if ec == 0 else n), \
+                slice(1, n)
+            prov[tuple(sl)] = base_e + edge_id[:, slot, None] * m + (k - 1)
+    for c in range(8):
+        prov[:, ck[c] // 2 * n, ci[c] // 2 * n, cj[c] // 2 * n] = corners_np[:, c]
+    ibool_np, n_global = _first_appearance(prov)
+
+    # geometry at the GLL nodes
+    control = control_xyz.to(dtype=dtype, device=device)
+    xi, w_ref = gll_nodes_weights(n_order, dtype=dtype, device=device)
+    deriv = lagrange_derivative_matrix(xi)
+    phys = evaluate_hex27_map(control, xi, xi, xi)                 # (E, ng, ng, ng, 3)
+    _, inv_J, det_J = evaluate_hex27_jacobian(control, xi, xi, xi)
+    if (det_J <= 0).any():
+        bad_at = (det_J <= 0).nonzero(as_tuple=False)[0].tolist()
+        raise ValueError(f"Negative or zero Jacobian determinant at element/GLL {bad_at} -- "
+                         "element is inverted or degenerate")
+    w3 = w_ref[:, None, None] * w_ref[None, :, None] * w_ref[None, None, :]
+    w_jac = w3 * det_J
+    x_e, y_e, z_e = (phys[..., d].contiguous() for d in range(3))
+
+    # the copies of every node must agree (float64, whatever the mesh dtype), a chunk of
+    # elements at a time: the first copy of each node sets it
+    xi64, _ = gll_nodes_weights(n_order, dtype=torch.float64)
+    ref = np.zeros((n_global, 3))
+    seen = np.zeros(n_global, dtype=bool)
+    worst, worst_at = 0.0, -1
+    step = max(1, 2 ** 18 // ng ** 3)
+    for e0 in range(0, n_el, step):
+        p64 = evaluate_hex27_map(torch.from_numpy(c64[e0:e0 + step]), xi64, xi64,
+                                 xi64).numpy().reshape(-1, 3)
+        ib = ibool_np[e0:e0 + step].reshape(-1)
+        new = ~seen[ib]
+        ref[ib[new][::-1]] = p64[new][::-1]                        # the first copy wins
+        seen[ib] = True
+        dev_ = np.abs(p64 - ref[ib]).max(-1)
+        if dev_.max() > worst:
+            worst, worst_at = float(dev_.max()), e0 + int(np.argmax(dev_)) // ng ** 3
+    if worst > tol:
+        raise ValueError(
+            f"element {worst_at} places a shared GLL node {worst:.3g} away from another "
+            f"element's copy: the mesh is not conforming (elements sharing a face must share "
+            f"its control nodes)")
+
+    ibool = torch.as_tensor(ibool_np, dtype=torch.long, device=device)
+    x_global, y_global, z_global = node_values(first_copy_slot(ibool, n_global),
+                                               x_e, y_e, z_e)
+
+    # neighbours and the boundary
+    owner = np.full((n_face, 2), -1, dtype=np.int64)
+    flat_face = face_id.reshape(-1)
+    order = np.argsort(flat_face, kind="stable")
+    starts = np.searchsorted(flat_face[order], np.arange(n_face))
+    slot = np.arange(order.size) - starts[flat_face[order]]
+    owner[flat_face[order], slot] = order // 6
+    other = np.where(owner[face_id, 0] == np.arange(n_el)[:, None],
+                     owner[face_id, 1], owner[face_id, 0])
+    neighbors = torch.as_tensor(other, dtype=torch.long, device=device)
+
+    # a side face is flat, and on the domain's side when its nine control nodes are
+    lo_xyz, hi_xyz = c64.reshape(-1, 3).min(0), c64.reshape(-1, 3).max(0)
+    if abs(lo_xyz[0]) > tol or abs(lo_xyz[1]) > tol:
+        raise ValueError(f"the mesh must start at x = y = 0 (it starts at "
+                         f"{lo_xyz[:2].tolist()})")
+    sides = {}
+    for f, name in enumerate(FACES3):
+        elems = np.flatnonzero(other[:, f] < 0)
+        a, e = _FACE3[f]
+        if name != "top" and elems.size:
+            d = _AXIS_COORD[a]
+            sl = [elems] + [slice(None)] * 3 + [d]
+            sl[a + 1] = 0 if e == 0 else 2
+            at = c64[tuple(sl)].reshape(elems.size, -1) - (lo_xyz[d] if e == 0 else hi_xyz[d])
+            if np.abs(at).max() > tol:
+                el = int(elems[np.argmax(np.abs(at).max(-1))])
+                raise ValueError(
+                    f"element {el}'s {name} face has no neighbour but is off the domain's "
+                    f"{name} side: the mesh has a hole or a face that does not conform")
+        sides[name] = torch.as_tensor(elems, dtype=torch.long, device=device)
+    boundary = BoundaryFaces(**sides)
+
+    def extent(side, a, default):
+        el = sides[side].cpu().numpy()
+        if not el.size:
+            return default
+        d = _AXIS_COORD[a]
+        sl0, sl1 = [el] + [slice(None)] * 3 + [d], [el] + [slice(None)] * 3 + [d]
+        sl0[a + 1], sl1[a + 1] = 0, 2
+        return float((c64[tuple(sl1)] - c64[tuple(sl0)]).min())
+
+    if dx_band is None:
+        dx_band = extent("left", 2, h_min)
+    if dy_band is None:
+        dy_band = extent("front", 1, h_min)
+    if dz_band is None:
+        dz_band = extent("bottom", 0, h_min)
+
+    return ConformingHex27Mesh(
+        n_order=n_order, x_max=float(x_global.max().item()),
+        y_max=float(y_global.max().item()), z_max=float(z_global.max().item()),
+        xi=xi, w_ref=w_ref, deriv=deriv, control_xyz=control,
+        inv_J=inv_J, det_J=det_J, w_jac=w_jac,
+        ibool=ibool, x_global=x_global, y_global=y_global, z_global=z_global,
+        n_global=n_global, x_e=x_e, y_e=y_e, z_e=z_e,
+        corners=torch.as_tensor(corners_np, dtype=torch.long, device=device),
+        neighbors=neighbors, boundary=boundary,
+        dx_band=float(dx_band), dy_band=float(dy_band), dz_band=float(dz_band),
+    )
+
+
+def as_conforming(mesh, *, dx_band: float | None = None, dy_band: float | None = None,
+                  dz_band: float | None = None):
+    """The same elements as the structured Quad9 or Hex27 ``mesh``, numbered as a
+    conforming mesh -- for checking that the general code paths agree with the
+    structured ones."""
     dx = float(mesh.dx_e) if dx_band is None else dx_band
     dz = float(mesh.dz_e) if dz_band is None else dz_band
+    if mesh.ibool.dim() == 4:
+        dy = float(mesh.dy_e) if dy_band is None else dy_band
+        return conforming_hex27(mesh.control_xyz, n_order=mesh.n_order, dx_band=dx,
+                                dy_band=dy, dz_band=dz, dtype=mesh.xi.dtype,
+                                device=mesh.xi.device)
     return conforming_quad9(mesh.control_xy, n_order=mesh.n_order, dx_band=dx, dz_band=dz,
                             dtype=mesh.xi.dtype, device=mesh.xi.device)

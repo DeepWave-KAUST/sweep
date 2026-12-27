@@ -373,7 +373,11 @@ class FluidSolidInterface3D:
     def detect(cls, mesh, fluid) -> "FluidSolidInterface3D":
         """Every face between a fluid element (``fluid``, ``(E,)`` bool) and a solid one,
         from the structured ``(nez, ney, nex)`` element grid; the two sides must see the
-        same global nodes in the same order."""
+        same global nodes in the same order. A mesh with explicit connectivity names
+        each element's neighbours instead (:meth:`_detect_conforming`)."""
+        from .mesh.conforming import is_conforming
+        if is_conforming(mesh):
+            return cls._detect_conforming(mesh, fluid)
         dev = mesh.ibool.device
         ids = torch.arange(mesh.n_elements, device=dev).reshape(mesh.nez, mesh.ney, mesh.nex)
         fl = fluid.reshape(mesh.nez, mesh.ney, mesh.nex)
@@ -398,13 +402,53 @@ class FluidSolidInterface3D:
                 idx.append(node)
                 w.append(weight)
                 n.append(normal)
+        return cls._collect(mesh, idx, w, n)
+
+    @classmethod
+    def _collect(cls, mesh, idx, w, n) -> "FluidSolidInterface3D":
         if not idx:
+            dev = mesh.ibool.device
             empty = torch.zeros((0, mesh.ngll ** 2), dtype=torch.long, device=dev)
             z = torch.zeros((0, mesh.ngll ** 2), dtype=mesh.x_e.dtype, device=dev)
             return cls(empty, z, z, z, z, mesh.n_global)
         n = torch.cat(n)
         return cls(torch.cat(idx), torch.cat(w), n[..., 0], n[..., 1], n[..., 2],
                    mesh.n_global)
+
+    @classmethod
+    def _detect_conforming(cls, mesh, fluid) -> "FluidSolidInterface3D":
+        """:meth:`detect` on a mesh with explicit connectivity: each fluid element's faces
+        whose neighbour (``mesh.neighbors``) is solid, on the fluid element's metric. The
+        solid side may meet the face with another of its faces and in another orientation
+        (a doubling brick's slanted faces): its face towards the fluid element must hold
+        the same global nodes."""
+        from .mesh.conforming import _FACE3
+        nb = mesh.neighbors
+        fluid = fluid.reshape(-1).to(nb.device)
+        cen = torch.stack([c.flatten(1).mean(1) for c in (mesh.x_e, mesh.y_e, mesh.z_e)], -1)
+        idx, w, n = [], [], []
+        for f, (a, e) in enumerate(_FACE3):
+            nbr = nb[:, f]
+            fl = torch.nonzero((nbr >= 0) & fluid & ~fluid[nbr.clamp(min=0)]).reshape(-1)
+            if fl.numel() == 0:
+                continue
+            sol = nbr[fl]
+            node, weight, normal = _hex_face(mesh, fl, 2 - a, -1 if e == 0 else 1)
+            back = (nb[sol] == fl[:, None]).long().argmax(1)     # the solid's face to fl
+            for g in torch.unique(back).tolist():
+                sel = back == g
+                a2, e2 = _FACE3[g]
+                other = _hex_face(mesh, sol[sel], 2 - a2, -1 if e2 == 0 else 1)[0]
+                if not torch.equal(node[sel].sort(1).values, other.sort(1).values):
+                    raise ValueError("fluid/solid faces do not pair node-for-node")
+            toward = ((cen[sol] - cen[fl])[:, None, :] * normal).sum(-1)
+            if bool((toward <= 0).any()):
+                raise ValueError("a fluid-solid face normal does not point from the fluid "
+                                 "toward the solid (inverted element?)")
+            idx.append(node)
+            w.append(weight)
+            n.append(normal)
+        return cls._collect(mesh, idx, w, n)
 
     @property
     def n_face(self) -> int:

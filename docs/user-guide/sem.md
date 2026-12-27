@@ -321,9 +321,13 @@ The widths are checked when the solver is built:
 
 - They are powers of two, and neighbouring layers are equal or a factor of two apart.
 - The element columns across the padded model (the model's and the absorbing pads') are a
-  multiple of four times the narrower width at every doubling, and of the widest width. When
-  they are not, the error says which; change `nx` or `abcn`.
-- A layer wider than both its neighbours has bricks at both ends and needs two rows or more.
+  multiple of four times the narrower width at every doubling, and of the widest width; in
+  3-D the elements along y too. When they are not, the error says which; change `nx`, `ny` or
+  `abcn`.
+- A doubling takes one row of the wider layer in 2-D and two in 3-D, so a layer wider than
+  both its neighbours, with bricks at both ends, needs two rows or more in 2-D and four in
+  3-D. `suggest_grading(coarsen=True)` widens a layer too thin for its doublings one step
+  less.
 
 What changes, and what does not:
 
@@ -360,6 +364,25 @@ the uniform mesh's to 1.6e-4 (acoustic), 3.5e-5 (elastic) and 8.2e-5 (velocity-s
 differences to 1.1e-12 after Richardson extrapolation, and boundary saving and checkpointing
 give the full-storage gradient to 1e-13.
 
+**In 3-D** a doubling widens the elements along x in one element row and along y in the next.
+The first row is the 2-D brick drawn out along y, over the narrow elements' width; the second
+is the same brick across y, drawn out along x over the wide elements' width. Under every
+4 x 4 narrow elements, 36 elements in the two rows end on 2 x 2 wide ones, and every node is
+shared (a node is in up to twelve elements). Where a layer is half as wide as the one above,
+the two rows come in the other order, upside down. `test/sem/test_sem_doubling3d.py` repeats
+the 2-D checks: the patch test on curved layers (residuals 5e-16 to 9e-16 of the boundary's),
+the elements filling the box and each of its sides once, and one node per position. In a
+reflecting box of one medium the records match the uniform mesh's to 3.4e-5 (acoustic),
+5.5e-4 (velocity-stress) and 2.8e-4 (displacement) at 6 Hz; the difference grows with the
+frequency (6.0e-4 and 1.2e-2 at 12 Hz). With absorbing layers the band in a wide layer has one
+wide element for two narrow ones and absorbs differently: 1.9e-3 at 8 Hz with `abcn=8`
+against 1.0e-4 with `abcn=16` (acoustic). The gradient matches central differences to
+1.3e-12 (Richardson), and boundary saving and checkpointing give the full-storage gradient to
+1e-15. In notebook 63 (49 x 65 x 65 nodes of 10 m, sediments over rock at 3600 and
+4800 m/s, the velocity-stress class) the doubled mesh has 11988 elements instead of 28512
+and runs a shot in 1.1 s instead of 2.6 s on an RTX 6000 Ada (`impl='c'`), with records
+3.7e-4 from the uniform mesh's.
+
 Every 2-D class that takes a curved mesh runs on a doubled one with `impl='eager'`: with
 topography, the C-PML, boundary saving and checkpointing, shot batches and per-shot models,
 illumination, strain and rotation receivers, moment-tensor sources, float32 and
@@ -369,10 +392,22 @@ kernels (`impl='c'`) take the bricks as any other elements: on a doubled mesh th
 and gradient are eager's to 1e-5 in float32, with boundary saving and checkpointing,
 illumination, strain and rotation receivers, stress sources and shot batches. The 2-D Biot
 classes are the exception: their kernels keep four copies of a node, and a brick's corners
-are in six elements, so `impl=None` runs them on eager and `impl='c'` refuses. Not yet: 3-D,
-plane-wave incidence, `return_wavefield` and the multi-GPU decomposition (`sweep.sem.dd`
-cuts the mesh into strips of element columns, which a doubled mesh does not have). They
-refuse a doubled mesh by name.
+are in six elements, so `impl=None` runs them on eager and `impl='c'` refuses.
+
+In 3-D every class that takes a curved mesh runs on a doubled one with `impl='eager'`, and on
+any Hex27 mesh with explicit connectivity (`ConformingHex27Mesh`; shuffling a structured
+mesh's elements gives its records and gradient to 1e-15). On `impl='c'` the velocity-stress
+classes (isotropic, VTI, TTI and viscoelastic) and the displacement class give eager's
+float64 records to 5e-7 to 2e-6 and its gradients to float32 round-off, as eager in float32
+does; so does the acoustic class without absorbing layers (`abcn=0`). Two classes run on
+eager with `impl=None` and refuse `impl='c'`: the acoustic class with a C-PML, whose CUDA
+route is the multi-GPU decomposition's strip driver even on one GPU, and the Biot class,
+whose kernels take a node's flux copies in four groups by their count (1, 2, 4 or 8 on a
+structured mesh) where a doubled mesh has seven.
+
+Not yet: plane-wave incidence (2-D), `return_wavefield` and the multi-GPU decomposition
+(`sweep.sem.dd` cuts the mesh into strips of element columns, which a doubled mesh does not
+have). They refuse a doubled mesh by name.
 
 ## SPECFEM2D input
 

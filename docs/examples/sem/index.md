@@ -268,7 +268,7 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     `suggest_grading(coarsen=True)` widens the elements with the wave speed, joined by rows of
     doubling bricks: the same records with fewer elements, a gradient on the model grid, and
-    the time step kept.
+    the time step kept; in 3-D, along x and then along y.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/63_sem_doubling_layers.ipynb)
 
