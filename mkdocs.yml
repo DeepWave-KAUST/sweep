@@ -225,6 +225,11 @@ nav:
               - Reflection FWI · RWI gradient: notebooks/imaging/32_rwi_acoustic_vs_lsrtm_gradient.ipynb
               - Elastic · Born, LSRTM, RWI gradient: notebooks/imaging/45_lsrtm_elastic.ipynb
               - Pure-qP VTI / TTI · Born, LSRTM: notebooks/imaging/34_lsrtm_qp_vti_tti.ipynb
+              - RTM · Poynting-vector imaging condition: notebooks/imaging/114_rtm_poynting.ipynb
+              - RTM · up/down decomposition imaging condition: notebooks/imaging/115_rtm_updown.ipynb
+              - Elastic RTM · PP and PS images (divergence and curl): notebooks/imaging/116_rtm_elastic_pp_ps.ipynb
+              - Wave-mode separation · qP and qS in TI media: notebooks/imaging/117_ti_wave_mode_separation.ipynb
+              - Wave-mode separation · low-rank operators for heterogeneous TI: notebooks/imaging/118_lowrank_wave_mode_separation.ipynb
               - ADCIG · Poynting (custom backward): notebooks/imaging/16_adcig.ipynb
               - ADCIG · space-lag (2D & 3D): notebooks/imaging/22_adcig_space_lag.ipynb
           - HPC:
