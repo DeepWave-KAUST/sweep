@@ -26,6 +26,19 @@ and this project adheres to
   warning compile too. The gradient of `BiotVSSEM3DDeformed`, one of them, is written so that torch
   2.11 compiles it right on MPS (Inductor there adds a sum over the eight copies of a corner node
   eight times). CPU and CUDA are unchanged.
+- `impl='eager'`, `memory=Full()`: an `imaging()` call, and a recorded forward
+  of a `register_gradient(mode='gradient')` condition, kept its autograd tape
+  after it returned, so a loop over shots grew until the memory ran out. The
+  per-step hooks came from `torch.autograd.graph.register_multi_grad_hook`,
+  whose hooks keep the graph nodes they sit on, a cycle the garbage collector
+  cannot see. Each targeted field now takes a plain tensor hook, which holds
+  nothing of the graph. `AcousticTTI`, 161 x 301, `nt=1300`, one shot a call:
+  on MPS every call kept 2.6 GB; on CUDA a call kept 5 MB once its backward
+  had run and the whole tape, 6.9 GB, when none had (a forward that is recorded
+  and dropped). Nothing is kept now. Images and gradients keep their bits. A
+  second backward through a retained graph of such a forward raises a
+  `RuntimeError` that says so (it used to reach the condition with an empty
+  forward dict). `BoundarySaving()` takes another path and was not affected.
 
 ## [0.3.8] - 2026-12-25
 

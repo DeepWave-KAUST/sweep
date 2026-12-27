@@ -273,14 +273,15 @@ class _CustomGradientMixin:
         register per-step backward hooks on every wavefield needed by any
         registered imaging condition.
 
-        Hook synchronization: for multi-wavefield registrations
-        (``imaging_type=['vx', 'vz', ...]``), we use
-        ``torch.autograd.graph.register_multi_grad_hook(..., mode='all')`` so
-        PyTorch waits until all targeted wavefields have received their
-        gradient before calling the user fn — at that point we have the full
-        ``{name: ub_t}`` dict.  For single-wavefield (``imaging_type=None``),
-        we use a plain per-tensor hook (cheaper, no synchronization
-        bookkeeping).
+        Hook synchronization: each targeted wavefield of a step gets a plain
+        tensor hook, and a registration's ``fn`` is called as soon as the
+        adjoints of all its ``imaging_type`` fields have arrived (a field the
+        backward does not reach never arrives, and the registrations that
+        need it skip that step).  The hooks hold no graph node.
+        ``torch.autograd.graph.register_multi_grad_hook`` did: its hooks keep
+        the nodes they sit on, which keep the hooks, a cycle through C++ that
+        the garbage collector cannot see, so every call kept its whole tape
+        allocated for the life of the process.
 
         ``holder[idx]`` (runtime-padded grid) accumulates each registered
         model's contribution; the cropped result is returned to autograd
@@ -335,49 +336,55 @@ class _CustomGradientMixin:
               for _ in self.wavefield_names]
         record_buf = []
 
-        def _make_multi_callback(uf_snaps_by_name, hook_names):
-            """Returns a callback for register_multi_grad_hook.  PyTorch
-            passes a tuple of grads in the same order as the input tensors.
+        def _hook_step(hook_tensors, hook_names, uf_snaps_by_name):
+            """Hook one step's targeted fields.  The hooks close over the
+            step's forward snapshots, the adjoints that have arrived and the
+            registrations still to fire -- nothing of the graph, so the step
+            is freed with the graph, whether or not a backward ever ran."""
+            ub_by_name = {}
+            pending = list(regs)
 
-            After the callback fires (once per backward, when all targeted
-            wavefields have received their grad), we clear the snapshot dict
-            so PyTorch's hook registry can release its references to the
-            ~``shape_wf``-sized tensors held in the closure.  Without this,
-            the dict is reachable only via the hook (registered on a grad_fn
-            that PyTorch's C++ side retains a reference to past backward),
-            and Python GC cannot reclaim them — every shot leaks
-            ``nt × per-step-snapshot`` of GPU memory.
-            """
-            def cb(grads):
-                ub_by_name = {n: g for n, g in zip(hook_names, grads)
-                              if g is not None}
-                try:
-                    if not ub_by_name:
-                        return
-                    for idx, fn, fld_idx, names in regs:
-                        # Unified API: fn ALWAYS receives a dict
-                        # {wavefield_name: tensor} for both forward and
-                        # adjoint, even if only one field is requested.
-                        # The keys are taken from `imaging_type=[...]`,
-                        # or default to source_type[0] when imaging_type=None.
-                        needed = names if names is not None else [default_name]
-                        forward = {n: uf_snaps_by_name[n]
-                                   for n in needed if n in uf_snaps_by_name}
-                        adjoint = {n: ub_by_name[n]
-                                   for n in needed if n in ub_by_name}
-                        if len(adjoint) < len(needed):
-                            continue
-                        _add_image_term(holder, idx,
-                                        fn(forward, adjoint, runtime_models, dt, h))
-                except BaseException:
-                    # The backward stops here with other steps still queued.
-                    release_queued_backward_at_exit()
-                    raise
-                finally:
-                    # Drop snapshot references so the underlying CUDA tensors
-                    # can be freed once backward releases this hook.
-                    uf_snaps_by_name.clear()
-            return cb
+            def make(name):
+                def hook(grad):
+                    try:
+                        if not pending:
+                            # retain_graph=True: the snapshots went with the
+                            # first backward, and ``holder`` holds its sum.
+                            raise RuntimeError(
+                                "A second backward through a graph with a registered "
+                                "imaging condition: the condition's forward snapshots "
+                                "are released by the first. Run the forward again.")
+                        ub_by_name[name] = grad
+                        for reg in list(pending):
+                            idx, fn, fld_idx, names = reg
+                            # Unified API: fn ALWAYS receives a dict
+                            # {wavefield_name: tensor} for both forward and
+                            # adjoint, even if only one field is requested.
+                            # The keys are taken from `imaging_type=[...]`,
+                            # or default to source_type[0] when imaging_type=None.
+                            needed = names if names is not None else [default_name]
+                            if any(n not in ub_by_name for n in needed):
+                                continue
+                            pending.remove(reg)
+                            forward = {n: uf_snaps_by_name[n] for n in needed}
+                            adjoint = {n: ub_by_name[n] for n in needed}
+                            _add_image_term(holder, idx,
+                                            fn(forward, adjoint, runtime_models, dt, h))
+                    except BaseException:
+                        # The backward stops here with other steps still queued.
+                        release_queued_backward_at_exit()
+                        pending.clear()
+                        raise
+                    finally:
+                        if not pending:
+                            # Free the step's ``shape_wf``-sized tensors now,
+                            # not when the caller lets go of the graph.
+                            uf_snaps_by_name.clear()
+                            ub_by_name.clear()
+                return hook
+
+            for name, t in zip(hook_names, hook_tensors):
+                t.register_hook(make(name))
 
         from sweep.propagator._torch_eager import apply_halo_wall, halo_wall_slots
         wall = halo_wall_slots(eq, self.wavefield_names)    # full-grid fields here
@@ -389,20 +396,15 @@ class _CustomGradientMixin:
             # Hook the targeted wavefields IF they're already in autograd's
             # reverse graph at this step.  Early timesteps may have certain
             # fields still as zero leaves (e.g. vx/vz before any stress has
-            # propagated) — those have no grad_fn and register_multi_grad_hook
-            # would assert.  Skipping them is physically correct because
-            # their ub_t is 0.
+            # propagated) — those have no grad_fn and cannot take a hook.
+            # Skipping them is physically correct because their ub_t is 0.
             hook_tensors = [wf[fi] for fi in hook_field_idx]
             if all(t.grad_fn is not None for t in hook_tensors):
                 hook_names = [self.wavefield_names[fi] for fi in hook_field_idx]
                 uf_snaps_by_name = {self.wavefield_names[fi]:
                                     wf[fi].detach().clone()
                                     for fi in hook_field_idx}
-                torch.autograd.graph.register_multi_grad_hook(
-                    hook_tensors,
-                    _make_multi_callback(uf_snaps_by_name, hook_names),
-                    mode='all',
-                )
+                _hook_step(hook_tensors, hook_names, uf_snaps_by_name)
 
             # Record sampling: read every receiver_type wavefield so the
             # output shape matches the main forward (e.g. elastic's vx+vz),
