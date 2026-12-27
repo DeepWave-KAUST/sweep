@@ -353,6 +353,20 @@ def test_two_recorded_forwards_before_their_backwards():
     assert torch.equal(m0.grad, alone[0]) and torch.equal(m1.grad, alone[1])
 
 
+def test_a_second_backward_through_a_retained_graph_raises():
+    """The hooks hand the condition its forward snapshots once.  A second
+    backward through a retained graph says so; it used to call the condition
+    with an empty forward dict (a KeyError in a condition that reads a field)."""
+    eq, prop = build("cpu")
+    prop.register_gradient("vp", standard_imaging(eq), mode="gradient")
+    vp, wavelet, sources, receivers = _acquisition()
+    model = vp.clone().requires_grad_(True)
+    loss = prop(wavelet, sources, receivers, models=[model]).square().sum()
+    loss.backward(retain_graph=True)
+    with pytest.raises(RuntimeError, match="second backward"):
+        loss.backward()
+
+
 _RAISE_THEN_EXIT = textwrap.dedent("""
     import sys
     import torch
