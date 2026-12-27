@@ -23,7 +23,7 @@ from ..propagator import PointStamp3D
 from .constants import SOURCE_DECAY_MIMIC_TRIANGLE
 
 _TAPER_MONOCHROMATIC_SOURCE = 200.0       # SPECFEM's taper of a monochromatic source (s)
-from .geo import angles, latlon_to_xyz, local_nez, moment_tensor_to_cartesian
+from .geo import angles, latlon_to_xyz, local_nez, moment_tensor_to_cartesian, radial_frame
 from .shape import mesh_shape
 
 
@@ -256,6 +256,148 @@ def cmt_source_array(mesh: HexMesh, cmt: CMTSolution, *, jacobian: str = "exact"
     info = {"xyz_target": xyz, "elem": e, "loc": (xi, eta, gam), "located_misfit_m": float(dist[0]),
             "M_cartesian": (Mxx, Myy, Mzz, Mxy, Mxz, Myz)}
     return e, torch.as_tensor(F, dtype=mesh.x_e.dtype, device=mesh.x_e.device), info
+
+
+class CMTParameters:
+    """A CMT source whose parameters are float64 tensors, for the gradient of a record with
+    respect to the source: :func:`~sweep.sem.globe.simulate.simulate` takes it where it takes a
+    :class:`CMTSolution`.
+
+    The reference solution ``cmt`` fixes three things the parameters are measured in: the point
+    the position is measured from (its latitude, longitude and depth, placed as
+    :func:`cmt_source_array` places them), the local frame at that point, and the time axis of
+    the run (the run starts as it would for ``cmt``, whatever the time shift becomes). The
+    parameters:
+
+    * ``moment`` ``(6,)`` -- ``(Mrr, Mtt, Mpp, Mrt, Mrp, Mtp)`` in N·m, in the ``(r, θ, φ)``
+      frame of the reference point;
+    * ``time_shift`` (s) -- the centroid time, on the reference's clock (``cmt.time_shift``);
+    * ``half_duration`` (s) -- raised to ``5 dt`` as SPECFEM does (no gradient below it);
+    * ``offset`` ``(3,)`` (m) -- the position, North, East and up of the reference point along
+      that point's unit vectors (:func:`~sweep.sem.globe.geo.local_nez`).
+
+    The position enters through the source's element and its reference coordinates there:
+    each run locates the point anew and differentiates the coordinates by the inverse of the
+    element map's Jacobian, so the gradient is the derivative inside the element holding the
+    point. Across an element face the load changes basis functions, a step of the
+    discretisation's size, which no derivative sees. At the reference values the run is the
+    one of ``cmt`` (to rounding).
+    """
+
+    def __init__(self, cmt: CMTSolution, *, requires_grad: bool = True):
+        if cmt.monochromatic:
+            raise ValueError("CMTParameters takes the erf step of a CMT, not a monochromatic source")
+        self.cmt = cmt
+        leaf = lambda v: torch.tensor(v, dtype=torch.float64, requires_grad=requires_grad)
+        self.moment = leaf(list(cmt.moment_tensor_nm()))
+        self.time_shift = leaf(float(cmt.time_shift))
+        self.half_duration = leaf(float(cmt.half_duration))
+        self.offset = leaf([0.0, 0.0, 0.0])
+
+    def parameters(self):
+        """``[moment, time_shift, half_duration, offset]``."""
+        return [self.moment, self.time_shift, self.half_duration, self.offset]
+
+    def needs_load_gradient(self) -> bool:
+        """Does a gradient reach the load (``moment`` or ``offset``)?"""
+        return bool(self.moment.requires_grad or self.offset.requires_grad)
+
+    def needs_gradient(self) -> bool:
+        """Does a gradient reach any parameter?"""
+        return any(p.requires_grad for p in self.parameters())
+
+
+def _lagrange_t(nodes, t):
+    """``(l_j(t), l'_j(t))``, each ``(n,)``, of the Lagrange basis on ``nodes`` ``(n,)`` at the
+    0-d tensor ``t``, differentiable in ``t`` (the products of :func:`lagrange_np`)."""
+    n = nodes.numel()
+    val, der = [], []
+    for j in range(n):
+        v = torch.ones_like(t)
+        for k in range(n):
+            if k != j:
+                v = v * ((t - nodes[k]) / (nodes[j] - nodes[k]))
+        d = torch.zeros_like(t)
+        for m in range(n):
+            if m == j:
+                continue
+            term = torch.ones_like(t) * (1.0 / (nodes[j] - nodes[m]))
+            for k in range(n):
+                if k != j and k != m:
+                    term = term * ((t - nodes[k]) / (nodes[j] - nodes[k]))
+            d = d + term
+        val.append(v)
+        der.append(d)
+    return torch.stack(val), torch.stack(der)
+
+
+def cmt_parameters_source_array(mesh: HexMesh, params: CMTParameters, *, jacobian: str = "exact",
+                                located=None):
+    """``(elem, F, info)`` as :func:`cmt_source_array`, of a :class:`CMTParameters`: ``F``
+    ``(3, n, n, n)`` carries autograd's graph back to ``params.moment`` and ``params.offset``.
+
+    The point ``x = x_ref + offset · (N, E, up)`` is located as a number; its reference
+    coordinates are then ``ξ = ξ₀ + J(ξ₀)⁻¹ (x − x₀)`` with ``x₀`` the value of ``x`` -- equal
+    to ``ξ₀``, with the derivative ``∂ξ/∂x = J⁻¹`` of the element map's inverse. ``located``
+    (``(elem, (ξ, η, γ))``, see :func:`cmt_source_array`) fixes the element and the
+    coordinates of the reference point, so it needs a zero offset."""
+    from ..mesh.hexn import _locator
+    shape = mesh_shape(mesh)
+    cmt = params.cmt
+    if shape.spherical:
+        x_ref = latlon_to_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0)
+    else:
+        x_ref = shape.point_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0, source=True)
+    f64 = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float64))
+    nez = f64(local_nez(cmt.latitude, cmt.longitude))           # rows N, E, up
+    x = f64(x_ref).reshape(3) + params.offset.cpu() @ nez
+    if located is not None and bool((params.offset.detach() != 0).any()):
+        raise ValueError("sources_located fixes the reference point's element and coordinates; "
+                         "a source with an offset is located instead (sources_located=None)")
+    xd = x.detach().numpy()
+    elem, loc, dist = _locate(mesh, xd, located)
+    e, xi0 = int(elem[0]), np.asarray(loc[0], dtype=np.float64)
+    J0 = element_jacobian_at(mesh, [e], [xi0])[0]                          # [d, m] = dx_d/dξ_m
+    xi = f64(xi0) + f64(np.linalg.inv(J0)) @ (x - x.detach())
+    nodes = mesh.xi.detach().cpu().double()
+    (hx, dx), (he, de), (hg, dg) = (_lagrange_t(nodes, xi[c]) for c in range(3))
+    if jacobian == "interpolated":
+        invJ = mesh.inv_J[e].detach().cpu().double()                       # (k, j, i, m, d)
+        inv = torch.einsum("k,j,i,kjimd->md", hg, he, hx, invJ)
+    elif jacobian == "exact":
+        xyz_e = f64(_locator(mesh)["xyz_e"][e])                            # (k, j, i, 3)
+        J = torch.stack([torch.einsum("k,j,i,kjid->d", hg, he, dx, xyz_e),
+                         torch.einsum("k,j,i,kjid->d", hg, de, hx, xyz_e),
+                         torch.einsum("k,j,i,kjid->d", dg, he, hx, xyz_e)], -1)
+        inv = torch.linalg.inv(J)
+    else:
+        raise ValueError(f"jacobian must be 'exact' or 'interpolated', not {jacobian!r}")
+    d_ref = (torch.einsum("k,j,i->kji", hg, he, dx), torch.einsum("k,j,i->kji", hg, de, hx),
+             torch.einsum("k,j,i->kji", dg, he, hx))
+    grad = [sum(d_ref[m] * inv[m, d] for m in range(3)) for d in range(3)]
+    th, ph = angles(cmt.latitude, cmt.longitude)
+    R = f64(np.stack(radial_frame(th, ph), -1))                            # columns r̂ θ̂ φ̂
+    m6 = params.moment.cpu()
+    Mrr, Mtt, Mpp, Mrt, Mrp, Mtp = (m6[i] for i in range(6))
+    Ml = torch.stack([torch.stack([Mrr, Mrt, Mrp]), torch.stack([Mrt, Mtt, Mtp]),
+                      torch.stack([Mrp, Mtp, Mpp])])
+    Mc = R @ Ml @ R.T
+    Mxx, Myy, Mzz, Mxy, Mxz, Myz = Mc[0, 0], Mc[1, 1], Mc[2, 2], Mc[0, 1], Mc[0, 2], Mc[1, 2]
+    M = ((Mxx, Mxy, Mxz), (Mxy, Myy, Myz), (Mxz, Myz, Mzz))
+    F = torch.stack([M[i][0] * grad[0] + M[i][1] * grad[1] + M[i][2] * grad[2] for i in range(3)])
+    info = {"xyz_target": xd, "elem": e, "loc": tuple(xi0), "located_misfit_m": float(dist[0]),
+            "M_cartesian": tuple(float(v.detach()) for v in (Mxx, Myy, Mzz, Mxy, Mxz, Myz))}
+    return e, F.to(mesh.x_e.device, mesh.x_e.dtype), info
+
+
+def cmt_parameters_wavelet(params: CMTParameters, t, ts_ref, dt):
+    """The erf step of :func:`heaviside_stf` of a :class:`CMTParameters` at the run's times ``t``
+    (on the reference clock less ``ts_ref``, the earliest reference time shift of the run),
+    differentiable in ``time_shift`` and ``half_duration`` (float64, on the CPU)."""
+    hdur = torch.clamp_min(params.half_duration.cpu(), 5.0 * dt)
+    ts = params.time_shift.cpu() - ts_ref
+    tt = torch.as_tensor(np.asarray(t, dtype=np.float64)) - ts
+    return 0.5 * (1.0 + torch.erf(tt / (hdur / SOURCE_DECAY_MIMIC_TRIANGLE)))
 
 
 @dataclass

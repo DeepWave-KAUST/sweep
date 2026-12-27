@@ -152,6 +152,8 @@ is built on it.
 
 ::: sweep.sem.globe.read_cmtsolution
 
+::: sweep.sem.globe.CMTParameters
+
 ::: sweep.sem.globe.read_forcesolution
 
 ::: sweep.sem.globe.read_stations

@@ -10,6 +10,21 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **Differentiable CMT source parameters** (`sweep.sem.globe`): `CMTParameters(cmt)` makes the
+  moment tensor, the time shift, the half duration and a north/east/up offset of a CMT
+  autograd leaves, and `simulate` / `GlobeProp` take it in place of the `CMTSolution`: one
+  `backward()` then gives the source's gradients together with the model's, with
+  `impl='eager'` and `impl='c'`, on one device. Eager runs one source per entry of the
+  source's load, so the adjoint field at the source's nodes reaches the moment and the
+  position; the CUDA backward returns the gradient of the load patterns (one more pass over
+  the nodes a step, only when asked for). At the reference values the record is the
+  `CMTSolution`'s to rounding; the eager gradients match central differences to 1e-6, and the
+  CUDA ones match eager's to 1e-4. `impl='c'` runs one time function, so with several sources
+  it refuses a gradient of their time shifts or half durations. Notebook
+  `114_sem_global_source_gradient`: a perturbed CMT (moment, origin time, position) recovered
+  from twelve records in 30 iterations. Against SPECFEM3D_GLOBE's source derivatives
+  (`SIMULATION_TYPE = 2`) on its NEX = 32 mesh the gradients agree to a few parts in a
+  thousand (see the guide for the frame of its `src_frechet` lines).
 - **`GlobeProp`, the whole-Earth solver built once** (`sweep.sem.globe`):
   `prop = GlobeProp(eq, dt=, impl=)` then `prop(cmts, stations, nt=)` per run, with the
   stations' elements and weights and the sources' loads kept between calls, and `eq=` for
@@ -311,6 +326,57 @@ and this project adheres to
   locates and stamps points on it (a moment tensor on a shared face split by
   solid angle) and `FluidSolidInterface3D.detect` finds its fluid-solid faces,
   so the existing displacement-form classes run on it unchanged.
+- **Reading SPECFEM3D_GLOBE meshes of 3-D and other reference models** (`sweep.sem.globe`):
+  - `reduce_angles(specfem_nudge=True)` reproduces SPECFEM's `reduce`, which moves a point on
+    the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; the
+    default leaves the point where it was asked for. On a mesh read from SPECFEM it accounts
+    for the differences at stations at longitude 0 and at the north pole (1e-7, and 4e-5 at a
+    station 11 km from the source).
+  - `specfem_locate` decides a slice-boundary tie by the least extrapolation: among the
+    candidates within `tie_m` (1e-6 m) of the closest it takes the one with the smallest
+    `max |ξ, η, γ|`. A station two slices reach to rounding (1e-9 m; IU.XMAS, IU.CASY and
+    IU.QSPA on the NEX = 64 meshes) falls in either slice by floating point in SPECFEM, and
+    the records of the two choices differ by the inter-element jump (1.5e-4 of the record at
+    IU.XMAS).
+  - Reference models other than PREM: `specfem_interface_rho(MODEL)` gives the outer core's
+    CMB/ICB densities of the run's reference model (SEA1D keeps PREM's, 1066A and CCREM have
+    their own; a `MODEL` with a crust suffix and `s362ani_prem` follow their base), and
+    `GlobeSEM3D.build(interface_radii=)` and `gravity_tables(cmb=, icb=)` take its core
+    boundaries (IASP91's CMB at 3482 km, SEA1D's at 3485.7 km), which
+    `specfem_interface_radii(MODEL)` gives. With SPECFEM's gravity numerics, a run on its
+    1D_iasp91 / 1D_sea99 meshes agrees with it to 1.7e-13 (median relative L2, full 1-D
+    physics but topography).
+  - `EarthShape(one_crust=...)`, set by `specfem_shape` from the run's `MODEL`
+    (`specfem_one_crust`): SPECFEM sets `ONE_CRUST` for every model with a 3-D crust
+    (s362ani's family, PREM plus crust2.0, ...), and its PREM density then gives the lower
+    crust the upper crust's density in `g(r)`, in its gravity tables and in its ellipticity
+    profile. The switch reaches the gravity tables, the ellipticity and
+    `specfem_grad_ln_rho`; sweep's own meshes keep two crusts. On SPECFEM's mesh of s362ani
+    with crust2.0, with gravity, the records agree with SPECFEM's to 3.5e-7 after 30 minutes
+    (median of 127 stations, both in double precision).
+  - `read_attenuation_bin` reads a single-precision build's `attenuation.bin`: `tau_e` and
+    `Qmu` are in its `CUSTOM_REAL`, `tau_s` and `f_c_source` in double precision in either
+    build (`read_specfem_mesh` passes the solver data's precision).
+- **sweep's own whole-Earth mesh with one crust element layer, on an elliptical Earth with
+  topography and the ocean load** (`sweep.sem.globe`): `cubed_sphere_mesh(..., shape=)` takes
+  layers that leave out PREM's 15 km discontinuity -- one crust element layer from the Moho
+  up, as SPECFEM meshes models with `ONE_CRUST`. `layer_of_elements(mesh, one_crust=True)`
+  lets a crust element span both crust layers; `prem_on_mesh` / `prem_ti_on_mesh` read PREM on
+  such a mesh with `one_crust=True`, on a stretched mesh too (from the layers and radii kept
+  before the stretching). The stretch puts the anchors of SPECFEM's own NEX = 64 mesh where
+  SPECFEM puts them to 0.25 mm, and `ocean_load` gives its water to 6e-8. On one-crust meshes
+  of nex 32 to 64 (the doublings 1650 and 3860 km deep) with TI PREM and one crust, against
+  SPECFEM3D_GLOBE's NEX = 64 runs with and without ellipticity, topography and the ocean load
+  (285 stations, 60 minutes, 150-500 s, the same time step): on ETOPO4 smoothed over 1.5
+  degrees the records with the three differ from SPECFEM's as little as without them (2.5e-3
+  at nex 48) and the change they make (6 % of the record, 2.4 s rms of time shift) agrees to
+  1.7 % (0.05 s); on ETOPO4 itself the two meshes sample its 50-100 km relief differently and
+  the change agrees to 4-8 %. The ellipsoid and ETOPO4 lower the stable step by 2.1 % (the
+  thinnest crust element 24.4 -> 23.6 km under the deep oceans); a flat shape (zero
+  topography, no ellipticity) leaves the mesh, the sources and the stations as they are
+  without one, to the bit. `station_receivers` extrapolates a station outside its element up
+  to `|xi| <= extrapolate` (1.1, SPECFEM's bound) -- an island station above a coarse mesh's
+  own surface.
 - A model per shot, `(nshots, *spatial)`, for every finite-difference equation
   except `ViscoElastic` and the Born equations other than `ElasticBorn`, in
   2-D and 3-D, with `impl="c"` and `impl="eager"` (it was 2-D `Acoustic`,
@@ -556,7 +622,7 @@ and this project adheres to
 
 ### Changed
 
-- Core C ABI 8 -> 9: the whole-Earth entries `sem3d_globe_forward` / `sem3d_globe_backward`
+- Core C ABI 8 -> 10: the whole-Earth entries `sem3d_globe_forward` / `sem3d_globe_backward`
   are appended after the first-order acoustic ones. A core built before it is refused at load;
   rebuild with `python -m sweep.build`.
 
@@ -617,66 +683,6 @@ and this project adheres to
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
   each node); that reduction runs in int32 there.
-- **`reduce_angles(specfem_nudge=True)`** reproduces SPECFEM's `reduce`, which moves a point on
-  the polar axis or on the prime meridian by 1e-7 rad (0.64 m) before locating it; sweep's
-  default leaves the point where it was asked for. Stations at longitude 0 and at the north
-  pole were the last unexplained differences of the SPECFEM comparison (1e-7, and 4e-5 at a
-  station 11 km from the source).
-- **`specfem_locate` decides a slice-boundary tie by the least extrapolation.** A station two
-  slices reach to rounding (1e-9 m; IU.XMAS, IU.CASY and IU.QSPA on the NEX = 64 meshes) was
-  taken in whichever slice came out closer in floating point, as in SPECFEM -- a choice the
-  two codes make differently, after which the records differ by the inter-element jump
-  (1.5e-4 of the record at IU.XMAS, 1e-13 at the other stations of the same elements). It now
-  takes the candidate with the smallest `max |ξ, η, γ|` among those within `tie_m` (1e-6 m) of
-  the closest.
-- **Gravity and the CMB/ICB coupling of SPECFEM meshes of other reference models**
-  (`sweep.sem.globe`): the outer core's CMB/ICB densities `specfem_interface_rho(MODEL)` gave
-  IASP91's to sea99 (its reference SEA1D keeps PREM's) and PREM's to 1066A and CCREM (they have
-  their own), took a `MODEL` with a crust suffix (`1D_ref_onecrust`) for PREM, and took
-  `s362ani_prem` (s362ani on PREM) for 1D_REF; and gravity always clamped the fluid's `-g/vp^2`
-  3 km inside PREM's CMB/ICB and read
-  `g` for the coupling there, while the mesh's core boundaries are the reference model's (IASP91's
-  CMB at 3482 km, SEA1D's at 3485.7 km). `GlobeSEM3D.build(interface_radii=)` and
-  `gravity_tables(cmb=, icb=)` take them; `specfem_interface_radii(MODEL)` gives SPECFEM's. With
-  SPECFEM's gravity numerics, a compat run on its 1D_iasp91 / 1D_sea99 meshes went from
-  1.1e-5 / 1.6e-4 to 1.7e-13 (median relative L2, full 1-D physics but topography).
-- **sweep's own whole-Earth mesh with one crust element layer, on an elliptical Earth with
-  topography and the ocean load** (`sweep.sem.globe`): `cubed_sphere_mesh(..., shape=)` refused a
-  mesh whose layers leave out PREM's 15 km discontinuity -- one crust element layer from the
-  Moho up, as SPECFEM meshes models with `ONE_CRUST` -- because it took the elements' PREM
-  layers before the stretching by the rule of two crusts. `layer_of_elements(mesh, one_crust=True)` lets a crust element span both crust
-  layers; `prem_on_mesh` / `prem_ti_on_mesh` read PREM on such a mesh with `one_crust=True` and
-  refuse its two crusts, on a stretched mesh too (from the layers and radii kept before the
-  stretching). The stretch puts the anchors of SPECFEM's own NEX = 64 mesh where SPECFEM puts
-  them to 0.25 mm, and `ocean_load` gives its water to 6e-8. On one-crust meshes of nex 32 to 64
-  (the doublings 1650 and 3860 km deep) with TI PREM and one crust, against SPECFEM3D_GLOBE's
-  NEX = 64 runs with and without ellipticity, topography and the ocean load (285 stations, 60
-  minutes, 150-500 s, the same time step): on ETOPO4 smoothed over 1.5 degrees the records with
-  the three differ from SPECFEM's as little as without them (2.5e-3 at nex 48) and the change
-  they make (6 % of the record, 2.4 s rms of time shift) agrees to 1.7 % (0.05 s); on ETOPO4
-  itself the two meshes sample its 50-100 km relief differently and the change agrees to 4-8 %.
-  The ellipsoid and ETOPO4 lower the stable step by 2.1 % (the thinnest crust element 24.4 ->
-  23.6 km under the deep oceans); a flat shape (zero topography, no ellipticity) leaves the
-  mesh, the sources and the stations as they are without one, to the bit. Three fixes on the
-  way: the topography was read at the geographic position of non-dimensional points, which
-  `radial_angles` divided by the radius once more, so a node within 4 km of the plane x = 0
-  or z = 0 read it up to 0.036 degrees away (190 m off SPECFEM's mesh); a spherical `EarthShape` (`one_crust=True`
-  alone) was dropped instead of kept for the gravity tables; and `station_receivers` refused a
-  station more than 0.05 outside its element although it extrapolates to
-  `|xi| <= extrapolate` (1.1, SPECFEM's bound) -- an island station above a coarse mesh's own
-  surface.
-- **Whole-Earth gravity and ellipticity of 3-D crust models** (`sweep.sem.globe`): SPECFEM3D_GLOBE
-  sets `ONE_CRUST` for every model with a 3-D crust (s362ani's family, PREM plus crust2.0, ...),
-  and its PREM density then gives the lower crust the upper crust's density in `g(r)`, in its
-  gravity tables and in its ellipticity profile. sweep always used PREM's two crusts: on
-  SPECFEM's mesh of s362ani with crust2.0, with gravity, the records differed from SPECFEM's by
-  9e-4 after 30 minutes (median of 127 stations, both in double precision; 3.5e-7 now). `EarthShape(one_crust=...)`, set by
-  `specfem_shape` from the run's `MODEL` (`specfem_one_crust`), reaches the gravity tables,
-  the ellipticity and `specfem_grad_ln_rho`; sweep's own meshes keep two crusts.
-- `read_attenuation_bin` reads a single-precision SPECFEM build's `attenuation.bin`: `tau_e`
-  and `Qmu` are in its `CUSTOM_REAL`, `tau_s` and `f_c_source` in double precision in either
-  build, so the size of `tau_s` cannot tell the build (`read_specfem_mesh` passes the solver
-  data's precision).
 - `datasets.load("marmousi", preset="vp_smooth")` and `load("overthrust", preset="smooth")` select a model
   of the embedded demos. The loaders took it as `name`, which `load` could not pass on because its own first
   argument has that name. A `vs_*` or `rho_*` preset is returned as `vs` or `rho`, not as `vp`.

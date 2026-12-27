@@ -14,6 +14,7 @@ own 3-D models through its databases). The notebooks [A whole Earth](../notebook
 [with rotation](../notebooks/sem/109_sem_global_rotation.ipynb),
 [on an elliptical Earth with oceans](../notebooks/sem/110_sem_global_shape_ocean.ipynb) and
 [sensitivity kernels by autograd](../notebooks/sem/111_sem_global_kernels.ipynb) run one;
+[a CMT recovered by its gradient](../notebooks/sem/114_sem_global_source_gradient.ipynb) differentiates the source;
 [a cut-away movie](../notebooks/sem/113_sem_global_cutaway_movie.ipynb) shows the waves inside it.
 
 SPECFEM3D_GLOBE (Komatitsch & Tromp 2002a,b) is the reference this module is checked against:
@@ -407,7 +408,9 @@ theirs = run.specfem_seismograms()          # SPECFEM's seismograms (nrec, nt, 3
 parameter) a Par_file sweep would not run as SPECFEM does: every parameter is one it acts
 on, one that does not change the records of a forward run, or one that must keep its default
 (`USE_LDDRK`, `ABSORBING_CONDITIONS`, `NTSTEP_BETWEEN_OUTPUT_SAMPLE`, a movie run, ...), and
-one it does not know is refused too. `to_sweep` then reads the databases. `run.eq` is the
+one it does not know is refused too. The list is that of SPECFEM3D_GLOBE v8.1.0's Par_file; a
+parameter a later version adds is refused by name until it is sorted into one of the three.
+`to_sweep` then reads the databases. `run.eq` is the
 `GlobeSEM3D`, `run.sources` and `run.stations` the case's, `run.specfem_mesh` the mesh with
 SPECFEM's arrays on it, and `run.propagator(impl=...)` the `GlobeProp` that `run.simulate`
 calls (`nt=` for a shorter record, `devices=` for several GPUs); without seismograms in
@@ -535,6 +538,8 @@ Relative L2 over each trace, median and maximum over the 387 traces:
 | point force (FORCESOLUTION, Gaussian, 100 km deep), eager fp64 | 1.8e-13 | 2.1e-12 |
 | point force, Ricker, eager fp64 | 3.4e-13 | 1.9e-12 |
 | point force, Gaussian / Ricker, `impl='c'` | 5.3e-6 / 2.8e-6 | 7.5e-5 / 1.8e-5 |
+| monochromatic CMT source (`USE_MONOCHROMATIC_CMT_SOURCE`, 200 s), eager fp64 | 2.2e-13 | 1.8e-12 |
+| monochromatic CMT source, `impl='c'` | 3.0e-6 | 2.9e-5 |
 
 ![sweep and SPECFEM3D_GLOBE records on the same mesh](../figures/sem_global_vs_specfem.png)
 
@@ -587,9 +592,10 @@ to one quantity that the two codes evaluate from the same formula in different w
   `Q = 80`, 1e-11 at 600 and 8e-9 at its clamp of 9000 (panel i, against 50-digit
   arithmetic). sweep takes `Re(√z)²`, the same number without the subtraction, to 1e-16.
 
-With SPECFEM's value of each in sweep's place, one at a time, the three runs agree with it
-to 2e-13 in median (4e-13, 1.4e-12 and 1.7e-12 at most), as the elastic run does.
-On CUDA (fp32, 1e-5) only the first two show.
+Each was confirmed by a run with SPECFEM's value in sweep's place, one at a time, in a copy
+of the code (the module has no switch for them): the three runs then agree with SPECFEM to
+2e-13 in median (4e-13, 1.4e-12 and 1.7e-12 at most), as the elastic run does. On CUDA (fp32,
+1e-5) only the first two show.
 
 With topography SPECFEM needs `NEX ≥ 48`, and at 48 its own mesh distorts (a Jacobian
 eigenvalue ratio of 1e-3) and the run blows up, so these two run at `NEX = 64` on 24 slices,
@@ -688,6 +694,61 @@ about 3 GB, so even checkpointed 6800 steps are too many; its gradients agree wi
 to 1e-4 on the coarse whole Earth of the tests.
 
 ![K_mu, SPECFEM and sweep](../figures/sem_global_kernel_vs_specfem.png)
+
+### Gradients with respect to the source
+
+`CMTParameters` turns a CMT into tensors: the six moment-tensor components (N·m, in the
+`(r, θ, φ)` frame of the reference point), the time shift, the half duration, and an offset
+of the position (North, East, up, in metres). `simulate` and `GlobeProp` take it in place of
+the `CMTSolution`, and one `backward()` gives the source's gradients next to the model's:
+
+```python
+from sweep.sem.globe import CMTParameters
+
+src = CMTParameters(cmt)                       # leaves at the catalogue's values
+rec = simulate(eq, [src], stations, dt=dt, nt=nt, impl="c")
+chi = 0.5 * ((rec.seis - observed) ** 2).sum()
+chi.backward()
+src.moment.grad, src.time_shift.grad, src.half_duration.grad, src.offset.grad
+```
+
+At the catalogue's values the record is the `CMTSolution`'s to rounding. The position enters
+through the source's element and its reference coordinates there, so the gradient is the
+derivative inside the element that holds the point; across an element face the load changes
+basis functions, which no derivative sees. With `impl='eager'` each entry of the source's
+load is a source of its own, and the adjoint field at those nodes reaches the moment and the
+position; with `impl='c'` the backward returns the gradient of the load patterns, one more
+pass over the nodes a step and only when a source asks for it. Both run on one device.
+`impl='c'` runs one time function for all the sources, so with several it refuses a gradient
+of their time shifts or half durations. On the coarse Earth of the tests the eager gradients
+match central differences to 1e-6 and the CUDA ones match eager's to 1e-4.
+[The notebook](../notebooks/sem/114_sem_global_source_gradient.ipynb) recovers a perturbed CMT
+(moment, origin time and position) from twelve records by gradient descent.
+
+SPECFEM3D_GLOBE computes the same derivatives in a run of its own (`SIMULATION_TYPE = 2`,
+written to `OUTPUT_FILES/src_frechet.*`). On its NEX = 32 mesh, isotropic PREM, 20 minutes,
+the 1994 Bolivia earthquake with a 30 s half duration, for `χ = ½ Σ ∫ s(t)² dt` (the adjoint
+sources are the records themselves) of (A) the vertical record at IU.HRV and (B) the three
+components at IU.HRV, IU.ANMO, IU.KONO and IU.CASY, against `impl='c'`:
+
+| Derivative | SPECFEM / ours, A | SPECFEM / ours, B |
+| --- | --- | --- |
+| moment tensor, six components (global frame) | 0.9989 – 1.0000 | 0.9996 – 1.0010 |
+| position, three components (global frame) | 0.996 – 1.004 | 1.001 – 1.007 |
+| time shift | 0.987 | 1.0001 |
+| half duration | 0.9993 | 1.0007 |
+
+Two conventions to mind when reading `src_frechet`. Its half-duration line is the derivative
+with respect to the Gaussian width, `half_duration / 1.628`. And its moment and position
+lines agree with ours as tensors and vectors in the global frame, but not line by line as
+derivatives with respect to `Mrr … Mtp` and North, East, depth: `save_kernels` takes the
+global quantities to the source's frame with the transpose of the rotation that takes the
+moment tensor there (`νᵀ G ν` in place of `ν G νᵀ`). The table applies the same rotation to
+our gradient. As a check with SPECFEM's forward runs alone, the record of the same CMT with
+`Mpp` only gives `∂χ/∂Mpp = ∫ s · s_pp dt / Mpp = −5.2959e-35` (A) and `−1.5382e-33` (B) per
+dyne·cm; ours are `−5.2960e-35` and `−1.5382e-33`, the file's third line `+1.2627e-33` and
+`+6.7007e-33`. What remains after the rotation is the discretisation: SPECFEM interpolates
+the nodes' strains to the source, ours is the derivative of the discrete source term.
 
 ## On CUDA
 

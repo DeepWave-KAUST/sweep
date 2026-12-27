@@ -228,6 +228,7 @@ nav:
               - Whole Earth · sensitivity kernels by autograd: notebooks/sem/111_sem_global_kernels.ipynb
               - Whole Earth · a mesh with SPECFEM's doublings: notebooks/sem/112_sem_global_mesh_doubling.ipynb
               - Whole Earth · a cut-away movie of the waves: notebooks/sem/113_sem_global_cutaway_movie.ipynb
+              - Whole Earth · a CMT recovered by its gradient: notebooks/sem/114_sem_global_source_gradient.ipynb
           - Imaging:
               - examples/imaging/index.md
               - RTM · Marmousi: notebooks/imaging/08_rtm_acoustic_marmousi.ipynb

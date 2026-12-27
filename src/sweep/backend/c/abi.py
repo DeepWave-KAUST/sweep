@@ -16,7 +16,7 @@ shim packs them into the ctypes structs per call.
 import ctypes
 from ctypes import POINTER, Structure, c_bool, c_char_p, c_double, c_float, c_int32, c_int64, c_uint32, c_void_p
 
-ABI_VERSION = 9   # SWEEP_CORE_ABI_VERSION, csrc/core/capi.h
+ABI_VERSION = 10   # SWEEP_CORE_ABI_VERSION, csrc/core/capi.h
 BUF_MAX_DIMS = 8         # core/buf.h
 SWEEP_MAX_GRADS = 32     # core/outputs.h
 # BoundaryDtype (core/dtype.h, parsed): the tag in Buf.dtype_
@@ -2847,6 +2847,9 @@ class Sem3dGlobeBackwardInputCore(Structure):
         ("ocean_rmo", Buf),
         ("save_ocean_fnc", Buf),
         ("grad_ocean_rmo", Buf),
+        ("grad_pat_x", Buf),
+        ("grad_pat_y", Buf),
+        ("grad_pat_z", Buf),
         ("dt", c_double),
         ("rot_two_omega", c_double),
         ("nt", c_int32),
@@ -5541,6 +5544,9 @@ FIELDS = {
         ("ocean_rmo", "Buf", None),
         ("save_ocean_fnc", "Buf", None),
         ("grad_ocean_rmo", "Buf", None),
+        ("grad_pat_x", "Buf", None),
+        ("grad_pat_y", "Buf", None),
+        ("grad_pat_z", "Buf", None),
         ("dt", "double", 0.0),
         ("rot_two_omega", "double", 0.0),
         ("nt", "int", 0),
@@ -8248,6 +8254,9 @@ LAYOUT_PROBE = [
     ("Sem3dGlobeBackwardInputCore", "ocean_rmo"),
     ("Sem3dGlobeBackwardInputCore", "save_ocean_fnc"),
     ("Sem3dGlobeBackwardInputCore", "grad_ocean_rmo"),
+    ("Sem3dGlobeBackwardInputCore", "grad_pat_x"),
+    ("Sem3dGlobeBackwardInputCore", "grad_pat_y"),
+    ("Sem3dGlobeBackwardInputCore", "grad_pat_z"),
     ("Sem3dGlobeBackwardInputCore", "dt"),
     ("Sem3dGlobeBackwardInputCore", "rot_two_omega"),
     ("Sem3dGlobeBackwardInputCore", "nt"),

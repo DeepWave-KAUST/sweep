@@ -12,8 +12,9 @@ import torch
 from ..propagator import SEMPropagator
 from .illumination import EagerSinks, GlobeIllumination
 from .solver import GlobeSEM3D, NodeLoad
-from .sources import (ForceSolution, cmt_source_array, force_source_array, source_time_function,
-                      source_timing, station_receivers)
+from .sources import (CMTParameters, ForceSolution, cmt_parameters_source_array,
+                      cmt_parameters_wavelet, cmt_source_array, force_source_array,
+                      source_time_function, source_timing, station_receivers)
 
 
 @dataclass
@@ -22,6 +23,9 @@ class _GlobePropagator(SEMPropagator):
     instead of point stamps."""
     source_arrays: list = field(default_factory=list)
     snapshot_field: str = "displacement"
+    # (G (P, 1), comp (P,)): one source per load entry -- a node and a component -- each with
+    # its own row of the wavelet, so that a gradient reaches every entry of the load
+    node_sources: tuple = None
 
     def _snapshot(self, state, recv, layouts):
         """The whole Earth's displacement or velocity (:meth:`GlobeSEM3D.whole_earth`)."""
@@ -48,6 +52,9 @@ class _GlobePropagator(SEMPropagator):
                          .to(device, dtype)) for c in range(3)], None
 
     def _build_per_source_patterns(self, device, dtype):
+        if self.node_sources is not None:
+            G, comp = self.node_sources
+            return G.to(device), [(comp == c).to(device, dtype)[:, None] for c in range(3)]
         ib = self.eq.mesh.ibool
         G = torch.stack([ib[e].reshape(-1) for e, _ in self.source_arrays]).to(device)
         W = [torch.stack([F[c].reshape(-1) for _, F in self.source_arrays]).to(device, dtype)
@@ -163,6 +170,16 @@ class GlobeProp:
                 and torch.equal(mesh.x_e.to(mine.x_e), mine.x_e))
 
     def _source_arrays(self, cmts, located):
+        if any(isinstance(c, CMTParameters) for c in cmts):
+            # these loads carry autograd back to the sources' tensors: made anew each call
+            arrays, info = [], []
+            for k, c in enumerate(cmts):
+                e, F, inf = cmt_parameters_source_array(
+                    self.eq.mesh, c, jacobian=self.source_jacobian,
+                    located=None if located is None else located[k])
+                arrays.append((e, F))
+                info.append(inf)
+            return arrays, info
         key = tuple(repr(c) for c in cmts)
         if self._sources is None or self._sources[0] != key or self._sources[1] is not located:
             arrays, info = [], []
@@ -221,21 +238,66 @@ class GlobeProp:
                              "tape); the decomposed run has it with impl='c'")
         if checkpoint_storage != "device" and impl != "c":
             raise ValueError("checkpoint_storage='host' needs impl='c'")
-        arrays, src_info = self._source_arrays(cmts, sources_located)
-        stamps, nez, rec_info = self._station_receivers(stations, receivers_located)
-        t0, hdur, tshift = source_timing(cmts, dt)
-        t = np.arange(nt) * dt - t0
-        stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
-        wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
-                                  device=ref.device)
-        prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=list(range(len(cmts))),
-                                receivers=stamps, source_kinds=["array"] * len(cmts),
-                                source_payloads=[None] * len(cmts),
-                                receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays,
-                                snapshot_field=snapshot_field or "displacement")
-        snaps = None
         ranks = isinstance(devices, str)
         many = ranks or (devices is not None and len(devices) > 1)
+        params = any(isinstance(c, CMTParameters) for c in cmts)
+        load_grad = False
+        if params:
+            if any(isinstance(c, ForceSolution) for c in cmts):
+                raise ValueError("CMTParameters run with CMT sources, not with point forces")
+            cmts = [c if isinstance(c, CMTParameters) else CMTParameters(c, requires_grad=False)
+                    for c in cmts]
+            grad_on = torch.is_grad_enabled()
+            load_grad = grad_on and any(c.needs_load_gradient() for c in cmts)
+            if grad_on and any(c.needs_gradient() for c in cmts):
+                if many:
+                    raise NotImplementedError("gradients with respect to CMTParameters run on one device")
+                if impl != "eager" and len(cmts) > 1 and any(
+                        c.time_shift.requires_grad or c.half_duration.requires_grad for c in cmts):
+                    raise NotImplementedError(
+                        "impl='c' runs one time function for all the sources: its gradient is their "
+                        "sum, not each source's; differentiate the time function of one source at a "
+                        "time, or use impl='eager'")
+            t0, hdur, tshift = source_timing([c.cmt for c in cmts], dt)
+        else:
+            t0, hdur, tshift = source_timing(cmts, dt)
+        arrays, src_info = self._source_arrays(cmts, sources_located)
+        stamps, nez, rec_info = self._station_receivers(stations, receivers_located)
+        t = np.arange(nt) * dt - t0
+        node_sources = None
+        if params:
+            ts_ref = min(c.cmt.time_shift for c in cmts)
+            rows = [cmt_parameters_wavelet(c, t, ts_ref, dt).to(ref.device, ref.dtype) for c in cmts]
+            stf = np.stack([r.detach().cpu().numpy() for r in rows])
+            if load_grad and impl == "eager":
+                # one source per load entry (node, component), its wavelet row the entry times the
+                # time function: the per-source wavelet gradient is then the adjoint field at the
+                # source's nodes, and autograd carries it on to the moment and the position
+                ib, G, comp, W = eq.mesh.ibool, [], [], []
+                for (e, F), w in zip(arrays, rows):
+                    idx = ib[e].reshape(-1).to(ref.device)
+                    m = idx.numel()
+                    G.append(idx.repeat(3))
+                    comp.append(torch.arange(3, device=ref.device).repeat_interleave(m))
+                    W.append(F.reshape(3 * m, 1).to(ref.device, ref.dtype) * w[None, :])
+                node_sources = (torch.cat(G)[:, None], torch.cat(comp))
+                wavelet = torch.cat(W)
+            else:
+                wavelet = rows[0] if len(rows) == 1 else torch.stack(rows)
+            grad_arrays = arrays
+            arrays = [(e, F.detach()) for e, F in arrays]
+        else:
+            stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
+            wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
+                                      device=ref.device)
+        n_src = len(cmts) if node_sources is None else int(node_sources[1].numel())
+        prop = _GlobePropagator(eq=eq, dt=dt, nt=nt, sources=list(range(n_src)),
+                                receivers=stamps, source_kinds=["array"] * n_src,
+                                source_payloads=[None] * n_src,
+                                receiver_type=["u_x", "u_y", "u_z"], source_arrays=arrays,
+                                snapshot_field=snapshot_field or "displacement",
+                                node_sources=node_sources)
+        snaps = None
         if impl == "c":
             from .cdriver import run_globe_c
             if snapshot_times is not None:
@@ -245,7 +307,16 @@ class GlobeProp:
             if len(cmts) > 1 and not np.allclose(stf, stf[0]):
                 raise NotImplementedError("impl='c' takes one source time function; these sources "
                                           "have different ones")
-            pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
+            if load_grad:
+                # the patterns from the loads that carry autograd (the kernels return their
+                # gradient, which the scatter takes back to each load's entries)
+                ib = eq.mesh.ibool
+                pats = [sum(torch.zeros(eq.mesh.n_global, dtype=ref.dtype, device=ref.device)
+                            .index_add(0, ib[e].reshape(-1).to(ref.device),
+                                       F[c].reshape(-1).to(ref.device, ref.dtype))
+                            for e, F in grad_arrays) for c in range(3)]
+            else:
+                pats = prop._build_source_patterns(eq.mesh.n_global, ref.device, ref.dtype)
             w1 = wavelet if wavelet.dim() == 1 else wavelet[0]
             if many:
                 from .dd import column_parts, run_dd, run_dd_ranks
@@ -333,6 +404,15 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     instead of locating it -- a source on a layer boundary belongs to either side (SPECFEM's
     choice: :func:`~sweep.sem.globe.specfem.specfem_locate`); ``receivers_located`` the same for
     the stations, as ``(elems, locs)``.
+
+    ``cmts`` may hold :class:`~sweep.sem.globe.sources.CMTParameters` (with CMT solutions, not
+    with point forces): ``record.seis`` is then differentiable in their moment, time shift,
+    half duration and offset as well, on one device. A gradient of the moment or the offset
+    runs the eager step with one source per entry of each source's load (``3 n³``, a wavelet
+    row each), whose per-source wavelet gradient is the adjoint field at the source's nodes;
+    ``impl='c'`` returns the gradient of the load patterns instead (one more pass over the
+    nodes a step); it runs one time function, so with several sources it refuses a gradient
+    of their time shifts or half durations.
 
     ``devices``: the Earth cut into lateral column parts
     (:mod:`~sweep.sem.globe.dd`), with the records and the gradients as on one device.

@@ -2567,6 +2567,9 @@ struct Sem3dGlobeBackwardInputCore {
     Buf ocean_rmo;
     Buf save_ocean_fnc;
     Buf grad_ocean_rmo;
+    Buf grad_pat_x;
+    Buf grad_pat_y;
+    Buf grad_pat_z;
     double dt = 0.0;
     double rot_two_omega = 0.0;
     int nt = 0;

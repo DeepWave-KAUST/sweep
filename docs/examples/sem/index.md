@@ -373,4 +373,15 @@ The [SEM user guide](../../user-guide/sem.md) has the rest of the API.
 
     [:material-notebook-outline: Open notebook](../../notebooks/sem/112_sem_global_mesh_doubling.ipynb)
 
+-   ![SEM whole-Earth source gradient](../../figures/gallery/114_sem_global_source_gradient.png){ loading=lazy }
+
+    **Whole Earth · a CMT recovered by its gradient**
+
+    ---
+
+    `CMTParameters` makes the moment tensor, origin time and position autograd
+    leaves: a perturbed CMT returns to the catalogue's in 30 iterations on CUDA.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/sem/114_sem_global_source_gradient.ipynb)
+
 </div>

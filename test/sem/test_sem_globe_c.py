@@ -336,6 +336,43 @@ def test_c_matches_eager_whole_earth(full):
         assert rel(nog, ref) > 1e-3                  # gravity acts
 
 
+def test_c_source_parameters_match_eager():
+    """CMTParameters under impl='c': one backward gives the moduli's gradients and the source's
+    (moment, time shift, half duration, offset: the kernels return the load patterns'
+    gradient), each against eager fp64, on an elliptical Earth with gravity, rotation and
+    attenuation."""
+    from sweep.sem.globe import (CMTParameters, CMTSolution, EarthShape, Station,
+                                 cubed_sphere_mesh, simulate, time_step)
+    from sweep.sem.globe import prem_on_mesh
+    mesh, region = cubed_sphere_mesh(4, device="cuda", shape=EarthShape(ellipticity=True))
+    p = prem_on_mesh(mesh)
+    fluid = torch.as_tensor(region == 2, device="cuda")
+    att = q_attenuation(p["qmu"][~fluid], (5.0, 500.0))
+    cmt = CMTSolution("toy", 0.0, 20.0, 10.0, 20.0, 150.0, 1e18, -1e18, 2e17, 5e17, -3e17, 1e17)
+    st = [Station("XX", "A", -30.0, 60.0, 0.0, 0.0), Station("XX", "B", 40.0, -100.0, 0.0, 0.0)]
+    vp = torch.sqrt((p["kappa"] + 4.0 / 3.0 * p["mu"]) / p["rho"])
+    W = None
+    out = {}
+    for impl in ("eager", "c"):
+        lv = [p[k].clone().requires_grad_() for k in ("rho", "kappa", "mu")]
+        eq = GlobeSEM3D.build(mesh, region == 2, *lv, attenuation=att, gravity=True, rotation=True)
+        src = CMTParameters(cmt)
+        seis = simulate(eq, [src], st, dt=time_step(mesh, vp), nt=700, impl=impl).seis.double()
+        if W is None:
+            W = torch.randn(seis.shape, generator=torch.Generator().manual_seed(7),
+                            dtype=torch.float64).cuda()
+        (seis * W).sum().backward()
+        out[impl] = (seis.detach(), [l.grad for l in lv],
+                     torch.cat([q.grad.reshape(-1) for q in src.parameters()]))
+    rel = lambda a, b: float((a - b).norm() / b.norm())
+    assert rel(out["c"][0], out["eager"][0]) < 3e-5
+    for a, b in zip(out["c"][1], out["eager"][1]):
+        assert rel(a, b) < 1e-4
+    gc, ge = out["c"][2], out["eager"][2]
+    err = ((gc - ge).abs() / ge.abs()).tolist()
+    assert max(err) < 1e-4, err
+
+
 def _parts_run(full, devices=None, **sim_kw):
     """The whole Earth of the decomposition test (nex = 4, gravity; ``full``: also PREM's
     Q, TI, an ocean and rotation at ten times the Earth's rate) with stations in each of

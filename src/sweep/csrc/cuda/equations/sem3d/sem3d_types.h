@@ -570,6 +570,9 @@ struct Sem3dGlobeBackwardInput {
     // ocean load: as the forward, its tape and the gradient of ocean_rmo
     torch::Tensor ocean_nodes, ocean_nx, ocean_ny, ocean_nz, ocean_rmo, save_ocean_fnc;
     torch::Tensor grad_ocean_rmo;
+    // the gradient of the source patterns, (n_global,) each, or empty (not computed): the
+    // load of step k is pat w^k, so grad pat += w^k rs^k with the rs grad_wavelet reads
+    torch::Tensor grad_pat_x, grad_pat_y, grad_pat_z;
     double dt = 0.0; double rot_two_omega = 0.0;
     int nt = 0, ngll = 0, n_elements = 0, n_global = 0, n_rec = 0;
     int f_n_elements = 0, f_n_global = 0, n_ifc = 0;
