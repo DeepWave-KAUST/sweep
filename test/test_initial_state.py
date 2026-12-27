@@ -464,6 +464,90 @@ def test_state_reaching_the_model_edge_under_boundary_saving(free_surface):
     assert _rel(vp_bs[inner], vp_full[inner]) < 1e-5, _rel(vp_bs[inner], vp_full[inner])
 
 
+def _elastic_case():
+    vp = _vp()
+    return dict(eq=Elastic(spatial_order=SO), pml_type=Elastic(spatial_order=SO).default_pml_type,
+                source_type=["sxx", "szz"], receiver_type=["vx", "vz"]), [vp, vp / 1.73, torch.full(SHAPE2, 1000.0)]
+
+
+@pytest.mark.parametrize("case", ["acoustic", "elastic"])
+def test_boundary_saving_takes_a_state_in_the_pml(case):
+    """The state of a wave that is in the PML, its CPML memory included: the
+    gradients of every field of it, and of the models up to the model's edge
+    (behind the buffer cells), are the full tape's."""
+    kw, models = _elastic_case() if case == "elastic" else ({}, [_vp()])
+    grads, state = {}, None
+    for memory in ("full", "boundary"):
+        prop = _prop(memory, boundary_buffer=RIM, **kw)
+        if state is None:
+            state = prop(_wavelet(NT2), SRC2, REC2, models=models, return_final_state=True)[1]
+            inside = _state_in_the_pml(prop, state)
+            assert inside == [k for k, v in state.items() if v.any()]
+            assert any(prop._wavefield_spec_index[k].boundary_related for k in inside)
+        ms = [m.clone().requires_grad_() for m in models]
+        s = {k: v.clone().requires_grad_(k in inside) for k, v in state.items()}
+        rec = prop(_wavelet(60), SRC2, REC2, models=ms, initial_state=s)
+        rec.square().sum().backward()
+        grads[memory] = rec.detach(), [s[k].grad for k in inside], [m.grad for m in ms]
+    (rec_bs, s_bs, m_bs), (rec, s_full, m_full) = grads["boundary"], grads["full"]
+    assert torch.equal(rec_bs, rec)
+    for name, a, b in zip(inside, s_bs, s_full):
+        assert _rel(a, b) < 1e-6, (name, _rel(a, b))
+    for a, b in zip(m_bs, m_full):
+        assert _rel(a, b) < 1e-5, _rel(a, b)
+
+
+def _state_in_the_pml(prop, state):
+    """The names of the fields that are non-zero outside the model grid."""
+    pad = (state[next(iter(state))].shape[-1] - SHAPE2[-1]) // 2
+    inner = (Ellipsis, slice(pad, -pad), slice(pad, -pad))
+    out = []
+    for name, f in state.items():
+        f = f.detach().clone()
+        f[inner] = 0
+        if bool(f.ne(0).any()):
+            out.append(name)
+    return out
+
+
+@pytest.mark.parametrize("memory", ["ckpt", "boundary"])
+def test_gradient_through_two_segments(memory):
+    """One shot in two calls, cut after the wave has reached the PML, the
+    second from the first's final state: the gradient of the joint record is
+    that of the single call on the full tape."""
+    def grad(prop, k):
+        vp, w = _vp().requires_grad_(), _wavelet(160).requires_grad_()
+        if k is None:
+            rec = prop(w, SRC2, REC2, models=[vp])
+        else:
+            a, state = prop(w[:k], SRC2, REC2, models=[vp], return_final_state=True)
+            assert _state_in_the_pml(prop, state)
+            rec = torch.cat([a, prop(w[k:], SRC2, REC2, models=[vp], initial_state=state)], dim=1)
+        rec.square().sum().backward()
+        return rec.detach(), vp.grad, w.grad
+    rec, *ref = grad(_prop("full", boundary_buffer=RIM), None)
+    rec2, *got = grad(_prop(memory, boundary_buffer=RIM), 110)
+    assert torch.equal(rec2, rec)
+    for a, b in zip(got, ref):
+        assert _rel(a, b) < 1e-5, _rel(a, b)
+
+
+@pytest.mark.parametrize("memory", list(MEMORIES))
+def test_editing_the_final_state_leaves_the_backward_alone(memory):
+    """Boundary saving's backward starts from the last fields; the state handed
+    back is a copy of them."""
+    prop, grads = _prop(memory), []
+    for edit in (False, True):
+        vp = _vp().requires_grad_()
+        rec, state = prop(_wavelet(NT2), SRC2, REC2, models=[vp], return_final_state=True)
+        if edit:
+            for f in state.detach().values():
+                f.zero_()
+        rec.square().sum().backward()
+        grads.append(vp.grad)
+    assert torch.equal(*grads)
+
+
 def test_state_alone_records_the_rollout():
     """Neither model nor wavelet requires grad: the state alone makes the
     rollout one autograd records, under every strategy."""
@@ -506,19 +590,6 @@ def test_bad_state_is_refused(state, match):
 def test_return_final_state_must_be_a_bool():
     with pytest.raises(TypeError, match="True or False"):
         _call(_prop(), return_final_state=1)
-
-
-def test_boundary_saving_refuses_a_state_in_the_pml():
-    prop = _prop("boundary")
-    vp = _vp().requires_grad_()
-    pml = torch.zeros(prop.shape)
-    pml[1, 1] = 1.0
-    with pytest.raises(NotImplementedError, match="outside the model grid"):
-        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"p": pml, "h2": 0})
-    with pytest.raises(NotImplementedError, match="CPML memory field"):
-        prop(_wavelet(20), SRC2, REC2, models=[vp], initial_state={"h1": 0, "h2": 0, "psix": pml})
-    # the same state without a gradient to save a boundary for runs
-    prop(_wavelet(20), SRC2, REC2, models=[_vp()], initial_state={"p": pml, "h2": 0})
 
 
 def test_state_between_the_cpml_strips_is_refused():

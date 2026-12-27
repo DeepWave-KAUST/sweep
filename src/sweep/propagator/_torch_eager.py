@@ -1226,7 +1226,6 @@ class _PropTorchEager(
             # impl='c' skips its boundary (return_wavefield still raises).
             if return_wavefield:
                 raise ValueError("return_wavefield is not supported with eager boundary saving.")
-            _state.check_boundary_saving(self, given)
             wavefield, record = self._rollout_eager_bs(
                 wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj
             )

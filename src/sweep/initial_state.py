@@ -83,9 +83,12 @@ equation's own step (per-edge faces and 3-D included).  A halo value the step
 overwrites without reading (the previous level of a second-order equation, the
 Biot free-surface halo) is accepted and has no effect.
 
-Under eager boundary saving the given state must be zero in the PML (and stencil
-halo) and in the CPML memory fields: the reconstruction replaces both with
-zeros.  Use ``memory=Full()`` or ``memory=Ckpt()`` for such a state.
+Eager boundary saving takes any state too, the PML and the CPML memory fields
+included: step 0 runs again from the given state itself, and the later steps are
+reconstructed as in a run without one.  The state's gradient is that of
+``memory=Full()``, and the model's outside the outermost cells next to an
+absorbing face, which boundary saving leaves slightly wrong with or without a
+state (docs: "Boundary saving next to the PML").
 
 :func:`at_rest` builds the state of a medium at rest with a given pressure or
 stress.
@@ -409,42 +412,14 @@ def initial_wavefield(prop, given, shapes, dtype=torch.float32):
     return out
 
 
-def check_boundary_saving(prop, given):
-    """Eager boundary saving rebuilds each step's input with the CPML memory
-    zeroed and the PML band restored from the saved ring only, so a state that
-    is non-zero in either is refused (the step-0 input itself is kept)."""
-    if not given:
-        return
-    nd = prop.ndim
-    halo = prop._runtime_fd_halo()
-    runtime = tuple(int(s) for s in prop._runtime_shape())
-    box = tuple(slice(prop.pad[2 * a] + halo, runtime[a] - prop.pad[2 * a + 1] - halo) for a in range(nd))
-    advice = ("Use memory=Full() or memory=Ckpt(), whose backward differentiates the rollout itself, "
-              "or a state that is zero outside the model grid.")
-    for k, f in given.items():
-        name = prop.wavefield_names[k]
-        spec = prop._wavefield_spec_index.get(name)
-        g = f.detach()
-        if getattr(spec, "boundary_related", False):
-            if bool(g.ne(0).any()):
-                raise NotImplementedError(
-                    f"initial_state[{name!r}] (a CPML memory field) is non-zero under eager boundary "
-                    f"saving, whose reconstruction takes the memory fields as zero. {advice}")
-            continue
-        outside = g.clone()
-        outside[(Ellipsis,) + box] = 0
-        if bool(outside.ne(0).any()):
-            raise NotImplementedError(
-                f"initial_state[{name!r}] is non-zero outside the model grid (in the PML or the "
-                "stencil halo) under eager boundary saving, whose reconstruction is exact only "
-                f"inside it. {advice}")
-
-
 def final_state(prop, wavefield):
     """The :class:`WavefieldState` ``{wavefield name: (B, *runtime) tensor}``
-    after the last step (full grid, halo included, on the autograd graph)."""
-    fields = prop._full_wavefields(wavefield)
-    return WavefieldState({name: f.squeeze(1) for name, f in zip(prop.wavefield_names, fields)},
+    after the last step (full grid, halo included, on the autograd graph).  A
+    copy where a backward may follow: boundary saving's starts from the last
+    fields themselves, which an in-place edit of the caller's would change."""
+    fields = [f.squeeze(1) for f in prop._full_wavefields(wavefield)]
+    return WavefieldState({name: f.clone() if f.requires_grad else f
+                           for name, f in zip(prop.wavefield_names, fields)},
                           dt=prop._dt, spacing=prop._grid_spacing)
 
 

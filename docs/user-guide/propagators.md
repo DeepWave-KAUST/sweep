@@ -307,9 +307,14 @@ wavefield).
 **Gradients.** A state that requires grad gets its gradient from `backward()`,
 together with the models and the wavelet.
 
-- `Full()` and `Ckpt()` take any state. `BoundarySaving()` needs one that is zero
-  in the PML, so it refuses the final state of a wave that has reached it, and a
-  `p0` that is non-zero on the model's outermost cells.
+- `Full()`, `Ckpt()` and `BoundarySaving()` all take any state, one that is
+  non-zero in the PML included, and give the same gradient of the state.
+- As without a state, the model gradient of `BoundarySaving()` is slightly off on
+  the outermost cells next to an absorbing face
+  ([Boundary saving next to the PML](memory.md#bs-near-pml)). It matters more when
+  the state is in the PML, since more of the gradient then sits on those cells: we
+  measured errors of about 1 % there, and up to 50 % for `AcousticVRR`.
+  `boundary_buffer=M + 1` (`M = spatial_order // 2`) removes them.
 - Call `at_rest` inside the optimisation loop: its graph is freed by each
   `backward()`, and its state depends on the model.
 - Between segments whose gradient you do not need, pass `state.detach()`;

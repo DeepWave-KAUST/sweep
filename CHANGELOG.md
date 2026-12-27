@@ -13,7 +13,7 @@ and this project adheres to
 - `PropTorch(..., impl="eager")(..., initial_state={name: tensor}, return_final_state=True)`:
   a forward from a given wavefield, and the wavefield it ends in, on every finite-difference
   equation but the curvilinear ones. The state may require grad, together with the models and the
-  wavelet, under `Full()`, `Ckpt()` and `BoundarySaving()` (there it must be zero in the PML).
+  wavelet, under `Full()`, `Ckpt()` and `BoundarySaving()`.
   A final state resumes a run bit for bit uncompiled, and to float32 rounding compiled.
   `sweep.initial_state.at_rest` builds the state of a medium at rest from a pressure or the
   stresses, and `wavelet=None, sources=None, nt=...` runs without a source. An incomplete
