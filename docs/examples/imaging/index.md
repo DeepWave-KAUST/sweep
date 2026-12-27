@@ -71,7 +71,7 @@ modelling and LSRTM, and angle-domain common-image gathers.
 
     [:material-notebook-outline: Open notebook](../../notebooks/imaging/34_lsrtm_qp_vti_tti.ipynb)
 
--   ![RTM Poynting](../../figures/gallery/114_rtm_poynting.png){ loading=lazy }
+-   ![RTM Poynting](../../figures/gallery/116_rtm_poynting.png){ loading=lazy }
 
     **RTM · Poynting-vector imaging condition**
 
@@ -82,9 +82,9 @@ modelling and LSRTM, and angle-domain common-image gathers.
     paper's gradient-model shot, then a stack over a hard contrast, where the
     weight removes the artefact and also the weak reflectors it overlaps.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/imaging/114_rtm_poynting.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/116_rtm_poynting.ipynb)
 
--   ![RTM up/down](../../figures/gallery/115_rtm_updown.png){ loading=lazy }
+-   ![RTM up/down](../../figures/gallery/117_rtm_updown.png){ loading=lazy }
 
     **RTM · up/down decomposition imaging condition**
 
@@ -97,9 +97,9 @@ modelling and LSRTM, and angle-domain common-image gathers.
     de-primary condition of Fei et al. (2015), and the same callback on
     `AcousticVTI` and `AcousticTTI`.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/imaging/115_rtm_updown.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/117_rtm_updown.ipynb)
 
--   ![Elastic RTM PP and PS](../../figures/gallery/116_rtm_elastic_pp_ps.png){ loading=lazy }
+-   ![Elastic RTM PP and PS](../../figures/gallery/118_rtm_elastic_pp_ps.png){ loading=lazy }
 
     **Elastic RTM · PP and PS images (divergence and curl)**
 
@@ -110,9 +110,9 @@ modelling and LSRTM, and angle-domain common-image gathers.
     correlate the modes. Compares component and mode images, corrects the PS
     polarity before the stack, and shows the crosstalk the separation keeps.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/imaging/116_rtm_elastic_pp_ps.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/118_rtm_elastic_pp_ps.ipynb)
 
--   ![TI wave-mode separation](../../figures/gallery/117_ti_wave_mode_separation.png){ loading=lazy }
+-   ![TI wave-mode separation](../../figures/gallery/119_ti_wave_mode_separation.png){ loading=lazy }
 
     **Wave-mode separation · qP and qS in TI media**
 
@@ -123,9 +123,9 @@ modelling and LSRTM, and angle-domain common-image gathers.
     Dellinger and Etgen (1990), the local space-domain operators of Yan and
     Sava (2009), and the vector decomposition of Zhang and McMechan (2010).
 
-    [:material-notebook-outline: Open notebook](../../notebooks/imaging/117_ti_wave_mode_separation.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/119_ti_wave_mode_separation.ipynb)
 
--   ![Low-rank wave-mode separation](../../figures/gallery/118_lowrank_wave_mode_separation.png){ loading=lazy }
+-   ![Low-rank wave-mode separation](../../figures/gallery/120_lowrank_wave_mode_separation.png){ loading=lazy }
 
     **Wave-mode separation · low-rank operators for heterogeneous TI**
 
@@ -136,7 +136,7 @@ modelling and LSRTM, and angle-domain common-image gathers.
     VTI-over-TTI example, the vector decomposition, and rank against accuracy
     on a smoothly varying tilted model.
 
-    [:material-notebook-outline: Open notebook](../../notebooks/imaging/118_lowrank_wave_mode_separation.ipynb)
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/120_lowrank_wave_mode_separation.ipynb)
 
 -   ![ADCIG](../../figures/gallery/16_adcig.png){ loading=lazy }
 
