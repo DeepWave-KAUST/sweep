@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from conftest import ricker
-from sweep.equations import Acoustic, Acoustic3D, Elastic, Elastic3D, get_equation, list_equations
+from sweep.equations import Acoustic, Acoustic3D, AcousticVRZ3D, Elastic, Elastic3D, get_equation, list_equations
 from sweep.equations._cpml import StripLayout
 from sweep.propagator.options import EagerOptions
 from sweep.propagator.torch import PropTorch
@@ -23,6 +23,7 @@ NT, DT, ABCN = 24, 1e-3, 6
 CASES = {
     "acoustic3d": (Acoustic3D, (12, 13, 14), {}),
     "elastic3d": (Elastic3D, (10, 11, 12), {"source_type": ["sxx", "syy", "szz"], "receiver_type": ["vz"]}),
+    "vrz3d": (AcousticVRZ3D, (12, 13, 14), {}),
     "acoustic2d": (Acoustic, (24, 28), {}),
     "elastic2d": (Elastic, (20, 22), {"source_type": ["sxx", "szz"], "receiver_type": ["vz"]}),
 }
@@ -47,6 +48,8 @@ def _models(name, n=1):
     vp = 2000 + 300 * torch.rand(shape, generator=g)
     if name.startswith("elastic"):
         return [vp, vp / 1.8, 1800 + 200 * torch.rand(shape, generator=g)]
+    if name == "vrz3d":
+        return [vp, vp * (1800 + 200 * torch.rand(shape, generator=g))]
     return [vp] + [0.1 * torch.randn(shape, generator=g) for _ in range(n - 1)]
 
 
@@ -76,7 +79,7 @@ def _equal(a, b):
 
 
 @pytest.mark.parametrize("memory", [{}, {"use_ckpt": False}], ids=["ckpt", "full"])
-@pytest.mark.parametrize("name", ["acoustic3d", "elastic3d"])
+@pytest.mark.parametrize("name", ["acoustic3d", "elastic3d", "vrz3d"])
 def test_3d_default_runs_the_strips(name, memory):
     default, strips, full = (_prop(name, s, **memory) for s in ("default", True, False))
     assert _layout(default) is not None and _layout(strips) is not None

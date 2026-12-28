@@ -9,6 +9,27 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+- `AcousticVRZ3D` on `impl="eager"`: its C-PML memory fields are kept on the absorbing strips (the
+  3-D default it did not follow), its first derivatives take the thin kernels of the other 3-D
+  equations, and `b`, `kappa` and `grad b` are made once per run in `prepare_models` instead of at
+  every step. On a V100 at order 4 a step takes 2.55 instead of 9.57 ms forward and 19.2 instead
+  of 55.2 ms with a boundary-saving gradient at 256^3 (`impl="c"`: 2.38 and 10.0), 0.62 instead of
+  1.49 and 4.5 instead of 9.5 ms at 128^3; at 64^3 the forward is even and that gradient 20%
+  slower (order 2: 0.39 instead of 0.24 ms and 27% slower; faster from 128^3). The gradient's peak
+  memory falls by 7-19%.
+  Records and gradients are unchanged to float32 round-off. The domain-decomposed eager driver
+  now needs `EagerOptions(cpml_strips=False)` for it, as for the other 3-D equations.
+- `AcousticVRZ`, `AcousticVRR` and `ElasticVRR` on `impl="eager"` make their model coefficients
+  (which hold derivatives of the models) once per run in `prepare_models` instead of at every step.
+  On a V100 a boundary-saving gradient takes 13-24% less time from 1024^2 (`AcousticVRZ` 3.10
+  instead of 4.10, `AcousticVRR` 2.93 instead of 3.59, `ElasticVRR` 5.80 instead of 7.06 ms per
+  step at 2048^2, order 4); below that the change is within the timing noise, and forward runs
+  are as before. The gradient's peak memory changes by -9% to +5%, for `AcousticVRR` +2% to +11%.
+  Records and gradients are unchanged to float32 round-off.
+- An equation that sets `prepare_takes_spacing = True` has its `prepare_models(models, h)` called
+  with the grid spacing by the eager propagator.
+
 ### Fixed
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of

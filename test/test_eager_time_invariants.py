@@ -16,8 +16,8 @@ import pytest
 import torch
 
 import sweep.propagator._torch_eager as TE
-from sweep.equations import (Acoustic, Acoustic1st, Acoustic3D, AcousticTariq, AcousticVRZ, AcousticVTI1st, DASMu,
-                             DASZhao, Elastic, ElasticBorn, ElasticVRR, ViscoAcoustic, ViscoElastic)
+from sweep.equations import (Acoustic, Acoustic1st, Acoustic3D, AcousticTariq, AcousticVRZ, AcousticVRZ3D, AcousticVTI1st,
+                             DASMu, DASZhao, Elastic, ElasticBorn, ElasticVRR, ViscoAcoustic, ViscoElastic)
 from sweep.equations.elastic3d import Elastic as Elastic3D
 from sweep.propagator.options import EagerOptions, Full
 from sweep.propagator.torch import PropTorch
@@ -61,6 +61,7 @@ CASES = [
     pytest.param(Acoustic, (20, 24), {}, id="acoustic2d"),
     pytest.param(Acoustic3D, (10, 9, 8), {}, id="acoustic3d"),
     pytest.param(AcousticVRZ, (20, 24), {}, id="acoustic_vrz"),
+    pytest.param(AcousticVRZ3D, (10, 9, 8), {}, id="acoustic_vrz3d"),
     pytest.param(AcousticTariq, (20, 24), {}, id="acoustic_tariq"),
     pytest.param(Acoustic1st, (20, 24), {}, id="acoustic1st"),
     pytest.param(AcousticVTI1st, (20, 24), {}, id="acoustic_vti_1st"),
