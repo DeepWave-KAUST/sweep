@@ -64,6 +64,11 @@ and this project adheres to
 ## [0.3.8] - 2026-12-25
 
 ### Added
+- `ElasticTTISG`: `sxz` can be a receiver (`receiver_type=["vx", "vz", "sxz", "szz"]`), with
+  `impl="c"` and `impl="eager"`, gradients included. It could only be a source, although the
+  compiled kernels already recorded any field. The four together are the velocity and the traction
+  on a horizontal line, what a split into up- and down-going qP and qSV needs. The value sits half
+  a cell off the node in x and z.
 - A model per shot, `(nshots, *spatial)`, for every finite-difference equation
   except `ViscoElastic` and the Born equations other than `ElasticBorn`, in
   2-D and 3-D, with `impl="c"` and `impl="eager"` (it was 2-D `Acoustic`,
