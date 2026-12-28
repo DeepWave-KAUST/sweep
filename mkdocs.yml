@@ -230,6 +230,7 @@ nav:
               - Elastic RTM · PP and PS images (divergence and curl): notebooks/imaging/118_rtm_elastic_pp_ps.ipynb
               - Wave-mode separation · qP and qS in TI media: notebooks/imaging/119_ti_wave_mode_separation.ipynb
               - Wave-mode separation · low-rank operators for heterogeneous TI: notebooks/imaging/120_lowrank_wave_mode_separation.ipynb
+              - Wave-mode separation · up/down qP and qSV in TI media: notebooks/imaging/121_ti_updown_mode_separation.ipynb
               - ADCIG · Poynting (custom backward): notebooks/imaging/16_adcig.ipynb
               - ADCIG · space-lag (2D & 3D): notebooks/imaging/22_adcig_space_lag.ipynb
           - HPC:

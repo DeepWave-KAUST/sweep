@@ -138,6 +138,19 @@ modelling and LSRTM, and angle-domain common-image gathers.
 
     [:material-notebook-outline: Open notebook](../../notebooks/imaging/120_lowrank_wave_mode_separation.ipynb)
 
+-   ![Up- and down-going qP and qSV](../../figures/gallery/121_ti_updown_mode_separation.png){ loading=lazy }
+
+    **Wave-mode separation · up/down qP and qSV in TI media**
+
+    ---
+
+    Velocity and stress at one depth, split into down- and up-going qP and qSV
+    with the eigenvectors of a layered medium. Direction by energy flux, and
+    where the sign of the vertical wavenumber gets it wrong in TTI. `ElasticTTISG` examples in
+    VTI, TTI and a two-layer model.
+
+    [:material-notebook-outline: Open notebook](../../notebooks/imaging/121_ti_updown_mode_separation.ipynb)
+
 -   ![ADCIG](../../figures/gallery/16_adcig.png){ loading=lazy }
 
     **ADCIG · Poynting (custom backward)**
