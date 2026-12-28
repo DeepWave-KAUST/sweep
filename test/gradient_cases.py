@@ -188,6 +188,7 @@ CASES = (
     Case("elastic3d_src_vz", Elastic3D, (8, 8, 8), "cpmls", None, ["vz"]),
     Case("elastic3d_rec_stress", Elastic3D, (8, 8, 8), "cpmls", ["sxx", "syy", "szz"], None),
     Case("elastic_tti_sg2d_rec_stress", ElasticTTISG, (14, 16), "cpmls", ["sxx", "szz"], None),
+    Case("elastic_tti_sg2d_rec_sxz", ElasticTTISG, (14, 16), "cpmls", ["vz", "sxz"], ["vz"]),
     Case("elastic_tti_sg2d_src_vz", ElasticTTISG, (14, 16), "cpmls", None, ["vz"]),
     Case("elastic_tti_sg3d_rec_stress", ElasticTTISG3D, (8, 8, 8), "cpmls",
          ["sxx", "syy", "szz"], None),

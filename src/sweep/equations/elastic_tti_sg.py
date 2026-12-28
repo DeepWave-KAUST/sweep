@@ -205,8 +205,10 @@ class ElasticTTISG(ElasticTTI):
     takes_invariants = True
     # The parent's fields, the CPML memories marked with their axis: this step
     # updates them through cpml_update, so they may live in strips (the rotated-
-    # grid parent's step does not, and keeps them full-grid).
-    FIELD_SPECS = tuple(replace(s, cpml_axis=s.name[-1]) if s.name.startswith("m_") else s
+    # grid parent's step does not, and keeps them full-grid).  sxz is a receiver
+    # too: with vx, vz and szz it is the traction and velocity on a horizontal line.
+    FIELD_SPECS = tuple(replace(s, cpml_axis=s.name[-1]) if s.name.startswith("m_")
+                        else replace(s, supports_receiver=True) if s.name == "sxz" else s
                         for s in ElasticTTI.FIELD_SPECS)
     # Axis-aligned stencils have no checkerboard null space — keep plain
     # point sources/receivers (overrides the RSG parent's smoothing stencil).

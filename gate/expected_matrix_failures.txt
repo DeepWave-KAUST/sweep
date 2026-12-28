@@ -26,6 +26,7 @@ das3d/bs/c-cuda
 elastic_tti_2nd2d/ckpt_recursive/c-cuda
 elastic_tti_sg2d/ckpt_recursive/c-cuda
 elastic_tti_sg2d_rec_stress/ckpt_recursive/c-cuda
+elastic_tti_sg2d_rec_sxz/ckpt_recursive/c-cuda
 elastic_tti_sg2d_src_vz/ckpt_recursive/c-cuda
 elastic_tti_sg3d/ckpt_recursive/c-cuda
 elastic_tti_sg3d_rec_stress/ckpt_recursive/c-cuda
