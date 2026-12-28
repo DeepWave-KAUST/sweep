@@ -53,7 +53,8 @@ untilted medium ($\theta = 0$) all non-zero couplings are co-located and the
 scheme is the standard staggered grid; the offsets enter only through the
 tilt-induced entries. The density and stiffness arrays are likewise read at
 the array index of each velocity or stress, without averaging. Time stepping
-is leapfrog (velocities, then stresses). Point sources and receivers are not
+is leapfrog (velocities, then stresses). Receivers record `vx`, `vy`, `vz`,
+`sxx`, `szz` and `sxz`, each at its own position in the table. Point sources and receivers are not
 smoothed, since the axis-aligned stencils have no checkerboard null space.
 
 ## Boundary conditions

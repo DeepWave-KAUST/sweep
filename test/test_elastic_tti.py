@@ -310,6 +310,75 @@ def test_tti_sg_rho_gradient_matches_eager_for_body_force(source_type, tag):
         cos = float(a @ b / max(float(a.norm() * b.norm()), 1e-30))
         assert cos > 0.99, f"{tag}: grad {name} cos={cos:.4f} (CUDA vs eager)"
 
+
+def test_tti_sg_sxz_receiver_records_the_shear_stress_of_the_step():
+    """A receiver on sxz reads the sxz wavefield at its own cell, in the step
+    that vx, vz and szz are read."""
+    from sweep.propagator.options import EagerOptions, Full
+
+    nz, nx, nt, step = 24, 28, 60, 50
+    eq = ElasticTTISG(spatial_order=4)
+    prop = PropTorch(eq, shape=(nz, nx), dh=10.0, dt=1.0e-3, nt=nt, abcn=6, dev="cpu", impl="eager",
+                     memory=Full(), source_type=["vz"], receiver_type=["vx", "sxz", "szz"],
+                     eager_options=EagerOptions(use_compile=False))
+    x, z = np.meshgrid(np.arange(nx), np.arange(nz))
+    t = np.arange(nt) * 1.0e-3 - 0.03
+    wavelet = ((1 - 2 * (np.pi * 25.0 * t) ** 2) * np.exp(-((np.pi * 25.0 * t) ** 2))).astype(np.float32)
+    models = [torch.full((nz, nx), v) for v in (2600.0, 1500.0, 2100.0, 0.2, 0.1, 0.05, 0.5, 0.0)]
+    with torch.no_grad():
+        record, snap = prop(wavelet, np.array([[nx // 2, nz // 2]]), np.stack([x.ravel(), z.ravel()], -1)[None],
+                            models=models, return_wavefield=True, snapshot_times=[step])
+    z0, _, x0, _ = prop.pad
+    for i, name in enumerate(("vx", "sxz", "szz")):
+        field = snap[0, eq.wavefields.index(name), 0, 0][z0:z0 + nz, x0:x0 + nx]
+        assert field.abs().max() > 0
+        torch.testing.assert_close(record[0, step, :, i].reshape(nz, nx), field, rtol=0, atol=0)
+
+
+@requires_binding("elastic_tti_sg2d_backward")
+@pytest.mark.parametrize("mode", ["full", "bs", "ckpt"])
+@pytest.mark.parametrize("receivers", [["sxz"], ["vx", "vz", "sxz", "szz"]])
+def test_tti_sg_sxz_receiver_record_and_gradient_match_eager(receivers, mode):
+    """impl='c' against the eager step in float64: record and every model gradient.
+    The residual of a stress receiver enters the compiled adjoint negated; sxz
+    must be treated as the normal stresses are."""
+    from sweep.propagator.options import BoundarySaving, Ckpt, EagerOptions, Full
+
+    nz, nx, dt, nt = 48, 56, 1.0e-3, 300
+    t = np.arange(nt) * dt - 0.12
+    wavelet = 1e4 * (1 - 2 * (np.pi * 8.0 * t) ** 2) * np.exp(-((np.pi * 8.0 * t) ** 2))
+    src = np.array([[nx // 2, 6]])
+    rx = np.arange(6, nx - 6, 2)
+    rec = np.stack([rx, np.full_like(rx, 30)], axis=1)[None]
+    depth = np.linspace(0.0, 1.0, nz)[:, None] * np.ones(nx)
+    values = [2400 + 400 * depth, 1300 + 250 * depth, 2000 + 200 * depth, 0.15 + 0.05 * depth,
+              0.05 + 0.03 * depth, 0.04 + 0.02 * depth, 0.4 + 0.2 * depth, 0.2 + 0.1 * depth]
+    scale = torch.tensor([1.0 if f.startswith("v") else 1e-6 for f in receivers], device="cuda")
+
+    def run(impl, dtype):
+        kw = dict(shape=(nz, nx), dh=10.0, dt=dt, nt=nt, abcn=16, dev="cuda", impl=impl,
+                  source_type=["vz"], receiver_type=receivers, pml_type="cpmls")
+        eq = ElasticTTISG(spatial_order=4, device="cuda", backend="torch")
+        if impl == "eager":
+            prop = PropTorch(eq, memory=Full(), eager_options=EagerOptions(use_compile=False), **kw)
+        else:
+            memory = {"full": Full(), "bs": BoundarySaving(), "ckpt": Ckpt(mode="chunk", chunks=20)}[mode]
+            prop = PropTorch(eq, memory=memory, **kw)
+        models = [torch.tensor(v, dtype=dtype, device="cuda", requires_grad=True) for v in values]
+        out = prop(torch.tensor(wavelet, dtype=dtype, device="cuda"), src, rec, models=models)
+        (out * scale.to(out.dtype)).pow(2).sum().backward()
+        return out.detach().double(), [m.grad.double() for m in models]
+
+    ref, ref_grads = run("eager", torch.float64)
+    got, got_grads = run("c", torch.float32)
+    errors = {"record " + f: float((got[..., i] - ref[..., i]).norm() / ref[..., i].norm())
+              for i, f in enumerate(receivers)}
+    names = [m.name for m in ElasticTTISG.MODEL_SPECS]
+    errors.update({n: float((a - b).norm() / b.norm()) for n, a, b in zip(names, got_grads, ref_grads)})
+    print(receivers, mode, {k: f"{v:.1e}" for k, v in errors.items()})
+    assert max(errors.values()) < 1e-4, errors
+
+
 # ---------------------------------------------------------------------------
 # RSG checkerboard suppression (source/receiver binomial stencil)
 # ---------------------------------------------------------------------------
