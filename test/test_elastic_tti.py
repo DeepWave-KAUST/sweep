@@ -338,11 +338,17 @@ def test_tti_sg_sxz_receiver_records_the_shear_stress_of_the_step():
 @requires_binding("elastic_tti_sg2d_backward")
 @pytest.mark.parametrize("mode", ["full", "bs", "ckpt"])
 @pytest.mark.parametrize("receivers", [["sxz"], ["vx", "vz", "sxz", "szz"]])
-def test_tti_sg_sxz_receiver_record_and_gradient_match_eager(receivers, mode):
+def test_tti_sg_sxz_receiver_record_and_gradient_match_eager(receivers, mode, monkeypatch):
     """impl='c' against the eager step in float64: record and every model gradient.
     The residual of a stress receiver enters the compiled adjoint negated; sxz
-    must be treated as the normal stresses are."""
+    must be treated as the normal stresses are.
+
+    Eager casts its inputs to float32, so the reference runs with that float32
+    replaced, as in test_free_surface_row_gradient_scale.py."""
+    import sweep.operators.torch as ops
+    import sweep.propagator._torch_eager as te
     from sweep.propagator.options import BoundarySaving, Ckpt, EagerOptions, Full
+    from test_free_surface_row_gradient_scale import _to64, _Torch64
 
     nz, nx, dt, nt = 48, 56, 1.0e-3, 300
     t = np.arange(nt) * dt - 0.12
@@ -361,15 +367,24 @@ def test_tti_sg_sxz_receiver_record_and_gradient_match_eager(receivers, mode):
         eq = ElasticTTISG(spatial_order=4, device="cuda", backend="torch")
         if impl == "eager":
             prop = PropTorch(eq, memory=Full(), eager_options=EagerOptions(use_compile=False), **kw)
+            if dtype == torch.float64:
+                _to64(prop._backend_impl.equation, set())
         else:
             memory = {"full": Full(), "bs": BoundarySaving(), "ckpt": Ckpt(mode="chunk", chunks=20)}[mode]
             prop = PropTorch(eq, memory=memory, **kw)
         models = [torch.tensor(v, dtype=dtype, device="cuda", requires_grad=True) for v in values]
         out = prop(torch.tensor(wavelet, dtype=dtype, device="cuda"), src, rec, models=models)
+        assert out.dtype == dtype
         (out * scale.to(out.dtype)).pow(2).sum().backward()
         return out.detach().double(), [m.grad.double() for m in models]
 
-    ref, ref_grads = run("eager", torch.float64)
+    single, _ = run("eager", torch.float32)
+    with monkeypatch.context() as patch:
+        conv = ops._conv_stencil
+        patch.setattr(te, "torch", _Torch64())
+        patch.setattr(ops, "_conv_stencil", lambda u, k, *a, **kw: conv(u, k.to(u.dtype), *a, **kw))
+        ref, ref_grads = run("eager", torch.float64)
+    assert not torch.equal(ref, single)                     # the reference did not step in float32
     got, got_grads = run("c", torch.float32)
     errors = {"record " + f: float((got[..., i] - ref[..., i]).norm() / ref[..., i].norm())
               for i, f in enumerate(receivers)}
