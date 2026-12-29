@@ -518,6 +518,12 @@ def _apply_eager_memory(backend_impl, memory):
         backend_impl._set_memory_strategy("ckpt")
         backend_impl.ckpt_mode = "chunk"
         backend_impl.ckpt_chunks = ckpt.get("chunks", CKPT_DEFAULTS.chunks)
+        backend_impl.ckpt_storage, backend_impl.ckpt_pinned_memory = (
+            backend_impl._normalize_checkpoint_config(
+                ckpt.get("storage", CKPT_DEFAULTS.storage),
+                ckpt.get("pinned_memory", CKPT_DEFAULTS.pinned_memory),
+            )
+        )
         return
 
     raise ValueError(f"Unsupported memory strategy '{strategy}' for impl='eager'.")
