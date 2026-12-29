@@ -38,6 +38,12 @@ and this project adheres to
   with the grid spacing by the eager propagator.
 
 ### Fixed
+- `BoundarySaving(storage_dtype="int8" | "fp16" | "bf16")` with a free surface, `impl="eager"` (and
+  `PropJax`, fp16 and bf16): the free-surface face stored a ring that lies inside the model, at depth
+  `abcn`, and its rounding went into the gradient as a thin band across the model at that depth. That
+  face needs no ring and stores none now. On Marmousi the int8 vp gradient of `Acoustic` was 10 % off
+  the fp32 one of `impl="c"`, and is 1 % off without the band. fp32 rings, runs without a free
+  surface and `impl="c"` are unchanged.
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
   each node); that reduction runs in int32 there.

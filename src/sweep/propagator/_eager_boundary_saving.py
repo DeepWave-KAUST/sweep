@@ -55,6 +55,7 @@ from sweep.propagator._second_order import refuse_forward_ad
 # Ring geometry is backend-agnostic and shared with the JAX boundary-saving
 # path; re-exported here so existing imports keep working.
 from sweep.propagator._ring_geometry import (  # noqa: F401
+    _faces_without_ring,
     _interior_index_tuple,
     _ring_index_tuples,
     _ring_offsets,
@@ -1167,7 +1168,9 @@ class _EagerBoundarySavingMixin:
         from sweep.equations.base import SecondOrderEquation
 
         halo = self._runtime_fd_halo()
-        offsets = _ring_offsets(self.pml_pad, self.abcn, halo)
+        store_dtype = getattr(self, "_eager_bs_storage_dtype", "fp32")
+        without = _faces_without_ring(self.pml_pad, store_dtype)
+        offsets = _ring_offsets(self.pml_pad, self.abcn, halo, without)
         shape = tuple(wavefield[0].shape)
         reverse_mode = self._eager_bs_reverse_mode()
         nwf = len(wavefield)
@@ -1199,13 +1202,12 @@ class _EagerBoundarySavingMixin:
                                cpml_indices, ring_fields, self.ndim, offsets, halo)
                  if reverse_mode == "swap2nd" else 0)
         inner = ring_inner_cells(reverse_mode, reach)
-        rings = _ring_index_tuples(shape, self.ndim, offsets, halo, inner)
+        rings = _ring_index_tuples(shape, self.ndim, offsets, halo, inner, without)
         interior_idx = _interior_index_tuple(shape, self.ndim, offsets, inner)
 
         # Pre-allocate the whole ring storage as big contiguous buffers (CUDA-
         # style), then write each step into a slice — no per-step allocation.
         # Seed step 0 with the initial frame.
-        store_dtype = getattr(self, "_eager_bs_storage_dtype", "fp32")
         state = ReconState(nt, rings, shape, len(ring_fields), store_dtype,
                            wavefield[0].device,
                            compute_dtype=wavefield[0].dtype,
