@@ -38,6 +38,12 @@ and this project adheres to
   with the grid spacing by the eager propagator.
 
 ### Fixed
+- `ElasticSEM2DDeformed` with `impl="eager"` and boundary saving stored its C-PML memory fields on
+  every element of a mesh below the size at which the step splits the band off, not only on the
+  absorbing layers' elements; `bs_band_mode="rim"` did not shrink them. It now stores the elements
+  the C-PML reaches: on a V100, one shot of 281 x 1361 nodes and 400 steps peaks at 4.8 instead of
+  26.1 GiB (1.5 with `"rim"`) and takes 4.6 instead of 5.6 ms per step. Gradients are unchanged to
+  float32 round-off.
 - `BoundarySaving(storage_dtype="int8" | "fp16" | "bf16")` with a free surface, `impl="eager"` (and
   `PropJax`, fp16 and bf16): the free-surface face stored a ring that lies inside the model, at depth
   `abcn`, and its rounding went into the gradient as a thin band across the model at that depth. That
