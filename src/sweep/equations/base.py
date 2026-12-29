@@ -87,6 +87,16 @@ class WaveEquation:
     # Why an equation with supports_free_surface = False refuses one, when the
     # reason is not anisotropy (the default refusal text); None = anisotropy.
     free_surface_unsupported_reason: str | None = None
+    # Receiver fields that are identically zero on the top free-surface row
+    # (physical z index 0) when the top face is a flat free surface, so a
+    # receiver there would record zeros at every step. The propagator refuses
+    # such a receiver (``PropBase._refuse_zero_field_receivers``). Measured per
+    # equation, eager and impl='c': the elastic families zero the traction szz
+    # on that row; the acoustic pressure is NOT zero there (the 2nd-order
+    # pressure release zeroes the halo above it), so acoustic equations leave
+    # this empty. Only receivers: a source injected into one of these fields
+    # on that row still radiates.
+    free_surface_zero_fields: tuple = ()
 
     # Whether the CUDA backend of this equation can run the boundary-saving
     # gradient-memory strategy.  Equations whose step cannot be reverse-time

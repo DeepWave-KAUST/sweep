@@ -153,6 +153,10 @@ class Biot(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    # Receiver fields that are identically zero on the top free-surface row
+    # (z = 0) under free_surface=True: the total traction szz and the pore
+    # pressure p, both released there (see WaveEquation.free_surface_zero_fields).
+    free_surface_zero_fields = ("szz", "p")
     traits = dict(physics="poroelastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="forward", parameterization=None, ndim=2)
 

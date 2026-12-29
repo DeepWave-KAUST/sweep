@@ -73,6 +73,18 @@ and this project adheres to
   second backward through a retained graph of such a forward raises a
   `RuntimeError` that says so (it used to reach the condition with an empty
   forward dict). `BoundarySaving()` takes another path and was not affected.
+- A receiver on the top free-surface row (z = 0) recording a field that the
+  free surface holds at zero there returned an all-zero record without an
+  error. It now raises `ValueError` naming the receiver, the field and the
+  fields that can be recorded there. The fields, listed per equation in the
+  new class attribute `free_surface_zero_fields` and checked by a test that
+  records every receiver field on that row: `szz` for `Elastic`, `Elastic3D`,
+  `ViscoElastic`, `DASMu`, `DASMu3D` and `ElasticVRR`; `szz` and `sszz` for
+  `ElasticBorn`; `szz` and `p` for `Biot`; `sxx` and `szz` for
+  `PseudoelasticP`. The acoustic pressure is not zero on that row and is
+  still accepted, as are sources (a source there still radiates), receivers
+  off the grid, a `topography=` surface and curvilinear grids. Records of
+  every accepted configuration are unchanged bit for bit.
 - `impl="eager"`, `memory=Ckpt(storage="cpu")`: the checkpoints go to host memory. The option was
   accepted and ignored, and they stayed on the GPU. On a V100 with a checkpoint every 25 steps the
   gradient's peak memory falls from 1172 to 290 MB (`Acoustic`, 1024^2, 1000 steps), from 3999 to

@@ -1221,6 +1221,11 @@ class DASMu(FirstOrderEquation):
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
     supports_batched_models = True                # a model per shot, (B, *spatial)
+    # Receiver fields that are identically zero on the top free-surface row
+    # (z = 0) under free_surface=True: the image method sets the traction
+    # szz there. A receiver on that row recording them is refused (see
+    # WaveEquation.free_surface_zero_fields).
+    free_surface_zero_fields = ("szz",)
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="das", parameterization=None, ndim=2)
 
@@ -1397,6 +1402,11 @@ class DASMu3D(FirstOrderEquation):
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
     supports_batched_models = True                # a model per shot, (B, *spatial)
+    # Receiver fields that are identically zero on the top free-surface row
+    # (z = 0) under free_surface=True: the image method sets the traction
+    # szz there. A receiver on that row recording them is refused (see
+    # WaveEquation.free_surface_zero_fields).
+    free_surface_zero_fields = ("szz",)
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="das", parameterization=None, ndim=3)
 
