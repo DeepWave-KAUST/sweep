@@ -90,6 +90,84 @@ def fit_tau_e(q: float, min_period: float, max_period: float, n_sls: int = 3) ->
     return ts * (1.0 + res.x)
 
 
+def _fit_strain_newton(q, band, n_sls: int):
+    """``(y, dy/dq)``, each ``(L, nq)`` float64, ``y = τε/τσ − 1`` of the fit of
+    :func:`fit_tau_e` for many ``q`` ``(nq,)`` at once, and its derivative.
+
+    With ``w = ωτσ``, ``a = w²/(1+w²)``, ``b = w/(1+w²)`` the solids' ``1/Q`` is
+    ``f = Σ y_l b_l / (1 + Σ y_l a_l)``. The fit makes ``h_l = Σ_ω ∂_l f (q f − 1)`` zero:
+    Newton on ``h`` finds ``y``, and the same matrix gives the implicit derivative
+    ``dy/dq = −(∂h/∂y)⁻¹ Σ_ω ∂_l f · f``. ``q`` that SPECFEM's rule replaces by 9000
+    (<= 0 or above) has none. More than 1000 values are read off the degree-40 Chebyshev
+    interpolant of ``q y``, a smooth function of ``1/q``."""
+    q = np.asarray(q, dtype=np.float64)
+    replaced = (q <= 0.0) | (q > 9000.0)
+    qc = np.where(replaced, 9000.0, q)
+    if q.size > 1000:
+        from numpy.polynomial import chebyshev as C
+        u = 1.0 / qc
+        mid, half = 0.5 * (u.max() + u.min()), 0.5 * (u.max() - u.min())
+        x = C.chebpts1(41)
+        un = mid + half * x
+        c = C.chebfit(x, (_fit_strain_newton(1.0 / un, band, n_sls)[0] / un).T, 40)
+        s = (u - mid) / half
+        P, dP = C.chebval(s, c), C.chebval(s, C.chebder(c)) / half
+        return P * u, np.where(replaced, 0.0, -u * u * (P + u * dP))
+    lo, hi = math.log10(1.0 / band[1]), math.log10(1.0 / band[0])
+    w = 2.0 * math.pi * np.logspace(lo, hi, 100)[:, None] * relaxation_times(*band, n_sls)[None, :]
+    a, b = w ** 2 / (1.0 + w ** 2), w / (1.0 + w ** 2)                      # (F, L)
+    y0 = np.linalg.lstsq(b, np.ones(len(w)), rcond=None)[0]                 # q y of the linear fit
+    y = y0[None, :] / qc[:, None]
+    for it in range(30):
+        B = 1.0 + y @ a.T                                               # (nq, F)
+        f = (y @ b.T) / B
+        fl = (b[None] - f[..., None] * a[None]) / B[..., None]          # (nq, F, L)
+        res = qc[:, None] * f - 1.0
+        h = np.einsum("nfl,nf->nl", fl, res)
+        ra = np.einsum("nfl,fm,nf->nlm", fl, a, res / B)
+        H = qc[:, None, None] * np.einsum("nfl,nfm->nlm", fl, fl) - ra - ra.transpose(0, 2, 1)
+        step = np.linalg.solve(H, h[..., None])[..., 0]
+        # 1e-12: rounding, no further gain
+        if (np.abs(step) <= 1e-12 * np.abs(y).max(1, keepdims=True)).all():
+            break
+        y = y - step
+    else:
+        raise RuntimeError("the fit of the relaxation times did not converge")
+    dy = -np.linalg.solve(H, np.einsum("nfl,nf->nl", fl, f)[..., None])[..., 0]
+    return y.T, np.where(replaced, 0.0, dy.T)
+
+
+def _differentiable_q_attenuation(q, band, *, n_sls, memory, f0, dtype, device):
+    """:func:`q_attenuation` of a tensor ``q`` that requires grad. Every factor of the solver
+    is a function of the node's own ``Q``: each distinct value's factors and their
+    derivatives are computed once, and the node takes ``F + F' (q − q₀)``, ``q₀`` its value."""
+    vals, inv = np.unique(q.detach().cpu().double().numpy(), return_inverse=True)
+    inv = torch.as_tensor(inv.reshape(tuple(q.shape)))
+    tau_s = relaxation_times(*band, n_sls)
+    y0, dy = (torch.as_tensor(v) for v in _fit_strain_newton(vals, band, n_sls))
+    ts = torch.as_tensor(tau_s)[:, None]
+    f_c = source_frequency(*band)
+    w = 2.0 * math.pi * f_c
+    with torch.enable_grad():                    # attenuation_factors' formulas
+        v0 = torch.as_tensor(vals)
+        v = v0.clone().requires_grad_(True)
+        y = y0 + dy * (v - v0)
+        osb = 1.0 + y.sum(0)
+        z = 1.0 - (1.0 - torch.complex(torch.ones_like(y), (w * ts).expand_as(y))
+                   / torch.complex(torch.ones_like(y), w * ts * (1.0 + y))).sum(0)
+        sf = (1.0 + 2.0 * math.log(f_c / f0) / (math.pi * v)) * torch.sqrt(z).real ** 2
+        rows = [osb, sf] + [2.0 * y[l] / ts[l] for l in range(n_sls)]
+        d = [torch.autograd.grad(r.sum(), v, retain_graph=True)[0] for r in rows]
+    if bool(((sf < 0.5) | (sf > 1.5)).any()):
+        raise ValueError("attenuation scale factor outside [0.5, 1.5]")
+    qh = q.to(dtype) if q.device.type == "mps" else q.to(torch.float64)
+    dq = qh - qh.detach()
+    at = lambda t: t.detach()[inv].to(dq.dtype).to(q.device)
+    osb, sf, *fc = ((at(r) + at(g) * dq).to(dtype).to(device) for r, g in zip(rows, d))
+    return GlobeAttenuation(tau_s=tau_s, factor_common=torch.stack(fc), one_minus_sum_beta=osb,
+                            scale_factor=sf, memory=memory)
+
+
 def attenuation_factors(tau_s, tau_e, q, f_c: float, f0: float = 1.0) -> dict:
     """The solver's per-point factors from ``tau_s`` ``(L,)`` s, ``tau_e`` ``(L, ...)`` s,
     ``q`` ``(...)`` and the band centre ``f_c`` (Hz), for moduli given at ``f0`` (Hz):
@@ -176,10 +254,18 @@ def q_attenuation(q, band, *, n_sls: int = 3, memory: bool = True, f0: float = 1
                   dtype=None, device=None) -> GlobeAttenuation:
     """:class:`GlobeAttenuation` from per-node ``q`` ``(E_s, n, n, n)`` over the band
     ``(min_period, max_period)`` (s): the relaxation times fitted per distinct ``Q``
-    (the tensors on ``q``'s device and dtype when it is a tensor)."""
+    (the tensors on ``q``'s device and dtype when it is a tensor).
+
+    Differentiable in a tensor ``q`` that requires grad, eager and ``impl='c'``. The fit is
+    then the same least-squares problem solved by Newton's method for all values at once
+    (:func:`_fit_strain_newton`; the factors agree with the plain route's to about 1e-10), so a ``Q`` that differs at every node, a network's, is no
+    slower than a layered one."""
     if torch.is_tensor(q):
         dtype = q.dtype if dtype is None else dtype
         device = q.device if device is None else device
+        if q.requires_grad:
+            return _differentiable_q_attenuation(q, band, n_sls=n_sls, memory=memory, f0=f0,
+                                                 dtype=dtype, device=device)
         q = q.detach().cpu().double().numpy()
     dtype = torch.float64 if dtype is None else dtype
     device = "cpu" if device is None else device

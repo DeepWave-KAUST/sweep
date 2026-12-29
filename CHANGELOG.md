@@ -10,6 +10,17 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- **The whole-Earth solver's other parameters are differentiable** (`sweep.sem.globe`), all from
+  one `backward()`: shear `Q` (`q_attenuation` of a tensor), a point force (`ForceParameters`),
+  any time function (`simulate(..., time_functions=)`), the stations' positions and azimuths
+  (`StationParameters`), the rotation rate (a 0-d tensor), `g(r)` as a parameter of its own
+  (`gravity=RadialGravity(r, g)`) or integrated from the model's density
+  (`gravity="density"`), and the positions of the mesh's nodes (`HexMesh.with_nodes`), so a
+  boundary's depth, a topography or an ellipticity. `radial_derivative` gives the misfit's
+  gradient with respect to a radial shift of a grid model. The eager gradients match central
+  differences to 1e-6. `impl='c'` has those of `Q`, the force, the time function, the azimuths
+  and the ocean's water, and refuses the others. Before, `Q` and the rotation rate dropped their
+  gradient without an error, and so did `checkpoint_chunk=` for stations' weights.
 - **Differentiable CMT source parameters** (`sweep.sem.globe`): `CMTParameters(cmt)` makes the
   moment tensor, the time shift, the half duration and a north/east/up offset of a CMT
   autograd leaves, and `simulate` / `GlobeProp` take it in place of the `CMTSolution`: one

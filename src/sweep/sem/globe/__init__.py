@@ -13,17 +13,20 @@ rotation, ellipticity, topography and the ocean load).
   CMTSOLUTION sources to North/East/up seismograms at stations, eager or CUDA
   (``impl='c'``), differentiable either way.
 * :class:`CMTParameters` -- a CMT source whose moment tensor, time shift, half duration and
-  position are tensors, for the gradient of a record with respect to the source.
+  position are tensors, for the gradient of a record with respect to the source;
+  :class:`ForceParameters` and :class:`StationParameters` do the same for a point force and
+  for the stations' positions and azimuths, :class:`RadialGravity` for gravity.
 
 See ``docs/user-guide/sem.md`` ("Whole Earth").
 """
 
+from ..mesh.hexn import radial_derivative
 from .anisotropy import GlobeTI, love_cij
 from .attenuation import (GlobeAttenuation, fit_tau_e, memory_coefficients, q_attenuation,
                           relaxation_times, specfem_period_band)
 from .constants import EARTH_R, RCMB, RICB
 from .geo import latlon_to_xyz, local_nez, moment_tensor_to_cartesian
-from .gravity import GlobeGravity, gravity_tables
+from .gravity import GlobeGravity, RadialGravity, gravity_tables
 from .illumination import GlobeIllumination
 from .ocean import GlobeOcean, ocean_load
 from .shape import EarthShape, InternalTopography, MohoStretching, Topography, read_topography
@@ -32,7 +35,8 @@ from .mesher import (SPECFEM_DOUBLINGS, cubed_sphere_mesh, doubling_template, ra
 from .prem import prem_iso, prem_on_mesh, prem_ti, prem_ti_on_mesh
 from .simulate import GlobeProp, GlobeRecord, simulate
 from .solver import GlobeSEM3D, specfem_grad_ln_rho
-from .sources import (CMTParameters, CMTSolution, ForceSolution, Station, cmt_source_array,
+from .sources import (CMTParameters, CMTSolution, ForceParameters, ForceSolution, Station,
+                      StationParameters, cmt_source_array,
                       force_source_array, heaviside_stf, read_cmtsolution, read_forcesolution,
                       read_stations, source_time_function, source_timing)
 from .specfem import (SpecfemMesh, SpecfemUnsupported, read_attenuation_bin, read_par_file, read_seismograms,
@@ -52,6 +56,7 @@ __all__ = [
     "specfem_transverse", "GlobeGravity", "gravity_tables", "GlobeOcean", "ocean_load",
     "EarthShape", "InternalTopography", "MohoStretching", "Topography", "read_topography", "specfem_ocean_load", "specfem_one_crust", "specfem_shape", "specfem_interface_radii",
     "specfem_interface_rho",
+    "ForceParameters", "StationParameters", "RadialGravity", "radial_derivative",
     "ForceSolution", "read_forcesolution", "force_source_array", "source_time_function",
     "SpecfemMesh", "read_par_file", "read_solver_output", "read_attenuation_bin",
     "SpecfemGlobeCase", "SpecfemGlobeRun", "read_specfem_globe", "SpecfemUnsupported", "GlobeProp",

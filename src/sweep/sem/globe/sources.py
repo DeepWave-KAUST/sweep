@@ -18,7 +18,8 @@ import numpy as np
 import torch
 from scipy.special import erf
 
-from ..mesh.hexn import HexMesh, element_jacobian_at, lagrange_np, locate_hex_points
+from ..mesh.hexn import (HexMesh, differentiable_local, element_jacobian_at, element_nodes, lagrange_np,
+                         locate_hex_points)
 from ..propagator import PointStamp3D
 from .constants import SOURCE_DECAY_MIMIC_TRIANGLE
 
@@ -309,7 +310,7 @@ class CMTParameters:
 
 def _lagrange_t(nodes, t):
     """``(l_j(t), l'_j(t))``, each ``(n,)``, of the Lagrange basis on ``nodes`` ``(n,)`` at the
-    0-d tensor ``t``, differentiable in ``t`` (the products of :func:`lagrange_np`)."""
+    0-d tensor ``t`` (or ``(n, ...)`` at one of any shape), differentiable in ``t`` (the products of :func:`lagrange_np`)."""
     n = nodes.numel()
     val, der = [], []
     for j in range(n):
@@ -331,6 +332,67 @@ def _lagrange_t(nodes, t):
     return torch.stack(val), torch.stack(der)
 
 
+def _parameters_position(mesh, src, offset, located):
+    """``(elem, ξ, ξ₀, x, dist)`` of a source whose position is ``offset`` (N, E, up; m) from
+    the point of the solution ``src``: ``ξ (3,)`` a float64 tensor equal to ``ξ₀`` that
+    carries the graph to ``offset`` (and to the mesh's nodes, when they have one)."""
+    shape = mesh_shape(mesh)
+    if shape.spherical:
+        x_ref = latlon_to_xyz(src.latitude, src.longitude, src.depth_km * 1000.0)
+    else:
+        x_ref = shape.point_xyz(src.latitude, src.longitude, src.depth_km * 1000.0, source=True)
+    f64 = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float64))
+    nez = f64(local_nez(src.latitude, src.longitude))           # rows N, E, up
+    x = f64(x_ref).reshape(3) + offset.cpu() @ nez
+    if located is not None and bool((offset.detach() != 0).any()):
+        raise ValueError("sources_located fixes the reference point's element and coordinates; "
+                         "a source with an offset is located instead (sources_located=None)")
+    xd = x.detach().numpy()
+    elem, loc, dist = _locate(mesh, xd, located)
+    e, xi0 = int(elem[0]), np.asarray(loc[0], dtype=np.float64)
+    return e, differentiable_local(mesh, [e], xi0, x[None])[0], xi0, xd, dist
+
+
+class ForceParameters:
+    """A point force whose parameters are float64 tensors, as :class:`CMTParameters` is of a
+    CMT: ``force`` ``(3,)`` (N; its North, East and up components at the reference point) and
+    ``offset`` ``(3,)`` (m; North, East, up of the point of ``solution``). The time function is
+    the solution's (or ``simulate``'s ``time_functions``)."""
+
+    def __init__(self, solution: ForceSolution, *, requires_grad: bool = True):
+        self.solution = solution
+        d = np.array([solution.north, solution.east, solution.up], dtype=np.float64)
+        if np.sqrt((d ** 2).sum()) < 1e-9:
+            raise ValueError("a force needs a direction")
+        leaf = lambda v: torch.tensor(v, dtype=torch.float64, requires_grad=requires_grad)
+        self.force = leaf((solution.factor * d / np.sqrt((d ** 2).sum())).tolist())
+        self.offset = leaf([0.0, 0.0, 0.0])
+
+    def parameters(self):
+        """``[force, offset]``."""
+        return [self.force, self.offset]
+
+    def needs_load_gradient(self) -> bool:
+        """Does a gradient reach the load?"""
+        return bool(self.force.requires_grad or self.offset.requires_grad)
+
+    needs_gradient = needs_load_gradient
+
+
+def force_parameters_source_array(mesh: HexMesh, params: ForceParameters, *, located=None):
+    """``(elem, F, info)`` as :func:`force_source_array`, of a :class:`ForceParameters`: ``F``
+    carries autograd's graph back to ``params.force`` and ``params.offset``."""
+    src = params.solution
+    e, xi, xi0, xd, dist = _parameters_position(mesh, src, params.offset, located)
+    nodes = mesh.xi.detach().cpu().double()
+    hx, he, hg = (_lagrange_t(nodes, xi[c])[0] for c in range(3))
+    f = params.force.cpu() @ torch.as_tensor(local_nez(src.latitude, src.longitude))
+    F = f[:, None, None, None] * torch.einsum("k,j,i->kji", hg, he, hx)[None]
+    info = {"xyz_target": xd, "elem": e, "loc": tuple(xi0), "located_misfit_m": float(dist[0]),
+            "force_cartesian": f.detach().numpy()}
+    return e, F.to(mesh.x_e.dtype).to(mesh.x_e.device), info
+
+
 def cmt_parameters_source_array(mesh: HexMesh, params: CMTParameters, *, jacobian: str = "exact",
                                 located=None):
     """``(elem, F, info)`` as :func:`cmt_source_array`, of a :class:`CMTParameters`: ``F``
@@ -341,31 +403,16 @@ def cmt_parameters_source_array(mesh: HexMesh, params: CMTParameters, *, jacobia
     to ``ξ₀``, with the derivative ``∂ξ/∂x = J⁻¹`` of the element map's inverse. ``located``
     (``(elem, (ξ, η, γ))``, see :func:`cmt_source_array`) fixes the element and the
     coordinates of the reference point, so it needs a zero offset."""
-    from ..mesh.hexn import _locator
-    shape = mesh_shape(mesh)
     cmt = params.cmt
-    if shape.spherical:
-        x_ref = latlon_to_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0)
-    else:
-        x_ref = shape.point_xyz(cmt.latitude, cmt.longitude, cmt.depth_km * 1000.0, source=True)
+    e, xi, xi0, xd, dist = _parameters_position(mesh, cmt, params.offset, located)
     f64 = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float64))
-    nez = f64(local_nez(cmt.latitude, cmt.longitude))           # rows N, E, up
-    x = f64(x_ref).reshape(3) + params.offset.cpu() @ nez
-    if located is not None and bool((params.offset.detach() != 0).any()):
-        raise ValueError("sources_located fixes the reference point's element and coordinates; "
-                         "a source with an offset is located instead (sources_located=None)")
-    xd = x.detach().numpy()
-    elem, loc, dist = _locate(mesh, xd, located)
-    e, xi0 = int(elem[0]), np.asarray(loc[0], dtype=np.float64)
-    J0 = element_jacobian_at(mesh, [e], [xi0])[0]                          # [d, m] = dx_d/dξ_m
-    xi = f64(xi0) + f64(np.linalg.inv(J0)) @ (x - x.detach())
     nodes = mesh.xi.detach().cpu().double()
     (hx, dx), (he, de), (hg, dg) = (_lagrange_t(nodes, xi[c]) for c in range(3))
     if jacobian == "interpolated":
-        invJ = mesh.inv_J[e].detach().cpu().double()                       # (k, j, i, m, d)
+        invJ = mesh.inv_J[e].cpu().double()                                # (k, j, i, m, d)
         inv = torch.einsum("k,j,i,kjimd->md", hg, he, hx, invJ)
     elif jacobian == "exact":
-        xyz_e = f64(_locator(mesh)["xyz_e"][e])                            # (k, j, i, 3)
+        xyz_e = element_nodes(mesh, [e])[0]                                # (k, j, i, 3)
         J = torch.stack([torch.einsum("k,j,i,kjid->d", hg, he, dx, xyz_e),
                          torch.einsum("k,j,i,kjid->d", hg, de, hx, xyz_e),
                          torch.einsum("k,j,i,kjid->d", dg, he, hx, xyz_e)], -1)
@@ -456,3 +503,71 @@ def station_receivers(mesh: HexMesh, stations, *, extrapolate: float = 1.1, loca
                            w_xi=T(W[0][p])) for p in range(len(stations))]
     info = {"elem": elem, "loc": loc, "located_misfit_m": dist, "xyz_target": xyz}
     return stamps, local_nez(lat, lon), info
+
+
+class StationParameters:
+    """Stations whose position and orientation are float64 tensors, for the gradient of a
+    record with respect to them: :func:`~sweep.sem.globe.simulate.simulate` takes it where it
+    takes the list of :class:`Station`. As :class:`CMTParameters`, it measures them from
+    reference values, the ``stations``:
+
+    * ``offset`` ``(nrec, 3)`` (m) -- each position, North, East and up of the station's own
+      along its unit vectors (up is minus the burial);
+    * ``azimuth`` ``(nrec,)`` (degrees) -- the direction of the sensor's North component,
+      clockwise from true North; its East component is 90 degrees on. The record's first two
+      components are the sensor's.
+
+    The displacement is a polynomial inside each element and continuous across its faces, so
+    the position's gradient is exact inside the element that holds the station and one-sided
+    on a face. The components stay those of the reference point's frame while a station moves.
+    """
+
+    def __init__(self, stations, *, requires_grad: bool = True):
+        self.stations = list(stations)
+        leaf = lambda *n: torch.zeros(n, dtype=torch.float64, requires_grad=requires_grad)
+        self.offset = leaf(len(self.stations), 3)
+        self.azimuth = leaf(len(self.stations))
+
+    def parameters(self):
+        """``[offset, azimuth]``."""
+        return [self.offset, self.azimuth]
+
+
+def station_parameters_receivers(mesh: HexMesh, params: StationParameters, *,
+                                 extrapolate: float = 1.1, located=None):
+    """``(stamps, nez, info)`` as :func:`station_receivers`, of a :class:`StationParameters`:
+    the weights carry autograd's graph to ``params.offset``, the rows ``nez`` (a tensor) to
+    ``params.azimuth``."""
+    st = params.stations
+    stamps, nez, info = station_receivers(mesh, st, extrapolate=extrapolate, located=located) \
+        if not bool((params.offset.detach() != 0).any()) else (None, None, None)
+    if stamps is None:
+        if located is not None:
+            raise ValueError("receivers_located fixes the stations' elements and coordinates; "
+                             "stations with an offset are located instead (receivers_located=None)")
+        lat, lon = (np.array([getattr(s, k) for s in st]) for k in ("latitude", "longitude"))
+        depth, shape = np.array([s.burial for s in st]), mesh_shape(mesh)
+        ref = (latlon_to_xyz(lat, lon, depth) if shape.spherical else
+               shape.point_xyz(lat, lon, depth, source=False))
+        nez = local_nez(lat, lon)
+        xyz = ref + np.einsum("ri,rid->rd", params.offset.detach().cpu().numpy(), nez)
+        elem, loc, dist = locate_hex_points(mesh, xyz, clamp=extrapolate,
+                                            max_overshoot=max(extrapolate - 1.0, 0.05))
+        info = {"elem": elem, "loc": loc, "located_misfit_m": dist, "xyz_target": xyz}
+    nez = torch.as_tensor(nez)
+    if torch.is_grad_enabled() and (params.offset.requires_grad or mesh.x_e.requires_grad):
+        if (np.abs(info["loc"]) >= extrapolate).any():
+            raise ValueError("a station was moved onto the mesh's surface (extrapolate="
+                             f"{extrapolate}): its position has no gradient; use a larger extrapolate")
+    x = params.offset.cpu()
+    x = torch.as_tensor(info["xyz_target"]) + torch.einsum("ri,rid->rd", x - x.detach(), nez)
+    xi = differentiable_local(mesh, info["elem"], info["loc"], x)
+    nodes = mesh.xi.detach().cpu().double()
+    T = lambda a: a.to(mesh.x_e.dtype).to(mesh.x_e.device)
+    W = [T(torch.stack(_lagrange_t(nodes, xi[:, c])[0].unbind(0), -1)) for c in range(3)]
+    stamps = [PointStamp3D(elem_id=int(e), w_gamma=W[2][p], w_eta=W[1][p], w_xi=W[0][p])
+              for p, e in enumerate(info["elem"])]
+    az = torch.deg2rad(params.azimuth.cpu())
+    c, s = torch.cos(az)[:, None], torch.sin(az)[:, None]
+    return stamps, torch.stack([c * nez[:, 0] + s * nez[:, 1], c * nez[:, 1] - s * nez[:, 0],
+                                nez[:, 2]], 1), info

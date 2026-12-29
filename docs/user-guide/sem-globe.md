@@ -750,6 +750,72 @@ dyne·cm; ours are `−5.2960e-35` and `−1.5382e-33`, the file's third line `+
 `+6.7007e-33`. What remains after the rotation is the discretisation: SPECFEM interpolates
 the nodes' strains to the source, ours is the derivative of the discrete source term.
 
+### Gradients with respect to everything else
+
+One `backward()` reaches every continuous parameter of the run that is a tensor requiring grad.
+What the eager path and `impl='c'` do with each:
+
+| Parameter | How it is given | eager | `impl='c'` |
+| --- | --- | --- | --- |
+| `rho`, `kappa`, `mu`, TI, the 21 `c_ij` | `GlobeSEM3D.build` | yes | yes |
+| shear `Q` | `q_attenuation(q, band)`, `q` a tensor | yes | yes |
+| CMT: moment, shift, half duration, position | `CMTParameters` | yes | yes |
+| point force: components, position | `ForceParameters` | yes | yes |
+| any time function | `simulate(..., time_functions=w)`, `(nt,)` or `(nsrc, nt)` | yes | `(nt,)` |
+| station azimuth | `StationParameters(...).azimuth` | yes | yes |
+| station position and burial | `StationParameters(...).offset` | yes | refused |
+| ocean's water mass | `GlobeOcean(nodes, normal, water)` | yes | yes |
+| rotation rate | `rotation=` a 0-d tensor | yes | refused |
+| `g(r)` | `gravity=RadialGravity(r, g)` | yes | refused |
+| `rho` through `g` as well | `gravity="density"` | yes | refused |
+| node positions: a boundary's depth, topography, ellipticity | `mesh.with_nodes(xyz)` | yes | refused |
+
+Bulk `Q` is not in the solver. "Refused" is an error, not a missing gradient. With `devices=`
+the model, `Q`, the water and the azimuths have gradients, the others are refused.
+
+```python
+from sweep.sem.globe import RadialGravity, StationParameters, radial_derivative
+
+q = model["qmu"][~fluid].clone().requires_grad_()
+omega = torch.tensor(7.292115e-5, dtype=torch.float64, requires_grad=True)
+g = RadialGravity.prem(requires_grad=True)              # g.g, a tensor of its own
+eq = GlobeSEM3D.build(mesh, fluid, rho, kappa, mu, attenuation=q_attenuation(q, band),
+                      gravity=g, rotation=omega)
+src, sta = CMTParameters(cmt), StationParameters(stations)
+rec = simulate(eq, [src], sta, dt=dt, nt=nt)
+(0.5 * ((rec.seis - observed) ** 2).sum()).backward()
+q.grad, omega.grad, g.g.grad, src.moment.grad, sta.offset.grad, sta.azimuth.grad
+```
+
+**Stations.** `offset` is in metres (North, East, up), `azimuth` in degrees clockwise. As for a
+source, the position's gradient is the derivative inside the element that holds the station.
+
+**Gravity.** Three choices, which differ in what `rho`'s gradient contains. With `gravity=True`
+the gravity terms are SPECFEM's tables, their density included: `rho`'s gradient has the
+inertia only. With a `RadialGravity`, `g(r)` is a parameter independent of `rho`, and `rho`'s
+gradient adds the explicit `rho g`. With `gravity="density"`, `g` is the integral of the
+model's own spherical mean density, and `rho`'s gradient has that too. The perturbation of the
+potential is left out in all three (Cowling).
+
+**A radial shift.** Two different things carry the name. For a model that is a function of
+position, a network `m(x)`, `m(x - dr * r_hat)` with `dr` a tensor gives the misfit's gradient
+with respect to moving the model outward; `∂m/∂r` by itself is a property of the network and
+needs no wavefield. For a grid model it is `m - dr * radial_derivative(mesh, m)`: the field moves
+inside the elements and its jumps between elements stay where the mesh has them. To move a
+jump, move the mesh:
+
+```python
+h = torch.zeros((), dtype=torch.float64, requires_grad=True)       # metres, outward
+eq = build(mesh.with_nodes(mesh.xyz_global + h * shape))           # shape: (n_global, 3)
+```
+
+`shape` is 1 along the radius at the boundary's nodes and falls to 0 at the neighbouring
+boundaries. `gravity=True` has no derivative there; use a `RadialGravity`. The symmetry axis of
+a TI element is not turned by the displacement: exact for a radial one.
+
+On the coarse Earth of the tests, in float64, each of these agrees with central differences to
+1e-6 or better.
+
 ## On CUDA
 
 `impl='c'` (`csrc/cuda/equations/sem3d/globe.cu`, `globe_att.cu`, `globe_ti.cu`,

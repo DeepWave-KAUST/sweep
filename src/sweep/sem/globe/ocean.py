@@ -31,8 +31,9 @@ MINIMUM_THICKNESS_3D_OCEANS = 50.0        # m, shallower water is ignored
 @dataclass
 class GlobeOcean:
     """The ocean load on nodes of the full mesh: ``nodes (P,)``, unit ``normal (P, 3)``
-    and the ``water (P,)`` mass (kg) each carries (a constant: the gradients reach the
-    solid's own mass through ``rho``)."""
+    and the ``water (P,)`` mass (kg) each carries: area times ``ρ_w h``. Tensors like the
+    model's: with a ``water`` that requires grad a record is differentiable in it (the depth's
+    gradient is ``water.grad * water / h``)."""
     nodes: torch.Tensor
     normal: torch.Tensor
     water: torch.Tensor
@@ -82,6 +83,9 @@ def ocean_load(mesh, topography=None, *, elements=None, dtype=None,
     water = np.zeros(ng)
     nsum = np.zeros((ng, 3))
     used = np.zeros(ng, bool)
+    moving = mesh.x_e.requires_grad and torch.is_grad_enabled()       # keep autograd's graph
+    if moving:
+        water_t, nsum_t = torch.zeros(ng, dtype=torch.float64), torch.zeros((ng, 3), dtype=torch.float64)
     xyz = torch.stack([mesh.x_global, mesh.y_global, mesh.z_global], -1).detach().cpu().double().numpy()
     for f, (m, s) in enumerate(FACES):
         sel = e_all[f_all == f]
@@ -89,6 +93,11 @@ def ocean_load(mesh, topography=None, *, elements=None, dtype=None,
             continue
         node, w, nrm = face_quadrature(mesh, torch.as_tensor(sel, device=mesh.ibool.device), m, s)
         node = node.cpu().numpy().reshape(-1)
+        if moving:
+            i = torch.as_tensor(node)
+            h = torch.as_tensor(RHO_OCEANS * water_height(xyz[node], topography))
+            water_t = water_t.index_add(0, i, w.cpu().double().reshape(-1) * h)
+            nsum_t = nsum_t.index_add(0, i, nrm.cpu().double().reshape(-1, 3))
         w = w.detach().cpu().double().numpy().reshape(-1)
         nrm = nrm.detach().cpu().double().numpy().reshape(-1, 3)
         h = water_height(xyz[node], topography)
@@ -96,6 +105,11 @@ def ocean_load(mesh, topography=None, *, elements=None, dtype=None,
         np.add.at(nsum, node, nrm)
         used[node] = True
     nodes = np.nonzero(used)[0]
+    if moving:
+        i = torch.as_tensor(nodes)
+        to = lambda t: t.to(dtype).to(device)
+        return GlobeOcean(nodes=i.to(device), water=to(water_t[i]),
+                          normal=to(nsum_t[i] / torch.linalg.vector_norm(nsum_t[i], dim=1, keepdim=True)))
     normal = nsum[nodes] / np.linalg.norm(nsum[nodes], axis=1, keepdims=True)
     T = lambda a, dt=dtype: torch.as_tensor(a, dtype=dt, device=device)
     return GlobeOcean(nodes=T(nodes, torch.long), normal=T(normal), water=T(water[nodes]))

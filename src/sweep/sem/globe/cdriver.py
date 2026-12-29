@@ -105,6 +105,34 @@ def check_gradient_every(s):
     return k
 
 
+def eager_only_tensors(eq):
+    """The names of ``eq``'s inputs that require grad and that the kernels hold as constants."""
+    need = lambda t: torch.is_tensor(t) and t.requires_grad
+    gr, oc = eq.gravity, eq.ocean
+    return [name for name, on in (
+        ("rotation", need(eq.rotation)),
+        ("gravity", gr is not None and any(need(getattr(gr, k)) for k in
+                                           ("solid_g", "solid_H", "fluid_g", "ifc_minus_g"))),
+        ("the ocean load's normals", oc is not None and need(oc.normal)),
+        ("the mesh's nodes", need(eq.mesh.x_e))) if on]
+
+
+def refuse_eager_only(eq, stamps):
+    """Refuse what ``impl='c'`` does not run (a :class:`~sweep.sem.globe.gravity.RadialGravity`)
+    and the gradients its kernels do not return, which would otherwise be missing without a word."""
+    if eq.gravity is not None and eq.gravity.solid_g.dim() == 5:
+        raise NotImplementedError("impl='c' runs SPECFEM's gravity (gravity=True); a RadialGravity "
+                                  "or gravity='density' needs impl='eager'")
+    if not torch.is_grad_enabled():
+        return
+    names = eager_only_tensors(eq)
+    if any(s.w_xi.requires_grad for s in stamps):
+        names.append("the stations' positions")
+    if names:
+        raise NotImplementedError(f"impl='c' has no gradient with respect to {', '.join(names)}: "
+                                  "use impl='eager', or detach them")
+
+
 def globe_consts(eq, stamps, patterns, nt, dt, device=None):
     """The constant tables of the C structs, cast to the CUDA types, from the
     equation, the receiver stamps and the three source patterns, on ``device``

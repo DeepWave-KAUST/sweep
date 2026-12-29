@@ -12,9 +12,12 @@ import torch
 from ..propagator import SEMPropagator
 from .illumination import EagerSinks, GlobeIllumination
 from .solver import GlobeSEM3D, NodeLoad
-from .sources import (CMTParameters, ForceSolution, cmt_parameters_source_array,
-                      cmt_parameters_wavelet, cmt_source_array, force_source_array,
-                      source_time_function, source_timing, station_receivers)
+from .sources import (CMTParameters, ForceParameters, ForceSolution, StationParameters,
+                      cmt_parameters_source_array, cmt_parameters_wavelet, cmt_source_array,
+                      force_parameters_source_array, force_source_array, source_time_function,
+                      source_timing, station_parameters_receivers, station_receivers)
+
+_PARAMETERS = (CMTParameters, ForceParameters)
 
 
 @dataclass
@@ -112,6 +115,21 @@ class GlobeRecord:
     illumination: torch.Tensor = None
 
 
+def _refuse_on_parts(eq, stations, grad_on):
+    """Refuse what the decomposed run (``devices=``) does not have: a RadialGravity, and the
+    gradients it would drop."""
+    if eq.gravity is not None and eq.gravity.solid_g.dim() == 5:
+        raise NotImplementedError("a RadialGravity or gravity='density' runs on one device")
+    if not grad_on:
+        return
+    from .cdriver import eager_only_tensors
+    names = eager_only_tensors(eq)
+    if isinstance(stations, StationParameters) and stations.offset.requires_grad:
+        names.append("the stations' positions")
+    if names:
+        raise NotImplementedError(f"gradients with respect to {', '.join(names)} run on one device")
+
+
 def _world_size():
     """The number of ``torch.distributed`` ranks (``devices='dist'``)."""
     import torch.distributed as dist
@@ -169,14 +187,17 @@ class GlobeProp:
                 and torch.equal(mesh.ibool.to(mine.ibool.device), mine.ibool)
                 and torch.equal(mesh.x_e.to(mine.x_e), mine.x_e))
 
-    def _source_arrays(self, cmts, located):
-        if any(isinstance(c, CMTParameters) for c in cmts):
+    def _source_arrays(self, cmts, located, mesh):
+        if any(isinstance(c, _PARAMETERS) for c in cmts):
             # these loads carry autograd back to the sources' tensors: made anew each call
             arrays, info = [], []
             for k, c in enumerate(cmts):
-                e, F, inf = cmt_parameters_source_array(
-                    self.eq.mesh, c, jacobian=self.source_jacobian,
-                    located=None if located is None else located[k])
+                at = None if located is None else located[k]
+                if isinstance(c, ForceParameters):
+                    e, F, inf = force_parameters_source_array(mesh, c, located=at)
+                else:
+                    e, F, inf = cmt_parameters_source_array(mesh, c, jacobian=self.source_jacobian,
+                                                            located=at)
                 arrays.append((e, F))
                 info.append(inf)
             return arrays, info
@@ -195,7 +216,10 @@ class GlobeProp:
             self._sources = (key, located, (arrays, info))
         return self._sources[2]
 
-    def _station_receivers(self, stations, located):
+    def _station_receivers(self, stations, located, mesh):
+        if isinstance(stations, StationParameters):
+            return station_parameters_receivers(mesh, stations, extrapolate=self.extrapolate,
+                                                located=located)
         key = tuple((s.latitude, s.longitude, s.elevation, s.burial) for s in stations)
         if self._receivers is None or self._receivers[0] != key or self._receivers[1] is not located:
             self._receivers = (key, located, station_receivers(
@@ -204,7 +228,7 @@ class GlobeProp:
 
     def __call__(self, cmts, stations, *, nt: int, sources_located=None, receivers_located=None,
                  snapshot_times=None, snapshot_field=None, illumination=None,
-                 eq: GlobeSEM3D | None = None):
+                 time_functions=None, eq: GlobeSEM3D | None = None):
         """Run ``nt`` steps from rest and return the :class:`GlobeRecord` (with
         ``snapshot_times`` also the snapshots), as :func:`simulate`."""
         if snapshot_field is not None and snapshot_times is None:
@@ -240,36 +264,64 @@ class GlobeProp:
             raise ValueError("checkpoint_storage='host' needs impl='c'")
         ranks = isinstance(devices, str)
         many = ranks or (devices is not None and len(devices) > 1)
-        params = any(isinstance(c, CMTParameters) for c in cmts)
+        grad_on = torch.is_grad_enabled()
+        # nodes that carry a gradient move the points' local coordinates too
+        moving = grad_on and eq.mesh.x_e.requires_grad
+        params = moving or any(isinstance(c, _PARAMETERS) for c in cmts)
+        if moving and not isinstance(stations, StationParameters):
+            stations = StationParameters(stations, requires_grad=False)
         load_grad = False
         if params:
-            if any(isinstance(c, ForceSolution) for c in cmts):
+            solutions = [c.cmt if isinstance(c, CMTParameters) else
+                         c.solution if isinstance(c, ForceParameters) else c for c in cmts]
+            if len({isinstance(c, ForceSolution) for c in solutions}) > 1:
                 raise ValueError("CMTParameters run with CMT sources, not with point forces")
-            cmts = [c if isinstance(c, CMTParameters) else CMTParameters(c, requires_grad=False)
-                    for c in cmts]
-            grad_on = torch.is_grad_enabled()
-            load_grad = grad_on and any(c.needs_load_gradient() for c in cmts)
+            cmts = [c if isinstance(c, _PARAMETERS) else
+                    (ForceParameters if isinstance(c, ForceSolution) else CMTParameters)(
+                        c, requires_grad=False) for c in cmts]
+            load_grad = grad_on and (moving or any(c.needs_load_gradient() for c in cmts))
             if grad_on and any(c.needs_gradient() for c in cmts):
                 if many:
-                    raise NotImplementedError("gradients with respect to CMTParameters run on one device")
+                    raise NotImplementedError("gradients with respect to a source's parameters (CMTParameters, "
+                                              "ForceParameters) run on one device")
                 if impl != "eager" and len(cmts) > 1 and any(
-                        c.time_shift.requires_grad or c.half_duration.requires_grad for c in cmts):
+                        c.time_shift.requires_grad or c.half_duration.requires_grad
+                        for c in cmts if isinstance(c, CMTParameters)):
                     raise NotImplementedError(
                         "impl='c' runs one time function for all the sources: its gradient is their "
                         "sum, not each source's; differentiate the time function of one source at a "
                         "time, or use impl='eager'")
-            t0, hdur, tshift = source_timing([c.cmt for c in cmts], dt)
+            t0, hdur, tshift = source_timing(solutions, dt)
         else:
             t0, hdur, tshift = source_timing(cmts, dt)
-        arrays, src_info = self._source_arrays(cmts, sources_located)
-        stamps, nez, rec_info = self._station_receivers(stations, receivers_located)
+        if many:
+            _refuse_on_parts(eq, stations, grad_on)
+        arrays, src_info = self._source_arrays(cmts, sources_located, eq.mesh if moving else self.eq.mesh)
+        stamps, nez, rec_info = self._station_receivers(stations, receivers_located,
+                                                        eq.mesh if moving else self.eq.mesh)
+        if isinstance(stations, StationParameters):
+            stations = stations.stations
+        if time_functions is not None:
+            time_functions = torch.as_tensor(time_functions)
+            if tuple(time_functions.shape) not in ((nt,), (len(cmts), nt)):
+                raise ValueError(f"time_functions must be ({nt},) or ({len(cmts)}, {nt}), "
+                                 f"not {tuple(time_functions.shape)}")
+            if impl != "eager" and time_functions.dim() == 2 and len(cmts) > 1:
+                raise NotImplementedError("impl='c' runs one time function for all the sources: give "
+                                          "time_functions (nt,), or use impl='eager'")
+            if grad_on and many and time_functions.requires_grad:
+                raise NotImplementedError("a gradient of time_functions runs on one device")
+            time_functions = (time_functions.to(ref.dtype).to(ref.device)
+                              .expand(len(cmts), nt))
         t = np.arange(nt) * dt - t0
         node_sources = None
         if params:
-            ts_ref = min(c.cmt.time_shift for c in cmts)
+            ts_ref = min(c.time_shift for c in solutions)
             # cast, then move: backward leaves the device in its own dtype (MPS has no float64)
-            rows = [cmt_parameters_wavelet(c, t, ts_ref, dt).to(ref.dtype).to(ref.device)
-                    for c in cmts]
+            rows = ([(cmt_parameters_wavelet(c, t, ts_ref, dt) if isinstance(c, CMTParameters) else
+                      torch.as_tensor(source_time_function(c.solution, t - ts, h)))
+                     .to(ref.dtype).to(ref.device) for c, ts, h in zip(cmts, tshift, hdur)]
+                    if time_functions is None else list(time_functions))
             stf = np.stack([r.detach().cpu().numpy() for r in rows])
             if load_grad and impl == "eager":
                 # one source per load entry (node, component), its wavelet row the entry times the
@@ -288,6 +340,9 @@ class GlobeProp:
                 wavelet = rows[0] if len(rows) == 1 else torch.stack(rows)
             grad_arrays = arrays
             arrays = [(e, F.detach()) for e, F in arrays]
+        elif time_functions is not None:
+            stf = time_functions.detach().cpu().numpy()
+            wavelet = time_functions[0] if len(cmts) == 1 else time_functions
         else:
             stf = np.stack([source_time_function(c, t - ts, h) for c, ts, h in zip(cmts, tshift, hdur)])
             wavelet = torch.as_tensor(stf[0] if len(cmts) == 1 else stf, dtype=ref.dtype,
@@ -301,7 +356,8 @@ class GlobeProp:
                                 node_sources=node_sources)
         snaps = None
         if impl == "c":
-            from .cdriver import run_globe_c
+            from .cdriver import refuse_eager_only, run_globe_c
+            refuse_eager_only(eq, stamps)
             if snapshot_times is not None:
                 raise ValueError("snapshot_times needs impl='eager'")
             if eager_options is not None:
@@ -370,7 +426,8 @@ class GlobeProp:
                 illum.add_solid(eq, sinks.source())
         else:
             raise ValueError(f"impl must be 'eager' or 'c', not {impl!r}")
-        nez_t = torch.as_tensor(nez, dtype=seis.dtype, device=seis.device)
+        nez_t = (nez.to(seis.dtype).to(seis.device) if torch.is_tensor(nez) else
+                 torch.as_tensor(nez, dtype=seis.dtype, device=seis.device))
         seis_nez = torch.einsum("rij,trj->rti", nez_t, seis)              # (nrec, nt, 3)
         data = seis_nez.detach().cpu().double().numpy()
         record = GlobeRecord(time=(np.arange(nt) + 1) * dt - t0, data=data, stations=list(stations),
@@ -384,7 +441,8 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
              source_jacobian: str = "exact", extrapolate: float = 1.1, receivers_located=None,
              sources_located=None,
              eager_options=None, checkpoint_chunk=None, snapshot_times=None, snapshot_field=None,
-             devices=None, gradient_every=1, illumination=None, checkpoint_storage="device"):
+             devices=None, gradient_every=1, illumination=None, checkpoint_storage="device",
+             time_functions=None):
     """Run ``nt`` steps of ``dt`` from rest with the sources ``cmts`` (CMT solutions, or
     point forces, :class:`~sweep.sem.globe.sources.ForceSolution`) and record at
     ``stations``. The run starts at ``-t0`` (SPECFEM's ``t0``, see
@@ -415,6 +473,17 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
     ``impl='c'`` returns the gradient of the load patterns instead (one more pass over the
     nodes a step); it runs one time function, so with several sources it refuses a gradient
     of their time shifts or half durations.
+
+    :class:`~sweep.sem.globe.sources.ForceParameters` is the same for a point force, and
+    ``stations`` may be a :class:`~sweep.sem.globe.sources.StationParameters`, whose positions
+    (eager, one device) and sensor azimuths (every path) are then differentiable.
+    ``time_functions``: ``(nt,)`` or ``(nsrc, nt)``, each source's time function at the steps
+    ``n dt - t0`` in place of its own, differentiable (``impl='c'``: one for all).
+
+    What else has a gradient is a tensor of the equation: the model, ``Q``
+    (:func:`~sweep.sem.globe.attenuation.q_attenuation`), the ocean's water, and on the eager
+    path alone gravity (:class:`~sweep.sem.globe.gravity.RadialGravity`), ``rotation`` and the
+    mesh's nodes (:meth:`~sweep.sem.mesh.hexn.HexMesh.with_nodes`), which ``impl='c'`` refuses.
 
     ``devices``: the Earth cut into lateral column parts
     (:mod:`~sweep.sem.globe.dd`), with the records and the gradients as on one device.
@@ -469,4 +538,5 @@ def simulate(eq: GlobeSEM3D, cmts, stations, *, dt: float, nt: int, impl: str = 
                      gradient_every=gradient_every, checkpoint_storage=checkpoint_storage)
     return prop(cmts, stations, nt=nt, sources_located=sources_located,
                 receivers_located=receivers_located, snapshot_times=snapshot_times,
-                snapshot_field=snapshot_field, illumination=illumination)
+                snapshot_field=snapshot_field, illumination=illumination,
+                time_functions=time_functions)

@@ -106,6 +106,8 @@ is built on it.
 
 ::: sweep.sem.globe.GlobeGravity
 
+::: sweep.sem.globe.RadialGravity
+
 ::: sweep.sem.globe.gravity_tables
 
 ::: sweep.sem.globe.EarthShape
@@ -153,6 +155,12 @@ is built on it.
 ::: sweep.sem.globe.read_cmtsolution
 
 ::: sweep.sem.globe.CMTParameters
+
+::: sweep.sem.globe.ForceParameters
+
+::: sweep.sem.globe.StationParameters
+
+::: sweep.sem.globe.radial_derivative
 
 ::: sweep.sem.globe.read_forcesolution
 

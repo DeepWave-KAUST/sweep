@@ -81,6 +81,15 @@ class HexMesh:
         return torch.stack([pick(self.x_e), pick(self.y_e), pick(self.z_e)], -1)
 
 
+    def with_nodes(self, xyz) -> "HexMesh":
+        """This mesh with its nodes at ``xyz (n_global, 3)``: same elements, node numbers and
+        labels, the metric recomputed. Differentiable: with an ``xyz`` that requires grad the
+        metric carries autograd to the node positions, so a boundary's depth, a topography or
+        an ellipticity written as a displacement of the nodes has a gradient."""
+        return hex_mesh_from_nodes(self.ibool.cpu(), xyz, n_order=self.n_order,
+                                   dtype=self.x_e.dtype, device=self.x_e.device, labels=self.labels)
+
+
 # --------------------------------------------------------------------------- #
 # Metric
 # --------------------------------------------------------------------------- #
@@ -121,7 +130,9 @@ def hex_mesh_from_nodes(ibool, xyz, *, n_order: int | None = None,
         n_order = ngll - 1
     ngll = n_order + 1
     ibool = ibool.reshape(-1, ngll, ngll, ngll).to(device)
-    xyz = torch.as_tensor(np.asarray(xyz), dtype=dtype, device=device).reshape(-1, 3)
+    if not (torch.is_tensor(xyz) and xyz.requires_grad):
+        xyz = np.asarray(xyz.detach().cpu() if torch.is_tensor(xyz) else xyz)
+    xyz = torch.as_tensor(xyz, dtype=dtype, device=device).reshape(-1, 3)
     n_global = int(xyz.shape[0])
     lo, hi = int(ibool.min()), int(ibool.max())
     if lo < 0 or hi >= n_global:
@@ -451,6 +462,44 @@ def _locate_pass(geo, xyz, todo, k_nodes, n, elem, loc, best):
         if over[pick] < best[p]:
             best[p] = over[pick]
             elem[p], loc[p] = cand[pick], got[pick]
+
+
+def radial_derivative(mesh: HexMesh, f: torch.Tensor) -> torch.Tensor:
+    """``∂f/∂r`` (per metre from the mesh's origin) of a nodal field ``f`` ``(..., E, n, n, n)``,
+    by each element's own polynomial: a jump between two elements is not in it. A model carried
+    outward by a small ``δr`` is ``m - δr * radial_derivative(mesh, m)`` with every jump left
+    where the mesh has it; :meth:`HexMesh.with_nodes` moves the jumps as well."""
+    D = mesh.deriv.to(f.dtype).to(f.device)
+    df = torch.stack([torch.einsum("il,...kjl->...kji", D, f),
+                      torch.einsum("jl,...kli->...kji", D, f),
+                      torch.einsum("kl,...lji->...kji", D, f)], -1)          # d/dξ, d/dη, d/dγ
+    x = torch.stack([mesh.x_e, mesh.y_e, mesh.z_e], -1)
+    rh = x / torch.sqrt((x * x).sum(-1, keepdim=True)).clamp_min(1.0)
+    return torch.einsum("...m,...md,...d->...", df, mesh.inv_J.to(f.dtype).to(f.device),
+                        rh.to(f.dtype).to(f.device))
+
+
+def differentiable_local(mesh: HexMesh, elem, loc, x):
+    """The local coordinates ``loc (P, 3)`` of the points ``x (P, 3)`` (a float64 CPU tensor,
+    located in ``elem (P,)``) as a tensor with their derivatives: the values are ``loc``, and
+    ``dξ = J⁻¹ (dx − dX(ξ))``, the inverse of the element map ``X``'s Jacobian, ``dX`` the
+    motion of the map at fixed ``ξ`` when the mesh's nodes carry a gradient."""
+    loc = np.asarray(loc, dtype=np.float64).reshape(-1, 3)
+    inv = torch.as_tensor(np.linalg.inv(element_jacobian_at(mesh, elem, loc)))   # [p, m, d]
+    dx = x - x.detach()
+    if mesh.x_e.requires_grad:
+        nodes = _locator(mesh)["nodes"]
+        hx, he, hg = (torch.as_tensor(lagrange_np(nodes, loc[:, c])[0]) for c in range(3))
+        X = torch.einsum("pk,pj,pi,pkjid->pd", hg, he, hx, element_nodes(mesh, elem))
+        dx = dx - (X - X.detach())
+    return torch.as_tensor(loc) + torch.einsum("pmd,pd->pm", inv, dx)
+
+
+def element_nodes(mesh: HexMesh, elem):
+    """``(P, n, n, n, 3)`` float64 CPU node positions of the elements ``elem``, with autograd's
+    graph when the mesh's nodes have one."""
+    e = torch.as_tensor(np.asarray(elem), device=mesh.x_e.device)
+    return torch.stack([mesh.x_e[e], mesh.y_e[e], mesh.z_e[e]], -1).cpu().double()
 
 
 def element_jacobian_at(mesh: HexMesh, elem, loc):

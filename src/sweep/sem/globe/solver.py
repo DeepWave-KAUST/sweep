@@ -352,7 +352,7 @@ class GlobeSEM3D:
     attenuation: Optional[GlobeAttenuation] = None   # on the solid elements
     ti: Optional[GlobeTI] = None                     # transversely isotropic solid elements
     gravity: Optional[GlobeGravity] = None           # Cowling gravity on the nodes
-    rotation: Optional[float] = None                 # Ω (rad/s) about +z, or None
+    rotation: Optional[float] = None                 # Ω (rad/s) about +z (a float or a 0-d tensor), or None
     ocean: Optional["GlobeOcean"] = None             # ocean load, on solid nodes
     aniso: Optional[GlobeAniso] = None               # fully anisotropic solid elements
 
@@ -422,10 +422,13 @@ class GlobeSEM3D:
             self._gl_e = (None if (self.grad_ln_rho is None or self.gravity is not None) else
                           tuple(self.grad_ln_rho[:, c][self.fluid_mesh.ibool] for c in range(3)))
             self._fg_e = (None if self.gravity is None else
+                          self.gravity.fluid_g.unbind(0) if self.gravity.fluid_g.dim() == 5 else
                           tuple(self.gravity.fluid_g[c][self.fluid_mesh.ibool] for c in range(3)))
         ifc = self.ifc
         self._ifc_wn = ifc.weight[:, None] * ifc.normal          # (P, 3)
-        self._two_omega = None if self.rotation is None else 2.0 * float(self.rotation)
+        self._two_omega = (None if self.rotation is None else
+                           2.0 * self.rotation if torch.is_tensor(self.rotation) else
+                           2.0 * float(self.rotation))
         if self.ocean is not None:  # SPECFEM's rmass_ocean_load: 1 / (M + water)
             self._inv_Mo = _Reciprocal.apply(self.mass[self.ocean.nodes] + self.ocean.water)
 
@@ -433,7 +436,7 @@ class GlobeSEM3D:
     @classmethod
     def build(cls, mesh: HexMesh, fluid, rho, kappa, mu, *,
               grad_ln_rho="mesh", interface_rho="fluid", attenuation=None,
-              transverse=None, gravity: bool = False, rotation=False,
+              transverse=None, gravity=False, rotation=False,
               ocean=None, anisotropy=None, interface_radii=None) -> "GlobeSEM3D":
         """``fluid``: ``(E,)`` bool, the outer-core elements. ``rho``, ``kappa``, ``mu``:
         ``(E, n, n, n)`` on every GLL node of ``mesh`` (``mu`` is ignored in the fluid).
@@ -451,9 +454,14 @@ class GlobeSEM3D:
         elements, solid), ``kappah``, ``muh``, ``eta`` ``(E, n, n, n)``; ``kappa`` and
         ``mu`` are then the vertical moduli ``κ_v``, ``μ_v``. ``gravity`` -- SPECFEM's
         Cowling gravity from PREM's density (:class:`GlobeGravity`); the fluid then has
-        no ``χ ∇ln ρ`` term (``grad_ln_rho`` is not used). ``rotation`` -- ``True`` for
+        no ``χ ∇ln ρ`` term (``grad_ln_rho`` is not used). There every number of the gravity
+        terms is PREM's, their density included, so ``rho``'s gradient leaves gravity out;
+        ``gravity=RadialGravity(r, g)`` takes ``g(r)`` as a parameter of its own and the
+        model's density in the terms, and ``gravity="density"`` integrates ``g`` from the
+        model's own spherically averaged density, so ``rho``'s gradient has both (eager;
+        :mod:`~sweep.sem.globe.gravity`). ``rotation`` -- ``True`` for
         SPECFEM's ``ROTATION`` (``Ω = 2π / 24 h`` about +z), a float for another ``Ω``
-        in rad/s, ``False`` for none. ``ocean`` -- a :class:`GlobeOcean` on nodes of
+        in rad/s (or a 0-d tensor, for its gradient), ``False`` for none. ``ocean`` -- a :class:`GlobeOcean` on nodes of
         ``mesh`` (:func:`~sweep.sem.globe.ocean.ocean_load`), or ``None``.
         ``anisotropy`` -- full anisotropy: a dict ``elements`` ``(E,)`` bool (solid, not
         TI) and ``cij`` ``(21, E, n, n, n)`` the Cartesian c11 .. c66 at the model's
@@ -537,7 +545,21 @@ class GlobeSEM3D:
             ic = (rmid < 0.5 * (RICB + RCMB))[on_solid].cpu().numpy()
             an = GlobeAniso.build(smesh, on_solid, cij, ic)
         grav = None
-        if gravity:
+        moving = mesh.x_e.requires_grad and torch.is_grad_enabled()
+        if isinstance(gravity, str) and gravity != "density":
+            raise ValueError(f"gravity must be a bool, 'density' or a RadialGravity, not {gravity!r}")
+        from .gravity import RadialGravity
+        if isinstance(gravity, (str, RadialGravity)):
+            if isinstance(gravity, str):
+                if moving:
+                    raise NotImplementedError("gravity='density' with a gradient of the mesh's nodes: "
+                                              "give g as a RadialGravity")
+                gravity = RadialGravity.from_density(mesh, rho)
+            grav = GlobeGravity.radial(gravity, smesh, fmesh, ifc, rho_s, rho_f, kappa_f)
+        elif gravity:
+            if moving:
+                raise NotImplementedError("gravity=True reads tables at the nearest radius, which have no "
+                                          "derivative in the nodes' positions: use gravity=RadialGravity(r, g)")
             from .constants import RCMB, RICB
             sx = smesh.xyz_global.detach().cpu().double().numpy()
             fx = (fmesh.xyz_global.detach().cpu().double().numpy() if has_fluid
@@ -552,6 +574,8 @@ class GlobeSEM3D:
         if rotation is True:
             from .constants import OMEGA_EARTH
             omega = OMEGA_EARTH
+        elif torch.is_tensor(rotation) and rotation.requires_grad:
+            omega = rotation.to(accumulate_dtype(dev)).to(dev).reshape(())
         else:
             omega = float(rotation) if rotation else None
         oc = None
@@ -668,7 +692,8 @@ class GlobeSEM3D:
         body = None
         if self.gravity is not None:     # SPECFEM's compute_element_gravity
             gv, Hv = self.gravity.solid_g, self.gravity.solid_H
-            gx, gy, gz = _gather(gv[0], ib), _gather(gv[1], ib), _gather(gv[2], ib)
+            gx, gy, gz = (gv.unbind(0) if gv.dim() == 5 else      # GlobeGravity.radial's
+                          (_gather(gv[0], ib), _gather(gv[1], ib), _gather(gv[2], ib)))
             sxx = sxx + sy * gy + sz * gz
             syy = syy + sx * gx + sz * gz
             szz = szz + sx * gx + sy * gy

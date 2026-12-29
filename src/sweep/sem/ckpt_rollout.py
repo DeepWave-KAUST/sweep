@@ -356,6 +356,10 @@ def run_checkpointed(eq, step_of, source, wavelet, rec_GI, rec_W, recv, dt, nt, 
     eqs = swap_grad_tensors(eq, leaves, originals)
     if eqs is eq:
         eqs = copy.copy(eq)
+    if rec_W.requires_grad:                # receivers whose position carries a gradient
+        leaves.append(rec_W.detach().clone().requires_grad_(True))
+        originals.append(rec_W)
+        rec_W = leaves[-1]
     need_grad = torch.is_grad_enabled() and (bool(leaves) or wavelet.requires_grad)
     if not need_grad:
         leaves, originals = [], []
