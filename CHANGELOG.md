@@ -17,6 +17,12 @@ and this project adheres to
   a cell off the node in x and z.
 
 ### Changed
+- `AcousticVTI` and `AcousticTTI` with `impl="c"` and `memory=BoundarySaving()` warn
+  once per equation, when the gradient of `epsilon`, `delta` or `theta` is wanted, that its values in
+  the few cells around each source are not reliable in float32. The docs said the gradient follows full storage to 2e-4, which
+  held on the small test grid only; they now give the errors measured on a 281 x 1361 model (`delta`
+  over the whole grid: 12% VTI and 44% TTI; without 10 cells around the sources: as full storage).
+  Nothing is computed differently.
 - `AcousticVRZ3D` on `impl="eager"`: its C-PML memory fields are kept on the absorbing strips (the
   3-D default it did not follow), its first derivatives take the thin kernels of the other 3-D
   equations, and `b`, `kappa` and `grad b` are made once per run in `prepare_models` instead of at
