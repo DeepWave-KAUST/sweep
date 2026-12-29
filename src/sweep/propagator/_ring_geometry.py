@@ -27,7 +27,21 @@ def _face_offsets(offsets, ndim):
     return offsets
 
 
-def _ring_offsets(pml_pad, abcn, halo):
+def _faces_without_ring(pml_pad, store_dtype):
+    """The faces (axis-major, ``(lo, hi)`` pairs) whose ring is not stored:
+    those without a damping ramp (a free surface), when the ring is stored in
+    a lossy ``store_dtype``.  Their ring would lie inside the model
+    (:func:`_ring_offsets`), and putting its rounded values back over the exact
+    ones every step adds noise where the wavefield is strong: with int8 the vp
+    gradient under a free surface was 10 % off on Marmousi, and 1 % off with
+    that ring out of the model.  An fp32 ring keeps it, for what it gains next
+    to the surface."""
+    if store_dtype == "fp32" or not any(p > 0 for p in pml_pad):
+        return ()
+    return tuple(i for i, p in enumerate(pml_pad) if not p > 0)
+
+
+def _ring_offsets(pml_pad, abcn, halo, without=()):
     """Each face's ring offset (``_ring_index_tuples``), axis-major per face.
     A face with a damping ramp (``PropBase.pml_pad``) has its ring in the
     innermost ``halo`` cells of that ramp: a sigma=0 buffer, where there is
@@ -38,8 +52,9 @@ def _ring_offsets(pml_pad, abcn, halo):
     instead of 1.3e-3 relative, a source one cell deep).  At ``abcn + halo``
     on every face, a face with a thinner ramp (a per-edge ``abcn``) had its
     ring inside the model too, and the strip between the ring and the thin
-    PML came back wrong (gradients up to 22 % off)."""
-    return tuple(int(p) + halo if p > 0 else int(abcn) + halo for p in pml_pad)
+    PML came back wrong (gradients up to 22 % off).  A face in ``without``
+    (:func:`_faces_without_ring`) has none: its offset is the edge of the model."""
+    return tuple(int(p) + halo if p > 0 or i in without else int(abcn) + halo for i, p in enumerate(pml_pad))
 
 
 def ring_inner_cells(reverse_mode, memory_reach=0):
@@ -58,13 +73,13 @@ def ring_inner_cells(reverse_mode, memory_reach=0):
     return 1 if reverse_mode == "substep" else int(memory_reach)
 
 
-def _ring_index_tuples(shape, ndim, offsets, halo, inner=0):
+def _ring_index_tuples(shape, ndim, offsets, halo, inner=0, without=()):
     """Index tuples for the ``halo``-wide innermost-PML ring on both sides of
     every spatial axis (the cells the interior stencil reads), widened by
     ``inner`` physical cells per side.  ``offsets`` is each face's PML + halo
     width (see ``_face_offsets``): a face with a thinner PML, or none (a free
     surface), has its ring that much nearer the edge, still outside the
-    model."""
+    model.  The faces in ``without`` (:func:`_faces_without_ring`) have none."""
     face = _face_offsets(offsets, ndim)
     spatial_axes = list(range(len(shape) - ndim, len(shape)))
     rings = []
@@ -73,7 +88,9 @@ def _ring_index_tuples(shape, ndim, offsets, halo, inner=0):
         lo, hi = face[2 * ai], face[2 * ai + 1]
         low = slice(lo - halo, lo + inner)
         high = slice(axis_len - hi - inner, axis_len - hi + halo)
-        for sl in (low, high):
+        for side, sl in enumerate((low, high)):
+            if 2 * ai + side in without:
+                continue
             idx = [slice(None)] * len(shape)
             idx[ax] = sl
             rings.append(tuple(idx))
@@ -100,9 +117,9 @@ def _ring_slice_shape(shape, idx):
                  for ax, sl in enumerate(idx))
 
 
-def _ring_layout(shape, ndim, offsets, halo, inner=0):
+def _ring_layout(shape, ndim, offsets, halo, inner=0, without=()):
     """Convenience bundle: ``(rings, ring_shapes, ring_sizes, total_cells)``."""
-    rings = _ring_index_tuples(shape, ndim, offsets, halo, inner)
+    rings = _ring_index_tuples(shape, ndim, offsets, halo, inner, without)
     ring_shapes = [_ring_slice_shape(shape, idx) for idx in rings]
     ring_sizes = [math.prod(s) for s in ring_shapes]
     return rings, ring_shapes, ring_sizes, sum(ring_sizes)

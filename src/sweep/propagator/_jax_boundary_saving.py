@@ -43,7 +43,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from sweep.propagator._ring_geometry import (
-    _ring_index_tuples, _ring_layout, _ring_offsets, axis_probe_index, memory_reach,
+    _faces_without_ring, _ring_index_tuples, _ring_layout, _ring_offsets, axis_probe_index, memory_reach,
     ring_inner_cells,
 )
 
@@ -249,7 +249,9 @@ def build_config(*, equation, wavefield_specs, wavefield_names, dt, h, shape,
     reverse_mode = resolve_reverse_mode(equation, forced_mode, free_surface)
     # Each face's ring in its own damping ramp (``_ring_offsets``); without
     # ``pml_pad`` every face as thick as ``abcn``.
-    offsets = _ring_offsets(pml_pad if pml_pad is not None else (abcn,) * (2 * ndim), abcn, halo)
+    pml_pad = pml_pad if pml_pad is not None else (abcn,) * (2 * ndim)
+    without = _faces_without_ring(pml_pad, storage_dtype)
+    offsets = _ring_offsets(pml_pad, abcn, halo, without)
     nwf = len(wavefield_names)
 
     cpml_indices = [
@@ -267,8 +269,8 @@ def build_config(*, equation, wavefield_specs, wavefield_names, dt, h, shape,
                            ndim, offsets, halo)
              if reverse_mode == "swap2nd" else 0)
     inner = ring_inner_cells(reverse_mode, reach)
-    rings = _ring_index_tuples(shape, ndim, offsets, halo, inner)
-    _, ring_shapes, ring_sizes, _ = _ring_layout(shape, ndim, offsets, halo, inner)
+    rings = _ring_index_tuples(shape, ndim, offsets, halo, inner, without)
+    _, ring_shapes, ring_sizes, _ = _ring_layout(shape, ndim, offsets, halo, inner, without)
 
     substeps = list(equation.interior_substeps()) if reverse_mode == "substep" else None
     substep_restore = (_substep_restore_plan(substeps, S0, models, dt, h, ring_fields)
