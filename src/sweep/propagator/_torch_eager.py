@@ -860,6 +860,8 @@ class _PropTorchEager(
     def _prepare_runtime_models(self, models):
         prepare = getattr(self.equation, "prepare_models", None)
         if callable(prepare):
+            if getattr(self.equation, "prepare_takes_spacing", False):
+                return prepare(models, self._equation_spacing)
             return prepare(models)
         return models
 

@@ -70,8 +70,17 @@ def _decay(dt, tau):
 def _triple(bulk, shear, like):
     """``(bulk, shear, shear)`` stacked along a new leading axis, floats and per-node tensors
     alike, to act on a strain triple shaped like ``like``."""
-    as_t = lambda v: v if torch.is_tensor(v) else like.new_tensor(v).expand(like.shape[1:])
+    # not like.new_tensor(v): under vmap (several shots) it finds no device on MPS
+    as_t = lambda v: v if torch.is_tensor(v) else torch.tensor(
+        v, dtype=like.dtype, device=like.device).expand(like.shape[1:])
     return torch.stack(torch.broadcast_tensors(as_t(bulk), as_t(shear), as_t(shear)))
+
+
+def _with_rows(t, rows, values):
+    """``t`` with its elements ``rows`` set to ``values``: ``t.index_copy(0, rows, values)``,
+    whose backward Inductor (torch 2.11) refuses to compile where the gradient comes in
+    permuted, as it does out of the weak form's contraction."""
+    return t.index_put((rows,), values)
 
 
 @dataclass
@@ -208,9 +217,9 @@ class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
             g_xz = stretch(dux_dz, r_dux_dz, "Sz")
             g_zz = stretch(duz_dz, r_duz_dz, "Sz")
             # sigma_xx's and sigma_zx's drivers (sigma_zx -> accel_x) on every element
-            theta = theta.index_copy(0, eb, g_xx + duz_dz[eb])
-            dev = dev.index_copy(0, eb, 0.5 * (g_xx - duz_dz[eb]))
-            sh = sh.index_copy(0, eb, duz_dx[eb] + g_xz)
+            theta = _with_rows(theta, eb, g_xx + duz_dz[eb])
+            dev = _with_rows(dev, eb, 0.5 * (g_xx - duz_dz[eb]))
+            sh = _with_rows(sh, eb, duz_dx[eb] + g_xz)
             # sigma_zz's and sigma_xz's (-> accel_z) on the band
             drv_z = (dux_dx[eb] + g_zz, 0.5 * (dux_dx[eb] - g_zz), dux_dz[eb] + g_zx)
             band_e, band_olds = mem[3 * L + 3:6 * L + 3], mem[6 * L + 3:]
@@ -218,8 +227,8 @@ class ViscoElasticSEM2DDeformed(ElasticSEM2DDeformed):
             new_ez = self._memories(band_e, drv_z, band_olds, dt, rows=eb)
             sig_xx, sig_zz, sig_zx = self._stress(new_e)
             _, band_zz, band_xz = self._stress(new_ez, rows=eb)
-            sig_zz = sig_zz.index_copy(0, eb, band_zz)
-            sig_xz = sig_zx.index_copy(0, eb, band_xz)
+            sig_zz = _with_rows(sig_zz, eb, band_zz)
+            sig_xz = _with_rows(sig_zx, eb, band_xz)
             R_x, R_z = self._assemble_stress(sig_xx, sig_zz, sig_xz, sig_zx, base[0])
             band_out = [*new_ez, *drv_z]
         dt2 = dt * dt

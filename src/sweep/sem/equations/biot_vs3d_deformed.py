@@ -81,6 +81,17 @@ def _flux_blocks(ibool, n_global):
     return perm, blocks
 
 
+def _at_copies(x, nodes, k):
+    """The node values ``x[nodes]``, to broadcast over the ``k`` copies: ``(n_k, 1)``, or
+    ``(n_k, k)`` on MPS. The gradient of the first sums over the copies, then adds the sums
+    at the nodes; torch.compile on MPS (torch 2.11) fuses the two into a kernel whose ``k``
+    threads each add the whole sum, ``k`` times too much, from ``k = 8`` on (it unrolls
+    shorter sums). The second adds copy by copy."""
+    if x.device.type == "mps":
+        return x[nodes[:, None].expand(-1, k)]
+    return x[nodes][:, None]
+
+
 @dataclass
 class BiotVSSEM3DDeformed:
     """1st-order velocity-stress Biot poroelastic SEM on a deformed Hex27 mesh."""
@@ -417,9 +428,9 @@ class BiotVSSEM3DDeformed:
         news, sums = [], []
         for i, blk in enumerate(self._blocks):
             nodes = blk.nodes
-            rb = [g[c][i] - blk.wr * fm[c][nodes][:, None] for c in range(3)]
+            rb = [g[c][i] - blk.wr * _at_copies(fm[c], nodes, blk.k) for c in range(3)]
             if mode == "load":
-                rb = [rb[c] + blk.share * src[4 + c][nodes][:, None] for c in range(3)]
+                rb = [rb[c] + blk.share * _at_copies(src[4 + c], nodes, blk.k) for c in range(3)]
             qb = torch.stack([q_old[c][i] for c in range(3)], -1)          # (n_k, k, 3)
             nb = (torch.einsum("nij,njc->nic", Es[i], qb)
                   + torch.einsum("nij,njc->nic", Psis[i], torch.stack(rb, -1)))

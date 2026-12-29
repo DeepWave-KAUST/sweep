@@ -9,7 +9,64 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+- `ElasticTTISG`: `sxz` can be a receiver (`receiver_type=["vx", "vz", "sxz", "szz"]`), with
+  `impl="c"` and `impl="eager"`, gradients included. It could only be a source, although the
+  compiled kernels already recorded any field. The four together are the velocity and the traction
+  on a horizontal line, what a split into up- and down-going qP and qSV needs. The value sits half
+  a cell off the node in x and z.
+
+### Changed
+- `AcousticVRZ3D` on `impl="eager"`: its C-PML memory fields are kept on the absorbing strips (the
+  3-D default it did not follow), its first derivatives take the thin kernels of the other 3-D
+  equations, and `b`, `kappa` and `grad b` are made once per run in `prepare_models` instead of at
+  every step. On a V100 at order 4 a step takes 2.55 instead of 9.57 ms forward and 19.2 instead
+  of 55.2 ms with a boundary-saving gradient at 256^3 (`impl="c"`: 2.38 and 10.0), 0.62 instead of
+  1.49 and 4.5 instead of 9.5 ms at 128^3; at 64^3 the forward is even and that gradient 20%
+  slower (order 2: 0.39 instead of 0.24 ms and 27% slower; faster from 128^3). The gradient's peak
+  memory falls by 7-19%.
+  Records and gradients are unchanged to float32 round-off. The domain-decomposed eager driver
+  now needs `EagerOptions(cpml_strips=False)` for it, as for the other 3-D equations.
+- `AcousticVRZ`, `AcousticVRR` and `ElasticVRR` on `impl="eager"` make their model coefficients
+  (which hold derivatives of the models) once per run in `prepare_models` instead of at every step.
+  On a V100 a boundary-saving gradient takes 13-24% less time from 1024^2 (`AcousticVRZ` 3.10
+  instead of 4.10, `AcousticVRR` 2.93 instead of 3.59, `ElasticVRR` 5.80 instead of 7.06 ms per
+  step at 2048^2, order 4); below that the change is within the timing noise, and forward runs
+  are as before. The gradient's peak memory changes by -9% to +5%, for `AcousticVRR` +2% to +11%.
+  Records and gradients are unchanged to float32 round-off.
+- An equation that sets `prepare_takes_spacing = True` has its `prepare_models(models, h)` called
+  with the grid spacing by the eager propagator.
+
 ### Fixed
+- `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
+  for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
+  each node); that reduction runs in int32 there.
+- `PropSEM(ViscoElasticSEM2DDeformed, ...)` with several shots on MPS, eager, compiled or not: the
+  forward raised `RuntimeError: DispatchKey Undefined doesn't correspond to a device`
+  (`Tensor.new_tensor` under `vmap`). One shot, and the CPU, were not affected.
+- `ViscoElasticSEM2DDeformed` with a C-PML, eager: the gradient of a single shot did not compile on
+  the CPU or MPS and ran uncompiled with a warning (torch 2.11: the backward of `index_copy` does
+  not get through Inductor). The step no longer uses it; the uncompiled values are unchanged.
+- `PropSEM` on MPS with the default `EagerOptions`: `backward()` raised `InductorError` ("no
+  'buffer' resource location available") for `ElasticSEM3D` and `AcousticElasticSEM2D`, whose
+  compiled gradient had a kernel past the 31 buffers Metal binds. `torch.compile` keeps the SEM
+  steps' kernels within them there, so the equations that fell back to the uncompiled step with a
+  warning compile too. The gradient of `BiotVSSEM3DDeformed`, one of them, is written so that torch
+  2.11 compiles it right on MPS (Inductor there adds a sum over the eight copies of a corner node
+  eight times). CPU and CUDA are unchanged.
+- `impl='eager'`, `memory=Full()`: an `imaging()` call, and a recorded forward
+  of a `register_gradient(mode='gradient')` condition, kept its autograd tape
+  after it returned, so a loop over shots grew until the memory ran out. The
+  per-step hooks came from `torch.autograd.graph.register_multi_grad_hook`,
+  whose hooks keep the graph nodes they sit on, a cycle the garbage collector
+  cannot see. Each targeted field now takes a plain tensor hook, which holds
+  nothing of the graph. `AcousticTTI`, 161 x 301, `nt=1300`, one shot a call:
+  on MPS every call kept 2.6 GB; on CUDA a call kept 5 MB once its backward
+  had run and the whole tape, 6.9 GB, when none had (a forward that is recorded
+  and dropped). Nothing is kept now. Images and gradients keep their bits. A
+  second backward through a retained graph of such a forward raises a
+  `RuntimeError` that says so (it used to reach the condition with an empty
+  forward dict). `BoundarySaving()` takes another path and was not affected.
 - A receiver on the top free-surface row (z = 0) recording a field that the
   free surface holds at zero there returned an all-zero record without an
   error. It now raises `ValueError` naming the receiver, the field and the

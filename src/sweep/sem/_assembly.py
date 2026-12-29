@@ -97,14 +97,22 @@ def assemble(r_e: torch.Tensor, ibool: torch.Tensor, like: torch.Tensor):
     return out.index_add(0, idx, r_e.reshape(-1, k)).unbind(-1)
 
 
+def slot_dtype(device):
+    """Integer type in which to ``scatter_reduce`` element-node slots: int64, or int32 on
+    MPS, whose ``scatter_reduce`` takes no int64. (The indices stay int64 everywhere.)"""
+    return torch.int32 if device.type == "mps" else torch.long
+
+
 def first_copies(ibool, n_global):
     """Boolean mask, shaped like ``ibool``: True on one element copy of each
     global node (the lowest flat index), so summing a node-valued quantity that
     every copy holds over the masked copies counts each node once."""
     idx = ibool.reshape(-1)
     n = idx.numel()
-    first = torch.full((n_global,), n, dtype=torch.long, device=idx.device)
-    first = first.scatter_reduce(0, idx, torch.arange(n, device=idx.device), reduce="amin")
+    dtype = slot_dtype(idx.device)
+    first = torch.full((n_global,), n, dtype=dtype, device=idx.device)
+    first = first.scatter_reduce(0, idx, torch.arange(n, dtype=dtype, device=idx.device),
+                                 reduce="amin").long()
     mask = torch.zeros(n, dtype=torch.bool, device=idx.device)
     mask[first[first < n]] = True
     return mask.reshape(ibool.shape)
