@@ -251,19 +251,29 @@ class GlobeAttenuation:
 
 
 def q_attenuation(q, band, *, n_sls: int = 3, memory: bool = True, f0: float = 1.0,
-                  dtype=None, device=None) -> GlobeAttenuation:
+                  dtype=None, device=None, fit: str | None = None) -> GlobeAttenuation:
     """:class:`GlobeAttenuation` from per-node ``q`` ``(E_s, n, n, n)`` over the band
     ``(min_period, max_period)`` (s): the relaxation times fitted per distinct ``Q``
     (the tensors on ``q``'s device and dtype when it is a tensor).
 
     Differentiable in a tensor ``q`` that requires grad, eager and ``impl='c'``. The fit is
     then the same least-squares problem solved by Newton's method for all values at once
-    (:func:`_fit_strain_newton`; the factors agree with the plain route's to about 1e-10), so a ``Q`` that differs at every node, a network's, is no
-    slower than a layered one."""
+    (:func:`_fit_strain_newton`; the factors agree with the plain route's to about 1e-10), so a
+    ``Q`` that differs at every node, a network's, is no slower than a layered one.
+
+    ``fit``: ``"newton"`` takes that route for any ``q``, ``"simplex"`` SPECFEM's search value
+    by value; by default a ``q`` that requires grad takes the first and another the second, so
+    pass ``"newton"`` to run a network's ``Q`` under ``torch.no_grad()`` (else minutes)."""
+    if fit not in (None, "newton", "simplex"):
+        raise ValueError(f"fit must be 'newton' or 'simplex', not {fit!r}")
+    if fit == "simplex" and torch.is_tensor(q) and q.requires_grad and torch.is_grad_enabled():
+        raise ValueError("fit='simplex' has no gradient: use fit='newton', or detach q")
+    if fit == "newton":
+        q = torch.as_tensor(q)
     if torch.is_tensor(q):
         dtype = q.dtype if dtype is None else dtype
         device = q.device if device is None else device
-        if q.requires_grad:
+        if fit == "newton" or (fit is None and q.requires_grad):
             return _differentiable_q_attenuation(q, band, n_sls=n_sls, memory=memory, f0=f0,
                                                  dtype=dtype, device=device)
         q = q.detach().cpu().double().numpy()

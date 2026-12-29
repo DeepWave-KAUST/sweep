@@ -770,7 +770,9 @@ What the eager path and `impl='c'` do with each:
 | `rho` through `g` as well | `gravity="density"` | yes | refused |
 | node positions: a boundary's depth, topography, ellipticity | `mesh.with_nodes(xyz)` | yes | refused |
 
-Bulk `Q` is not in the solver. "Refused" is an error, not a missing gradient. With `devices=`
+Bulk `Q` is not in the solver. A `Q` that differs at every node wants
+`q_attenuation(q, band, fit="newton")` where it carries no gradient (`torch.no_grad()`).
+"Refused" is an error, not a missing gradient. With `devices=`
 the model, `Q`, the water and the azimuths have gradients, the others are refused.
 
 ```python

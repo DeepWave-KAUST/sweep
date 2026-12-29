@@ -182,6 +182,17 @@ def test_density_gravity():
     assert float((g - prem).abs().max()) < 0.03          # of 10 m/s2
 
 
+def test_the_two_fits_of_q_agree():
+    q = torch.tensor([84.6, 143.0, 312.0, 600.0], dtype=F64).reshape(1, 1, 2, 2)
+    many = torch.linspace(80.0, 620.0, 2000, dtype=F64)               # interpolated
+    a, b = q_attenuation(q, BAND), q_attenuation(q, BAND, fit="newton")
+    c = q_attenuation(torch.cat([q.reshape(-1), many]).reshape(1, 1, 1, -1), BAND, fit="newton")
+    for k in ("factor_common", "one_minus_sum_beta", "scale_factor"):
+        x, y = getattr(a, k), getattr(b, k)
+        assert torch.allclose(x, y, rtol=1e-8, atol=0) and not y.requires_grad
+        assert torch.allclose(x.flatten(-3), getattr(c, k).flatten(-3)[..., :4], rtol=1e-8, atol=0)
+
+
 def test_a_checkpointed_run_keeps_the_stations_gradient():
     with torch.no_grad():
         eq = _build()
