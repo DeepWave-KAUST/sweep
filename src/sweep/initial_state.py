@@ -136,6 +136,11 @@ class WavefieldState(dict):
         """The same state off the autograd graph (no copy)."""
         return type(self)({n: t.detach() for n, t in self.items()}, self.dt, self.spacing)
 
+    def __reduce__(self):
+        """Pickled as a call on a plain dict: torch.load(weights_only=True)
+        from torch 2.13 on fills no dict subclass item by item."""
+        return type(self), (dict(self), self.dt, self.spacing)
+
 
 # torch.load(..., weights_only=True), its default since 2.6, reads a saved state
 if hasattr(torch.serialization, "add_safe_globals"):

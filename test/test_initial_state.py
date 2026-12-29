@@ -261,11 +261,15 @@ def test_a_final_state_knows_its_time_step_and_spacing(tmp_path):
     off = final.detach()
     assert final["h1"].requires_grad and not any(t.requires_grad for t in off.values())
     torch.save(off, tmp_path / "state.pt")
-    loaded = torch.load(tmp_path / "state.pt", weights_only=True)
+    loaded, unpickled = (torch.load(tmp_path / "state.pt", weights_only=w) for w in (True, False))
     rest = at_rest(prop, _bump(), [_vp()])
-    for state in (off, loaded, rest):
+    for state in (off, loaded, unpickled, rest):
         assert isinstance(state, WavefieldState) and state.dt == DT and state.spacing == (DH, DH)
-    assert torch.equal(_call(prop, initial_state=loaded), _call(prop, initial_state=off))
+    # a saved state resumes as the one kept in memory
+    resumed = _call(prop, initial_state=off)
+    for state in (loaded, unpickled):
+        assert list(state) == list(off) and all(torch.equal(state[k], off[k]) for k in off)
+        assert torch.equal(_call(prop, initial_state=state), resumed)
     for kw, match in (({"dt": DT / 2}, "computed with dt"), ({"dh": 2 * DH}, "computed with dh")):
         other = PropTorch(Acoustic(spatial_order=SO), impl="eager", shape=SHAPE2, dev="cpu", abcn=ABCN2,
                           memory=Full(), eager_options=EagerOptions(use_compile=False),
