@@ -8,6 +8,26 @@ the original Marmousi model.
 
 [![P velocity of Marmousi](../../figures/datasets/marmousi.png)](../../figures/datasets/marmousi.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+**`2d-demo`**
+
+| | |
+|---|---|
+| content | Synthetic model, 17 km x 3.5 km, resampled to 12.5 m: vp, vs or rho; true, smooth or linear. |
+| units | vp and vs in m/s, rho in kg/m3. |
+| notes | 450 m of water on top (vs = 0). The slowest cells, 1028 m/s, are gas sands, not water. |
+
+**`2d-acoustic`**
+
+| | |
+|---|---|
+| content | Synthetic model, 17 km x 3.5 km at 1.25 m: vp only. |
+| units | vp in m/s. |
+| notes | 450 m of water on top. The slowest cells, 1028 m/s, are gas sands, not water. `geometry` is a suggested layout, not a survey. |
+
 ## What is in it
 
 | variant | field | grid | range |
@@ -66,7 +86,8 @@ g["receivers"][3]        # (nx, 2): (ix, iz) of the receivers of shot 3
 
 `dt` and `nt` are nominal values that do not depend on `downsample`: check the time step against the stability limit of your grid and scheme.
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

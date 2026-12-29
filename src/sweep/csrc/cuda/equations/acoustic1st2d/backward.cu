@@ -35,6 +35,107 @@
 
 namespace acoustic1st2d {
 
+// ---------------------------------------------------------------------------
+// Frame kernels (A1Frame, kernels.cuh): one thread per frame cell and shot.
+// Defined here, not in kernels.cuh, so that the core holds one copy of each; and
+// not in kernels.cu, so that the host core inlines them into their launch loop.
+// ---------------------------------------------------------------------------
+
+// Kernel A's pre-multiply on the cells the pressure NOPML kernel leaves (the
+// grid outside a1_nopml_box: the band, the rim and the edge).
+static __global__ void adjoint_premultiply_pressure_frame_kernel(
+    A1Frame frame,
+    A1WavefieldPointer adj,
+    const float* __restrict__ k,
+    float* __restrict__ px,
+    float* __restrict__ pz,
+    ElasticCPMLPointer cpml,
+    SolverContext solver
+)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    adjoint_premultiply_pressure_cell<0>(ix, iz, b, adj, k, px, pz, cpml, solver);
+}
+
+// The rho term on the in_cpml cells of the physical box (the last physical
+// column / row on a high band face, the first on a low one).  The velocity
+// update there read Db(p) + psi, with psi nonzero on the high faces (the
+// half-step profiles start inside the box, see a1_cpml_interior_box), so its
+// dL/d(1/rho) is -dt lv (Db p + psi) = rho lv (v(it) - v(it-1)):
+//   grad_rho += -lv (v(it) - v(it-1)) / rho
+// per component, x on in_cpml_x cells and z on in_cpml_z cells, which
+// calculate_grad_cell leaves out.  Every other cell returns at once.
+static __global__ void calculate_grad_ring_kernel(
+    A1Frame frame,
+    const float* __restrict__ fvx_now,
+    const float* __restrict__ fvz_now,
+    const float* __restrict__ fvx_prev,
+    const float* __restrict__ fvz_prev,
+    A1WavefieldPointer adj,
+    const float* __restrict__ rho,
+    float* __restrict__ grad_rho,
+    SolverContext solver
+)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    if (ix < solver.phys_x0() || ix >= solver.phys_x1() ||
+        iz < solver.phys_z0() || iz >= solver.phys_z1()) return;
+    const int halo = solver.M;
+    if (ix < halo || ix >= solver.nx - halo || iz < halo || iz >= solver.nz - halo) return;
+    const bool cx = solver.in_cpml_x(ix, halo);
+    const bool cz = solver.in_cpml_z(iz, halo);
+    if (!cx && !cz) return;
+
+    long long spatial_size = (long long)solver.nx * solver.nz;
+    int idx = iz * solver.nx + ix;
+    const long long u = (long long)b * spatial_size + idx;
+    auto a = adj.offset(b, spatial_size);
+    float acc = 0.f;
+    if (cx) acc += a.vx[idx] * (fvx_now[u] - fvx_prev[u]);
+    if (cz) acc += a.vz[idx] * (fvz_now[u] - fvz_prev[u]);
+    grad_rho[u] -= acc / rho[u];
+}
+
+// Copies vx, vz on the cells calculate_grad_ring_kernel reads (boundary
+// saving keeps v(it) there for it once the reverse step has made v(it-1)).
+static __global__ void ring_copy_kernel(
+    A1Frame frame,
+    const float* __restrict__ vx, const float* __restrict__ vz,
+    float* __restrict__ out_x, float* __restrict__ out_z, SolverContext solver)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    if (ix < solver.phys_x0() || ix >= solver.phys_x1() ||
+        iz < solver.phys_z0() || iz >= solver.phys_z1()) return;
+    const int halo = solver.M;
+    if (ix < halo || ix >= solver.nx - halo || iz < halo || iz >= solver.nz - halo) return;
+    if (!solver.in_cpml_x(ix, halo) && !solver.in_cpml_z(iz, halo)) return;
+    const long long u = (long long)b * solver.nx * solver.nz + (long long)iz * solver.nx + ix;
+    out_x[u] = vx[u];
+    out_z[u] = vz[u];
+}
+
+// acc_k / acc_d -> grad_vp / grad_rho on the physical box (the frame of the
+// whole box with an empty inner part).
+static __global__ void a1_grad_from_acc_kernel(
+    A1Frame frame,
+    const float* __restrict__ acc_k,
+    const float* __restrict__ acc_d,
+    const float* __restrict__ vp,
+    const float* __restrict__ rho,
+    float* __restrict__ grad_vp,
+    float* __restrict__ grad_rho,
+    SolverContext solver
+)
+{
+    A1_FRAME_CELL(frame, ix, iz, b);
+    const long long u = (long long)b * solver.nx * solver.nz + (long long)iz * solver.nx + ix;
+    const float gk = solver.dt * acc_k[u];
+    const float gi = solver.dt * acc_d[u];
+    const float vp_v = vp[u], rho_v = rho[u];
+    grad_vp[u]  += 2.f * rho_v * vp_v * gk;
+    grad_rho[u] += vp_v * vp_v * gk - gi / (rho_v * rho_v);
+}
+
 namespace {
 
 enum GradSlot : int { GRAD_VP = 0, GRAD_RHO, N_GRADS };

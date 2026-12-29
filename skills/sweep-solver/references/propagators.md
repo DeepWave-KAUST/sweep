@@ -140,8 +140,9 @@ except ValueError as e:
   `backward()` per chunk).
 - `impl='c'` preallocates buffers for `B` shots and grows them on demand (`allow_growth=True`,
   the default). Construct with `B=` your largest batch to allocate once.
-- Per-shot models: pass each model as `(nshots, nz, nx)`. On `impl='c'` only equations with
-  `supports_batched_models` (`Acoustic`, `Elastic`, `ViscoAcoustic`) accept it; others raise.
+- Per-shot models: pass each model as `(nshots, nz, nx)` or `(nshots, nz, ny, nx)`; gradients come
+  back per shot. Every FD equation accepts it on both impls (`supports_batched_models`) but
+  `ViscoElastic` and the Born classes other than `ElasticBorn`, which raise.
 
 ```python
 import numpy as np, torch

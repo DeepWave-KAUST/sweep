@@ -32,8 +32,7 @@ Implementation: `src/sweep/datasets/`.
     names. `chevron-fwi-2014` is on Hugging Face only (folder
     `chevron_fwi_2014/`); without it, its files are extracted from the bucket's
     original archive as the Internet Archive captured it (3.8 GB). `viking` is on
-    Zenodo ([10.5281/zenodo.23481108](https://doi.org/10.5281/zenodo.23481108)) and Hugging Face,
-    its starting model on Hugging Face only.
+    Zenodo ([10.5281/zenodo.23481108](https://doi.org/10.5281/zenodo.23481108)) and Hugging Face.
 
 ## Quick start
 
@@ -51,7 +50,7 @@ full = datasets.load("overthrust", "3d-acoustic")   # downloads on first call
 `load(name, variant=None, **kwargs)` returns a `dict`. Its keys:
 
 - **Always** — `vp` (ndarray), `dh` (per-axis spacing tuple), and the metadata
-  `name`, `variant`, `citation`, `license`.
+  `name`, `variant`, `citation`, `license`, `header`.
 - **Download models** — also `dt`, `nt` (suggested time step / step count).
 - **Multi-parameter models** — extra field arrays: `marmousi2` adds `vs`, `rho`;
   `bp-2007-tti` adds `epsilon`, `delta`, `theta`; `hess-vti` adds `epsilon`, `delta`.
@@ -59,9 +58,9 @@ full = datasets.load("overthrust", "3d-acoustic")   # downloads on first call
   that `load(..., preset="vp_smooth")` accepts),
   `geometry` (a sources/receivers dict on `marmousi:2d-acoustic`).
 
-The minimum you can rely on for any model is `vp` and `dh`. The data sets
-`chevron-fwi-2014` and `viking` return `vp_init` and no `vp`; `utah-forge`,
-`poland-line-001` and `subridge` return neither (see their pages).
+The minimum you can rely on for any model is `vp` and `dh`. The data set
+`chevron-fwi-2014` returns `vp_init` and no `vp`; `viking`, `romanche`, `utah-forge`,
+`poland-line-001`, `sudbury-ln182`, `kentland` and `subridge` return neither (see their pages).
 
 !!! note "`variant` is optional"
     With a single variant it is inferred (`load("bp-2004")`). A multi-variant
@@ -69,6 +68,22 @@ The minimum you can rely on for any model is `vp` and `dh`. The data sets
     `load("overthrust")` return the embedded `2d-demo`. If a name has several
     variants and no default, omitting `variant` raises and lists the choices
     rather than guessing.
+
+### Read the header first
+
+Like the text header of a SEG-Y file, `header` says what the data are, how they were processed and what the
+wavelet holds:
+
+```python
+d = datasets.load("viking", shots=[0])
+print(d["header"])                          # every card
+d["header"]["processing"]                   # one card
+print(datasets.info("viking").header)       # the same, without a download
+```
+
+`processing` tells, for example, whether the records still hold their surface multiples and ghosts, which decides
+how to model them. The first `load` of field or synthetic records prints that card. On the command line:
+`sweep datasets info viking`. The page of each data set shows the same text under **Data header**.
 
 ### See what a data set contains
 
@@ -114,9 +129,12 @@ Each name links to a page that says what the data set contains, how to load it a
 | [`bp-2007-tti`](datasets/bp-2007-tti.md) | download | 1801×12596 @ 6.25 m | courtesy of BP |
 | [`hess-vti`](datasets/hess-vti.md) | download | 1500×3617 @ ~7.62 m | Hess "AS IS" |
 | [`chevron-fwi-2014`](datasets/chevron-fwi-2014.md) | download (data) | 1600 shots; `vp_init` 1200×3820, dz 5 / dx 12.5 m | Chevron DLA |
-| [`viking`](datasets/viking.md) | download (field data) | 1001 shots; `vp_init` 320×2285 @ 12.5 m | public domain; `vp_init` **CC-BY-4.0** |
+| [`viking`](datasets/viking.md) | download (field data) | marine: 1001 shots 2-D | public domain |
+| [`romanche`](datasets/romanche.md) | download (field data) | marine, offsets to 12 km: 3568 shots 2-D, multiples removed | **CC-BY-4.0** |
 | [`utah-forge`](datasets/utah-forge.md) | download (field data) | land: 166 shots 2-D, 1106 shots 3-D; RMS velocity | **CC-BY-4.0** |
 | [`poland-line-001`](datasets/poland-line-001.md) | download (field data) | land: 251 shots 2-D | public domain |
+| [`sudbury-ln182`](datasets/sudbury-ln182.md) | download (field data) | land: 500 shots 2-D | **CC-BY-4.0** |
+| [`kentland`](datasets/kentland.md) | download (field data) | land: 1298 shots 2-D | **CC-BY-4.0** |
 | [`subridge`](datasets/subridge.md) | download (model, data) | 71×401×801, 21 elastic constants; 40 events | **CC-BY-4.0** |
 
 Multi-parameter models return every field: `marmousi2` → `vp`/`vs`/`rho`,
@@ -192,9 +210,17 @@ draw from.
 
     **[`viking`](datasets/viking.md)**
 
-    Starting model and one marine field gather from the North Sea.
+    Marine field gathers from the North Sea.
 
-    <small>Data: Mobil (Keys and Foster, 1998), public domain. Starting model: CC BY 4.0.</small>
+    <small>Data: Mobil (Keys and Foster, 1998), public domain.</small>
+
+-   [![romanche](../figures/datasets/romanche.png){ loading=lazy }](datasets/romanche.md)
+
+    **[`romanche`](datasets/romanche.md)**
+
+    Two marine gathers from the equatorial Atlantic, offsets to 12 km.
+
+    <small>Guo and Singh (2026), [doi:10.5281/zenodo.20110219](https://doi.org/10.5281/zenodo.20110219), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
 
 -   [![utah-forge](../figures/datasets/utah-forge.png){ loading=lazy }](datasets/utah-forge.md)
 
@@ -211,6 +237,22 @@ draw from.
     One land gather, and the surveyed shot and receiver positions.
 
     <small>Geofizyka Toruń, public domain.</small>
+
+-   [![sudbury-ln182](../figures/datasets/sudbury-ln182.png){ loading=lazy }](datasets/sudbury-ln182.md)
+
+    **[`sudbury-ln182`](datasets/sudbury-ln182.md)**
+
+    One land gather from Ontario, and its near offsets.
+
+    <small>Villamizar et al. (2021), [doi:10.5281/zenodo.5654772](https://doi.org/10.5281/zenodo.5654772), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
+
+-   [![kentland](../figures/datasets/kentland.png){ loading=lazy }](datasets/kentland.md)
+
+    **[`kentland`](datasets/kentland.md)**
+
+    Two land gathers from an impact structure in Indiana.
+
+    <small>Robitaille and Schmitt (2024), [doi:10.5281/zenodo.14212172](https://doi.org/10.5281/zenodo.14212172), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).</small>
 
 -   [![subridge](../figures/datasets/subridge.png){ loading=lazy }](datasets/subridge.md)
 
@@ -310,10 +352,10 @@ copy include; loading these models prints a note saying so. `hess-vti` is not
 re-hosted. The Chevron Data License Agreement of `chevron-fwi-2014` has the
 same conditions and asks that publications using the data acknowledge Chevron;
 its Hugging Face folder carries the agreement and the original README. The
-`viking` data are in the public domain (cite Keys and Foster, 1998); its
-starting model is CC-BY-4.0. `utah-forge` and `subridge` are CC-BY-4.0, and
-`poland-line-001` is in the public domain; FORGE and SubRidge load from their
-publishers, Poland from the project's Zenodo record.
+`viking` data are in the public domain (cite Keys and Foster, 1998). `romanche`, `utah-forge`,
+`sudbury-ln182`, `kentland` and `subridge` are CC-BY-4.0, and
+`poland-line-001` is in the public domain. Poland loads from the project's Zenodo
+record, the others from their publishers.
 
 !!! warning "Intentionally not bundled"
     - **Sigsbee2A/2B** — gated behind a signed Data Release Agreement; original

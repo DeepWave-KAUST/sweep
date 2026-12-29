@@ -43,7 +43,7 @@ bucket stays last:
 | Marmousi2 (`elastic-marmousi-model.tar.gz`, used by `marmousi` and `marmousi2`) | doi:10.5281/zenodo.23469300 |
 | BP 2004 (`vel_z6.25m_x12.5m_exact.segy.gz` with its README files) | doi:10.5281/zenodo.23469290 |
 | BP 2007 TTI (`ModelParams.tar.gz` with its terms of use) | doi:10.5281/zenodo.23475636 |
-| Viking Graben Line 12 (`seismic.segy`, `FarField.dat`; the starting vp is on Hugging Face only) | doi:10.5281/zenodo.23481108 |
+| Viking Graben Line 12 (`seismic.segy`, `FarField.dat`) | doi:10.5281/zenodo.23481108 |
 | Poland Line 001 (`2D_Land_vibro_data_2ms.tgz`; last source: its owner's server, not the bucket) | doi:10.5281/zenodo.25550039 |
 
 `overthrust:3d-acoustic` falls back to the HDF5 copy of the model
@@ -81,10 +81,13 @@ sweep datasets where                    # print the cache directory
 | `bp-2007-tti` | `2d-tti` | download | 1801×12596 @ 6.25 m (vp/ε/δ/θ) | 1492–4554 | free+attr, courtesy BP | ➖ | ✅ |
 | `hess-vti` | `2d-vti` | download | 1500×3617 @ ~7.62 m (vp/ε/δ) | 1524–4511¹ | free+attr, Hess AS-IS | ➖ | ✅¹ |
 | `chevron-fwi-2014` | `2d-elastic-data` | download | data 1600×2001×321 @ 4 ms; vp_init 1200×3820, dz5/dx12.5² | — (no true model) | Chevron DLA, AS-IS | ➖ | ✅ |
-| `viking` | `2d-marine-data` | download | data 1001×1500×120 @ 4 ms; vp_init 320×2285 @ 12.5 m³ | — (field data) | public domain; vp_init **CC-BY-4.0** | ✅ | ✅ |
+| `viking` | `2d-marine-data` | download | data 1001×1500×120 @ 4 ms³ | — (field data) | public domain | ✅ | ✅ |
 | `utah-forge` | `2d-land-data` | download | data 166×4001×161 @ 1 ms; vrms 17×22×201⁴ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
 | `utah-forge` | `3d-land-data` | download | data 1106×4001×1741 @ 1 ms (shots= required)⁴ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
 | `poland-line-001` | `2d-land-data` | download | data 251×1501×282 @ 2 ms⁵ | — (field data) | public domain | ✅ | ✅ |
+| `romanche` | `2d-marine-data` | download | data 3568×3201×964 @ 8 ms (shots= required)⁷ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
+| `sudbury-ln182` | `2d-land-data` | download | data 500×6000×1364 @ 2 ms (shots= required)⁸ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
+| `kentland` | `2d-land-data` | download | data 1298×1500×240 @ 2 ms⁹ | — (field data) | **CC-BY-4.0** | ✅ | ✅ |
 | `subridge` | `3d-global-model` | download | c 21×71×401×801, rho; 0.1° × 0.1° × 9.4 km⁶ | — (anisotropic) | **CC-BY-4.0** | ✅ | ✅ |
 | `subridge` | `3d-global-data` | download | 40 events × 213100 × 1302 stations × Z/R/T⁶ | — | **CC-BY-4.0** | ✅ | ✅ |
 
@@ -105,7 +108,7 @@ widely-used value — confirm against your reference if dh matters).
 x = 1000 + 25 i m, receivers at offsets 0–8000 m on the +x side, depth 15 m,
 coordinate scalar −10000); starting model x = 0–47 737.5 m (cdpx), dz = 5 m.
 
-³ **viking** is a data set: `data`, `vp_init`, `wavelet`, `geometry`, no `vp`.
+³ **viking** is a data set: `data`, `wavelet`, `geometry`, no velocity model.
 Verified 2026-12: all 120 120 trace headers match the geometry returned (shots
 from x = 3237 to 28 512 m, 25 m apart but for four steps of 75–100 m; offsets
 −3237 to −262 m; streamer depth 10 m). The source-depth headers are zero; 6 m is
@@ -126,6 +129,18 @@ line, and the first break of the nearest traces is later the larger that distanc
 2026-12: both grids parsed and their axes checked; C44, C55 and C66 near 70 GPa at 200 km
 confirm the order of the constants. `resolution="low"` is not a decimation of the full grid
 (correlation of C11 between them: 0.57 at 396 km, −0.30 at 264 km).
+
+⁷ **romanche** (doi:10.5281/zenodo.20110219): one SEG-Y file of 45 GB, read by HTTP byte range, one
+request per shot; the CRC-32 of every shot is pinned (`_romanche_crc.py`), computed from the complete file
+after its md5 matched Zenodo's. Verified 2026-12: the 3 439 552 trace headers read; 3 gathers equal
+segyio's reading. The surface multiples and the streamer ghost are removed.
+
+⁸ **sudbury-ln182** (doi:10.5281/zenodo.5654772), read by byte range like `utah-forge`. Verified 2026-12:
+the headers of all 500 gathers read; 3 gathers equal segyio's reading. The description mentions over 1500
+sources; the record holds the 500 from SP 23720 to 21135.
+
+⁹ **kentland** (doi:10.5281/zenodo.14212172): one SEG-Y file (1.9 GB). Verified 2026-12: all 1298 gathers
+read; 2496 traces have no surveyed receiver position. The version with a 70 Hz notch is not loaded.
 
 Verification notes (resolved 2026-07-06):
 - **overthrust 3d**: official SEG/EAGE 3-D Modeling Series CD (CD1 →

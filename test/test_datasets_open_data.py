@@ -5,6 +5,7 @@ Offline against a fake ``requests`` that serves byte ranges, except the
 ``network`` tests (``SWEEP_TEST_NETWORK=1``), which read the real archives.
 """
 
+import base64
 import hashlib
 import io
 import os
@@ -15,12 +16,13 @@ import sys
 import tarfile
 import types
 import zipfile
+import zlib
 
 import numpy as np
 import pytest
 
 from sweep import datasets
-from sweep.datasets import _open_data
+from sweep.datasets import _open_data, _romanche_crc
 from sweep.datasets._remote_zip import RemoteZip
 
 network = pytest.mark.skipif(
@@ -471,12 +473,133 @@ def test_subridge_waveforms_name_the_choices(subridge):
         load(events=1, components="N")
 
 
+# ------------------------------------------------ Sudbury, Romanche, Kentland
+def _trace(words, samples):
+    h = bytearray(240)
+    for offset, fmt, v in words:
+        struct.pack_into(">" + fmt, h, offset, v)
+    return bytes(h) + samples
+
+
+def _segy_head(dt, nt, fmt):
+    head = bytearray(3600)
+    for o, v in ((3216, dt), (3220, nt), (3224, fmt)):
+        struct.pack_into(">h", head, o, v)
+    return bytes(head)
+
+
+@pytest.fixture
+def sudbury(net, monkeypatch):
+    nt, stations = 4, {101: (11, 12, 14), 102: (11, 14)}  # station 13 has no receiver, shot 102 lacks station 12
+    for k, v in (("NT", nt), ("STATIONS", (11, 14)), ("NREC", 3), ("NO_RECEIVER", (13,))):
+        monkeypatch.setattr(_open_data, "_SUDBURY_" + k, v)
+    files = {r: _segy_head(2000, nt, 1) + b"".join(
+        _trace(((8, "i", r), (16, "i", 9 * r), (40, "i", 3000 + q), (44, "i", 3100), (68, "h", -10), (70, "h", -10),
+                (72, "i", 500 + r), (76, "i", 700), (80, "i", 10 * q), (84, "i", 20 * q), (200, "h", q)),
+               _ibm(np.full(nt, r + q / 8.0))) for q in sta) for r, sta in stations.items()}
+    zips = {"LN182-1.zip": _zip({"LN182-1/102.sgy": files[102], "LN182-1/README.txt": b"x"}),
+            "LN182-3.zip": _zip({"LN182-3/101.sgy": files[101]})}
+    monkeypatch.setattr(_open_data, "_SUDBURY_ZIPS", {n: _pin(b) for n, b in zips.items()})
+    net.files.update({_open_data._SUDBURY_URL + n: b for n, b in zips.items()})
+    return net
+
+
+def test_sudbury_puts_every_gather_on_the_full_spread(sudbury):
+    with pytest.raises(ValueError, match="shots="):
+        datasets.load("sudbury-ln182")
+    out = datasets.load("sudbury-ln182", shots=slice(None))
+    g = out["geometry"]
+    assert out["data"].shape == (2, 4, 3) and out["data"][:, 0].tolist() == [[102.375, 102.5, 102.75], [103.375, 0, 103.75]]
+    assert g["record"].tolist() == [101, 102] and g["shot_point"].tolist() == [909, 918]
+    assert g["live"].tolist() == [[True] * 3, [True, False, True]] and g["station"].tolist() == [11, 12, 14]
+    np.testing.assert_array_equal(g["receiver_x"], [[11, 12, 14], [11, np.nan, 14]])
+    np.testing.assert_allclose(g["receiver_elevation"][0], [301.1, 301.2, 301.4])
+    np.testing.assert_allclose(g["source_x"], [60.1, 60.2])
+    assert out["header"]["processing"].startswith("Correlated")
+
+
+@pytest.fixture
+def romanche(net, monkeypatch):
+    nshot, nrec, nt = 3, 2, 4
+    for k, v in (("NSHOT", nshot), ("NREC", nrec), ("NT", nt)):
+        monkeypatch.setattr(_open_data, "_ROMANCHE_" + k, v)
+    data = (np.arange(nshot * nrec * nt).reshape(nshot, nrec, nt) / 8.0 - 1.0).astype(np.float32)
+    records = [b"".join(_trace(((16, "i", 12525 + i), (60, "i", 34969), (72, "i", 100 * i), (76, "i", 300),
+                                (80, "i", 100 * i + 50 * j), (84, "i", 400)), _ibm(data[i, j])) for j in range(nrec))
+               for i in range(nshot)]
+    crc = np.array([zlib.crc32(r) for r in records], "<u4")
+    monkeypatch.setattr(_romanche_crc, "CRC32", base64.b85encode(crc.tobytes()).decode())
+    net.files[_open_data._ROMANCHE_URL] = _segy_head(8000, nt, 1) + b"".join(records)
+    return net, data, len(records[0])
+
+
+def test_romanche_downloads_only_the_shots_asked_for(romanche):
+    net, data, length = romanche
+    with pytest.raises(ValueError, match="shots="):
+        datasets.load("romanche")
+    out = datasets.load("romanche", shots=[2, 0, 2])
+    np.testing.assert_array_equal(out["data"], data[[2, 0, 2]].transpose(0, 2, 1))
+    assert [(a, b) for _, a, b in net.log] == [(3600 + 2 * length, 3600 + 3 * length), (3600, 3600 + length)]
+    g = out["geometry"]
+    assert g["source_x"].tolist() == [2, 0, 2] and g["receiver_x"].tolist() == [[2, 2.5], [0, 0.5], [2, 2.5]]
+    assert g["shot_point"].tolist() == [12527, 12525, 12527] and g["water_depth"].tolist() == [3496.9] * 3
+    assert "surface multiples" in out["header"]["processing"]
+    net.log.clear()
+    datasets.load("romanche", shots=0)
+    assert net.log == []  # from the cache
+
+
+def test_romanche_retries_a_cut_record_and_refuses_other_bytes(romanche):
+    net, data, _ = romanche
+    net.cut.append(10)
+    np.testing.assert_array_equal(datasets.load("romanche", shots=1)["data"][0], data[1].T)
+    assert len(net.log) == 2
+    net.files[_open_data._ROMANCHE_URL] = b"\0" * len(net.files[_open_data._ROMANCHE_URL])
+    with pytest.raises(OSError, match="CRC-32 mismatch"):
+        datasets.load("romanche", shots=2)
+
+
+def test_romanche_uses_the_complete_file_in_the_cache(romanche):
+    net, data, _ = romanche
+    path = _open_data._cache.cache_path("romanche", _open_data._ROMANCHE_FILE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(net.files.pop(_open_data._ROMANCHE_URL))
+    np.testing.assert_array_equal(datasets.load("romanche", shots=[1])["data"][0], data[1].T)
+    assert net.log == []
+
+
+@pytest.fixture
+def kentland(net, monkeypatch):
+    nt, sizes = 4, (3, 2)
+    for k, v in (("NTRACE", sum(sizes)), ("NREC", 3), ("NT", nt)):
+        monkeypatch.setattr(_open_data, "_KENTLAND_" + k, v)
+    body = _segy_head(2000, nt, 5) + b"".join(
+        _trace(((8, "i", 7 + i), (12, "i", j + 1), (16, "i", 20050 + i), (68, "h", -100), (70, "h", -100),
+                (44, "i", 21500), (72, "i", 100 * i), (76, "i", 200))
+               + (((40, "i", 21000 + j), (80, "i", 100 * (j + 1)), (84, "i", 300)) if (i, j) != (0, 1) else ()),
+               np.full(nt, 10.0 * i + j + 1, ">f4").tobytes()) for i, n in enumerate(sizes) for j in range(n))
+    monkeypatch.setattr(_open_data, "_KENTLAND_FILE", ("k.sgy", hashlib.sha256(body).hexdigest()))
+    net.files[_open_data._KENTLAND_URL] = body
+
+
+def test_kentland_marks_channels_without_a_trace_or_a_position(kentland):
+    out = datasets.load("kentland")
+    g = out["geometry"]
+    assert out["data"][:, 0].tolist() == [[1, 0, 3], [11, 12, 0]] and out["data"].dtype == np.float32
+    assert g["live"].tolist() == [[True, False, True], [True, True, False]]
+    np.testing.assert_array_equal(g["receiver_x"], [[1, np.nan, 3], [1, 2, np.nan]])
+    np.testing.assert_allclose(g["receiver_elevation"][0], [210.0, np.nan, 210.02])
+    assert g["record"].tolist() == [7, 8] and g["source_station"].tolist() == [20050, 20051]
+    assert datasets.load("kentland", shots=[1])["data"].shape == (1, 4, 3)
+
+
 # -------------------------------------------------------------- registry
 def test_every_open_data_entry_is_redistributable_and_cited():
     entries = [e for e in map(lambda k: datasets.info(*k), datasets.available())
                if e.loader.__module__ == _open_data.__name__]
     assert sorted((e.name, e.variant) for e in entries) == [
-        ("poland-line-001", "2d-land-data"), ("subridge", "3d-global-data"), ("subridge", "3d-global-model"),
+        ("kentland", "2d-land-data"), ("poland-line-001", "2d-land-data"), ("romanche", "2d-marine-data"),
+        ("subridge", "3d-global-data"), ("subridge", "3d-global-model"), ("sudbury-ln182", "2d-land-data"),
         ("utah-forge", "2d-land-data"), ("utah-forge", "3d-land-data")]
     assert all(e.redistributable and e.citation and e.license for e in entries)
     assert datasets.info("utah-forge").variant == "2d-land-data" and datasets.info("subridge").variant == "3d-global-model"
@@ -510,3 +633,20 @@ def test_subridge_fresh_download_of_the_low_grid_and_a_seismogram(tmp_path, monk
     assert datasets.load("subridge", resolution="low")["c"].shape == (21, 67, 51, 101)
     out = datasets.load("subridge", "3d-global-data", events=33, stations="10142", components="Z")
     assert out["data"].shape == (1, 213100, 1, 1) and np.abs(out["data"]).max() > 0
+
+
+@network
+def test_romanche_and_sudbury_fresh_download_of_one_shot(tmp_path, monkeypatch):
+    pytest.importorskip("requests")
+    monkeypatch.setenv("SWEEP_DATASETS_CACHE", str(tmp_path))
+    out = datasets.load("romanche", shots=3567)
+    assert out["data"].shape == (1, 3201, 964) and out["geometry"]["shot_point"].tolist() == [16100]
+    out = datasets.load("sudbury-ln182", shots=499)
+    assert out["data"].shape == (1, 6000, 1364) and out["geometry"]["record"].tolist() == [65365]
+
+
+@network
+def test_kentland_host_still_serves_the_file():
+    requests = pytest.importorskip("requests")
+    r = requests.head(_open_data._KENTLAND_URL, allow_redirects=True, timeout=60)
+    assert r.status_code == 200 and int(r.headers["Content-Length"]) == 1_935_501_840

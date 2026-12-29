@@ -49,7 +49,7 @@ Not in the tables:
 - Names ending in `3D` are 3-D; the rest are 2-D.
 - Born / LSRTM: `Acoustic` → `AcousticBorn`; `Acoustic3D` → `AcousticBorn3D`; `AcousticTTI` → `AcousticTTIBorn`; `AcousticVTI` → `AcousticVTIBorn`; `Elastic` → `ElasticBorn`.
 - `BoundarySaving()` on `impl='eager'`: all except `AcousticTTI`, `AcousticTTIBorn`, `AcousticVTI`, `AcousticVTIBorn`, `Biot`, `PseudoelasticP`, `ViscoAcoustic`.
-- Per-shot models: `Acoustic`, `Biot`, `Elastic`, `ElasticBorn`, `ViscoAcoustic` only.
+- Per-shot models: all except `AcousticBorn`, `AcousticBorn3D`, `AcousticTTIBorn`, `AcousticVTIBorn`, `ViscoElastic`.
 - `initial_state=` / `return_final_state=` ([details](propagators.md#initial-state)), on `impl='eager'`: all except `AcousticCurvilinear`, `ElasticCurvilinear`; the state's gradient needs `s_gradient='exact'` on `AcousticTTI`, `AcousticTTIBorn`, `AcousticVTI`, `AcousticVTIBorn`. `at_rest`: all except `AcousticBorn`, `AcousticBorn3D`, `AcousticCurvilinear`, `AcousticTTIBorn`, `AcousticTariq`, `AcousticVTIBorn`, `DASZhao`, `DASZhao3D`, `ElasticCurvilinear`, `ElasticTTI2nd`.
 
 ### Acoustic

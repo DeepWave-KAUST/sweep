@@ -862,6 +862,8 @@ class _PropTorchEager(
     def _prepare_runtime_models(self, models):
         prepare = getattr(self.equation, "prepare_models", None)
         if callable(prepare):
+            if getattr(self.equation, "prepare_takes_spacing", False):
+                return prepare(models, self._equation_spacing)
             return prepare(models)
         return models
 
@@ -881,9 +883,8 @@ class _PropTorchEager(
           broadcast). Without the inserted axis the model's leading batch dim
           would collide with the wavefield's channel dim and broadcast to
           ``(B, B, *spatial)``. Only enabled for equations advertising
-          ``supports_batched_models`` (currently the 2-D Acoustic and Elastic
-          solvers); every other equation keeps raising rather than silently
-          mis-broadcasting.
+          ``supports_batched_models``, in 2-D and 3-D; every other equation
+          keeps raising rather than silently mis-broadcasting.
         """
         laid_out = []
         for m in models:
@@ -891,12 +892,10 @@ class _PropTorchEager(
                 laid_out.append(m)
                 continue
             if m.ndim == self.ndim + 1:
-                if not (self.ndim == 2 and getattr(self.equation, "supports_batched_models", False)):
+                if not getattr(self.equation, "supports_batched_models", False):
                     raise NotImplementedError(
-                        "Per-shot batched velocity models (a leading batch dim) are "
-                        "only supported by 2-D solvers whose kernels stride the "
-                        "model per batch index (currently Acoustic and Elastic); "
-                        f"got a {m.ndim}-D model for {type(self.equation).__name__} "
+                        f"{type(self.equation).__name__} does not take a model per shot "
+                        f"(supports_batched_models is False); got a {m.ndim}-D model "
                         f"(ndim={self.ndim}). Pass a single shared {self.ndim}-D "
                         "model broadcast across the batch instead."
                     )
@@ -944,24 +943,30 @@ class _PropTorchEager(
     # Custom gradient / imaging-condition registration
     # ------------------------------------------------------------------
 
-    def _pad_models(self, models):
-        """EdgePad physical models to runtime grid + apply equation prep."""
+    def _pad_models(self, models, batch_size):
+        """EdgePad physical models to runtime grid, lay a per-shot model out
+        as ``(B, 1, *grid)`` as :meth:`forward` does, apply equation prep."""
         models_p = self._curvilinear_models(
             [self._as_device_tensor(m, dtype=torch.float32) for m in models])
         models_p = [EdgePadding.apply(m, self._runtime_padding()) for m in models_p]
-        return models_p, self._prepare_runtime_models(models_p)
+        return models_p, self._prepare_runtime_models(self._runtime_batch_layout(models_p, batch_size))
 
     def _crop_to_model(self, runtime_grid, model_shape):
-        """A runtime-grid (…, nz_rt, nx_rt) image as the gradient of the
-        model: cropped as EdgePadding.backward crops (the pads are per face,
-        so not centred: a free surface has none on top), then reshaped to the
-        model and, on a boundary-fitted grid, taken back to the model grid."""
+        """A runtime-grid ``(B, 1, *grid)`` image, one per shot, as the
+        gradient of the model: cropped as EdgePadding.backward crops (the pads
+        are per face, so not centred: a free surface has none on top), summed
+        over the shots for a model they share (``ndim`` dimensions) or kept per
+        shot for a per-shot model, reshaped to the model and, on a
+        boundary-fitted grid, taken back to the model grid."""
         crop = [slice(None)] * runtime_grid.dim()
         pad = self._runtime_padding()
         for i in range(len(pad) // 2):
             lo, hi = pad[2 * i], pad[2 * i + 1]
             crop[-(i + 1)] = slice(lo, -hi if hi > 0 else None)
-        g = runtime_grid[tuple(crop)].reshape(model_shape)
+        g = runtime_grid[tuple(crop)]
+        if len(model_shape) == self.ndim:
+            g = g.reshape((-1,) + tuple(g.shape[-self.ndim:])).sum(0)
+        g = g.reshape(model_shape)
         return self._curvilinear_model_grad(g)
 
     def _rollout_ckpt(self, wavefield, runtime_models, wavelet_steps, src, rec,
@@ -1099,8 +1104,9 @@ class _PropTorchEager(
         # Custom-gradient routing: a call that records the gradient of a model
         # with a gradient-mode imaging condition takes the hooked path, whose
         # backward gives that model the registered gradient. It is plain
-        # forward modelling on the full tape only, and refuses the rest. A
-        # call that records no such gradient takes the standard path.
+        # forward modelling under memory=Full() or BoundarySaving() only, and
+        # refuses the rest. A call that records no such gradient takes the
+        # standard path.
         registered = self._registered_recording(models)
         _state.check_call(self, initial_state, return_final_state, registered)
         state_tensors = [v for v in (initial_state or {}).values() if isinstance(v, torch.Tensor)]
@@ -1114,7 +1120,21 @@ class _PropTorchEager(
                 wavelet, sources, receivers, models, batch_size, source_encoding,
                 registered, **kwargs
             )
+        return self._forward_standard(wavelet, sources, receivers, models, adj, return_wavefield,
+                                      batch_size, source_encoding, snapshot_grid,
+                                      initial_state=initial_state,
+                                      return_final_state=return_final_state, **kwargs)
 
+    def _forward_standard(self, wavelet, sources, receivers, models, adj, return_wavefield,
+                          batch_size, source_encoding, snapshot_grid, bs_hooks=None,
+                          initial_state=None, return_final_state=False, **kwargs):
+        """The rollout of :meth:`forward` once the custom-gradient routing is
+        done (``sources``/``receivers`` already placed on the grid).
+        ``bs_hooks`` (a ``_BSHooks``) evaluates registered imaging conditions
+        in the boundary-saving backward; it needs a rollout that autograd
+        records under ``memory=BoundarySaving()``.  ``initial_state`` and
+        ``return_final_state`` are those of :meth:`forward`, already checked
+        (``sweep.initial_state.check_call``)."""
         snapshot_times = kwargs.pop("snapshot_times", None)
         snapshot_interval = kwargs.pop("snapshot_interval", None)
         kwargs.setdefault("fd_pad", self._runtime_fd_pad())
@@ -1210,6 +1230,11 @@ class _PropTorchEager(
         if self.use_ckpt and return_wavefield:
             raise ValueError("return_wavefield=True is not supported with chunk checkpointing in PropTorch yet.")
 
+        if bs_hooks is not None and (self.use_ckpt or not getattr(self, "_eager_bs", False)
+                                     or not self._records(runtime_models, wavelet_steps)):
+            raise RuntimeError(
+                "internal: registered imaging conditions reached a rollout that is not "
+                "boundary saving under autograd")
         # Every rollout builds its record fresh (stacked, never a workspace
         # buffer), so it is returned without a defensive copy.
         records = self._records(runtime_models, wavelet_steps, wavefield)
@@ -1227,7 +1252,8 @@ class _PropTorchEager(
             if return_wavefield:
                 raise ValueError("return_wavefield is not supported with eager boundary saving.")
             wavefield, record = self._rollout_eager_bs(
-                wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj
+                wavefield, runtime_models, wavelet_steps, src, rec, receivers, nt, adj,
+                hooks=bs_hooks,
             )
         else:
             wavefield, record = self._rollout_full(

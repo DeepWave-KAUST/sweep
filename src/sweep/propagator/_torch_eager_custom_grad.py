@@ -10,6 +10,8 @@ from sweep.sources.torch import SourceTorch
 from sweep.receivers.torch import ReceiverTorch
 from sweep.propagator._second_order import refuse_create_graph, refuse_forward_ad
 from sweep.propagator._backward_errors import release_queued_backward_at_exit
+from sweep.propagator._eager_boundary_saving import _BSHooks, _add_image_term
+from sweep.utils.torch import EdgePadding
 
 
 class _GradBridgeFn(torch.autograd.Function):
@@ -69,7 +71,11 @@ class _CustomGradientMixin:
             param_name: model name (e.g. ``"vp"``); must be in ``self.model_names``.
             imaging_fn: callable ``fn(forward, adjoint, models, dt, dh) -> tensor``
                 returning the per-timestep contribution on the runtime-padded
-                grid.
+                grid, in the fields' shape ``(shots, 1, *grid)``: one term per
+                shot of the call.  The result is summed over the steps and,
+                for a model shared by the shots, over the shots; a per-shot
+                model ``(shots, nz, nx)`` gets each shot's own.  With several
+                shots in one call a term without the shot axis raises.
 
                 **``forward`` and ``adjoint`` are always dicts** keyed by
                 wavefield name:
@@ -86,11 +92,23 @@ class _CustomGradientMixin:
 
             mode: ``"gradient"`` — the formula replaces the optimizer gradient
                 (``param.grad`` after ``loss.backward()``) of a plain forward
-                call that records it; it needs ``memory=Full()``, as it reads
-                every step's forward wavefield off the full autograd tape.
-                The other models and the wavelet keep autograd's gradient.
+                call that records it; it needs ``memory=Full()`` or
+                ``memory=BoundarySaving()`` (not ``Ckpt()``).  The other models
+                and the wavelet keep autograd's gradient.
                 ``"imaging"`` — the formula is only produced by :meth:`imaging`,
                 leaving autograd gradients untouched.
+
+                Under ``memory=Full()`` the hooks read each step off the full
+                autograd tape (memory grows with ``nt`` times the grid).  Under
+                ``memory=BoundarySaving()`` ``fn`` is called inside the
+                boundary-saving backward, on each step's reconstructed
+                forward field and its adjoint, and the memory is that of the
+                boundary-saving gradient.  The reconstruction is exact in the
+                physical box but not in the absorbing layer (its fields there
+                are not the forward's) nor, for the result, in the outermost
+                cells next to an absorbing face: crop ``forward`` to the box
+                before a global operation such as an FFT.  ``fn`` must not
+                modify its inputs in place.
             imaging_type: list of wavefield names to expose to ``fn``.
                 Parallel in spirit to :attr:`source_type` / :attr:`receiver_type`.
                 If ``None`` (default), the fn receives just
@@ -143,18 +161,56 @@ class _CustomGradientMixin:
         self._custom_gradients = {}
 
     def _refuse_custom_gradient_memory(self):
-        """A gradient-mode registration needs the full tape: the hooks read
-        every step's forward wavefield off it. Chunk checkpointing ignored the
-        registration and returned autograd's gradient; boundary saving
-        honoured it but kept the whole tape, saving nothing."""
-        if self.use_ckpt or getattr(self, "_eager_bs", False):
-            memory = "Ckpt()" if self.use_ckpt else "BoundarySaving()"
+        """A gradient-mode registration reads every step's forward and adjoint
+        wavefields: off the full tape, or in the boundary-saving backward.
+        Chunk checkpointing ignored the registration and returned autograd's
+        gradient."""
+        if self.use_ckpt:
             raise ValueError(
-                "register_gradient(mode='gradient') needs memory=Full(): its "
-                "hooks read every step's forward wavefield off the full autograd "
-                f"tape, and this propagator runs memory={memory}. Build it with "
-                "memory=Full(), or register mode='imaging' and call imaging(), "
-                "which keeps its own tape whatever the strategy.")
+                "register_gradient(mode='gradient') needs memory=Full() or "
+                "memory=BoundarySaving(): it reads every step's forward and adjoint "
+                "wavefields, and this propagator runs memory=Ckpt(). Build it with "
+                "one of those, or register mode='imaging' and call imaging(), which "
+                "keeps its own tape under Ckpt().")
+
+    def _boundary_saving_hooks(self):
+        """Whether registered conditions run in the boundary-saving backward
+        (``memory=BoundarySaving()``) rather than off the full tape."""
+        return not self.use_ckpt and bool(getattr(self, "_eager_bs", False))
+
+    def _bs_hooks(self, registered_idx, holder, skip=frozenset()):
+        """The ``_BSHooks`` of the registrations ``registered_idx``
+        (``{model_index: (fn, imaging_type)}``), summing into ``holder``.
+        A CPML memory field is refused: the reconstruction zeroes it."""
+        default_name = self.source_type[0]
+        regs, positions = [], {}
+        for idx, (fn, imaging_type) in registered_idx.items():
+            names = [default_name] if imaging_type is None else list(imaging_type)
+            memory = [n for n in names
+                      if getattr(self._wavefield_spec_index.get(n), "boundary_related", False)]
+            if memory:
+                raise ValueError(
+                    f"imaging_type names the CPML memory field(s) {memory} of the "
+                    f"'{self.model_names[idx]}' registration: memory=BoundarySaving() "
+                    "does not reconstruct them (its backward zeroes them). Leave them "
+                    "out, or use memory=Full().")
+            for n in names:
+                k = self.wavefield_names.index(n)
+                positions[n] = k if self._strips is None else self._strips.slots(k)[0]
+            regs.append((idx, fn, names))
+        return _BSHooks(regs, positions, holder, skip)
+
+    def _bridge_only_models(self, models_dev, keys, batch_size):
+        """Indices of the runtime models (after padding and ``prepare_models``)
+        that would not require grad were the registered models ``keys``
+        detached: their gradient goes to the registered models only, which the
+        bridge discards, so the boundary-saving backward skips it."""
+        trial = [m.detach() if i in keys else m for i, m in enumerate(models_dev)]
+        trial = self._curvilinear_models(trial)
+        trial = [EdgePadding.apply(m, self._runtime_padding()) for m in trial]
+        trial = self._prepare_runtime_models(self._runtime_batch_layout(trial, batch_size))
+        return frozenset(j for j, m in enumerate(trial)
+                         if not (torch.is_tensor(m) and m.requires_grad))
 
     def _registered_recording(self, models):
         """The gradient-mode registrations this call records, as
@@ -217,14 +273,15 @@ class _CustomGradientMixin:
         register per-step backward hooks on every wavefield needed by any
         registered imaging condition.
 
-        Hook synchronization: for multi-wavefield registrations
-        (``imaging_type=['vx', 'vz', ...]``), we use
-        ``torch.autograd.graph.register_multi_grad_hook(..., mode='all')`` so
-        PyTorch waits until all targeted wavefields have received their
-        gradient before calling the user fn — at that point we have the full
-        ``{name: ub_t}`` dict.  For single-wavefield (``imaging_type=None``),
-        we use a plain per-tensor hook (cheaper, no synchronization
-        bookkeeping).
+        Hook synchronization: each targeted wavefield of a step gets a plain
+        tensor hook, and a registration's ``fn`` is called as soon as the
+        adjoints of all its ``imaging_type`` fields have arrived (a field the
+        backward does not reach never arrives, and the registrations that
+        need it skip that step).  The hooks hold no graph node.
+        ``torch.autograd.graph.register_multi_grad_hook`` did: its hooks keep
+        the nodes they sit on, which keep the hooks, a cycle through C++ that
+        the garbage collector cannot see, so every call kept its whole tape
+        allocated for the life of the process.
 
         ``holder[idx]`` (runtime-padded grid) accumulates each registered
         model's contribution; the cropped result is returned to autograd
@@ -279,49 +336,55 @@ class _CustomGradientMixin:
               for _ in self.wavefield_names]
         record_buf = []
 
-        def _make_multi_callback(uf_snaps_by_name, hook_names):
-            """Returns a callback for register_multi_grad_hook.  PyTorch
-            passes a tuple of grads in the same order as the input tensors.
+        def _hook_step(hook_tensors, hook_names, uf_snaps_by_name):
+            """Hook one step's targeted fields.  The hooks close over the
+            step's forward snapshots, the adjoints that have arrived and the
+            registrations still to fire -- nothing of the graph, so the step
+            is freed with the graph, whether or not a backward ever ran."""
+            ub_by_name = {}
+            pending = list(regs)
 
-            After the callback fires (once per backward, when all targeted
-            wavefields have received their grad), we clear the snapshot dict
-            so PyTorch's hook registry can release its references to the
-            ~``shape_wf``-sized tensors held in the closure.  Without this,
-            the dict is reachable only via the hook (registered on a grad_fn
-            that PyTorch's C++ side retains a reference to past backward),
-            and Python GC cannot reclaim them — every shot leaks
-            ``nt × per-step-snapshot`` of GPU memory.
-            """
-            def cb(grads):
-                ub_by_name = {n: g for n, g in zip(hook_names, grads)
-                              if g is not None}
-                try:
-                    if not ub_by_name:
-                        return
-                    for idx, fn, fld_idx, names in regs:
-                        # Unified API: fn ALWAYS receives a dict
-                        # {wavefield_name: tensor} for both forward and
-                        # adjoint, even if only one field is requested.
-                        # The keys are taken from `imaging_type=[...]`,
-                        # or default to source_type[0] when imaging_type=None.
-                        needed = names if names is not None else [default_name]
-                        forward = {n: uf_snaps_by_name[n]
-                                   for n in needed if n in uf_snaps_by_name}
-                        adjoint = {n: ub_by_name[n]
-                                   for n in needed if n in ub_by_name}
-                        if len(adjoint) < len(needed):
-                            continue
-                        contrib = fn(forward, adjoint, runtime_models, dt, h)
-                        holder[idx] = holder[idx] + contrib
-                except BaseException:
-                    # The backward stops here with other steps still queued.
-                    release_queued_backward_at_exit()
-                    raise
-                finally:
-                    # Drop snapshot references so the underlying CUDA tensors
-                    # can be freed once backward releases this hook.
-                    uf_snaps_by_name.clear()
-            return cb
+            def make(name):
+                def hook(grad):
+                    try:
+                        if not pending:
+                            # retain_graph=True: the snapshots went with the
+                            # first backward, and ``holder`` holds its sum.
+                            raise RuntimeError(
+                                "A second backward through a graph with a registered "
+                                "imaging condition: the condition's forward snapshots "
+                                "are released by the first. Run the forward again.")
+                        ub_by_name[name] = grad
+                        for reg in list(pending):
+                            idx, fn, fld_idx, names = reg
+                            # Unified API: fn ALWAYS receives a dict
+                            # {wavefield_name: tensor} for both forward and
+                            # adjoint, even if only one field is requested.
+                            # The keys are taken from `imaging_type=[...]`,
+                            # or default to source_type[0] when imaging_type=None.
+                            needed = names if names is not None else [default_name]
+                            if any(n not in ub_by_name for n in needed):
+                                continue
+                            pending.remove(reg)
+                            forward = {n: uf_snaps_by_name[n] for n in needed}
+                            adjoint = {n: ub_by_name[n] for n in needed}
+                            _add_image_term(holder, idx,
+                                            fn(forward, adjoint, runtime_models, dt, h))
+                    except BaseException:
+                        # The backward stops here with other steps still queued.
+                        release_queued_backward_at_exit()
+                        pending.clear()
+                        raise
+                    finally:
+                        if not pending:
+                            # Free the step's ``shape_wf``-sized tensors now,
+                            # not when the caller lets go of the graph.
+                            uf_snaps_by_name.clear()
+                            ub_by_name.clear()
+                return hook
+
+            for name, t in zip(hook_names, hook_tensors):
+                t.register_hook(make(name))
 
         from sweep.propagator._torch_eager import apply_halo_wall, halo_wall_slots
         wall = halo_wall_slots(eq, self.wavefield_names)    # full-grid fields here
@@ -333,20 +396,15 @@ class _CustomGradientMixin:
             # Hook the targeted wavefields IF they're already in autograd's
             # reverse graph at this step.  Early timesteps may have certain
             # fields still as zero leaves (e.g. vx/vz before any stress has
-            # propagated) — those have no grad_fn and register_multi_grad_hook
-            # would assert.  Skipping them is physically correct because
-            # their ub_t is 0.
+            # propagated) — those have no grad_fn and cannot take a hook.
+            # Skipping them is physically correct because their ub_t is 0.
             hook_tensors = [wf[fi] for fi in hook_field_idx]
             if all(t.grad_fn is not None for t in hook_tensors):
                 hook_names = [self.wavefield_names[fi] for fi in hook_field_idx]
                 uf_snaps_by_name = {self.wavefield_names[fi]:
                                     wf[fi].detach().clone()
                                     for fi in hook_field_idx}
-                torch.autograd.graph.register_multi_grad_hook(
-                    hook_tensors,
-                    _make_multi_callback(uf_snaps_by_name, hook_names),
-                    mode='all',
-                )
+                _hook_step(hook_tensors, hook_names, uf_snaps_by_name)
 
             # Record sampling: read every receiver_type wavefield so the
             # output shape matches the main forward (e.g. elastic's vx+vz),
@@ -382,16 +440,31 @@ class _CustomGradientMixin:
         """Plain forward whose backward uses the registered gradient-mode
         imaging condition(s) ``registered_idx`` (``_registered_recording``).
 
-        Implementation: runs the forward under autograd with per-step hooks
-        on ``wf[source_idx]``; PyTorch's reverse pass delivers each step's
-        true ``ub_t``, and the hooks accumulate ``fn(uf_t, ub_t, …)`` into
-        a buffer.  The registered model leaves pass through
+        Implementation: under ``memory=Full()`` runs the forward under
+        autograd with per-step hooks on ``wf[source_idx]``; PyTorch's reverse
+        pass delivers each step's true ``ub_t``, and the hooks accumulate
+        ``fn(uf_t, ub_t, …)`` into a buffer.  Under ``memory=BoundarySaving()``
+        the standard boundary-saving rollout calls ``fn`` in its backward,
+        step by step (``_BSHooks``).  The registered model leaves pass through
         :class:`_GradBridgeFn`, which substitutes the cropped accumulator for
         ``vp.grad`` on backward; the other models and the wavelet stay in
         autograd and get its gradient.  No manually written adjoint.
         """
         if models is None:
             models = list(self.parameters())
+        keys = sorted(registered_idx)
+        if self._boundary_saving_hooks():
+            models_dev = [self._as_device_tensor(m, dtype=torch.float32) for m in models]
+            shape_wf = (batch_size, 1) + self._runtime_shape()
+            holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
+                      for i in keys}
+            skip = self._bridge_only_models(models_dev, keys, batch_size)
+            self._bridge(holder, keys, models_dev)
+            hooks = self._bs_hooks(registered_idx, holder, skip)
+            return self._forward_standard(wavelet, sources, receivers, models_dev, False, False,
+                                          batch_size, source_encoding, None, bs_hooks=hooks,
+                                          **kwargs)
+
         wavelet_t, src_loc, rec_loc, shape_wf = self._custom_gradient_setup(
             wavelet, sources, receivers, batch_size, **kwargs
         )
@@ -399,29 +472,30 @@ class _CustomGradientMixin:
 
         models_dev = [self._as_device_tensor(m, dtype=torch.float32)
                       for m in models]
-        keys = sorted(registered_idx)
 
         # Runtime-padded grad accumulator.  Each entry is filled by the per-
         # step hooks during backward, then handed to _GradBridgeFn.backward.
         holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
                   for i in keys}
+        self._bridge(holder, keys, models_dev)
+        _, runtime_models = self._pad_models(models_dev, batch_size)
 
-        # _GradBridgeFn outputs detached views of the registered leaves AND
-        # wires the bridge into autograd: when backward reaches this node it
-        # pulls from ``holder`` (which the per-step hooks have already
-        # filled) and writes each leaf's grad.
+        return self._run_with_hooks(
+            wavelet_t, src_loc, rec_loc, source_encoding, shape_wf,
+            batch_size, nrec, runtime_models, registered_idx, holder,
+        )
+
+    def _bridge(self, holder, keys, models_dev):
+        """Put the registered models ``keys`` of ``models_dev`` through
+        :class:`_GradBridgeFn` (in place): its outputs are the models' values
+        in the graph, and when backward reaches it -- after every step, which
+        all read them -- it hands each leaf its cropped ``holder`` entry."""
         bridged = _GradBridgeFn.apply(
             holder, keys, [tuple(models_dev[i].shape) for i in keys],
             self._crop_to_model, *(models_dev[i] for i in keys),
         )
         for i, m in zip(keys, bridged):
             models_dev[i] = m
-        _, runtime_models = self._pad_models(models_dev)
-
-        return self._run_with_hooks(
-            wavelet_t, src_loc, rec_loc, source_encoding, shape_wf,
-            batch_size, nrec, runtime_models, registered_idx, holder,
-        )
 
     def imaging(self, wavelet, sources, receivers, models=None,
                 adjoint_source=None, observed=None):
@@ -435,12 +509,14 @@ class _CustomGradientMixin:
         Returns ``{param_name: image_tensor}`` for every imaging-mode
         registration.
 
-        Implementation: same autograd-with-hooks path as the gradient mode,
-        but the reverse pass is triggered explicitly by ``record.backward
-        (gradient=adj_src)`` so that no ``param.grad`` is written (the
-        models enter detached, with no bridge).  It records its own graph
-        whatever the caller's grad mode, so it runs under ``torch.no_grad()``
-        too.
+        Implementation: same path as the gradient mode -- hooks on the full
+        tape, or under ``memory=BoundarySaving()`` the boundary-saving
+        backward -- but the reverse pass is triggered explicitly by
+        ``record.backward(gradient=adj_src)`` so that no ``param.grad`` is
+        written (the models enter detached, with no bridge).  It records its
+        own graph whatever the caller's grad mode, so it runs under
+        ``torch.no_grad()`` too.  Under ``memory=Ckpt()`` it keeps the full
+        tape.
         """
         registered = {self.model_names.index(n): (fn, wavefields)
                       for n, (fn, m, wavefields) in self._custom_gradients.items()
@@ -468,28 +544,36 @@ class _CustomGradientMixin:
         if models is None:
             models = list(self.parameters())
 
-        wavelet_t, src_loc, rec_loc, shape_wf = self._custom_gradient_setup(
-            wavelet, sources, receivers, B
-        )
-        nrec = rec_loc.shape[1]
-
         # Detached models — autograd will not write any param.grad through
         # the propagator chain.
         models_dev = [self._as_device_tensor(m, dtype=torch.float32).detach()
                       for m in models]
         model_shapes = [tuple(m.shape) for m in models_dev]
-        _, runtime_models = self._pad_models(models_dev)
-
-        holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
-                  for i in registered}
         # The models enter detached, so nothing would put the per-step fields
         # in the graph: inject an internal wavelet leaf instead, purely to
         # anchor it (its .grad is never read).
-        wavelet_leaf = wavelet_t.detach().clone().requires_grad_(True)
-        record = self._run_with_hooks(
-            wavelet_leaf, src_loc, rec_loc, source_encoding, shape_wf,
-            B, nrec, runtime_models, registered, holder,
-        )
+        if self._boundary_saving_hooks():
+            shape_wf = (B, 1) + self._runtime_shape()
+            holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
+                      for i in registered}
+            wavelet_leaf = (self._as_device_tensor(wavelet, dtype=torch.float32)
+                            .detach().clone().requires_grad_(True))
+            record = self._forward_standard(
+                wavelet_leaf, sources, receivers, models_dev, False, False, B,
+                source_encoding, None, bs_hooks=self._bs_hooks(registered, holder))
+        else:
+            wavelet_t, src_loc, rec_loc, shape_wf = self._custom_gradient_setup(
+                wavelet, sources, receivers, B
+            )
+            nrec = rec_loc.shape[1]
+            _, runtime_models = self._pad_models(models_dev, B)
+            holder = {i: torch.zeros(shape_wf, dtype=torch.float32, device=self.dev)
+                      for i in registered}
+            wavelet_leaf = wavelet_t.detach().clone().requires_grad_(True)
+            record = self._run_with_hooks(
+                wavelet_leaf, src_loc, rec_loc, source_encoding, shape_wf,
+                B, nrec, runtime_models, registered, holder,
+            )
 
         if adjoint_source is not None:
             adj_src = self._as_device_tensor(adjoint_source, dtype=torch.float32)

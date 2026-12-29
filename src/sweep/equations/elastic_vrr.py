@@ -55,7 +55,6 @@ from ._free_surface import (
     near_surface_o2_count as _near_surface_o2_count,
     fs_sxx_correction as _fs_sxx_correction,
 )
-from sweep.operators.torch import _is_compiling
 from sweep.scalars import fd_coefficients
 
 
@@ -176,6 +175,15 @@ def compute_vector_reflectivity(vp, vs, rho, h, *, order=4, eps=1e-30):
     return Rp_x, Rp_z, Rs_x, Rs_z
 
 
+def vr_coefficients(vp, vs, Rp_x, Rp_z, Rs_x, Rs_z, vp_x, vp_z, vs_x, vs_z):
+    """``(vp2, vs2, cp_x, cp_z, cs_x, cs_z)`` of the stress update, from the
+    models and the velocity gradients: ``c_alpha_i = V_alpha (d_i V_alpha) -
+    2 V_alpha^2 R_alpha_i`` multiplies ``p_j`` in ``gamma_alpha_ij``."""
+    vp2, vs2 = vp * vp, vs * vs
+    return (vp2, vs2, vp * vp_x - 2.0 * vp2 * Rp_x, vp * vp_z - 2.0 * vp2 * Rp_z,
+            vs * vs_x - 2.0 * vs2 * Rs_x, vs * vs_z - 2.0 * vs2 * Rs_z)
+
+
 def vr_momentum_substep(
     px, pz, sxx, szz, sxz,
     m_pxx, m_pxz, m_pzx, m_pzz,
@@ -231,15 +239,14 @@ def vr_stress_substep(
     m_pxx, m_pxz, m_pzx, m_pzz,
     m_sxxx, m_sxxz, m_szzx, m_szzz, m_sxzx, m_sxzz,
     *,
-    vp, vs,
-    Rp_x, Rp_z, Rs_x, Rs_z,
-    vp_x, vp_z, vs_x, vs_z,
+    coefficients,
     dt, pd, pml,
     free_surface=False,
     invariants=None,
 ):
     """Second half of :func:`elastic_vr_step_core`: the momentum derivatives
-    (and their CPML memories), then the stresses and the free-surface rows."""
+    (and their CPML memories), then the stresses and the free-surface rows.
+    ``coefficients`` is :func:`vr_coefficients`'s tuple."""
     az, bz, azh, bzh, ax, bx, axh, bxh = pml
     top_halo = pd.coes.shape[0]
     # Near-surface order reduction (matches the shared CUDA helper, which reduces
@@ -247,8 +254,7 @@ def vr_stress_substep(
     _n_o2 = _near_surface_o2_count(top_halo, FS_NEARSURF_O2) if free_surface else 0
     _pd2 = _get_o2_pd(pd) if _n_o2 else None
 
-    vp2 = once(invariants, "vp2", lambda: vp * vp)
-    vs2 = once(invariants, "vs2", lambda: vs * vs)
+    vp2, vs2, cp_x, cp_z, cs_x, cs_z = coefficients
 
     # ---- 4. Momentum spatial derivatives (from the UPDATED momentum) ----
     # Same stagger pattern as standard Elastic. Each output lives at the
@@ -279,19 +285,13 @@ def vr_stress_substep(
     #                + V_alpha^2 (d_i p_j)
     # Index pairing (i = derivative axis, j = momentum component):
     #   xx -> dpx_dx        zz -> dpz_dz        xz -> dpz_dx        zx -> dpx_dz
-    inv = invariants
-    gamma_P_xx = (once(inv, "vp*vp_x", lambda: vp * vp_x) * px
-                  - once(inv, "2vp2*Rp_x", lambda: 2.0 * vp2 * Rp_x) * px + vp2 * dpx_dx)
-    gamma_P_zz = (once(inv, "vp*vp_z", lambda: vp * vp_z) * pz
-                  - once(inv, "2vp2*Rp_z", lambda: 2.0 * vp2 * Rp_z) * pz + vp2 * dpz_dz)
-    gamma_S_xx = (once(inv, "vs*vs_x", lambda: vs * vs_x) * px
-                  - once(inv, "2vs2*Rs_x", lambda: 2.0 * vs2 * Rs_x) * px + vs2 * dpx_dx)
-    gamma_S_zz = (once(inv, "vs*vs_z", lambda: vs * vs_z) * pz
-                  - once(inv, "2vs2*Rs_z", lambda: 2.0 * vs2 * Rs_z) * pz + vs2 * dpz_dz)
-    gamma_S_xz = (once(inv, "vs*vs_x", lambda: vs * vs_x) * pz
-                  - once(inv, "2vs2*Rs_x", lambda: 2.0 * vs2 * Rs_x) * pz + vs2 * dpz_dx)
-    gamma_S_zx = (once(inv, "vs*vs_z", lambda: vs * vs_z) * px
-                  - once(inv, "2vs2*Rs_z", lambda: 2.0 * vs2 * Rs_z) * px + vs2 * dpx_dz)
+    # The two p_j terms share one model coefficient (vr_coefficients).
+    gamma_P_xx = cp_x * px + vp2 * dpx_dx
+    gamma_P_zz = cp_z * pz + vp2 * dpz_dz
+    gamma_S_xx = cs_x * px + vs2 * dpx_dx
+    gamma_S_zz = cs_z * pz + vs2 * dpz_dz
+    gamma_S_xz = cs_x * pz + vs2 * dpz_dx
+    gamma_S_zx = cs_z * px + vs2 * dpx_dz
 
     # ---- 7. Stress update (S&S Eq. 24, 2D expansion) ----
     # Trap: sigma_xx gets -2 gamma_S_zz, NOT -2 gamma_S_xx. Comes from
@@ -330,9 +330,7 @@ def elastic_vr_step_core(
     m_pxx, m_pxz, m_pzx, m_pzz,
     m_sxxx, m_sxxz, m_szzx, m_szzz, m_sxzx, m_sxzz,
     *,
-    vp, vs,
-    Rp_x, Rp_z, Rs_x, Rs_z,
-    vp_x, vp_z, vs_x, vs_z,
+    coefficients,
     dt, h, b, pd, pml,
     free_surface=False,
     invariants=None,
@@ -379,9 +377,7 @@ def elastic_vr_step_core(
     fields[0:2] = halo_wall(halo_keep, *fields[0:2])
     out = list(vr_stress_substep(
         *fields,
-        vp=vp, vs=vs,
-        Rp_x=Rp_x, Rp_z=Rp_z, Rs_x=Rs_x, Rs_z=Rs_z,
-        vp_x=vp_x, vp_z=vp_z, vs_x=vs_x, vs_z=vs_z,
+        coefficients=coefficients,
         dt=dt, pd=pd, pml=pml, free_surface=free_surface, invariants=invariants,
     ))
     out[2:5] = halo_wall(halo_keep, *out[2:5])
@@ -407,6 +403,7 @@ class ElasticVRR(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="momentum-stress",
                   grid="sg", purpose="forward", parameterization="reflectivity", ndim=2)
     # Read in the step with getattr(..., None) and attached only sometimes.
@@ -474,6 +471,7 @@ class ElasticVRR(FirstOrderEquation):
 
     default_pml_type = "cpmls"
     takes_invariants = True
+    prepare_takes_spacing = True
     supports_bs_free_surface = True  # interior_substeps keep the free-surface rows
     HALO_WALL_IN_STEP = True
 
@@ -496,12 +494,23 @@ class ElasticVRR(FirstOrderEquation):
     def default_receiver_fields(self):
         return ["px", "pz"]
 
-    def prepare_models(self, models):
-        """The models as they are.  The spatial gradients of ``vp`` and ``vs``
-        need ``h``, which only the step gets: the step makes them
-        (:meth:`_precompute_velocity_gradients`)."""
-        vp, vs, Rp_x, Rp_z, Rs_x, Rs_z = models
-        return [vp, vs, Rp_x, Rp_z, Rs_x, Rs_z]
+    def prepare_models(self, models, h):
+        """The six models followed by the stress update's coefficients
+        (:func:`vr_coefficients`), made once per run by the eager propagator:
+        made inside the compiled step, every step differentiates ``vp`` and
+        ``vs`` again. The finished coefficients, not the velocity gradients
+        alone: with those the step reads four fields more and runs slower.
+        The models stay in front, where a registered gradient condition reads
+        them."""
+        return [*models, *self._coefficients(models, h)]
+
+    def _coefficients(self, models, h, invariants=None):
+        """The prepared coefficients behind the six models, or, from raw models
+        (PropJax, a direct call), made here."""
+        if len(models) > 6:
+            return models[6:]
+        return once(invariants, "vr_coefficients", lambda: vr_coefficients(
+            *models, *self._precompute_velocity_gradients(models[0], models[1], h)))
 
     def _velocity_gradient_order(self):
         """Centered-FD order for the cached velocity gradients. Tracks the
@@ -511,12 +520,9 @@ class ElasticVRR(FirstOrderEquation):
         """
         return self.so if self.so in (2, 4, 6, 8) else 4
 
-    def _precompute_velocity_gradients(self, vp, vs, h, invariants=None):
+    def _precompute_velocity_gradients(self, vp, vs, h):
         """``(vp_x, vp_z, vs_x, vs_z)`` by the canonical centered FD (order =
-        :meth:`_velocity_gradient_order`), made once per rollout when
-        ``invariants`` is the rollout's dict (``sweep.equations._invariants``,
-        new for each rollout and each checkpoint chunk) and every call
-        otherwise; traced, they fuse into the step for nearly nothing.
+        :meth:`_velocity_gradient_order`).
 
         They were cached on ``id(vp), id(vs)``: an id is reused once its tensor
         is freed, and the boundary-saving backward makes new model leaves every
@@ -540,26 +546,16 @@ class ElasticVRR(FirstOrderEquation):
             hz, hx = float(h[0]), float(h[1])
         else:
             hz = hx = float(h)
-
-        def compute():
-            return (_centered_first_derivative(vp, hx, axis=-1, order=order),
-                    _centered_first_derivative(vp, hz, axis=-2, order=order),
-                    _centered_first_derivative(vs, hx, axis=-1, order=order),
-                    _centered_first_derivative(vs, hz, axis=-2, order=order))
-
-        if _is_compiling():
-            return compute()
-        return once(invariants, ("velocity gradients", hz, hx, order), compute)
+        return (_centered_first_derivative(vp, hx, axis=-1, order=order),
+                _centered_first_derivative(vp, hz, axis=-2, order=order),
+                _centered_first_derivative(vs, hx, axis=-1, order=order),
+                _centered_first_derivative(vs, hz, axis=-2, order=order))
 
     def func(self, wavefields, models, dt, h, b, invariants=None, **kwargs):
-        vp, vs, Rp_x, Rp_z, Rs_x, Rs_z = models
-        vp_x, vp_z, vs_x, vs_z = self._precompute_velocity_gradients(vp, vs, h, invariants)
         free_surface = getattr(self, "free_surface", False)
         out = elastic_vr_step_core(
             *wavefields,
-            vp=vp, vs=vs,
-            Rp_x=Rp_x, Rp_z=Rp_z, Rs_x=Rs_x, Rs_z=Rs_z,
-            vp_x=vp_x, vp_z=vp_z, vs_x=vs_x, vs_z=vs_z,
+            coefficients=self._coefficients(models, h, invariants),
             dt=dt, h=h, b=b, pd=self.pd, pml=self.b,
             free_surface=free_surface, invariants=invariants,
             halo_keep=getattr(self, "halo_keep", None),
@@ -580,11 +576,7 @@ class ElasticVRR(FirstOrderEquation):
             return list(vr_momentum_substep(*wf, dt=dt, **kw))
 
         def sub_s(wf, models, dt, h):
-            vp, vs, Rp_x, Rp_z, Rs_x, Rs_z = models
-            vp_x, vp_z, vs_x, vs_z = self._precompute_velocity_gradients(vp, vs, h)
-            return list(vr_stress_substep(
-                *wf, vp=vp, vs=vs, Rp_x=Rp_x, Rp_z=Rp_z, Rs_x=Rs_x, Rs_z=Rs_z,
-                vp_x=vp_x, vp_z=vp_z, vs_x=vs_x, vs_z=vs_z, dt=dt, **kw))
+            return list(vr_stress_substep(*wf, coefficients=self._coefficients(models, h), dt=dt, **kw))
 
         return [sub_p, sub_s]   # forward order; reverse = reversed(...) at -dt
 

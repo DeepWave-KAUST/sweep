@@ -1,11 +1,11 @@
-"""Land field data (Utah FORGE, Poland Line 001) and the SubRidge global synthetic.
+"""Field data under open licenses, and the SubRidge global synthetic.
 
 None has a true model on a solver grid, so the entries return data, geometry and
 whatever velocity information the publisher provides, and no ``vp``. All files
 come from their publishers, except that Poland Line 001 comes from the project's
-Zenodo record, else its Hugging Face copy, else its owner's server. FORGE and
-SubRidge are archives of 2-119 GB, of which only the members asked for are
-fetched (:mod:`sweep.datasets._remote_zip`).
+Zenodo record, else its Hugging Face copy, else its owner's server. FORGE,
+Sudbury and SubRidge are archives of 2-119 GB and Romanche a file of 45 GB, of which only
+the members or shots asked for are fetched (:mod:`sweep.datasets._remote_zip`).
 
 * ``utah-forge``: CC-BY-4.0, doi:10.15121/1452746. Correlated vibroseis gathers,
   one little-endian SEG-Y file (IEEE float, 4001 samples @ 1 ms) per shot; the
@@ -13,12 +13,19 @@ fetched (:mod:`sweep.datasets._remote_zip`).
 * ``poland-line-001``: public domain (its Line_001.TXT), Geofizyka Torun,
   doi:10.5281/zenodo.25550039. One SEG-Y file (IBM float, 1501 samples @ 2 ms),
   two auxiliary traces ahead of the 282 channels of each shot; positions only in the SPS/RPS/XPS files.
+* ``kentland``: CC-BY-4.0, doi:10.5281/zenodo.14212172. One SEG-Y file (IEEE float, 1500 samples @ 2 ms) of
+  1298 correlated gathers of 240 or 216 channels; a channel without a surveyed position has zeros there.
+* ``sudbury-ln182``: CC-BY-4.0, doi:10.5281/zenodo.5654772. Three zip archives with one SEG-Y file (IBM float,
+  6000 samples @ 2 ms) per correlated gather; two of the three spreads lack one receiver.
+* ``romanche``: CC-BY-4.0, doi:10.5281/zenodo.20110219. One SEG-Y file (IBM float, 3201 samples @ 8 ms) of 3568
+  gathers of 964 channels, demultipled.
 * ``subridge``: CC-BY-4.0, doi:10.5281/zenodo.16634304. Text grids of 21 elastic
   constants, and SPECFEM3D_GLOBE seismograms as SAC files.
 """
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import struct
@@ -30,7 +37,7 @@ import numpy as np
 
 from sweep.datasets import _cache, _formats
 from sweep.datasets._benchmarks import _HF, _ZENODO, _select_shots
-from sweep.datasets._remote_zip import RemoteZip
+from sweep.datasets._remote_zip import RemoteZip, fetch_blocks
 from sweep.datasets.registry import Entry, register
 
 
@@ -252,6 +259,158 @@ def _load_poland(*, shots=None) -> dict[str, Any]:
     return {"data": data, "geometry": geom, "dt": _POLAND_DT, "nt": _POLAND_NT, "sweep_hz": (8.0, 95.0)}
 
 
+# ========================================================= Sudbury LN182
+_SUDBURY = "sudbury_ln182"
+_SUDBURY_URL = "https://zenodo.org/records/5654772/files/"
+_SUDBURY_ZIPS = {  # name: (size, start of the central directory, its sha256)
+    "LN182-1.zip": (5265247024, 5265228817, "e43df6332e94407fc8fc0fe7f38d4cee7f91c687906fd734ae018d8751b43687"),
+    "LN182-2.zip": (4496491212, 4496475891, "f60e0258c59d9820710c2de9a878b001f2e4ce12ede2a1a9e1ad63aefdea8af8"),
+    "LN182-3.zip": (5122491398, 5122473746, "f4b99fb54f619d0594cc0a4d91349731a198f807963521dd177a6193a2215344"),
+}
+_SUDBURY_NT, _SUDBURY_DT = 6000, 0.002
+_SUDBURY_STATIONS, _SUDBURY_NREC = (1001, 2372), 1364  # first and last station of the full spread
+_SUDBURY_NO_RECEIVER = (1006, 1330, 1489, 1490, 1522, 1578, 1625, 1639)
+
+
+def _read_sudbury(path: Path) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """``(ntrace, nt)`` amplitudes and the header words of one correlated gather."""
+    raw = np.fromfile(path, dtype=np.uint8)
+    dt, ns, fmt = (struct.unpack(">h", raw[o:o + 2].tobytes())[0] for o in (3216, 3220, 3224))
+    if (dt, ns, fmt) != (2000, _SUDBURY_NT, 1) or (raw.size - 3600) % (240 + 4 * _SUDBURY_NT):
+        raise ValueError(f"{path.name}: format {fmt}, {ns} samples at {dt} us, {raw.size} bytes; expected IBM float "
+                         f"traces of {_SUDBURY_NT} samples at 2000 us")
+    raw = raw[3600:].reshape(-1, 240 + 4 * _SUDBURY_NT)
+    if not (_words(raw, 68, ">i2") == -10).all() or not (_words(raw, 70, ">i2") == -10).all():
+        raise ValueError(f"{path.name}: coordinates not in decimetres")
+    at = {k: _words(raw, o, ">i4") / 10.0 for k, o in
+          (("receiver_x", 80), ("receiver_y", 84), ("receiver_elevation", 40),
+           ("source_x", 72), ("source_y", 76), ("source_elevation", 44))}
+    at.update(record=_words(raw, 8, ">i4"), shot_point=_words(raw, 16, ">i4"), station=_words(raw, 200, ">i2"))
+    return _formats._segy_decode(np.ascontiguousarray(raw[:, 240:]), 1, _SUDBURY_NT), at
+
+
+def _load_sudbury(*, shots=None) -> dict[str, Any]:
+    """``shots``: 0-based indices (int, sequence or slice) into the 500 gathers, in the order recorded; required."""
+    if shots is None:
+        raise ValueError("pass shots=... in Python, e.g. datasets.load('sudbury-ln182', shots=[0, 250]) (0-based, "
+                         "30 MB each); all 500 gathers, shots=slice(None), are a 15 GB download")
+    table = []
+    for name, (size, start, sha) in _SUDBURY_ZIPS.items():
+        z = RemoteZip(_SUDBURY_URL + name, _cache.cache_path(_SUDBURY, name), size=size, directory_start=start,
+                      directory_sha256=sha)
+        table += [(int(Path(m).stem), z, m) for m in z.members if m.endswith(".sgy")]
+    table.sort(key=lambda s: s[0])
+    picked = [table[i] for i in _select_shots(len(table), shots)]
+    paths = {}
+    for z in dict.fromkeys(s[1] for s in picked):
+        names = list(dict.fromkeys(s[2] for s in picked if s[1] is z))
+        paths.update(zip(names, z.fetch(names, _cache.cache_path(_SUDBURY, "gathers"))))
+    gathers = [_read_sudbury(paths[m]) for _, _, m in picked]
+    # Two of the three spreads lack one receiver: put every gather on the stations of the full spread.
+    full = np.setdiff1d(np.arange(_SUDBURY_STATIONS[0], _SUDBURY_STATIONS[1] + 1), _SUDBURY_NO_RECEIVER)
+    n = len(picked)
+    data = np.zeros((n, _SUDBURY_NT, _SUDBURY_NREC), dtype=np.float32)
+    geom: dict[str, Any] = {k: np.full((n, _SUDBURY_NREC), np.nan) for k in
+                            ("receiver_x", "receiver_y", "receiver_elevation")}
+    live = np.zeros((n, _SUDBURY_NREC), dtype=bool)
+    for k, ((record, _, m), (d, at)) in enumerate(zip(picked, gathers)):
+        col = np.searchsorted(full, at["station"])
+        if not (at["record"] == record).all() or not np.array_equal(full[np.minimum(col, len(full) - 1)], at["station"]):
+            raise ValueError(f"{m}: unexpected record or station numbers")
+        data[k][:, col] = d.T
+        live[k, col] = True
+        for key in ("receiver_x", "receiver_y", "receiver_elevation"):
+            geom[key][k, col] = at[key]
+    for key in ("source_x", "source_y", "source_elevation"):
+        geom[key] = np.array([at[key][0] for _, at in gathers])
+    geom.update(live=live, station=full.copy(), record=np.array([s[0] for s in picked], dtype=int),
+                shot_point=np.array([at["shot_point"][0] for _, at in gathers], dtype=int),
+                dt=_SUDBURY_DT, nt=_SUDBURY_NT)
+    return {"data": data, "geometry": geom, "dt": _SUDBURY_DT, "nt": _SUDBURY_NT, "sweep_hz": (5.0, 120.0)}
+
+
+# ============================================================== Kentland
+_KENTLAND = "kentland"
+_KENTLAND_FILE = ("Correlated_Stacked_Shot_Gathers_Kentland.sgy", "8c84d264889d682b58ed189199aa9f2519cbc0c5e7822f84137879680f1901ab")
+_KENTLAND_URL = "https://zenodo.org/records/14212172/files/" + _KENTLAND_FILE[0]
+_KENTLAND_NTRACE, _KENTLAND_NREC, _KENTLAND_NT, _KENTLAND_DT = 310176, 240, 1500, 0.002
+
+
+def _load_kentland(*, shots=None) -> dict[str, Any]:
+    """``shots``: 0-based indices (int, sequence or slice) into the 1298 gathers; default all."""
+    name, sha = _KENTLAND_FILE
+    path = _cache.download(_KENTLAND_URL, _cache.cache_path(_KENTLAND, name), sha256=sha)
+    tb = 240 + 4 * _KENTLAND_NT
+    with open(path, "rb") as f:
+        head = f.read(3600)
+    dt, ns, fmt = (struct.unpack_from(">h", head, o)[0] for o in (3216, 3220, 3224))
+    if (dt, ns, fmt) != (2000, _KENTLAND_NT, 5) or path.stat().st_size != 3600 + _KENTLAND_NTRACE * tb:
+        raise ValueError(f"{name}: format {fmt}, {ns} samples at {dt} us, {path.stat().st_size} bytes; expected "
+                         f"{_KENTLAND_NTRACE} IEEE float traces of {_KENTLAND_NT} samples at 2000 us")
+    raw = np.memmap(path, dtype=np.uint8, mode="r", offset=3600, shape=(_KENTLAND_NTRACE, tb))
+    record = _words(raw, 8, ">i4")
+    first = np.r_[0, np.flatnonzero(np.diff(record)) + 1, _KENTLAND_NTRACE]  # a gather has 240 channels or fewer
+    idx = _select_shots(len(first) - 1, shots)
+    n = len(idx)
+    data = np.zeros((n, _KENTLAND_NT, _KENTLAND_NREC), dtype=np.float32)
+    live = np.zeros((n, _KENTLAND_NREC), dtype=bool)
+    rec = {k: np.full((n, _KENTLAND_NREC), np.nan) for k in ("receiver_x", "receiver_y", "receiver_elevation")}
+    src = {k: np.empty(n) for k in ("source_x", "source_y", "source_elevation")}
+    station = np.empty(n, dtype=int)
+    for k, i in enumerate(idx):
+        blk = np.array(raw[first[i]:first[i + 1]])
+        m = len(blk)
+        if not np.array_equal(_words(blk, 12, ">i4"), np.arange(1, m + 1)) or not (_words(blk, 70, ">i2") == -100).all():
+            raise ValueError(f"{name}: unexpected channel numbers or coordinate scalar in gather {i}")
+        ok = _words(blk, 80, ">i4") != 0  # a receiver without a surveyed position has zeros
+        data[k, :, :m] = np.where(ok, np.ascontiguousarray(blk[:, 240:]).view(">f4").astype(np.float32).T, 0.0)
+        live[k, :m] = ok
+        for key, o in (("receiver_x", 80), ("receiver_y", 84), ("receiver_elevation", 40)):
+            rec[key][k, :m] = np.where(ok, _words(blk, o, ">i4") / 100.0, np.nan)
+        for key, o in (("source_x", 72), ("source_y", 76), ("source_elevation", 44)):
+            src[key][k] = _words(blk[:1], o, ">i4")[0] / 100.0
+        station[k] = int(_words(blk[:1], 16, ">i4")[0])
+    del raw
+    return {"data": data, "dt": _KENTLAND_DT, "nt": _KENTLAND_NT,
+            "geometry": {**src, **rec, "live": live, "record": record[first[:-1][idx]].astype(int),
+                         "source_station": station, "dt": _KENTLAND_DT, "nt": _KENTLAND_NT}}
+
+
+# ============================================================== Romanche
+_ROMANCHE = "romanche"
+_ROMANCHE_FILE = "P3501_01_DEMULTIPLE_SEGY_SD_018_1004"
+_ROMANCHE_URL = "https://zenodo.org/records/20110219/files/" + _ROMANCHE_FILE
+_ROMANCHE_NSHOT, _ROMANCHE_NREC, _ROMANCHE_NT, _ROMANCHE_DT = 3568, 964, 3201, 0.008
+
+
+def _load_romanche(*, shots=None) -> dict[str, Any]:
+    """``shots``: 0-based indices (int, sequence or slice) into the 3568 gathers; required."""
+    if shots is None:
+        raise ValueError("pass shots=... in Python, e.g. datasets.load('romanche', shots=[0, 1000]) (0-based, "
+                         "13 MB each); all 3568 gathers, shots=slice(None), are a 45 GB download "
+                         "and 44 GB in memory")
+    from sweep.datasets._romanche_crc import CRC32
+
+    idx = [int(i) for i in _select_shots(_ROMANCHE_NSHOT, shots)]
+    tb = 240 + 4 * _ROMANCHE_NT
+    length = _ROMANCHE_NREC * tb
+    records = fetch_blocks(_ROMANCHE_URL, _cache.cache_path(_ROMANCHE, _ROMANCHE_FILE),
+                           _cache.cache_path(_ROMANCHE, "shots"), idx, size=3600 + _ROMANCHE_NSHOT * length,
+                           start=3600, length=length, crc32=np.frombuffer(base64.b85decode(CRC32), "<u4"))
+    data = np.empty((len(idx), _ROMANCHE_NT, _ROMANCHE_NREC), dtype=np.float32)
+    head = np.empty((len(idx), _ROMANCHE_NREC, 240), dtype=np.uint8)
+    for k, body in enumerate(records):
+        raw = np.frombuffer(body, dtype=np.uint8).reshape(_ROMANCHE_NREC, tb)
+        head[k] = raw[:, :240]
+        data[k] = _formats._segy_decode(np.ascontiguousarray(raw[:, 240:]), 1, _ROMANCHE_NT).T
+    word = lambda o: _words(head, o, ">i4")  # noqa: E731
+    return {"data": data, "dt": _ROMANCHE_DT, "nt": _ROMANCHE_NT,
+            "geometry": {"source_x": word(72)[:, 0] / 100.0, "source_y": word(76)[:, 0] / 100.0,
+                         "receiver_x": word(80) / 100.0, "receiver_y": word(84) / 100.0,
+                         "source_depth": 15.0, "receiver_depth": 30.0, "water_depth": word(60)[:, 0] / 10.0,
+                         "shot_point": word(16)[:, 0].astype(int), "dt": _ROMANCHE_DT, "nt": _ROMANCHE_NT}}
+
+
 # =============================================================== SubRidge
 _SUBRIDGE = "subridge"
 _SUBRIDGE_URL = "https://zenodo.org/records/16634304/files/SubRidge.zip"
@@ -379,6 +538,27 @@ def _register_all() -> None:
         citation="Geofizyka Torun S.A., Poland, 2D Vibroseis Line 001, doi:10.5281/zenodo.25550039",
         license="Public domain (stated in the release's Line_001.TXT).",
         redistributable=True, tags=["2d", "land", "field", "data"]))
+    register(Entry(
+        name="kentland", variant="2d-land-data", loader=_load_kentland,
+        description="Kentland impact structure (Indiana) vibroseis field data: 1298 correlated shots x 240 channels x 3 s, "
+                    "4 m channels, offsets to 1.2 km, with positions and elevations. No velocity model.",
+        citation="Robitaille & Schmitt (2024), Seismic Reflection Data from the Kentland Impact Structure, Indiana, "
+                 "DOI 10.5281/zenodo.14212172",
+        license="CC-BY-4.0", redistributable=True, tags=["2d", "land", "field", "data"]))
+    register(Entry(
+        name="sudbury-ln182", variant="2d-land-data", loader=_load_sudbury,
+        description="Sudbury LN182 vibroseis field data (Ontario): 500 correlated shots x 1364 channels x 12 s, 5-120 Hz "
+                    "sweep, offsets to 15.7 km, with positions and elevations. No velocity model. Pass shots=...",
+        citation="Villamizar, Pratt & Naghizadeh (2021), Seismic reflection profile LN182, Sudbury Structure, "
+                 "DOI 10.5281/zenodo.5654772",
+        license="CC-BY-4.0", redistributable=True, tags=["2d", "land", "field", "data"]))
+    register(Entry(
+        name="romanche", variant="2d-marine-data", loader=_load_romanche,
+        description="Romanche transform fault, equatorial Atlantic: 3568 marine shots x 964 channels x 25.6 s, offsets "
+                    "0.24-12.1 km, demultipled and zero-phase, with positions. No velocity model. Pass shots=...",
+        citation="Guo & Singh (2026), Romanche Oceanic Transform Fault multi-channel seismic data, "
+                 "DOI 10.5281/zenodo.20110219",
+        license="CC-BY-4.0", redistributable=True, tags=["2d", "marine", "field", "data"]))
     subridge = dict(citation="SubRidge, DOI 10.5281/zenodo.16634304; Rappisi et al. (2024), GJI 237(1), 217-234",
                     license="CC-BY-4.0", redistributable=True)
     register(Entry(

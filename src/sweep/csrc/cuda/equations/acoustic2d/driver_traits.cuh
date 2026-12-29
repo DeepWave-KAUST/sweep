@@ -31,7 +31,7 @@
 //   * rtm_out_bs opens on compute_illumination || compute_adcig (consumed in-step by the 3-D twin; 2-D images after the prefetch in bs_rtm_tap);
 //   * seed_reconstruction: u_prev <- u_last_two[:, 1], u_now <- u_last_two[:, 0], then set_boundary_zeros on both over the abcn + M rim with the cut faces excluded (ctx.cut_mask()); make_bs_scratch returns {};
 //   * bs_recon_step order: ACOUSTIC2D_NOPML (+ fused vp imaging on the cells the restore will not overwrite) -> restore_backward_2d -> sub_source_in_restore_strip (strip source cells back to w^{it-1} - s^{it}) -> calculate_grad_utt_band on the restore strips -> forward-source add_source into u_next -> forward.swap();
-//   * bs_rtm_tap, after the prefetch: accumulate_illumination_2d gated by compute_illumination, then accumulate_adcig_2d when illumination.adcig is non-empty, both on the co-resident (forward.u_now, adjoint.u_now) pair;
+//   * bs_rtm_tap, after the prefetch: accumulate_illumination_2d gated by compute_illumination, then accumulate_adcig_2d when illumination.adcig is non-empty, the ADCIG on (forward.u_next, adjoint.u_now), the forward and adjoint fields of time sample it (after the swap u_next holds w^{it+1});
 //   * ckpt: CKPT_STATE_COUNT = 9 (u triple + the 4 CPML aux slabs + psixn/psizn, bind order) per replay state set of p.forward_wavefields; bind_or_alloc_recon_ckpt binds set 0 (bind_replay_state: wavefield_set + geometry check), bind_or_alloc_recursive_scratch sets 1..depth -- both MANDATORY;
 //   * ckpt replay: replay_step = full-domain launch_acoustic2d_forward (no air-clear prepass, no x range) -> inject_source_fwd (BackwardInput overload) -> rotate_recon_buffers = swap_pml().
 //
@@ -689,13 +689,18 @@ struct Driver {
         // still in their pre-swap roles. ADCIG stays -- the space-lag imaging
         // condition genuinely wants raw pressure.
         (void)compute_illumination;
-        // Space-lag ADCIG rides the same co-resident (u_s(t), u_r(t)) pair.
+        // Space-lag ADCIG pairs the adjoint with the forward field of the same
+        // time sample.  The adjoint just took the residual of sample it, and the
+        // record of sample it was read off w^{it+1}: after forward.swap() that
+        // level sits in u_next (it was u_prev in bs_recon_step; the next
+        // reconstruction step overwrites it).  u_now here is w^{it-1}, two
+        // steps earlier, which this used to image.
         if (illumination.adcig.defined() && illumination.adcig.numel() > 0) {
             int nlag = illumination.adcig.size(0);
             int Bloc = illumination.adcig.size(1) * illumination.adcig.size(2);
             int max_lag = (nlag - 1) / 2;
             SWEEP_LAUNCH(accumulate_adcig_2d, s.launch_config.grid, s.launch_config.block,
-                forward.u_now_t.data_ptr<float>(),
+                forward.u_next_t.data_ptr<float>(),
                 adjoint.u_now_t.data_ptr<float>(),
                 illumination.adcig.data_ptr<float>(),
                 nlag, max_lag, Bloc, s.nx, s.nz

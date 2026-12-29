@@ -141,6 +141,20 @@ def cpml_stretch(du, psi, a, b):
     return out
 
 
+def add_memory(d, m):
+    """``d + m`` for a derivative ``d`` and its updated memory field ``m``, held
+    whole or as :class:`Strips` (zero between the strips)."""
+    if not isinstance(m, Strips):
+        return d + m
+    axis, (w_lo, w_hi) = m.axis, m.widths
+    n = d.shape[axis]
+    if w_lo:
+        d = d + _pad_axis(m.lo, axis, 0, n - w_lo)
+    if w_hi:
+        d = d + _pad_axis(m.hi, axis, n - w_hi, 0)
+    return d
+
+
 def _axis_terms(lap_axis, du, g, a, b, dbd, psi, zeta):
     tmp = ((1 + b) * lap_axis + dbd * du) + g
     contrib = (1 + b) * tmp + a * zeta

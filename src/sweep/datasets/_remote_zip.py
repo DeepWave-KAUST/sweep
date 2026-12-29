@@ -85,6 +85,70 @@ class _Stream:
         return b"".join(parts)
 
 
+def _get_range(url: str, start: int, stop: int):
+    """The streamed response holding bytes ``start`` to ``stop`` (excluded) of ``url``."""
+    try:
+        import requests
+    except ImportError as e:  # pragma: no cover - trivial guard
+        raise ImportError("Downloading data sets needs `requests` and `tqdm`. "
+                          "Install with `pip install sweep-solver[datasets]`.") from e
+    r = requests.get(url, stream=True, timeout=60, headers={"Range": f"bytes={start}-{stop - 1}"})
+    try:
+        r.raise_for_status()
+        if r.status_code != 206:
+            raise OSError(f"{url}: the host ignored the byte range (status {r.status_code})")
+    except OSError:
+        r.close()
+        raise
+    return r
+
+
+def fetch_blocks(url: str, path: Path, folder: Path, blocks, *, size: int, start: int, length: int, crc32) -> list:
+    """The records ``blocks`` of a file of equal-length records, as ``bytes``.
+
+    Record ``i`` is the ``length`` bytes at ``start + i * length`` and must have the CRC-32 ``crc32[i]``. It is
+    read from the complete file of ``size`` bytes if that is at ``path``, else from ``folder``, where each
+    record is kept once downloaded.
+    """
+    path, folder, out = Path(path), Path(folder), {}
+    if path.exists() and path.stat().st_size == size:
+        with open(path, "rb") as f:
+            for i in dict.fromkeys(blocks):
+                f.seek(start + i * length)
+                out[i] = f.read(length)
+                if zlib.crc32(out[i]) != crc32[i]:
+                    raise OSError(f"{path}: record {i} does not match its CRC-32")
+        return [out[i] for i in blocks]
+    files = {i: folder / f"record_{i:05d}" for i in blocks}
+    for i, p in files.items():
+        if p.exists() and zlib.crc32(body := p.read_bytes()) == crc32[i]:
+            out[i] = body
+    todo = [i for i in files if i not in out]
+    if todo:
+        from tqdm.auto import tqdm
+
+        folder.mkdir(parents=True, exist_ok=True)
+        with tqdm(total=len(todo) * length, unit="B", unit_scale=True, desc=path.name) as bar:
+            for i in todo:
+                for attempt in range(_ATTEMPTS):
+                    try:
+                        with _get_range(url, start + i * length, start + (i + 1) * length) as r:
+                            body = b"".join(r.iter_content(chunk_size=_BLOCK))
+                        if zlib.crc32(body) != crc32[i]:
+                            raise OSError(f"record {i}: CRC-32 mismatch ({len(body)} of {length} bytes)")
+                        break
+                    except OSError as e:
+                        if attempt == _ATTEMPTS - 1:
+                            raise OSError(f"could not read record {i} from {url}: {e}\nIf you have the complete "
+                                          f"file, place it at {path} and load again.") from e
+                tmp = files[i].with_name(f"{files[i].name}.{os.getpid()}.part")
+                tmp.write_bytes(body)
+                os.replace(tmp, files[i])
+                out[i] = body
+                bar.update(length)
+    return [out[i] for i in blocks]
+
+
 class RemoteZip:
     """A zip archive at ``url``, or the complete archive itself if it is at ``path``.
 
@@ -120,20 +184,7 @@ class RemoteZip:
         self._end = dict(zip(offsets, offsets[1:] + [directory_start]))
 
     def _get(self, start: int, stop: int):
-        try:
-            import requests
-        except ImportError as e:  # pragma: no cover - trivial guard
-            raise ImportError("Downloading data sets needs `requests` and `tqdm`. "
-                              "Install with `pip install sweep-solver[datasets]`.") from e
-        r = requests.get(self.url, stream=True, timeout=60, headers={"Range": f"bytes={start}-{stop - 1}"})
-        try:
-            r.raise_for_status()
-            if r.status_code != 206:
-                raise OSError(f"{self.url}: the host ignored the byte range (status {r.status_code})")
-        except OSError:
-            r.close()
-            raise
-        return r
+        return _get_range(self.url, start, stop)
 
     def fetch(self, names: Iterable[str], folder: Path) -> list[Path]:
         """Extract the named members into ``folder`` (kept there, CRC-checked on every call)."""

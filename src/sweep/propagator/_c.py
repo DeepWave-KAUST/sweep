@@ -2311,21 +2311,19 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
           inserted with **no** repeat, so the compiled kernels' per-batch model
           stride reads each shot's own model and autograd keeps the gradient
           per-shot ``(B, *spatial)``.  Only enabled for equations that advertise
-          ``supports_batched_models`` (currently the 2-D Acoustic and Elastic
-          solvers); every other equation keeps erroring on a batched model
-          rather than silently mis-striding it.
+          ``supports_batched_models``, in 2-D and 3-D; every other equation
+          keeps erroring on a batched model rather than silently mis-striding
+          it.
         """
         if m.ndim == self.ndim:
             # Shared model — broadcast across the batch.  Kept identical to the
             # original expression so the shared-model path stays bit-exact.
             return m[None, None, ...].repeat(batch_size, *([1] * (m.ndim + 1)))
         if m.ndim == self.ndim + 1:
-            if not (self.ndim == 2 and getattr(self.equation, "supports_batched_models", False)):
+            if not getattr(self.equation, "supports_batched_models", False):
                 raise NotImplementedError(
-                    "Per-shot batched velocity models (a leading batch dim) are "
-                    "only supported by 2-D impl='c' solvers whose kernels stride "
-                    "the model per batch index (currently Acoustic and Elastic); "
-                    f"got a {m.ndim}-D model for {type(self.equation).__name__} "
+                    f"{type(self.equation).__name__} does not take a model per shot "
+                    f"(supports_batched_models is False); got a {m.ndim}-D model "
                     f"(ndim={self.ndim}). Pass a single shared {self.ndim}-D "
                     "model broadcast across the batch instead."
                 )

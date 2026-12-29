@@ -262,6 +262,7 @@ class Elastic(FirstOrderEquation):
 
     # what picks this class: see sweep.equations.find; a subclass states only
     # what differs from its bases
+    supports_batched_models = True                # a model per shot, (B, *spatial)
     traits = dict(physics="elastic", symmetry="iso", attenuation=None, formulation="velocity-stress",
                   grid="sg", purpose="forward", parameterization=None, ndim=3)
     C_NAME = "elastic3d"

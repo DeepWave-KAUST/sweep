@@ -9,6 +9,19 @@ entry returns what was distributed instead of `vp`.
 
 [![Starting model and a shot gather](../../figures/datasets/chevron-fwi-2014.png)](../../figures/datasets/chevron-fwi-2014.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+| | |
+|---|---|
+| content | Synthetic marine records of a 2-D isotropic elastic model that was never released: 1600 shots, with a starting vp and one well log. No true model. |
+| acquisition | Streamer, 321 hydrophones, offsets 0-8000 m; source and receivers 15 m deep. |
+| processing | None: records as computed, with surface multiples and ghosts. |
+| source | `wavelet` is a far-field wavelet without ghost. |
+| units | Positions in m, vp in m/s. Amplitude unit not stated. |
+| notes | Water velocity 1510 m/s. The receivers of the last shots lie beyond the starting model. |
+
 ## What is in it
 
 | key | content |
@@ -92,7 +105,8 @@ Every position is on a grid point of `vp_init`, so nothing is lost by rounding.
 | `geometry["source_depth"], ["receiver_depth"]` | float | depth, m |
 | `geometry["dt"], ["nt"]` | float, int | as `dt` and `nt` |
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

@@ -135,6 +135,72 @@ With the buffer:
     `Full()` result, with the same model error.  `AcousticVRR` drove its outermost
     cells to the velocity bounds and ended with a model error about 4 % larger.
 
+## Custom gradients and `imaging()` under boundary saving (eager) {#bs-custom-gradient}
+
+`register_gradient(...)` and `imaging()` call `fn(forward, adjoint, models, dt,
+dh)` at every time step (see the
+[custom gradient notebook](../notebooks/imaging/14_custom_gradient.ipynb)).
+With `memory=Full()` the eager backend keeps every step's fields on the
+autograd tape for these calls. With `memory=BoundarySaving()` it calls `fn`
+inside the boundary-saving backward instead. Each step is rebuilt from the
+saved ring and re-run under autograd, and `fn` receives that step's forward
+and adjoint fields, which are freed before the next step. `memory=Ckpt()` is
+refused in gradient mode. `imaging()` under `Ckpt()` keeps the full tape.
+
+```python
+solver = PropTorch(eq, ..., impl="eager", memory=BoundarySaving())
+solver.register_gradient("vp", fn, mode="gradient")
+```
+
+`adjoint[name]` is the same in both modes: the derivative of the loss with
+respect to the field that the step outputs, including its use later in the
+same step (for staggered grids, the stress update reading the new
+velocities). Models without a registered `fn`, and the wavelet, keep their
+autograd gradients.
+
+Peak GPU memory for `ElasticBorn` on 420 × 720 cells with 50 PML cells on
+each side, `fn` reading four fields, fp32, no `torch.compile`, V100:
+
+| Memory mode, gradient | nt = 400 | nt = 5000 |
+| --- | --- | --- |
+| `BoundarySaving()`, autograd gradient | 0.40 GB | 1.79 GB, 60 s |
+| `BoundarySaving()`, registered gradient | 0.40 GB | 1.79 GB, 66 s |
+| `BoundarySaving()`, `imaging()` | 0.38 GB | 1.76 GB, 64 s |
+| `Full()`, autograd gradient | 8.7 GB | not run |
+| `Full()`, registered gradient | 16.4 GB | about 200 GB (41 MB per step) |
+| `Full()`, `imaging()` | 7.9 GB | not run |
+
+What `fn` receives:
+
+- The adjoint fields are the same as under `Full()` on every cell, including
+  the absorbing layer.
+- The forward fields are the same as under `Full()` to fp32 rounding inside
+  the model and in the saved ring around it (`M` cells; `W + M` cells with
+  `boundary_buffer=W`).
+- Further into the absorbing layer the forward fields are wrong, because the
+  backward has no C-PML memory to rebuild that layer. In our tests they stay
+  finite and of the same order as the true fields. They are largest in the
+  first time steps: up to 0.4 of the maximum inside the model for `Acoustic`
+  and `Elastic`, and 2.8 for the scattered fields of `ElasticBorn`, against
+  0.2, 0.1 and 0.9 under `Full()`.
+
+The registered gradients and images match `Full()` on every model cell (1e-7
+to 1e-5 of their maximum for `Acoustic`, `Elastic` and `ElasticBorn`). This
+holds when `fn` combines each cell only with cells within `M` of it, as the
+usual imaging conditions do. The gradients left to autograd keep the error on
+the outermost `M` cells described [above](#bs-near-pml).
+
+A `fn` that mixes cells across the whole grid, such as a P/S split by FFT or a
+normalisation by the global maximum, carries the wrong absorbing-layer values
+into the model. Zero or crop the forward fields outside the model before such
+an operation. For a taper instead of a hard cut, pass `boundary_buffer=W` and
+taper within the `W + M` exact cells. For the P part of `vx` in an `Elastic`
+run, the FFT on the whole grid differed from `Full()` by 3 % to 56 % of its
+maximum inside the model (steps 200, 600 and 1500 of 3000). After the fields
+outside the model were zeroed in both runs, the two differed by 4e-7 to 7e-6.
+Zeroing changes the projection near the edges of the model under `Full()` as
+well, so compare against a reference computed the same way.
+
 ## Boundary tail truncation (`BoundarySaving.tail_steps`)
 
 For **steady-state objectives** — frequency-selection / DFT-comb FWI, where the

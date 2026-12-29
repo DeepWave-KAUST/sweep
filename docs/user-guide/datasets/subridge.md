@@ -11,6 +11,28 @@ between two subduction zones, 80° × 40° and 660 km deep, with SPECFEM3D_GLOBE
 
 The seismograms in the figure are low-passed at 20 s.
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+**`3d-global-model`**
+
+| | |
+|---|---|
+| content | Synthetic: a mid-ocean ridge between two subduction zones, 80 x 40 degrees, 0-660 km deep. 21 elastic constants and density; no vp. |
+| units | Elastic constants in Pa, rho in kg/m3, depth in m, latitude and longitude in degrees. |
+| notes | `resolution="low"` is not a decimation of the full model, and has other longitudes. |
+
+**`3d-global-data`**
+
+| | |
+|---|---|
+| content | Synthetic: a mid-ocean ridge between two subduction zones, 80 x 40 degrees, 0-660 km deep. Records of 40 events at 1302 stations, one hour, components Z, R, T. |
+| processing | None: records as computed with SPECFEM3D_GLOBE. |
+| source | Moment tensors, in `geometry`. |
+| units | Depth in m, latitude and longitude in degrees, moment tensor in N m. Record unit not stated here: see the publisher's page. |
+| notes | Low-pass above about 10 s period: shorter periods are numerical noise. |
+
 ## What is in it
 
 | key | content |
@@ -87,7 +109,8 @@ time = d["t0"] + d["dt"] * np.arange(d["nt"])            # s
 | `geometry["receiver_lat"], ["receiver_lon"]` | `(nstations,)` | degrees |
 | `geometry["dt"], ["nt"]` | float, int | as `dt` and `nt` |
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

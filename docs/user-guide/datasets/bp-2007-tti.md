@@ -7,6 +7,16 @@ anticline and a steeply dipping, faulted part on the right.
 
 [![P velocity, tilt, epsilon and delta of the BP 2007 TTI model](../../figures/datasets/bp-2007-tti-fields.png)](../../figures/datasets/bp-2007-tti-fields.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+| | |
+|---|---|
+| content | Synthetic TTI model, 79 km x 11 km at 6.25 m: vp, epsilon, delta, theta. The shot gathers of the benchmark are not included. |
+| units | vp in m/s, theta in degrees, epsilon and delta without unit. |
+| notes | Water on top. Water and salt are isotropic. There is no vs and no rho. |
+
 ## What is in it
 
 | field | grid | range |
@@ -44,7 +54,8 @@ d = datasets.load("bp-2007-tti", fields=("vp", "theta"))       # two fields only
 
 `dt` and `nt` are nominal values that do not depend on `downsample`: check the time step against the stability limit of your grid and scheme.
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

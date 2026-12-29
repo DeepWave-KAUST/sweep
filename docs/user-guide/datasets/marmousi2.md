@@ -8,6 +8,16 @@ of them with a small impedance contrast, so that it can be used for AVO and elas
 
 [![P velocity, S velocity and density of Marmousi2](../../figures/datasets/marmousi2-fields.png)](../../figures/datasets/marmousi2-fields.png)
 
+## Data header
+
+What to know before modelling these data, as `print(d["header"])` shows it.
+
+| | |
+|---|---|
+| content | Synthetic elastic model, 17 km x 3.5 km at 1.25 m: vp, vs, rho. |
+| units | vp and vs in m/s, rho in g/cm3 (the marmousi demo has kg/m3). |
+| notes | 450 m of water on top, where vs = 0. |
+
 ## What is in it
 
 | field | grid | range |
@@ -40,7 +50,8 @@ d = datasets.load("marmousi2", fields=("vp", "vs"))   # two fields only
 
 `dt` and `nt` are nominal values that do not depend on `downsample`: check the time step against the stability limit of your grid and scheme.
 
-Every entry also returns `name`, `variant`, `citation` and `license` (strings).
+Every entry also returns `name`, `variant`, `citation` and `license` (strings), and the
+[`header`](../datasets.md#read-the-header-first).
 
 ## License and citation
 

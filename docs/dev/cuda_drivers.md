@@ -460,7 +460,7 @@ Types: `Wavefield`, `CPML`, `State`, `BwdWorkspace`, `BsScratch`.
 | `image_step(state, ctx, fwd_ptr, adjoint, grads*, rtm_out, ws)` | Standalone imaging plus RTM/illumination; `grads == nullptr` means the imaging is already fused | B, CK, RC |
 | `seed_reconstruction(state, ctx, forward, p)` | First segment: seed the reconstruction fields from `u_last_two` (acoustic2d also zeroes the absorbing rim, except on cut faces; 3-D zeroes none, VRZ zeroes `u_next` only) | BS |
 | `bs_recon_step(state, ctx, forward, adjoint, rt, bs, w, cpml, p, grads, rtm, ws, scratch, it, bs_it0)` | One reverse reconstruction step (NOPML, restore, imaging, source injection, swap) — the order here is this equation's bit-level order | BS |
-| `bs_rtm_tap(state, ctx, forward, adjoint, illum, compute_illum)` | Sampling after the prefetch: 2-D ADCIG on raw pressure (illumination now accumulates inside `bs_recon_step`; empty for 3-D and VRZ) | BS |
+| `bs_rtm_tap(state, ctx, forward, adjoint, illum, compute_illum)` | Sampling after the prefetch: 2-D ADCIG on raw pressure, pairing the adjoint with the forward field of its own time sample (`forward.u_next` after the swap; the 3-D twin reads `forward.u_prev` inside `bs_recon_step`). Illumination now accumulates inside `bs_recon_step`; empty for 3-D and VRZ | BS |
 | `bs_illum_tail(state, ctx, adjoint, illum)` | After the `it == 0` adjoint tail: the receiver-illumination term at `it == 0` (only under `compute_illumination`; empty for VRZ) | BS |
 | `replay_step(state, ctx, view, cpml, save_all, u_this)` / `rotate_recon_buffers(wf)` | Whole-domain forward step for ckpt replay / the swap after a replay | CK, RC |
 

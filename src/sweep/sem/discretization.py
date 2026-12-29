@@ -324,10 +324,12 @@ def check_discretization(coords_e, v_slow_e, v_fast_e, *, n_order, dt, f_max, pp
     ``(z, [y,] x)`` and ``dh`` the grid spacing, for the locations. Returns a
     :class:`SEMCheck`."""
     import torch
+    from sweep._float64 import float64_device
 
     ndim = len(coords_e)
     E = coords_e[0].shape[0]
-    pts = torch.stack([c.reshape(E, *c.shape[1:]).double() for c in coords_e], -1)
+    work = float64_device(coords_e[0].device)           # the CPU on MPS (no float64 there)
+    pts = torch.stack([c.reshape(E, *c.shape[1:]).to(work).double() for c in coords_e], -1)
     gap_min = None
     edge = None
     for ax in range(1, ndim + 1):                       # the element's local axes
@@ -338,8 +340,8 @@ def check_discretization(coords_e, v_slow_e, v_fast_e, *, n_order, dt, f_max, pp
         e = (pts.narrow(ax, n - 1, 1) - pts.narrow(ax, 0, 1)).norm(dim=-1).reshape(E, -1)
         e = e.max(1).values
         edge = e if edge is None else torch.maximum(edge, e)
-    v_slow = v_slow_e.reshape(E, -1).double().min(1).values
-    v_fast = v_fast_e.reshape(E, -1).double().max(1).values
+    v_slow = v_slow_e.reshape(E, -1).to(work).double().min(1).values
+    v_fast = v_fast_e.reshape(E, -1).to(work).double().max(1).values
     ppw_e = n_order * (v_slow / f_max) / edge
     cour_e = v_fast * dt / gap_min
     limit = COURANT_LIMIT[ndim]

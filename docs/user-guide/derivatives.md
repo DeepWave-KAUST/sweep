@@ -151,8 +151,8 @@ with torch.no_grad(), fwAD.dual_level():
 `hessian_vector_products` takes K directions stacked on a
 leading axis, `(K, *model.shape)` per model, and returns the K products stacked the same
 way -- what K calls of `hessian_vector_product` return. Where the equation takes a model per
-shot (`supports_batched_models`: the 2-D `Acoustic`, `Elastic`, `ElasticBorn`, `ViscoAcoustic`
-and `Biot`) and the models are shared, `batch` directions (all K by default) run as copies of
+shot (`supports_batched_models`: every finite-difference equation but `ViscoElastic` and the
+Born equations other than `ElasticBorn`) and the models are shared, `batch` directions (all K by default) run as copies of
 the survey in one call, each copy with its own models: one forward and one double backward
 for the lot (one dual forward for `route="forward"`, one gradient of 2 x `batch` copies for
 `"difference"`, with every impl). A copy holds what one survey holds, so `batch` bounds the

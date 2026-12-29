@@ -164,7 +164,7 @@ def fd_rows():
             "topo_eager": bool(getattr(eq, "supports_image_topography", False)),
             "topo_c": has_c and bool(getattr(eq, "supports_image_topography_c", False)),
             "edge_fs_c": has_c and bool(getattr(eq, "supports_per_edge_free_surface_c", False)),
-            "shot_models": eq.ndim == 2 and bool(getattr(eq, "supports_batched_models", False)),
+            "shot_models": bool(getattr(eq, "supports_batched_models", False)),
             "bs_eager": bool(getattr(eq, "supports_boundary_saving_eager", True)),
             "at_rest": not getattr(eq, "is_curvilinear", False) and _at_rest(eq),
             "s_exact": getattr(eq, "s_gradient", None) not in (None, "exact"),
