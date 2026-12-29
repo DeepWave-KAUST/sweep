@@ -73,6 +73,12 @@ and this project adheres to
   second backward through a retained graph of such a forward raises a
   `RuntimeError` that says so (it used to reach the condition with an empty
   forward dict). `BoundarySaving()` takes another path and was not affected.
+- `impl="eager"`, `memory=Ckpt(storage="cpu")`: the checkpoints go to host memory. The option was
+  accepted and ignored, and they stayed on the GPU. On a V100 with a checkpoint every 25 steps the
+  gradient's peak memory falls from 1172 to 290 MB (`Acoustic`, 1024^2, 1000 steps), from 3999 to
+  299 MB over 4000 steps, and from 2928 to 1037 MB for `Elastic`; host memory grows by about twice
+  what the GPU saves, and a step takes 20-30% longer. Compiled gradients keep their bits. `PropJax` and the
+  domain-decomposed eager driver ignored the option too and now refuse it.
 
 ## [0.3.8] - 2026-12-25
 

@@ -58,7 +58,7 @@ chosen with `memory=`; with none given it is chunk-style rematerialization.
 - `memory` (optional): The gradient-memory strategy, one of `Full()`,
   `BoundarySaving(...)` or `Ckpt(...)` from `sweep.propagator.options`.
   `Full()` differentiates through the scan tape; `Ckpt(chunks=...)` is chunked
-  `jax.checkpoint` rematerialization (`mode='chunk'` only);
+  `jax.checkpoint` rematerialization (`mode='chunk'`, `storage='gpu'` only);
   `BoundarySaving(...)` reconstructs the forward wavefield in reverse time from
   saved boundaries, with the ring kept on the device (`storage='gpu'`, no
   `tail_steps`). `None` (default) means checkpointing.

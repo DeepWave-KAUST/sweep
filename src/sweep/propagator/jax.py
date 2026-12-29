@@ -130,6 +130,8 @@ class PropJax(PropBase):
         # grids lose a few percent — hence default 1.
         self._scan_unroll = int(scan_unroll)
         self._set_memory_strategy(strategy)
+        if memory is None and strategy == "ckpt":
+            self._refuse_host_checkpoints(self.ckpt_storage)     # the legacy ckpt_storage=
         if memory is not None:
             self._apply_memory_options(memory)
         elif strategy == "boundary":
@@ -163,6 +165,7 @@ class PropJax(PropBase):
         elif isinstance(memory, Ckpt):
             if memory.mode != "chunk":
                 raise ValueError("JAX checkpointing supports mode='chunk' only.")
+            self._refuse_host_checkpoints(memory.storage)
             self._bs_options = None
             self._set_memory_strategy("ckpt")
             if memory.chunks:
@@ -170,6 +173,16 @@ class PropJax(PropBase):
         else:
             raise TypeError(
                 "memory= expects Full(), BoundarySaving(...) or Ckpt(...).")
+
+    @staticmethod
+    def _refuse_host_checkpoints(storage):
+        """``jax.checkpoint`` keeps the chunk inputs where they were computed."""
+        if storage != "gpu":
+            raise NotImplementedError(
+                f"PropJax checkpointing does not implement Ckpt(storage={storage!r}): "
+                "jax.checkpoint keeps the checkpoints on the device, so the option would be "
+                "accepted and ignored. Use memory=Ckpt(chunks=...) or memory=BoundarySaving() "
+                "with PropJax, or PropTorch, which implements storage='cpu'.")
 
     def _enable_boundary_saving_from(self, *, storage="gpu",
                                      storage_dtype="fp32", tail_steps=None):

@@ -901,6 +901,12 @@ def _prepare_global(prop, wavelet, sources, receivers, models, kwargs):
             "domain decomposition of the eager propagator does not support boundary "
             "saving: the tiles run the full tape or chunk checkpointing. Build the "
             "propagator with memory=Full() or memory=Ckpt(...).")
+    if prop.memory_strategy == "ckpt" and prop.ckpt_storage != "gpu":
+        raise NotImplementedError(
+            f"domain decomposition of the eager propagator does not implement "
+            f"Ckpt(storage={prop.ckpt_storage!r}): the tiles keep their checkpoints on the device. "
+            "Build the propagator with memory=Ckpt(chunks=...) or memory=Full(), or "
+            "decompose an impl='c' propagator with memory=BoundarySaving(storage='cpu').")
     _, B, _, _, enc = prop._normalize_io(wavelet, sources, receivers)
     kwargs = dict(kwargs)
     kwargs.setdefault("fd_pad", prop._runtime_fd_pad())
@@ -1056,7 +1062,7 @@ class EagerModelParallel:
     Memory: the tiles run the full tape or chunk checkpointing as the wrapped
     propagator does (boundary saving is refused); the admission self-check
     allocates a few global-grid fields per state tensor, once.  Refused:
-    boundary saving, CPML strips (``cpml_strips=True``), registered custom
+    boundary saving, ``Ckpt(storage='cpu')``, CPML strips (``cpml_strips=True``), registered custom
     gradients, per-edge free surfaces other than the top, ``return_wavefield``.
     """
 

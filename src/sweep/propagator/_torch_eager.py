@@ -297,6 +297,57 @@ def _raise_dynamo_recompile_limit(target=32):
 
 
 
+class _HostCheckpoints:
+    """Keeps the chunk inputs of eager checkpointing in host memory.
+
+    The non-reentrant ``torch.utils.checkpoint`` saves a chunk's inputs with
+    ``save_for_backward`` before entering its own hooks, so a saved-tensor hook
+    around the call sees exactly them.  The wavefield ones are copied to host
+    memory (models and anything else stay put); the copy runs on a side stream,
+    overlapping the next chunk, when the buffer is pinned.  Backward copies them
+    back for the recompute.  The forward itself still uses the device tensors.
+    """
+
+    def __init__(self, device, pinned):
+        self.device = device
+        self.pinned = pinned
+        self.stream = torch.cuda.Stream(device) if pinned else None
+
+    def saving(self, wavefield):
+        keys = {(w.data_ptr(), tuple(w.shape)) for w in wavefield}
+
+        def pack(t):
+            if t.device != self.device or (t.data_ptr(), tuple(t.shape)) not in keys:
+                return t
+            if not self.pinned:
+                return _OnHost(t.to("cpu"), None)
+            buf = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(self.stream):
+                buf.copy_(t, non_blocking=True)
+                done = torch.cuda.Event()
+                done.record()
+            t.record_stream(self.stream)      # keep t until the copy has read it
+            return _OnHost(buf, done)
+
+        def unpack(p):
+            if not isinstance(p, _OnHost):
+                return p
+            if p.done is not None:
+                torch.cuda.current_stream(self.device).wait_event(p.done)
+            return p.tensor.to(self.device, non_blocking=self.pinned)
+
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
+
+
+class _OnHost:
+    __slots__ = ("tensor", "done")
+
+    def __init__(self, tensor, done):
+        self.tensor = tensor
+        self.done = done
+
+
 class _CatSteps(torch.autograd.Function):
     """``torch.cat`` of the steps' record blocks along time whose backward hands
     every block a contiguous gradient.  A slice of the record's gradient is
@@ -983,6 +1034,11 @@ class _PropTorchEager(
         forward and in its recompute -- for the tilted elastic equations,
         whose preparation rotates the stiffness tensor, most of the gradient's
         time (an ElasticTTI rollout 7x slower without gradients, too).
+
+        The checkpoint keeps each chunk's input wavefield until backward.  With
+        ``ckpt_storage='cpu'`` on a CUDA device it keeps them in host memory
+        instead (see ``_HostCheckpoints``), so device memory no longer grows
+        with ``nt``.
         """
         models = runtime_models
         records = self._records(models, wavelet_steps)
@@ -990,6 +1046,9 @@ class _PropTorchEager(
         chunk_size = -(-int(max(1, self.ckpt_chunks)) // k) * k
         num_wavefields = len(wavefield)
         num_models = len(models)
+        host = None
+        if self.ckpt_storage == "cpu" and wavefield[0].device.type == "cuda":
+            host = _HostCheckpoints(wavefield[0].device, bool(self.ckpt_pinned_memory))
 
         settled = _SettledSteps()
         self._steps_fn(k)              # first, as _rollout_full does
@@ -1016,7 +1075,12 @@ class _PropTorchEager(
                     t += n
                 return tuple(state), self._cat_blocks(blocks)
 
-            wavefield, chunk_record = ckpt_torch(checkpoint_chunk, *wavefield, *models, use_reentrant=False)
+            if host is None:
+                wavefield, chunk_record = ckpt_torch(checkpoint_chunk, *wavefield, *models, use_reentrant=False)
+            else:
+                with host.saving(wavefield):
+                    wavefield, chunk_record = ckpt_torch(checkpoint_chunk, *wavefield, *models,
+                                                         use_reentrant=False)
             wavefield = list(wavefield)
             chunk_records.append(chunk_record)
         return wavefield, torch.cat(chunk_records, dim=1)
