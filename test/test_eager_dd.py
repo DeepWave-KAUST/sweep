@@ -37,7 +37,7 @@ from sweep.equations import Acoustic, Acoustic3D, Elastic, Elastic3D  # noqa: E4
 from sweep.parallel import MeshTopology, ModelParallel  # noqa: E402
 from sweep.parallel.eager_dd import (EagerModelParallel, decomposed_forward,  # noqa: E402
                                      exchange_plan, step_reach, tile_grid)
-from sweep.propagator.options import BoundarySaving  # noqa: E402
+from sweep.propagator.options import BoundarySaving, Ckpt  # noqa: E402
 from sweep.propagator.torch import PropTorch  # noqa: E402
 from sweep.propagator.options import Full
 
@@ -501,6 +501,11 @@ def test_refused_strips_boundary_saving_snapshots():
     with pytest.raises(NotImplementedError, match="boundary saving"):
         decomposed_forward(bs, wav, src, rec, mods, px=2)
     mesh = MeshTopology(py=1, px=1, shot_groups=1, world_size=1, rank=0)
+    host = make_prop("acoustic", use_ckpt=None, memory=Ckpt(chunks=16, storage="cpu"))
+    with pytest.raises(NotImplementedError, match="storage='cpu'"):    # the tiles would ignore it
+        decomposed_forward(host, wav, src, rec, mods, px=2)
+    with pytest.raises(NotImplementedError, match="storage='cpu'"):
+        ModelParallel(host, mesh)(wav, src, rec, models=mods)
     ddp = ModelParallel(make_prop("acoustic"), mesh)
     assert isinstance(ddp, EagerModelParallel)
     with pytest.raises(NotImplementedError, match="snapshots"):

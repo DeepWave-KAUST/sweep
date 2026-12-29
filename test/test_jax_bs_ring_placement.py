@@ -20,12 +20,12 @@ SHAPE, NT, ABCN, HALO = (40, 44), 160, 8, 2
 EDGE = HALO + 1                # the cells next to an absorbing face that keep an error
 
 
-def _vp_gradient(boundary_saving, src, abcn=ABCN, free_surface=False):
+def _vp_gradient(boundary_saving, src, abcn=ABCN, free_surface=False, storage_dtype="fp32"):
     t = np.arange(NT) * 1e-3 - 0.03
     a = (np.pi * 25.0 * t) ** 2
     wavelet = ((1 - 2 * a) * np.exp(-a)).astype(np.float32)[None, :]
     vp = (2000 + 300 * np.random.default_rng(1).random(SHAPE)).astype(np.float32)
-    memory = (MemoryOptions(strategy="boundary", boundary=BoundaryOptions(storage="gpu"))
+    memory = (MemoryOptions(strategy="boundary", boundary=BoundaryOptions(storage="gpu", storage_dtype=storage_dtype))
               if boundary_saving else None)
     prop = PropJax(Acoustic(spatial_order=4, device="cpu", backend="jax"), SHAPE, memory=memory, dh=10.0,
                    dt=1e-3, source_type=["h1"], receiver_type=["h1"], abcn=abcn, free_surface=free_surface,
@@ -46,6 +46,12 @@ def test_a_source_on_the_ring_of_a_free_surface_face():
     control = _bs_error((22, ABCN + 3), free_surface=True)
     for z in (ABCN - HALO, ABCN - 1):
         assert _bs_error((22, z), free_surface=True) < 3 * control
+
+
+def test_bf16_under_a_free_surface():
+    """A lossy ring leaves the free-surface face out: its rounding, inside the model, cost 4e-4."""
+    for z in (1, 2):
+        assert _bs_error((22, z), free_surface=True, storage_dtype="bf16") < 2e-4
 
 
 @pytest.mark.parametrize("abcn", [(8, 8, 4, 8), (12, 8, 8, 8)], ids=["thin_x_lo", "thick_z_lo"])

@@ -17,7 +17,7 @@ jnp = pytest.importorskip("jax.numpy")
 
 from sweep.equations import Acoustic
 from sweep.propagator.jax import PropJax
-from sweep.propagator.options import Full
+from sweep.propagator.options import Ckpt, Full
 
 NZ, NX = 40, 48
 DH, DT, NT, ABCN = 10.0, 1e-3, 60, 12
@@ -77,3 +77,12 @@ def test_public_call_matches_call_forward():
     assert a.shape == b.shape
     denom = max(float(np.abs(b).max()), 1e-30)
     assert float(np.abs(a - b).max()) / denom < 1e-5
+
+
+@pytest.mark.parametrize("kw", [dict(memory=Ckpt(chunks=10, storage="cpu")), dict(ckpt_storage="cpu")],
+                         ids=["memory", "legacy keyword"])
+def test_host_checkpoints_are_refused(kw):
+    """``jax.checkpoint`` keeps the checkpoints on the device; storage='cpu' was
+    accepted and ignored."""
+    with pytest.raises(NotImplementedError, match="storage='cpu'"):
+        PropJax(Acoustic(spatial_order=4, backend="jax"), (NZ, NX), dh=DH, dt=DT, nt=NT, abcn=ABCN, **kw)

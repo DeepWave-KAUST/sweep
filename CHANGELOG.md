@@ -38,6 +38,12 @@ and this project adheres to
   with the grid spacing by the eager propagator.
 
 ### Fixed
+- `BoundarySaving(storage_dtype="int8" | "fp16" | "bf16")` with a free surface, `impl="eager"` (and
+  `PropJax`, fp16 and bf16): the free-surface face stored a ring that lies inside the model, at depth
+  `abcn`, and its rounding went into the gradient as a thin band across the model at that depth. That
+  face needs no ring and stores none now. On Marmousi the int8 vp gradient of `Acoustic` was 10 % off
+  the fp32 one of `impl="c"`, and is 1 % off without the band. fp32 rings, runs without a free
+  surface and `impl="c"` are unchanged.
 - `PropSEM` on MPS: every equation, on flat meshes too, failed with `RuntimeError: not supported
   for torch.int64` (torch 2.11: `scatter_reduce` on the int64 slots that pick one element copy of
   each node); that reduction runs in int32 there.
@@ -79,6 +85,12 @@ and this project adheres to
   still accepted, as are sources (a source there still radiates), receivers
   off the grid, a `topography=` surface and curvilinear grids. Records of
   every accepted configuration are unchanged bit for bit.
+- `impl="eager"`, `memory=Ckpt(storage="cpu")`: the checkpoints go to host memory. The option was
+  accepted and ignored, and they stayed on the GPU. On a V100 with a checkpoint every 25 steps the
+  gradient's peak memory falls from 1172 to 290 MB (`Acoustic`, 1024^2, 1000 steps), from 3999 to
+  299 MB over 4000 steps, and from 2928 to 1037 MB for `Elastic`; host memory grows by about twice
+  what the GPU saves, and a step takes 20-30% longer. Compiled gradients keep their bits. `PropJax` and the
+  domain-decomposed eager driver ignored the option too and now refuse it.
 
 ## [0.3.8] - 2026-12-25
 

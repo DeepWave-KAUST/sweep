@@ -358,6 +358,7 @@ object, so there is no separate `strategy=` string to keep in step with it.
 | --- | --- |
 | the disk fallback | `memory=BoundarySaving(storage="disk", disk_async_read=True)` |
 | chunk-mode checkpointing | `memory=Ckpt(mode="chunk", chunks=100)` |
+| the checkpoints in host memory | `memory=Ckpt(chunks=100, storage="cpu")` |
 | keeping the whole forward wavefield | `memory=Full()` |
 
 The validation rules are enforced in the dataclass `__post_init__` methods, so

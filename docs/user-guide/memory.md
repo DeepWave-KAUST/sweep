@@ -35,6 +35,7 @@ saves no boundary, no checkpoint and no wavefield.
 | Boundary tail truncation (steady-state / freqsel objectives) | `impl="c"` acoustic | `BoundarySaving(tail_steps=...)` |
 | Lossless compression of the boundary ring (nvCOMP Bitcomp) | `impl="c"`, template-driver equations | `BoundarySaving(compress="bitcomp", ...)` |
 | Chunked checkpointing | both | `Ckpt(mode="chunk", chunks=...)` |
+| Checkpoints in host memory ([cost](#ckpt-host)) | both, on CUDA | `Ckpt(chunks=..., storage="cpu")` |
 | Recursive (fixed-budget) checkpointing | `impl="c"` | `Ckpt(mode="recursive", count=...)` |
 | `torch.compile` on the eager step | `impl="eager"` | `EagerOptions(use_compile=True, ...)` |
 | [Several time steps per compiled call](eager-tuning.md#steps-per-call) (default 4 for 2-D gradient rollouts on a GPU) | `impl="eager"`, full tape, checkpointing and boundary saving | `EagerOptions(steps_per_call=...)` |
@@ -86,6 +87,17 @@ Marmousi shot and prints the per-mode peak GPU / host memory.
     Tail truncation has a legacy dict spelling too — `boundary_saving_config=
     {'enabled': True, 'tail_steps': K}` is equivalent to
     `BoundarySaving(tail_steps=K)`.
+
+## Checkpoints in host memory {#ckpt-host}
+
+`Ckpt(chunks=..., storage="cpu")` keeps the checkpoints in host memory, so the GPU memory of a
+gradient no longer grows with the number of time steps. With `impl="eager"` on a V100 and a
+checkpoint every 25 steps it cut the peak by 65-92 % (1024² `Acoustic` and `Elastic`, 128³
+`Acoustic3D`). The cost: a step takes 20-30 % longer, and the host memory grows by about
+twice what the GPU saves. Longer chunks make fewer copies.
+
+On a CPU or MPS device `impl="eager"` accepts the option and nothing changes: the checkpoints are
+in host memory already. `PropJax` and the domain-decomposed eager driver refuse it.
 
 ## Boundary saving next to the PML (eager and JAX) {#bs-near-pml}
 

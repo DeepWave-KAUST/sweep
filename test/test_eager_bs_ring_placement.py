@@ -32,8 +32,8 @@ from sweep.equations import Acoustic
 from sweep.equations.elastic import Elastic
 from sweep.propagator.options import BoundarySaving, EagerOptions, Full
 from sweep.propagator.torch import PropTorch
-from sweep.propagator._ring_geometry import _ring_offsets
-from sweep.propagator._ring_geometry import _interior_index_tuple, _ring_index_tuples
+from sweep.propagator._ring_geometry import (
+    _faces_without_ring, _interior_index_tuple, _ring_index_tuples, _ring_offsets)
 
 SHAPE, NT, ABCN = (40, 44), 160, 8
 
@@ -77,6 +77,7 @@ def _bs_error(eq, src, storage_dtype="fp32", inner=False, **kw):
 HALO = 2                       # spatial_order 4
 EDGE = HALO + 1                # the cells next to an absorbing face that keep an error
 FLOOR = 1e-6                   # float32 round-off of the relative gradient error here
+LOSSY = [(Acoustic, 1, 3e-4), (Acoustic, 2, 3e-4), (Elastic, 1, 2.5e-4), (Elastic, 2, 2.5e-4)]
 
 
 @pytest.mark.parametrize("eq, k, storage_dtype, adj", [
@@ -89,17 +90,15 @@ FLOOR = 1e-6                   # float32 round-off of the relative gradient erro
 ], ids=["acoustic", "acoustic_adj", "acoustic_int8", "acoustic_k4", "elastic", "elastic_k4"])
 def test_a_source_on_the_ring_of_a_free_surface_face(eq, k, storage_dtype, adj):
     """The free-surface face's ring lies inside the model: a source on it is
-    reconstructed as one a few cells deeper is.  int8 keeps one scale per 256
-    ring cells, and a source on the ring sets its block's scale, which
-    quantizes the cells next to it coarser: 8x the control's error (3.5e-3
-    against 4.4e-4), where a dropped source cost 17-21 %.  Below FLOOR both
+    reconstructed as one a few cells deeper is.  An int8 ring leaves that face
+    out (``_faces_without_ring``): with it, the source set the scale of its
+    block and cost 8x the control's error.  Below FLOOR both
     errors are float32 round-off (1e-7 to 5e-7 in adjoint mode), and their
     ratio says nothing."""
-    factor = 20 if storage_dtype == "int8" else 3
     control = _bs_error(eq, (22, ABCN + 3), storage_dtype, free_surface=True, k=k, adj=adj)
     for z in (ABCN - HALO, ABCN - 1):
         err = _bs_error(eq, (22, z), storage_dtype, free_surface=True, k=k, adj=adj)
-        assert err < max(factor * control, FLOOR), (z, err, control)
+        assert err < max(3 * control, FLOOR), (z, err, control)
 
 
 @pytest.mark.parametrize("eq", [Acoustic, Elastic], ids=["acoustic", "elastic"])
@@ -123,6 +122,24 @@ def test_ring_offsets_follow_each_faces_ramp():
     assert _ring_offsets((0, 8, 8, 8), 8, 2) == (10, 10, 10, 10)
     # a thinner face has its ring in its own ramp
     assert _ring_offsets((12, 8, 4, 8), 12, 2) == (14, 10, 6, 10)
+
+
+def test_a_lossy_ring_leaves_a_free_surface_face_out():
+    """Its ring lies inside the model, where rounding it is noise in a strong wavefield; fp32 keeps it."""
+    assert _faces_without_ring((0, 8, 8, 8), "fp32") == () == _faces_without_ring((8, 8, 8, 8), "int8")
+    for lossy in ("int8", "fp16", "bf16"):
+        without = _faces_without_ring((0, 8, 8, 8), lossy)
+        offsets = _ring_offsets((0, 8, 8, 8), 8, 2, without)
+        assert without == (0,) and offsets == (2, 10, 10, 10)
+        assert _ring_index_tuples((1, 1, 30, 40), 2, offsets, 2, without=without) == _ring_index_tuples(
+            (1, 1, 30, 40), 2, (10, 10, 10, 10), 2)[1:]
+    assert _faces_without_ring((0, 0, 0, 0), "int8") == ()      # no ramp at all: a ring somewhere
+
+
+@pytest.mark.parametrize("eq, depth, limit", LOSSY, ids=[f"{c[0].__name__.lower()}_z{c[1]}" for c in LOSSY])
+def test_int8_under_a_free_surface(eq, depth, limit):
+    """The rounding of an int8 ring stays out of the model, whatever the depth of the source."""
+    assert _bs_error(eq, (22, depth), "int8", free_surface=True) < limit
 
 
 def test_rings_and_interior_take_offsets_per_face():
