@@ -10,6 +10,16 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+- `PropTorch(..., impl="eager")(..., initial_state={name: tensor}, return_final_state=True)`:
+  a forward from a given wavefield, and the wavefield it ends in, on every finite-difference
+  equation but the curvilinear ones. The state may require grad, together with the models and the
+  wavelet, under `Full()`, `Ckpt()` and `BoundarySaving()`.
+  A final state resumes a run bit for bit uncompiled, and to float32 rounding compiled.
+  `sweep.initial_state.at_rest` builds the state of a medium at rest from a pressure or the
+  stresses, and `wavelet=None, sources=None, nt=...` runs without a source. An incomplete
+  state, a NaN, and a final state from another `dt` or `dh` are refused; so are both arguments
+  on `impl="c"`, `PropJax`, `PropSEM`, domain decomposition and custom gradients. User guide
+  *Initial state*, notebook 114.
 - `ElasticTTISG`: `sxz` can be a receiver (`receiver_type=["vx", "vz", "sxz", "szz"]`), with
   `impl="c"` and `impl="eager"`, gradients included. It could only be a source, although the
   compiled kernels already recorded any field. The four together are the velocity and the traction
@@ -17,6 +27,12 @@ and this project adheres to
   a cell off the node in x and z.
 
 ### Changed
+- `AcousticVTI` and `AcousticTTI` with `impl="c"` and `memory=BoundarySaving()` warn
+  once per equation, when the gradient of `epsilon`, `delta` or `theta` is wanted, that its values in
+  the few cells around each source are not reliable in float32. The docs said the gradient follows full storage to 2e-4, which
+  held on the small test grid only; they now give the errors measured on a 281 x 1361 model (`delta`
+  over the whole grid: 12% VTI and 44% TTI; without 10 cells around the sources: as full storage).
+  Nothing is computed differently.
 - `AcousticVRZ3D` on `impl="eager"`: its C-PML memory fields are kept on the absorbing strips (the
   3-D default it did not follow), its first derivatives take the thin kernels of the other 3-D
   equations, and `b`, `kappa` and `grad b` are made once per run in `prepare_models` instead of at

@@ -161,6 +161,24 @@ def test_frozen_full_and_bs_match_eager(cls, dev):
 
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
+def test_boundary_saving_away_from_the_source(cls, dev, monkeypatch):
+    """On a larger grid the source cells carry a delta error of up to tens of
+    percent (docs/api/equations/acoustic_vti.md); outside them boundary saving
+    follows full storage (measured: at most 2.2e-2)."""
+    monkeypatch.setitem(globals(), "SHAPE", (200, 240))
+    monkeypatch.setitem(globals(), "NT", 400)
+    _, gf = _run(cls, "c", Full(), "adjoint", dev=dev)
+    with pytest.warns(UserWarning, match="around each source is not reliable"):
+        _, gb = _run(cls, "c", BoundarySaving(storage="gpu"), "adjoint", dev=dev)
+    sx, sz = _geometry()[0][0]
+    z, x = np.ogrid[:SHAPE[0], :SHAPE[1]]
+    away = torch.tensor((z - sz) ** 2 + (x - sx) ** 2 > 10 ** 2)
+    for k in gf:
+        assert _rel(gb[k] * away, gf[k] * away) < 5e-2, (k, _rel(gb[k] * away, gf[k] * away))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("cls", [AcousticVTI, AcousticTTI])
 @pytest.mark.parametrize("s_gradient", ["adjoint", "frozen"])
 def test_boundary_saving_reproduces_full(cls, s_gradient, dev):
     _, gf = _run(cls, "c", Full(), s_gradient, dev=dev)

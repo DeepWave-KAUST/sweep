@@ -155,7 +155,7 @@ class _QPBorn(SecondOrderEquation):
                        checkpoint=False):
         """impl='c' returns the reflectivity gradient only: the background
         models' and the wavelet's need the background adjoint."""
-        _vti.refuse_boundary_saving(self, boundary_saving, boundary_dtype)
+        _vti.refuse_boundary_saving(self, boundary_saving, boundary_dtype, model_grad_mask)
         asked = [n for n, g in zip(self.models, model_grad_mask) if g and n != "mp"]
         if wavelet_grad:
             asked.insert(0, "wavelet")

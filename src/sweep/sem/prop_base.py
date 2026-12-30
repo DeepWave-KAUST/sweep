@@ -2662,6 +2662,9 @@ class PropSEM:
         gradients it returns are divided by it again (:mod:`.backward_scale`):
         exact, and it keeps the float32 sums of the moduli gradients -- per
         pascal, ~1e-34 under a unit wavelet -- above the flush to zero."""
+        from sweep.initial_state import refuse_state_keys
+        refuse_state_keys(kw, "PropSEM", instead="Use the finite-difference PropTorch(..., "
+                          "impl='eager'), the one backend that starts from a given state.")
         scale = BackwardScale() if torch.is_grad_enabled() else None
         if scale is not None:
             wavelet, sources, receivers, models = (

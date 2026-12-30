@@ -167,9 +167,37 @@ coefficients themselves, in every mode the imaging terms near the CPML):
   frame -- the absorbing pad plus $M+1$ cells of the physical box, all four
   faces, corners included (`cuda_layout.boundary_frame`) -- and rebuilds $P$
   in the deep interior by reverse stepping; fp32 / fp16 / bf16 on gpu, cpu or
-  disk (int8 is refused, see below). In `'adjoint'` and `'frozen'` mode it
-  reproduces the full-storage gradient to $\le$2e-4 (fp32); `'exact'` is refused.
+  disk (int8 is refused, see below). `'exact'` is refused.
+  In fp32 its gradient differs from full storage mainly in the few cells around
+  each source, see the next section.
 * No checkpointing, no domain decomposition, no free surface.
+
+#### Boundary saving and the source cells
+
+$\nabla P$ vanishes at the source, so there its direction, and with it $S_n$ and
+the imaging of $\varepsilon$, $\delta$ and $\theta$, is decided by the round-off
+of the reconstructed field. In fp64 the two storages agree. In fp32, on a layered model (281 x 1361,
+4 shots, 1600 steps, a reflection residual), relative to an fp64 eager gradient
+(whole grid, then without the 10 cells around each source):
+
+| gradient | VTI full | VTI boundary saving | TTI full | TTI boundary saving |
+| --- | --- | --- | --- | --- |
+| $V$, whole grid | 1.1 % | 1.2 % | 1.0 % | 1.0 % |
+| $\varepsilon$, whole grid | 1.4 % | 2.2 % | 2.1 % | 9.1 % |
+| $\delta$, whole grid | 1.5 % | 12 % | 8.9 % | 44 % |
+| $\theta$, whole grid | | | 9.2 % | 29 % |
+| $V$, away from the sources | 1.5 % | 1.5 % | 1.4 % | 1.4 % |
+| $\varepsilon$, away from the sources | 3.4 % | 3.4 % | 2.1 % | 2.1 % |
+| $\delta$, away from the sources | 1.4 % | 1.4 % | 2.5 % | 2.5 % |
+| $\theta$, away from the sources | | | 1.7 % | 1.7 % |
+
+Away from the sources the two storages are equally close to fp64; what is left
+there is the conditioning of `'adjoint'` itself. Where the misfit is the data
+themselves (no residual), the gradient outside the source cells is very small
+and boundary saving moves it by up to 4 % (320 x 320, 400 steps). So mask the
+gradient around the sources, as FWI usually does, before it updates
+$\varepsilon$, $\delta$ or $\theta$. The propagator warns once per
+equation when one of these gradients is wanted.
 
 Measured against eager on V100 (canonical 48 x 56 and 72 x 90 / 420 steps,
 orders 4 and 8, $\varepsilon \gtrless \delta$, VTI and TTI): records 1e-6-2e-4
