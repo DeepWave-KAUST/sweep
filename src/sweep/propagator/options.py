@@ -570,9 +570,12 @@ class Full:
 class BoundarySaving(BoundaryOptions):
     """Reconstruct the forward wavefield from saved boundary values.
 
-    On impl='c' the gradient matches ``Full()`` to rounding.  On impl='eager'
-    and PropJax it does too, except on the outermost ``M`` to ``M + 1`` cells
-    next to an absorbing face (``M = spatial_order // 2``); pass
+    On impl='c' the gradient matches ``Full()`` to rounding.  So it does for the
+    first-order equations on impl='eager', but for the gradients other than
+    ``vp``'s on the outermost line of the bottom and far sides (about 1 % off
+    with a 10-cell PML, 0.1 % with 20).  For the second-order equations on
+    impl='eager' and on PropJax it does too, except on the outermost ``M`` to
+    ``M + 1`` cells next to an absorbing face (``M = spatial_order // 2``); pass
     ``boundary_buffer=M + 1`` to the propagator to remove that error.  See
     "Boundary saving next to the PML" in docs/user-guide/memory.md.
     """

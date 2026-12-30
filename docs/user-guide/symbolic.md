@@ -160,7 +160,7 @@ Some limits:
 - In 3-D the first derivatives are `torch.gradient`, second order in space
   whatever `spatial_order`, as the CPML terms of `Acoustic3D` are.
 - With `BoundarySaving()`, the gradient differs from `Full()`'s in the
-  outermost `M` cells next to an absorbing face, as for every equation (see
+  outermost `M` cells next to an absorbing face, as for every second-order equation (see
   [Boundary saving next to the PML](memory.md#bs-near-pml)). A model derivative reads the PML cells, so there the
   `rho` gradient is about 1e-3 off (7e-4 in the test).
 

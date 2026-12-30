@@ -1,6 +1,6 @@
 from .base import FirstOrderEquation
 from ._cpml import cpml_update
-from ._invariants import once
+from ._invariants import at_half_step, once
 from ._halo_wall import halo_wall
 from .cuda_layout import CUDALayoutSpec, history_fields, record_multi
 
@@ -217,6 +217,7 @@ def step(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
          return_gradients=False,
          invariants=None,
          halo_keep=None,
+         half=None,
          ):
     """One leapfrog step: :func:`velocity_substep`, then :func:`stress_substep`
     (``Elastic.interior_substeps`` reuses the two halves).  ``halo_keep``
@@ -234,7 +235,7 @@ def step(vx, vy, vz, sxx, syy, szz, sxy, sxz, syz,
                               rho=rho, dt=dt, pd=pd, pml=pml,
                               free_surface=free_surface, invariants=invariants)
     fields = list(fields)
-    fields[0:3] = halo_wall(halo_keep, *fields[0:3])
+    fields[0:3] = at_half_step(half, *halo_wall(halo_keep, *fields[0:3]))
     out = list(stress_substep(*fields, lame_lambda=lame_lambda, lame_mu=lame_mu, dt=dt, pd=pd, pml=pml,
                               free_surface=free_surface,
                               return_gradients=return_gradients, invariants=invariants))
@@ -389,6 +390,8 @@ class Elastic(FirstOrderEquation):
             halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
+
+    HALF_STEP_FIELDS = (0, 1, 2)  # what func(half=...) takes: see _invariants.at_half_step
 
     def interior_substeps(self):
         """The leapfrog as two reversible sub-steps, REUSING the

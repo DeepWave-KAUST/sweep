@@ -29,13 +29,16 @@ reconstruction cannot rebuild: for 'substep' the outermost cell (its half-grid
 values sit in the PML), for 'swap2nd' the cells ``d(a psi)`` reaches
 (``_memory_reach``); and each sub-step's fields are restored as soon as it is
 inverted.  The reconstructed state is then exact across the physical box, and
-the gradient matches the full tape everywhere but the outermost ``M`` cells
-(``M + 1`` for ``Acoustic1st`` and ``ElasticVRR``) next to an absorbing face:
+the gradient matches the full tape everywhere but next to an absorbing face:
 the step is re-run under autograd from a state whose CPML memory is zero and
-whose PML cells beyond the ring are not rebuilt, so the model derivative of
-those cells reads wrong CPML memory, wrong sub-step values in the PML part of
-the ring and, for ``AcousticVRR``'s velocity-gradient term, cells beyond the
-ring.  The CUDA backward has no such error: it images from the saved full-step
+whose PML cells beyond the ring are not rebuilt.  For 'substep' the re-run takes
+the first sub-step's fields from the state after the step, which the backward
+has (``_invariants.at_half_step``), so ``vp``'s gradient is right on every cell;
+only the outermost cell of the high sides, whose half-grid values read CPML
+memory, keeps a small error in the other models (about 1e-2 with a 10-cell PML,
+falling with the cube of its width).  For 'swap2nd' the model derivative of the
+outermost ``M`` cells reads wrong CPML memory and, for ``AcousticVRR``'s
+velocity-gradient term, cells beyond the ring.  The CUDA backward has no such error: it images from the saved full-step
 fields and never reads the CPML memory.  The default keeps the error; a sigma=0
 ``boundary_buffer`` of ``M + 1`` cells moves it onto buffer cells, whose
 gradient is cropped (docs: "Boundary saving next to the PML").
@@ -46,6 +49,7 @@ Memory: ``O(nt * halo * perimeter)`` instead of ``O(nt * Ncells * nfields)``.
 import math
 import os
 import tempfile
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -467,7 +471,7 @@ class ReconState:
     reconstruction stay there wherever ``storage`` keeps the rows."""
 
     __slots__ = ("frame", "rings", "checked", "store_dtype", "ring_shapes",
-                 "shots", "ring_sizes", "stride", "pad", "rows", "decoded", "zero")
+                 "shots", "ring_sizes", "stride", "pad", "rows", "decoded", "zero", "half")
 
     def __init__(self, nt, rings, shape, n_ring_fields, store_dtype, device,
                  storage="gpu", compute_dtype=torch.float32, field_shapes=None,
@@ -506,6 +510,7 @@ class ReconState:
             parts = [(n, _STORE_DTYPE[store_dtype])]
         self.rows = _ring_rows(storage, nt + 1, parts, device, **storage_options)
         self.decoded = {}
+        self.half = None              # the first half step's fields, for the re-run (at_half_step)
 
 
 # torch < 2.0 has no untyped_storage(); its storage() is the same buffer.
@@ -612,12 +617,14 @@ def _memory_reach(func, wavefield, models, dt, h, cpml_indices, fields, ndim, of
 
 
 def _substep_restore_plan(substeps, wavefield, models, dt, h, ring_fields):
-    """For each forward sub-step, the ring positions (into ``ring_fields``)
-    the reverse pass restores right after inverting it: the fields that
+    """``(plan, first_half)``.  ``plan``: for each forward sub-step, the ring
+    positions (into ``ring_fields``) the reverse pass restores right after inverting it: the fields that
     sub-step is the FIRST to write.  Inverting it yields their step-input
     values, which the next inverted sub-step reads -- in the ring too, where
     the CPML-free inverse cannot rebuild them (the CUDA backward restores
-    between its stress and velocity halves the same way).  Found once per
+    between its stress and velocity halves the same way).  ``first_half``: the
+    state slots only the first of several sub-steps writes (the velocities of a
+    velocity-stress scheme), see ``_invariants.at_half_step``.  Found once per
     rollout by running each sub-step on a seeded random state."""
     gen = {}
 
@@ -626,14 +633,17 @@ def _substep_restore_plan(substeps, wavefield, models, dt, h, ring_fields):
         return torch.randn(w.shape, dtype=w.dtype, device=w.device, generator=g)
 
     probe = [randn(w) for w in wavefield]
-    first = {}
+    first, again = {}, set()
     with torch.no_grad():
         for k, ss in enumerate(substeps):
             out = ss([p.clone() for p in probe], models, dt, h)
             for j, f in enumerate(ring_fields):
-                if j not in first and not torch.equal(out[f], probe[f]):
-                    first[j] = k
-    return [[j for j in sorted(first) if first[j] == k] for k in range(len(substeps))]
+                if not torch.equal(out[f], probe[f]):
+                    if j in first:
+                        again.add(j)
+                    first.setdefault(j, k)
+    plan = [[j for j in sorted(first) if first[j] == k] for k in range(len(substeps))]
+    return plan, tuple(ring_fields[j] for j in plan[0] if j not in again) if len(plan) > 1 else ()
 
 
 @register_reverse_driver("substep")
@@ -642,7 +652,8 @@ def _reconstruct_substep(frame, cfg, st, step, time_index, zero):
     Reverse: SUBTRACT source, zero CPML memory, then invert the leapfrog EXACTLY by
     composing the forward sub-steps (``cfg['substeps']``, built once / compiled if
     use_compile) in REVERSE order at -dt, restoring each field's saved ring as
-    soon as the sub-step that writes it is inverted (``cfg['substep_restore']``)."""
+    soon as the sub-step that writes it is inverted (``cfg['substep_restore']``).
+    ``st.half`` gets the first sub-step's fields, for the re-run (``at_half_step``)."""
     dt, h, models = cfg["dt"], cfg["h"], cfg["models"]
     cpml_idx, ring_fields = cfg["cpml_indices"], cfg["ring_fields"]
     plan = cfg["substep_restore"]
@@ -655,6 +666,7 @@ def _reconstruct_substep(frame, cfg, st, step, time_index, zero):
     for c in cpml_idx:
         frame_in[c] = zero[c]
     state = frame_in
+    st.half = tuple(frame_in[f] for f in cfg["first_half"]) or None
     for k in reversed(range(len(cfg["substeps"]))):
         state = list(cfg["substeps"][k](state, models, -dt, h))
         for j in plan[k]:
@@ -835,6 +847,8 @@ class _BoundarySaveStep(torch.autograd.Function):
         # or whose gradient a registered condition replaces, are excluded and
         # returned as None.
         S_i_rg = [t.detach().requires_grad_(True) for t in S_i]
+        half = {} if st.half is None else {"half": st.half}
+        st.half = None
         model_flags = _model_flags(cfg, models)
         models_rg = [m.detach().requires_grad_(f) for m, f in zip(models, model_flags)]
         # Registered imaging conditions read the adjoint of the step's output
@@ -842,7 +856,7 @@ class _BoundarySaveStep(torch.autograd.Function):
         # whose inner uses of its outputs autograd does not see.
         rerun = cfg["func_plain"] if hooks is not None else func
         with torch.enable_grad():
-            out_rg = rerun(S_i_rg, models_rg, dt, h, None)
+            out_rg = rerun(S_i_rg, models_rg, dt, h, None, **half)
 
         # One-time self-check (first backward step only): does the reverse driver
         # actually invert the step?  `out_rg` = func(reconstructed S_i) must
@@ -961,7 +975,8 @@ def _hooked_steps_backward(cfg, frame, rows, models_rg, model_flags, samples, sa
         sample = samples[j].detach().requires_grad_(sample_flags[j])
         with torch.enable_grad():
             out, column = cfg["step_one"](tuple(z), tuple(models_rg), cfg["dt"], cfg["h"], sample,
-                                          cfg["source_args"], cfg["receiver_args"])
+                                          cfg["source_args"], cfg["receiver_args"],
+                                          recon[j + 1] if j + 1 < k else frame)
         if j == k - 1 and cfg.get("self_check") and not st.checked:
             st.checked = True
             # the last step re-run from its reconstructed input, its source in
@@ -1067,7 +1082,7 @@ class _BoundarySaveSteps(torch.autograd.Function):
             st.frame = list(recon[0])
             z0 = [t.detach().requires_grad_(True) for t in recon[0]]
             with torch.enable_grad():
-                out, block = cfg["steps_bwd"](tuple(z0), tuple(recon[1:]), tuple(models_rg), cfg["dt"],
+                out, block = cfg["steps_bwd"](tuple(z0), recon, tuple(frame), tuple(models_rg), cfg["dt"],
                                               cfg["h"], tuple(samples_rg), cfg["source_args"],
                                               cfg["receiver_args"])
         if cfg.get("self_check") and not st.checked:
@@ -1229,11 +1244,19 @@ class _EagerBoundarySavingMixin:
             [self._grouped(ss) for ss in self.equation.interior_substeps()]
             if reverse_mode == "substep" else None
         )
-        substep_restore = (
+        substep_restore, first_half = (
             _substep_restore_plan(substeps_plain, wavefield, runtime_models, self.dt,
                                   self._equation_spacing, ring_fields)
-            if reverse_mode == "substep" else None
+            if reverse_mode == "substep" else (None, ())
         )
+        # The equation says it takes them, as slots of its state (at_half_step).
+        declared = self._half_step_slots()
+        if first_half != declared:
+            if declared:
+                warnings.warn(f"{type(self.equation).__name__} on a grid of {tuple(self.shape)}: its sub-steps first "
+                              f"write the state's fields {first_half}, HALF_STEP_FIELDS says {declared}; boundary "
+                              "saving's gradient is less accurate on the outermost cells", RuntimeWarning, stacklevel=2)
+            first_half = ()
 
         # Constant per-step config; step/time_index pass to apply() as args.
         base_cfg = {
@@ -1247,6 +1270,7 @@ class _EagerBoundarySavingMixin:
             "self_check": getattr(self, "_eager_bs_self_check", True),
             "check_tol": getattr(self, "_eager_bs_check_tol", 1e-2),
             "func": bs_func, "substeps": bs_substeps, "substep_restore": substep_restore,
+            "first_half": first_half,
             # The forward's first steps run uncompiled (see _SettledSteps); the
             # reverse pass passes the same flags every step and compiles once.
             "func_plain": bs_plain, "substeps_plain": substeps_plain, "settled": _SettledSteps(),
@@ -1278,6 +1302,8 @@ class _EagerBoundarySavingMixin:
         specs = tuple(zip(rings, (tuple(s) for s in state.ring_shapes), state.ring_sizes))
         stride = state.stride
 
+        half = cfg["first_half"]
+
         def steps_fwd(fields, models, dt, h, samples, source, receivers, pad):
             """A step from ``fields`` per sample, in one graph, each step's ring
             row taken after its source goes in (as ``_BoundarySaveStep`` takes
@@ -1298,22 +1324,32 @@ class _EagerBoundarySavingMixin:
                 fields = out
             return tuple(fields), torch.stack(columns, dim=1), torch.stack(rows), tuple(kept[:-len(fields)])
 
-        def steps_bwd(z0, recon, models, dt, h, samples, source, receivers):
-            """The steps again for autograd, step ``i > 0`` from its
-            reconstructed input ``recon[i - 1]`` (``_at_state``)."""
+        def after_half(states, frame, i):
+            """The first half step's results in step ``i`` (``at_half_step``;
+            None: the equation does not take them): the fields after the step,
+            its source in, which ``step`` takes out."""
+            after = states[i + 1] if i + 1 < len(states) else frame
+            return tuple(after[f].detach() for f in half) or None
+
+        def steps_bwd(z0, recon, frame, models, dt, h, samples, source, receivers):
+            """The steps again for autograd, step ``i`` from its reconstructed
+            input ``recon[i]`` (``steps_rev``; ``_at_state``), the first from
+            ``z0``, which has the same values."""
             z, columns = tuple(z0), []
             for i, sample in enumerate(samples):
                 if i:
-                    z = tuple(_at_state(a, s) for a, s in zip(z, recon[i - 1]))
-                z = tuple(step(*z, *models, dt, h, None, source=(sample, *source)))
+                    z = tuple(_at_state(a, s) for a, s in zip(z, recon[i]))
+                z = tuple(step(*z, *models, dt, h, None, source=(sample, *source),
+                               half=after_half(recon, frame, i)))
                 columns.append(_record_column(z, at, *receivers))
             return z, torch.stack(columns, dim=1)
 
-        def step_one(z, models, dt, h, sample, source, receivers):
+        def step_one(z, models, dt, h, sample, source, receivers, after):
             """One step for autograd, its source in, and its record column:
             run uncompiled by the k-step backward with registered imaging
             conditions (``_hooked_steps_backward``)."""
-            out = tuple(step(*z, *models, dt, h, None, source=(sample, *source)))
+            out = tuple(step(*z, *models, dt, h, None, source=(sample, *source),
+                             half=after_half((), after, 0)))
             return out, _record_column(out, at, *receivers)
 
         if cfg["reverse"] == "swap2nd":
@@ -1393,7 +1429,8 @@ class _EagerBoundarySavingMixin:
             x, columns = tuple(z), []
             for i, sample in enumerate(samples):
                 x = tuple(_at_state(a, s) for a, s in zip(x, recon[i]))
-                x = tuple(step(*x, *models, dt, h, None, source=(sample, *source)))
+                x = tuple(step(*x, *models, dt, h, None, source=(sample, *source),
+                               half=after_half(recon, z, i)))
                 columns.append(_record_column(x, at, *receivers))
             return recon, x, torch.stack(columns, dim=1)
 
@@ -1417,7 +1454,7 @@ class _EagerBoundarySavingMixin:
         wall = halo_wall_slots(equation, self.wavefield_names, self._strips)
         if not wall:
             return fn
-        return lambda wavefields, *args: apply_halo_wall(equation, wall, fn(wavefields, *args))
+        return lambda wavefields, *args, **kw: apply_halo_wall(equation, wall, fn(wavefields, *args, **kw))
 
     def _grouped(self, fn):
         """``fn(wavefields, *args)`` on the flat eager state, its strip-held
@@ -1429,8 +1466,8 @@ class _EagerBoundarySavingMixin:
         # bound method held in a closure.
         call, obj = getattr(fn, "__func__", fn), getattr(fn, "__self__", None)
         if obj is None:
-            return lambda wavefields, *args: strips.flatten(call(strips.group(wavefields), *args))
-        return lambda wavefields, *args: strips.flatten(call(obj, strips.group(wavefields), *args))
+            return lambda wavefields, *args, **kw: strips.flatten(call(strips.group(wavefields), *args, **kw))
+        return lambda wavefields, *args, **kw: strips.flatten(call(obj, strips.group(wavefields), *args, **kw))
 
     def _rollout_eager_bs(self, wavefield, runtime_models, wavelet_steps, src, rec,
                           receivers, nt, adj, hooks=None):

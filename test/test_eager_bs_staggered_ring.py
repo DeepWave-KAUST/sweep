@@ -35,7 +35,7 @@ import pytest
 import torch
 
 from conftest import requires_compile, ricker
-from sweep.equations import Acoustic, Acoustic1st, AcousticVRR, Elastic
+from sweep.equations import Acoustic, Acoustic1st, AcousticVRR, DASMu, Elastic, ElasticBorn, ElasticVRR
 from sweep.propagator._ring_geometry import memory_reach, ring_inner_cells
 from sweep.propagator.options import BoundaryOptions, EagerOptions, MemoryOptions
 from sweep.propagator.torch import PropTorch
@@ -76,6 +76,13 @@ def _models(kind):
     if kind == "vrr":
         r = np.full(SHAPE, 1e-4, np.float32)
         return [true_vp, r, r], [vp, r, r]
+    if kind == "elastic_vrr":
+        r = np.full(SHAPE, 1e-5, np.float32)
+        return [true_vp, true_vp / 1.73, r, r, r, r], [vp, vp / 1.73, r, r, r, r]
+    if kind == "born":
+        bg, up = [vp, vp / 1.73, rho], np.ones(SHAPE, np.float32)
+        return ([*bg, true_vp - vp + 20 * up, (true_vp - vp) / 1.73 + 10 * up, 0 * up],
+                [*bg, 15 * up, 8 * up, 5 * up])
     return [true_vp, true_vp / 1.73, rho], [vp, vp / 1.73, rho]
 
 
@@ -93,12 +100,12 @@ def _interior_error(g_ref, g):
     return float(np.abs(g - g_ref)[inner].max() / np.abs(g_ref).max())
 
 
-def _eager_grads(cfg, memory, init_m, obs, w, src, rec, eager=None):
+def _eager_grads(cfg, memory, init_m, obs, w, src, rec, eager=None, nt=NT):
     eq = cfg["cls"](spatial_order=SO, device="cpu", backend="torch")
     prop = PropTorch(eq, impl="eager", eager_options=eager or EagerOptions(use_compile=False),
                      memory=memory, shape=SHAPE, dev="cpu", dh=DH, dt=DT,
-                     source_type=cfg["st"], receiver_type=cfg["rt"], abcn=ABCN,
-                     pml_type=eq.default_pml_type, free_surface=cfg["fs"], nt=NT, B=1)
+                     source_type=cfg["st"], receiver_type=cfg["rt"], abcn=cfg.get("abcn", ABCN),
+                     pml_type=eq.default_pml_type, free_surface=cfg["fs"], nt=nt, B=1)
     ms = [torch.tensor(a, requires_grad=True) for a in init_m]
     out = prop(w, src.copy(), rec.copy(), models=ms)
     if obs is None:
@@ -138,6 +145,124 @@ def test_eager_boundary_saving_steps_per_call_interior_matches_full_tape(monkeyp
     import sweep.propagator._eager_boundary_saving as EBS
     monkeypatch.setattr(EBS, "FUSED_BS_BACKWARD", fused)
     _check_eager(name, EagerOptions(use_compile=True, compile_backend="aot_eager", steps_per_call=4))
+
+
+def _outer_line_errors(g_ref, g):
+    """Relative error of each outermost line (3-D: plane) of cells, the cells it
+    shares with another one left out."""
+    g_ref, g = np.asarray(g_ref, np.float64), np.asarray(g, np.float64)
+    errors = {}
+    for axis in range(g.ndim):
+        for side, at in (("low", 0), ("high", -1)):
+            i = tuple(at if a == axis else slice(INSET, -INSET) for a in range(g.ndim))
+            ref = np.linalg.norm(g_ref[i])
+            if ref:
+                errors[f"{side} side of axis {axis}"] = float(np.linalg.norm((g - g_ref)[i]) / ref)
+    return errors
+
+
+def _symbolic_acoustic1st(**kwargs):
+    """Acoustic1st written with sweep.symbolic."""
+    from sweep.symbolic import PDE, Eq, Field, Model
+    vp, rho = Model("vp"), Model("rho")
+    p = Field("p", time_order=1, source=True, receiver=True)
+    vx, vz = (Field(f"v{a}", time_order=1, stagger=f"-{a}") for a in "xz")
+    pde = PDE([Eq(vz.dt, -p.dz / rho), Eq(vx.dt, -p.dx / rho), Eq(p.dt, -rho * vp**2 * (vx.dx + vz.dz))],
+              name="SymAcoustic1stRing")
+    return pde.build(2)(**kwargs)
+
+
+STRESS, STRESS3 = ["sxx", "szz"], ["sxx", "syy", "szz"]
+OUTER = {
+    "acoustic1st": dict(cls=Acoustic1st, st=["p"], rt=["p"], kind="acoustic1st"),
+    "symbolic": dict(cls=_symbolic_acoustic1st, st=["p"], rt=["p"], kind="acoustic1st"),
+    "elastic": dict(cls=Elastic, st=STRESS, rt=["vx", "vz"], kind="elastic"),
+    "elastic_fs": dict(cls=Elastic, st=STRESS, rt=["vx", "vz"], kind="elastic", fs=True),
+    "elastic_born": dict(cls=ElasticBorn, st=STRESS, rt=["svx", "svz"], kind="born"),
+    "elastic_vrr": dict(cls=ElasticVRR, st=STRESS, rt=["px", "pz"], kind="elastic_vrr"),
+    "dasmu": dict(cls=DASMu, st=STRESS, rt=["exx", "ezz", "exz"], kind="elastic"),
+}
+
+
+def _outer_errors(cfg, abcn, eager=None, nt=600, fm=2.5):
+    """Each model's ``_outer_line_errors`` against the full tape."""
+    true_m, init_m = _models(cfg["kind"])
+    cfg = {"fs": False, "abcn": abcn, **cfg}
+    w = torch.tensor(ricker(nt, DT, fm=fm, delay=1.0 / fm))
+    src, rec = _geometry()
+    with torch.no_grad():
+        obs = _eager_grads(cfg, None, true_m, None, w, src, rec, nt=nt)
+    full = _eager_grads(cfg, None, init_m, obs, w, src, rec, eager, nt=nt)
+    bs = _eager_grads(cfg, BOUNDARY, init_m, obs, w, src, rec, eager, nt=nt)
+    return [_outer_line_errors(a, b) for a, b in zip(full, bs)]
+
+
+# The velocity's gradient is at rounding whatever the PML.  The other models' miss
+# the CPML memory the high side's cells read, which falls with the cube of the
+# PML's width: at most 1.3e-2 at 10 cells and 1.6e-3 at 20 (ElasticBorn, drho).
+OUTER_TOL = {10: 2e-2, 20: 2.5e-3}
+VELOCITY = {"elastic_born": (0, 3)}
+
+
+def _check_outer(name, abcn, eager=None):
+    for k, errors in enumerate(_outer_errors(OUTER[name], abcn, eager)):
+        tol = 2e-4 if k in VELOCITY.get(name, (0,)) else OUTER_TOL[abcn]
+        for where, err in errors.items():
+            assert err < tol, f"{name} model {k}, {where}, {abcn}-cell PML: {err:.2e}"
+
+
+@pytest.mark.parametrize("name, abcn", [(name, 20) for name in OUTER] + [("acoustic1st", 10), ("elastic_born", 10)])
+def test_eager_boundary_saving_outermost_cells_at_low_frequency(name, abcn):
+    """The outermost physical cells' model gradient at 2.5 Hz.  Their second
+    half step reads the first one's result in the ring, which the re-run got
+    wrong: the velocity's gradient was 1 to 10 % off there (ElasticVRR: several
+    times the gradient itself), the more the lower the frequency.  It gets that
+    result from the fields after the step now (``_invariants.at_half_step``)."""
+    _check_outer(name, abcn)
+
+
+@requires_compile
+def test_eager_boundary_saving_steps_per_call_outermost_cells(monkeypatch):
+    import sweep.propagator._eager_boundary_saving as EBS
+    monkeypatch.setattr(EBS, "FUSED_BS_BACKWARD", True)
+    _check_outer("elastic_fs", 20, EagerOptions(use_compile=True, compile_backend="aot_eager", steps_per_call=4))
+
+
+def test_eager_boundary_saving_outermost_cells_with_cpml_strips():
+    """Strips move the scattered fields of ElasticBorn in the state: the re-run
+    was not given its half step."""
+    _check_outer("elastic_born", 20, EagerOptions(use_compile=False, cpml_strips=True))
+
+
+@pytest.mark.parametrize("strips", [False, True], ids=["full_grid", "strips"])
+def test_first_order_equations_take_the_first_half_step(strips, monkeypatch):
+    """Every equation boundary saving can run by sub-steps says which fields its
+    ``func(half=...)`` takes, and they are the ones it is given, wherever the
+    layout of the CPML memories puts them in the state."""
+    import sweep.propagator._eager_boundary_saving as EBS
+    from sweep.equations import Acoustic1st3D, DASMu3D, Elastic3D
+    find, found = EBS._substep_restore_plan, []
+
+    def plan(*args):
+        found.append(find(*args)[1])
+        return find(*args)
+
+    monkeypatch.setattr(EBS, "_substep_restore_plan", plan)
+    for cls in (Acoustic1st, Acoustic1st3D, Elastic, Elastic3D, ElasticBorn, ElasticVRR, DASMu, DASMu3D,
+                _symbolic_acoustic1st):
+        eq = cls(spatial_order=SO, device="cpu", backend="torch")
+        shape = (14,) * eq.ndim
+        models = [torch.full(shape, v, requires_grad=True)
+                  for v in (2000.0, 1000.0, 1500.0, 1.0, 1.0, 1.0)[:len(eq.models)]]
+        name = eq.wavefields[0]
+        prop = PropTorch(eq, shape=shape, dh=DH, dt=DT, dev="cpu", source_type=[name], receiver_type=[name], abcn=4,
+                         impl="eager", memory=BOUNDARY, nt=2, B=1,
+                         eager_options=EagerOptions(use_compile=False, cpml_strips=strips))
+        assert (prop._strips is not None) == strips
+        at = np.full((1, 1, eq.ndim), 7)
+        found.clear()
+        prop(torch.ones(2), at.copy(), at.copy(), models=models).sum().backward()
+        assert eq.HALF_STEP_FIELDS and found and set(found) == {prop._half_step_slots()}, f"{cls.__name__}: {found}"
 
 
 @pytest.mark.parametrize("cls, so, reach", [(Acoustic, 4, 2), (Acoustic, 8, 4), (AcousticVRR, 2, 1),
