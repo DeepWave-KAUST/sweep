@@ -73,11 +73,11 @@ def one_thread():
     torch.set_num_threads(n)
 
 
-def _run(eq, memory=Full(), topo=False, fs=True, split=None):
+def _run(eq, memory=Full(), topo=False, fs=True, split=None, **options):
     x = np.arange(SHAPE[1])
     kw = dict(shape=SHAPE, dh=10.0, dt=DT, n_order=4, abcn=8, f_dominant=15.0, dev="cpu",
               dtype=torch.float64, impl="eager", source_type=["sxx", "szz"],
-              receiver_type=["vx", "vz"], free_surface=fs, memory=memory)
+              receiver_type=["vx", "vz"], free_surface=fs, memory=memory, **options)
     if split is not None:
         kw["equation_options"] = {"band_split": split}
     if topo:
@@ -122,6 +122,29 @@ def test_equals_the_full_mesh_step(memory, topo, fs, split):
     assert _rel(r1, r0) < 1e-12
     for a, b in zip(g1, g0):
         assert _rel(a, b) < 1e-12
+
+
+@pytest.mark.parametrize("split", [True, False], ids=["split", "unsplit"])
+@pytest.mark.parametrize("mode", ["full", "rim"])
+def test_boundary_saving_rings_the_elements_the_cpml_reaches(monkeypatch, split, mode):
+    """Unsplit, "the band rows" are every element; the memory ring holds the
+    absorbing layers only (their first element layer in rim mode) all the same,
+    and the gradient is the full tape's."""
+    import sweep.sem.boundary_saving as bsm
+    seen, init = [], bsm.SEMReconState.__init__
+
+    def recording(self, *args, **kw):
+        seen.append(int(kw["elem_idx"].numel()))
+        init(self, *args, **kw)
+
+    monkeypatch.setattr(bsm.SEMReconState, "__init__", recording)
+    _, g1 = _run(ElasticSEM2DDeformed, BoundarySaving(), False, True, split, bs_band_mode=mode)
+    nez, nex, n = 8, 14, 2                         # (25, 41) + 8 absorbing nodes on three sides, order 4
+    assert seen == [nez * nex - (nez - n) * (nex - 2 * n) if mode == "full"
+                    else (nez - n + 1) * (nex - 2 * n + 2) - (nez - n) * (nex - 2 * n)]
+    _, g0 = _oracle(_run, _FullMesh, Full(), False, True)
+    for a, b in zip(g1, g0):
+        assert _rel(a, b) < 1e-9
 
 
 def test_the_split():

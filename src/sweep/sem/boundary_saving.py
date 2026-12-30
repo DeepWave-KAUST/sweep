@@ -805,8 +805,10 @@ def run_boundary_saved(eq, source_spec, wavelet, rec_G, rec_W, dt, nt,
     if elem_fields:
         state0 = eq.init_state(dt, device, dtype)
         if all(specs[f].layout in BAND_LAYOUTS for f in elem_fields):
-            # the fields ARE the band rows (sweep.sem.cpml.band): ring them whole
-            elem_idx = torch.arange(state0[elem_fields[0]].shape[0], device=device)
+            # rows of eq.band_elements (sweep.sem.cpml.band), which on an unsplit
+            # mesh is every element: ring only those the C-PML reaches
+            ring = torch.isin(eq.band_elements.to(device), cpml_ring_elements(eq).to(device))
+            elem_idx = torch.nonzero(ring, as_tuple=False).reshape(-1)
         else:
             elem_idx = cpml_ring_elements(eq)
         elem_trail = tuple(state0[elem_fields[0]].shape[1:])
