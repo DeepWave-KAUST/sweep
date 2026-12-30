@@ -69,6 +69,7 @@ checkpointing supported.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import math
 import numbers
@@ -80,6 +81,7 @@ from .._compile import SettledSteps, compile_or_fallback, init_cuda_before_check
 from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
 from .mesh.conforming import is_conforming
+from .mesh.nodes import mesh_requires_grad
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
 from .backward_scale import BackwardScale, scaled_above
@@ -2661,17 +2663,26 @@ class PropSEM:
         The backward runs on the incoming gradient times a power of two, and the
         gradients it returns are divided by it again (:mod:`.backward_scale`):
         exact, and it keeps the float32 sums of the moduli gradients -- per
-        pascal, ~1e-34 under a unit wavelet -- above the flush to zero."""
+        pascal, ~1e-34 under a unit wavelet -- above the flush to zero.
+        A mesh that requires grad is an input too: the call runs on a copy of it whose
+        tensors are divided as well (:meth:`_scaled_mesh`)."""
         from sweep.initial_state import refuse_state_keys
         refuse_state_keys(kw, "PropSEM", instead="Use the finite-difference PropTorch(..., "
                           "impl='eager'), the one backend that starts from a given state.")
+        in_mesh = mesh_requires_grad(self._mesh)
+        if in_mesh and self._memory == "boundary":
+            raise NotImplementedError(
+                "BoundarySaving() has no gradient in the mesh, whose tensors require grad: "
+                "use memory=Full() or Ckpt(), or detach the mesh for the model gradients "
+                "alone.")
         scale = BackwardScale() if torch.is_grad_enabled() else None
         if scale is not None:
             wavelet, sources, receivers, models = (
                 scale.input(x) for x in (wavelet, sources, receivers, models))
             kw = {k: scale.input(v) for k, v in kw.items()}
         # the CUDA driver calls inside run at this call's scale, not at their own
-        with (scaled_above() if scale is not None else contextlib.nullcontext()):
+        with (scaled_above() if scale is not None else contextlib.nullcontext()), \
+                (self._scaled_mesh(scale) if in_mesh else contextlib.nullcontext()):
             out = self._forward_fields(wavelet, sources, receivers,
                                        models=models, **kw)
         if scale is not None and self._illumination is not None:
@@ -2683,6 +2694,20 @@ class PropSEM:
         seis = self._apply_derived_receivers(
             out, pressure_run=self._pressure_wavelet)
         return seis if scale is None else scale.watch(seis)
+
+    @contextlib.contextmanager
+    def _scaled_mesh(self, scale):
+        """Run on a copy of the mesh whose tensors that require grad are inputs of the call's
+        backward scale. The C-PML profile built on it carries this call's graph, so it is
+        not kept for the next."""
+        mesh = self._mesh
+        self._mesh = copy.copy(mesh)
+        for name, t in vars(mesh).items():
+            object.__setattr__(self._mesh, name, scale.input(t))
+        try:
+            yield
+        finally:
+            self._mesh, self._cpml_key, self._cpml_val = mesh, None, None
 
     def _set_nt(self, wavelet):
         """This call's ``nt``: the wavelet's length, which a ``nt`` given to
