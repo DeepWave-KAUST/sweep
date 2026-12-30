@@ -109,7 +109,7 @@ def s_gradient_aux(equation):
     return [torch.tensor([_S_MODE[equation.s_gradient]], dtype=torch.float32)]
 
 
-def refuse_boundary_saving(equation, boundary_saving, boundary_dtype=None):
+def refuse_boundary_saving(equation, boundary_saving, boundary_dtype=None, model_grad_mask=()):
     """Boundary-saving configurations impl='c' refuses for the qP equations.
 
     * ``s_gradient='exact'``: the exact gradient is ill-conditioned and the
@@ -117,6 +117,9 @@ def refuse_boundary_saving(equation, boundary_saving, boundary_dtype=None):
     * int8 storage: S_n is homogeneous of degree 0 in p, so the quantised
       frame turns into direction errors of the rebuilt field; the gradients
       move by 8-15% away from the source (cos 0.989-0.996), not only near it.
+
+    What it allows gets one warning per equation when the gradient of epsilon,
+    delta or theta is wanted: its values near the source (docs/api/equations/acoustic_vti.md).
     """
     if boundary_saving and equation.s_gradient == "exact":
         raise NotImplementedError(
@@ -129,6 +132,14 @@ def refuse_boundary_saving(equation, boundary_saving, boundary_dtype=None):
             f"{type(equation).__name__} with int8 boundary storage: S_n depends on the direction "
             "of grad p only, so the quantised frame moves the gradients by 8-15% away from the "
             "source. Use storage_dtype='fp32' (or memory=Full()).")
+    wanted = [m for m, g in zip(equation.models, model_grad_mask) if g and m in ("epsilon", "delta", "theta")]
+    if boundary_saving and wanted and not getattr(equation, "_bs_source_warned", False):
+        equation._bs_source_warned = True
+        warnings.warn(
+            f"{type(equation).__name__} with boundary saving: the gradient of {', '.join(wanted)} in the few cells "
+            "around each source is not reliable in float32 (S_n takes its direction from grad p, which "
+            "vanishes there, and the reconstruction's round-off decides it). Mask about 10 cells around the "
+            "sources, or use memory=Full(); beyond them the gradient follows full storage within a few percent.", stacklevel=2)
 
 
 _JAX_QUOTIENT = None
@@ -575,7 +586,7 @@ class AcousticVTI(SecondOrderEquation):
 
     def c_refuse_grads(self, wavelet_grad, model_grad_mask, boundary_saving=False, boundary_dtype=None,
                        checkpoint=False):
-        refuse_boundary_saving(self, boundary_saving, boundary_dtype)
+        refuse_boundary_saving(self, boundary_saving, boundary_dtype, model_grad_mask)
 
 
 def qp_cuda_layout():

@@ -280,4 +280,4 @@ class AcousticTTI(SecondOrderEquation):
 
     def c_refuse_grads(self, wavelet_grad, model_grad_mask, boundary_saving=False, boundary_dtype=None,
                        checkpoint=False):
-        refuse_boundary_saving(self, boundary_saving, boundary_dtype)
+        refuse_boundary_saving(self, boundary_saving, boundary_dtype, model_grad_mask)
