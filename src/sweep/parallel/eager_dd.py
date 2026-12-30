@@ -1135,6 +1135,10 @@ class EagerModelParallel:
     def forward(self, wavelet, sources_global, receivers_global, models=None, **kwargs):
         """This rank's record, ``(B, nt, n_own, len(receiver_type))``, of the
         receivers it owns (:attr:`own_receiver_indices`); differentiable."""
+        from sweep.initial_state import refuse_state_keys
+        refuse_state_keys(kwargs, "eager domain decomposition",
+                          "the state would have to be split over the tiles",
+                          instead="Run on one domain with PropTorch(..., impl='eager').")
         if kwargs.pop("return_wavefield", False):
             raise NotImplementedError("domain decomposition does not return wavefield snapshots")
         if has_tangent(wavelet, *(models or ())):

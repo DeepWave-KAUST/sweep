@@ -122,6 +122,19 @@ def _model_grads(eq, mode):
     return keep
 
 
+def _at_rest(eq):
+    """Whether ``sweep.initial_state.at_rest`` builds a state for the class: a
+    (now, previous) pair of a second-order equation, or fields next to
+    velocities that it can zero."""
+    from sweep.equations.base import SecondOrderEquation
+    from sweep.initial_state import _RATE_ALIASES
+
+    fields = [f for f in eq.field_specs if not f.boundary_related]
+    if isinstance(eq, SecondOrderEquation):
+        return len(fields) == 2
+    return any(a.startswith(_RATE_ALIASES) for f in fields for a in f.aliases)
+
+
 def fd_rows():
     """One dict per FD equation class (aliases merged), in registry order."""
     import torch
@@ -153,6 +166,8 @@ def fd_rows():
             "edge_fs_c": has_c and bool(getattr(eq, "supports_per_edge_free_surface_c", False)),
             "shot_models": bool(getattr(eq, "supports_batched_models", False)),
             "bs_eager": bool(getattr(eq, "supports_boundary_saving_eager", True)),
+            "at_rest": not getattr(eq, "is_curvilinear", False) and _at_rest(eq),
+            "s_exact": getattr(eq, "s_gradient", None) not in (None, "exact"),
             "born": next((b for b in (name + "Born", name.replace("3D", "") + "Born3D")
                           if b in names and b != name), None),
         }
@@ -241,7 +256,12 @@ def fd_overview(rows):
            "- Born / LSRTM: " + born + ".\n"
            "- `BoundarySaving()` on `impl='eager'`: "
            + _only_or_except(rows, lambda r: r["bs_eager"]) + ".\n"
-           "- Per-shot models: " + _only_or_except(rows, lambda r: r["shot_models"]) + "."]
+           "- Per-shot models: " + _only_or_except(rows, lambda r: r["shot_models"]) + ".\n"
+           "- `initial_state=` / `return_final_state=` ([details](propagators.md#initial-state)), "
+           "on `impl='eager'`: " + _only_or_except(rows, lambda r: not r["curvilinear"])
+           + "; the state's gradient needs `s_gradient='exact'` on "
+           + _code_list([r["name"] for r in rows if r["s_exact"]])
+           + ". `at_rest`: " + _only_or_except(rows, lambda r: r["at_rest"]) + "."]
     for title, fam in _family_split(rows):
         body = [[_name_cell(r), _code_list(r["models"]), _mark(r["c"]), _mark(r["fs"]),
                  _topo_cell(r)] for r in fam]

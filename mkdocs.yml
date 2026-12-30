@@ -192,6 +192,7 @@ nav:
               - Topography (irregular FS): notebooks/wavefields/15_wavefield_topography.ipynb
               - Per-edge free surface (4 faces): notebooks/wavefields/24_wavefield_per_edge_free_surface.ipynb
               - Sources and receivers between grid points: notebooks/wavefields/86_wavefield_off_grid_locations.ipynb
+              - Starting from a given wavefield: notebooks/wavefields/114_wavefield_initial_state.ipynb
               - Elastic TTI · 3-D: notebooks/wavefields/27_wavefield_elastic_tti_3d.ipynb
               - Choosing an equation · find and select: notebooks/wavefields/104_choosing_an_equation.ipynb
           - SEM:
@@ -310,6 +311,7 @@ nav:
           - api/propagators/index.md
           - Propagator Options: api/propagators/options.md
           - PropTorch: api/propagators/prop_torch.md
+          - Initial state: api/propagators/initial_state.md
           - PropJax: api/propagators/prop_jax.md
       - Parallel (DD): api/parallel.md
       - Derivative products: api/autodiff.md

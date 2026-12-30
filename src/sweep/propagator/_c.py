@@ -2420,6 +2420,11 @@ class _CompiledPropagator(PropBase, torch.nn.Module):
             models: List of model parameters, float32 ``torch.Tensor``; any
                 other dtype is a ``TypeError`` (the kernels compute in float32).
         """
+        from sweep.initial_state import refuse_state_keys
+        refuse_state_keys(
+            kwargs, "impl='c'",
+            "the compiled drivers start from zero, and their backward has no adjoint of the "
+            "initial state yet")
 
         boundary_saving_config = self._merge_legacy_call_kwargs(
             kwargs, boundary_saving_config)

@@ -467,13 +467,18 @@ class ReconState:
     reconstruction stay there wherever ``storage`` keeps the rows."""
 
     __slots__ = ("frame", "rings", "checked", "store_dtype", "ring_shapes",
-                 "shots", "ring_sizes", "stride", "pad", "rows", "decoded", "zero")
+                 "shots", "ring_sizes", "stride", "pad", "rows", "decoded", "zero",
+                 "initial")
 
     def __init__(self, nt, rings, shape, n_ring_fields, store_dtype, device,
                  storage="gpu", compute_dtype=torch.float32, field_shapes=None,
                  **storage_options):
         device = torch.device(device)
         self.frame = None
+        # The rollout's step-0 input when the caller gave one (sweep.initial_state),
+        # else None: the ring saves only the "now" level, so the reconstruction
+        # cannot give a given "previous" level back on the ring.
+        self.initial = None
         # Reused read-only zero placeholders for the cpml / unpaired field slots in
         # backward, one per field -- one buffer per distinct shape (CPML strips
         # differ) for the whole rollout, not a per-step zeros_like. Matches the
@@ -825,8 +830,12 @@ class _BoundarySaveStep(torch.autograd.Function):
 
         # Reverse-reconstruct S_i (the step input) from frame (= S_{i+1}) via the
         # registered driver — forward physics only; the gradient is autograd below.
-        with torch.no_grad():
-            S_i = _REVERSE_DRIVERS[cfg["reverse"]](frame, cfg, st, i, time_index, st.zero)
+        # Step 0 of a rollout from a given state takes that state as it was.
+        if i == 0 and st.initial is not None:
+            S_i = list(st.initial)
+        else:
+            with torch.no_grad():
+                S_i = _REVERSE_DRIVERS[cfg["reverse"]](frame, cfg, st, i, time_index, st.zero)
         st.frame = S_i
 
         # Re-run the (forward, +dt) step under autograd for input/model grads.
@@ -1214,6 +1223,8 @@ class _EagerBoundarySavingMixin:
                            field_shapes=[tuple(w.shape) for w in wavefield],
                            **getattr(self, "_eager_bs_storage", {}))
         save_step(state, 0, [wavefield[f] for f in ring_fields])
+        if getattr(self, "_initial_state_given", False):
+            state.initial = [w.detach() for w in wavefield]
 
         # Per-step physics callables, built ONCE and reused across every step + in
         # backward.  With use_compile=True the inner step is torch.compile'd; the
@@ -1451,7 +1462,7 @@ class _EagerBoundarySavingMixin:
             hooks.bind(runtime_models, self.dt, self._equation_spacing)
             base_cfg["hooks"] = hooks
             base_cfg["skip_model_grad"] = hooks.skip
-        k = self._resolved_steps_per_call(self._records(runtime_models, wavelet_steps))
+        k = self._resolved_steps_per_call(self._records(runtime_models, wavelet_steps, wavefield))
         if k > 1:
             return self._rollout_eager_bs_steps(state, base_cfg, k, wavefield, runtime_models,
                                                 wavelet_steps, src, rec, receivers, nt, adj)
