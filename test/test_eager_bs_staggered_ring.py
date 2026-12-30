@@ -37,7 +37,7 @@ import torch
 from conftest import requires_compile, ricker
 from sweep.equations import Acoustic, Acoustic1st, AcousticVRR, DASMu, Elastic, ElasticBorn, ElasticVRR
 from sweep.propagator._ring_geometry import memory_reach, ring_inner_cells
-from sweep.propagator.options import BoundaryOptions, EagerOptions, MemoryOptions
+from sweep.propagator.options import BoundaryOptions, CkptOptions, EagerOptions, MemoryOptions
 from sweep.propagator.torch import PropTorch
 
 DT, DH, NT, SO, ABCN = 0.0015, 10.0, 300, 4, 20
@@ -100,16 +100,16 @@ def _interior_error(g_ref, g):
     return float(np.abs(g - g_ref)[inner].max() / np.abs(g_ref).max())
 
 
-def _eager_grads(cfg, memory, init_m, obs, w, src, rec, eager=None, nt=NT):
+def _eager_grads(cfg, memory, init_m, obs, w, src, rec, eager=None, nt=NT, **call):
     eq = cfg["cls"](spatial_order=SO, device="cpu", backend="torch")
     prop = PropTorch(eq, impl="eager", eager_options=eager or EagerOptions(use_compile=False),
                      memory=memory, shape=SHAPE, dev="cpu", dh=DH, dt=DT,
                      source_type=cfg["st"], receiver_type=cfg["rt"], abcn=cfg.get("abcn", ABCN),
                      pml_type=eq.default_pml_type, free_surface=cfg["fs"], nt=nt, B=1)
     ms = [torch.tensor(a, requires_grad=True) for a in init_m]
-    out = prop(w, src.copy(), rec.copy(), models=ms)
+    out = prop(w, src.copy(), rec.copy(), models=ms, **call)
     if obs is None:
-        return out.detach()
+        return out[1] if call.get("return_final_state") else out.detach()
     (out - obs).pow(2).sum().backward()
     return [m.grad for m in ms]
 
@@ -219,6 +219,34 @@ def test_eager_boundary_saving_outermost_cells_at_low_frequency(name, abcn):
     times the gradient itself), the more the lower the frequency.  It gets that
     result from the fields after the step now (``_invariants.at_half_step``)."""
     _check_outer(name, abcn)
+
+
+@pytest.mark.parametrize("name, source", [("acoustic1st", ["p"]), ("elastic", ["vz"]), ("elastic", STRESS)],
+                         ids=["acoustic1st_p", "elastic_vz", "elastic_stress"])
+def test_eager_boundary_saving_outermost_cells_from_a_given_state(name, source):
+    """The same cells when the forward starts from a wavefield that is in them
+    and in the PML, whose backward takes step 0 from that wavefield, against
+    checkpoints.  The source is on the bottom row, in a field of the first half
+    step (``vz``) or of the second.  (``Acoustic1st`` takes a source in ``p``
+    only.)  Two steps, for the first one to count, and forty."""
+    cfg = {"fs": False, "abcn": ABCN, **OUTER[name], "st": source}
+    init_m, before = _models(cfg["kind"])[1], 500
+    (nz, nx), w = SHAPE, torch.tensor(ricker(before, DT, fm=2.5, delay=0.4, scale=1e6))
+    src = np.array([[nx // 2, nz - 1]], dtype=np.int32)
+    rec = np.stack(np.meshgrid(np.arange(0, nx, 3), np.arange(0, nz, 3)), -1).reshape(1, -1, 2).astype(np.int32)
+    with torch.no_grad():
+        state = _eager_grads(cfg, None, init_m, None, w, src, rec, nt=before, return_final_state=True)
+    for f in cfg["cls"](spatial_order=SO, device="cpu", backend="torch").wavefields[:3]:
+        box = state[f].reshape(state[f].shape[-2:])
+        pad = (box.shape[0] - nz) // 2
+        box = box[pad:pad + nz, pad:pad + nx]
+        assert min(float(line.abs().max()) for line in (box[0], box[-1], box[:, 0], box[:, -1])) > 0, f
+    for nt in (2, 40):
+        ckpt, bs = (_eager_grads(cfg, memory, init_m, 0.0, w[300:300 + nt], src, rec, nt=nt, initial_state=state)
+                    for memory in (MemoryOptions(strategy="ckpt", ckpt=CkptOptions(chunks=7)), BOUNDARY))
+        for k, (a, b) in enumerate(zip(ckpt, bs)):
+            for where, err in _outer_line_errors(a, b).items():
+                assert err < (OUTER_TOL[ABCN] if k else 2e-4), f"{name} model {k}, {where}, {nt} steps: {err:.2e}"
 
 
 @requires_compile

@@ -851,6 +851,8 @@ class _BoundarySaveStep(torch.autograd.Function):
         # Reverse-reconstruct S_i (the step input) from frame (= S_{i+1}) via the
         # registered driver — forward physics only; the gradient is autograd below.
         # Step 0 of a rollout from a given state takes that state as it was.
+        # Its half step would come out right without st.half, which only keeps
+        # the re-run's call, and so its compiled graph, that of the other steps.
         if i == 0 and st.initial is not None:
             S_i = list(st.initial)
             st.half = _first_half(frame, cfg, time_index)
