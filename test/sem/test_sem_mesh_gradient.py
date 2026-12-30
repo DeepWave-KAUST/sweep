@@ -3,7 +3,8 @@
 The metric of a mesh built from control nodes that require grad carries their graph into
 the run. ``PropSEM`` returned that gradient times the power of two its backward runs at
 (it divided the models' gradients by it, not the mesh's), boundary saving something else
-altogether, and none of it said so. The eager gradient is held to central differences
+altogether, the CUDA kernels none, or the part of it that runs through the mass, and
+none of it said so. The eager gradient is held to central differences
 here, and what has none is held to refuse.
 """
 from __future__ import annotations
@@ -14,6 +15,7 @@ import pytest
 import torch
 
 import sweep.sem as S
+from sweep.sem.prop_c import C_SUPPORTED, SEMCudaPropagator, sem_c_available
 from sweep.propagator import BoundarySaving, Ckpt, EagerOptions, Full
 from sweep.sem.mesh.quad9 import quad9_from_control_nodes
 
@@ -96,3 +98,40 @@ def test_boundary_saving_refuses_a_mesh_that_requires_grad():
         _run(S.ElasticVSSEM2DDeformed, h, BoundarySaving())
     with torch.no_grad():                 # nothing to refuse: no backward will run
         _run(S.ElasticVSSEM2DDeformed, h, BoundarySaving())
+
+
+needs_c = pytest.mark.skipif(not (torch.cuda.is_available() and sem_c_available()),
+                             reason="needs CUDA + the compiled sweep._C SEM binding")
+
+
+@needs_c
+@pytest.mark.parametrize("cls", C_SUPPORTED, ids=[c.__name__ for c in C_SUPPORTED])
+def test_impl_c_refuses_a_mesh_that_requires_grad(cls):
+    ndim = 3 if "3D" in cls.__name__ else 2
+    n = 17
+    p = S.PropSEM(cls, shape=(n,) * ndim, dh=DH, dt=DT, nt=4, n_order=4, abcn=0,
+                  f_dominant=F0, dev="cuda", impl="c")
+    p.mesh.x_e = p.mesh.x_e.detach().clone().requires_grad_(True)
+    models = [torch.full((n,) * ndim, 1000.0) for _ in p.model_names]
+    point = torch.full((1, 1, ndim), n // 2)
+    with pytest.raises(NotImplementedError, match="impl='c' has no gradient in the mesh"):
+        p(torch.ones(4), point[0], point, models=models)
+
+
+@needs_c
+def test_the_low_level_cuda_propagator_refuses_it_and_no_grad_runs():
+    h = torch.zeros((), requires_grad=True)
+    f32c = dict(dtype=torch.float32, impl="c", device="cuda")
+    with torch.no_grad():
+        out, _ = _run(S.ElasticSEM2DDeformed, h, Full(), **f32c)
+    assert bool(torch.isfinite(out).all()) and float(out.abs().max()) > 0
+
+    p = S.PropSEM(S.ElasticSEM2DDeformed, shape=(NZ, NX), dh=DH, dt=DT, nt=NT, n_order=4,
+                  abcn=8, f_dominant=F0, dev="cuda", impl="c")
+    p.mesh.w_jac = p.mesh.w_jac.detach().clone().requires_grad_(True)
+    eq = p._build_eq([torch.full((NZ, NX), v) for v in (2000.0, 1100.0, 2000.0)])
+    low = SEMCudaPropagator.build(eq, dt=DT, nt=NT, source_xz=[(200.0, 200.0)],
+                                  receiver_xz=[(250.0, 200.0)],
+                                  source_kinds=["force"], source_payloads=[(0.0, 1.0)])
+    with pytest.raises(NotImplementedError, match="impl='c' has no gradient in the mesh"):
+        low.forward(torch.ones(NT))

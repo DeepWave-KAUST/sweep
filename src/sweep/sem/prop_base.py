@@ -81,7 +81,7 @@ from .._compile import SettledSteps, compile_or_fallback, init_cuda_before_check
 from .mesh import MESH_BUILDERS
 from .mesh.hex8 import hex8_layout
 from .mesh.conforming import is_conforming
-from .mesh.nodes import mesh_requires_grad
+from .mesh.nodes import mesh_requires_grad, refuse_c_mesh_gradient
 from .cpml.acoustic import build_cpml
 from .cpml.acoustic3d import build_cpml3d
 from .backward_scale import BackwardScale, scaled_above
@@ -2670,6 +2670,8 @@ class PropSEM:
         refuse_state_keys(kw, "PropSEM", instead="Use the finite-difference PropTorch(..., "
                           "impl='eager'), the one backend that starts from a given state.")
         in_mesh = mesh_requires_grad(self._mesh)
+        if self._use_c:
+            refuse_c_mesh_gradient(self._mesh)
         if in_mesh and self._memory == "boundary":
             raise NotImplementedError(
                 "BoundarySaving() has no gradient in the mesh, whose tensors require grad: "

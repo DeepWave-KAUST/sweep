@@ -51,6 +51,7 @@ import torch
 from .drivers.acoustic3d import (_SEMAcoustic3DCpmlDDC, _AC3D_RINGS,  # noqa: F401
                                  _AC3D_TAPES)
 from .backward_scale import apply_scaled, call_scale
+from .mesh.nodes import refuse_c_mesh_gradient
 from .cdrive import EL_CPML_FIELDS, EL_CPML_TRIPLES, backward_will_run, source_csr, src_wavelets
 from .drivers.acoustic2d import _SEMAcousticCpmlDDC
 from .drivers.elastic2d import _SEMElasticCpmlDDC
@@ -2061,6 +2062,7 @@ class SEMModelParallel:
         gather, one method each, in that order: the refusals have to precede
         every allocation, and the cut check has to precede the first step.
         """
+        refuse_c_mesh_gradient(getattr(eq_g, "mesh", None))
         bs, kind, kind_e = self._bs_knobs(memory, bs_store_dtype,
                                           bs_store_dtype_elem)
         # the strips' consts carry band_edge_idx only when a bf16 / int8 node

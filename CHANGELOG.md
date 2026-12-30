@@ -54,6 +54,10 @@ and this project adheres to
   with the grid spacing by the eager propagator.
 
 ### Fixed
+- `PropSEM`: the gradient in the node positions of a mesh whose tensors require grad (one built from
+  control nodes that do). `impl="eager"` with `Full()` or `Ckpt()` returned it times a power of two and
+  now agrees with central differences; `BoundarySaving()`, and `impl="c"` on every equation, returned
+  none or a wrong one without saying so and now refuse. Model gradients are unchanged.
 - `ElasticSEM2DDeformed` with `impl="eager"` and boundary saving stored its C-PML memory fields on
   every element of a mesh below the size at which the step splits the band off, not only on the
   absorbing layers' elements; `bs_band_mode="rim"` did not shrink them. It now stores the elements

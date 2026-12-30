@@ -76,3 +76,15 @@ def mesh_requires_grad(mesh) -> bool:
     all of them functions of the control nodes) requires grad."""
     return (mesh is not None and torch.is_grad_enabled()
             and any(torch.is_tensor(t) and t.requires_grad for t in vars(mesh).values()))
+
+
+def refuse_c_mesh_gradient(mesh) -> None:
+    """Refuse a mesh that requires grad on the compiled kernels, which take the metric as
+    constants: a backward through them would leave the mesh without a gradient, or with
+    the part of it that runs through the mass alone."""
+    if mesh_requires_grad(mesh):
+        raise NotImplementedError(
+            "impl='c' has no gradient in the mesh, whose tensors require grad (node "
+            "positions, metric): use impl='eager' with memory=Full() or Ckpt() and the "
+            "models given on the GLL nodes, or detach the mesh for the model gradients "
+            "alone.")
