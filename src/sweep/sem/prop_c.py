@@ -20,6 +20,7 @@ import functools
 
 import torch
 
+from .mesh.nodes import refuse_c_mesh_gradient
 from .propagator import SEMPropagator, receiver_gather
 from .equations.acoustic_elastic2d import AcousticElasticSEM2D
 from .equations.acoustic_potential2d import AcousticPotentialSEM2D
@@ -166,6 +167,7 @@ def sem_c_forward_shot_batch(props, wavelet, materials=None, memory=None,
             f"{type(eq).__name__} has no shot-batched impl='c' kernel (only "
             "AcousticPotentialSEM2D, ElasticSHSEM2DDeformed, AcousticElasticSEM2D and "
             "ElasticSEM2DDeformed with a C-PML do); use impl='eager'.")
+    refuse_c_mesh_gradient(eq.mesh)
     _refuse_node_ring_elem_store(eq, bs_store_dtype_elem)
     B = len(props)
     t = lambda x: x.to("cuda", torch.float32)
@@ -980,6 +982,7 @@ class SEMCudaPropagator(SEMPropagator):
         """Record the run's memory knobs on ``self`` (the forward methods read
         them through ``_stamp_bs``) and refuse what this backend cannot do.
         Returns the wavelet as cuda fp32."""
+        refuse_c_mesh_gradient(self.eq.mesh)
         self._assert_memory_supported(memory)
         self._c_memory = memory
         self._c_bs_store = bs_store_dtype

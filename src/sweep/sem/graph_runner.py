@@ -206,9 +206,11 @@ def _graphable_call(prop, memory=None, batch=None):
     from .equations.acoustic_elastic2d import AcousticElasticSEM2D
     from .equations.elastic2d_deformed import ElasticSEM2DDeformed
     from .cdrive import apply_recorded
+    from .mesh.nodes import refuse_c_mesh_gradient
     from .prop_c import _POTENTIAL_2D, _SEMAcousticCpmlC, _SEMElasticCpmlC
 
     eq = prop.eq
+    refuse_c_mesh_gradient(eq.mesh)
     if getattr(eq, "cpml", None) is None:
         raise NotImplementedError(
             "graphed gradients are wired for the C-PML paths; the bare paths are "
