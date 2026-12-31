@@ -30,7 +30,7 @@ from ._elastic_step_core import (
     elastic_stress_substep,
 )
 from ._free_surface import FS_MOD_SXX, MODULUS_SCALE, overwrite_surface_row
-from ._invariants import once
+from ._invariants import at_half_step, once
 from ._halo_wall import halo_wall
 from ._registry import register_equation
 from .elastic import Elastic
@@ -220,7 +220,7 @@ class ElasticBorn(FirstOrderEquation):
 
     _fs_zero_traction = Elastic._fs_zero_traction
 
-    def func(self, wavefields, models, dt, h, b, invariants=None, **kwargs):
+    def func(self, wavefields, models, dt, h, b, invariants=None, half=None, **kwargs):
         models = self._born_models(models)
         kw = self._kw(models, dt, h, b, self.b)
         if invariants is not None:
@@ -231,10 +231,13 @@ class ElasticBorn(FirstOrderEquation):
         # background and scattered alike
         for o in (0, _NF):
             wf[o:o + 2] = halo_wall(keep, *wf[o:o + 2])
+        wf[0], wf[1], wf[_NF], wf[_NF + 1] = at_half_step(half, wf[0], wf[1], wf[_NF], wf[_NF + 1])
         out = self._stress_substep(wf, models, kw)
         for o in (0, _NF):
             out[o + 2:o + 5] = halo_wall(keep, *out[o + 2:o + 5])
         return tuple(out)
+
+    HALF_STEP_FIELDS = (0, 1, _NF, _NF + 1)  # what func(half=...) takes: see _invariants.at_half_step
 
     def interior_substeps(self):
         """The two half-steps of :meth:`func` (background and scattered

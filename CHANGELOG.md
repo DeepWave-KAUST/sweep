@@ -54,6 +54,17 @@ and this project adheres to
   with the grid spacing by the eager propagator.
 
 ### Fixed
+- Boundary saving on `impl="eager"`, first-order equations (`Acoustic1st`, `Elastic`, `ElasticVRR`,
+  `ElasticBorn`, `DASMu`, their 3-D forms and those of `sweep.symbolic`): the model gradient on the
+  outermost line of cells next to an absorbing face was wrong, more so at low frequencies (12.5% for
+  `vp` and 19.3% for `vs` on the bottom row of an elastic Marmousi, 8 shots low-passed at 1.5 Hz).
+  The `vp` gradient is at rounding there now. The other models' are too, but on the bottom and far
+  sides, where up to 1% is left with a 10-cell PML, 0.1% with 20 (`ElasticBorn`: 1.3% and 0.16%).
+  Records are unchanged. The second-order equations and `PropJax` are not changed. A gradient step takes
+  0.90 to 1.00 of the time it took (V100), except `ElasticBorn` at 1024^2 with 4 shots, which takes 1.10:
+  Inductor combines a heavy kernel with two light ones there and launches them with parameters that are
+  slow for it. `EagerOptions(compile_combo_kernels=False)` avoids that (0.92). With 1 shot it takes 0.93,
+  with 8 shots 0.90.
 - `PropSEM`: the gradient in the node positions of a mesh whose tensors require grad (one built from
   control nodes that do). `impl="eager"` with `Full()` or `Ckpt()` returned it times a power of two and
   now agrees with central differences; `BoundarySaving()`, and `impl="c"` on every equation, returned

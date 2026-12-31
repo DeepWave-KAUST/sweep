@@ -28,3 +28,18 @@ def once(invariants, key, compute):
     if value is None:
         value = invariants[key] = compute()
     return value
+
+
+def at_half_step(half, *fields):
+    """The first half step's results ``fields`` (a leapfrog's velocities), as
+    the second half reads them: ``half``'s values, when given, with the gradient
+    still passed to ``fields``.
+
+    The boundary-saving backward re-runs a step from a reconstructed input that
+    is wrong in the PML beyond the saved ring, so it gets these fields wrong in
+    the ring; their right values are the fields after the step, which it has."""
+    if half is None:
+        return fields
+    for f, s in zip(fields, half):
+        f.detach().copy_(s)               # the value alone: autograd's record of f stays
+    return fields

@@ -74,7 +74,7 @@ from sweep.scalars import fd_coefficients
 
 from ._registry import register_equation
 from ._cpml import cpml_update
-from ._invariants import once
+from ._invariants import at_half_step, once
 from ._halo_wall import halo_wall
 
 # Python floats, built here: inside the compiled step Dynamo traces numpy as
@@ -335,6 +335,7 @@ def elastic_vr_step_core(
     free_surface=False,
     invariants=None,
     halo_keep=None,
+    half=None,
 ):
     """One leapfrog step of the Soares & Sacchi 2025 elastic vector
     reflectivity equation on a Virieux SSG.
@@ -374,7 +375,7 @@ def elastic_vr_step_core(
         m_sxxx, m_sxxz, m_szzx, m_szzz, m_sxzx, m_sxzz,
         dt=dt, pd=pd, pml=pml, free_surface=free_surface,
     ))
-    fields[0:2] = halo_wall(halo_keep, *fields[0:2])
+    fields[0:2] = at_half_step(half, *halo_wall(halo_keep, *fields[0:2]))
     out = list(vr_stress_substep(
         *fields,
         coefficients=coefficients,
@@ -556,16 +557,18 @@ class ElasticVRR(FirstOrderEquation):
                 _centered_first_derivative(vs, hx, axis=-1, order=order),
                 _centered_first_derivative(vs, hz, axis=-2, order=order))
 
-    def func(self, wavefields, models, dt, h, b, invariants=None, **kwargs):
+    def func(self, wavefields, models, dt, h, b, invariants=None, half=None, **kwargs):
         free_surface = getattr(self, "free_surface", False)
         out = elastic_vr_step_core(
             *wavefields,
             coefficients=self._coefficients(models, h, invariants),
             dt=dt, h=h, b=b, pd=self.pd, pml=self.b,
             free_surface=free_surface, invariants=invariants,
-            halo_keep=getattr(self, "halo_keep", None),
+            halo_keep=getattr(self, "halo_keep", None), half=half,
         )
         return out
+
+    HALF_STEP_FIELDS = (0, 1)  # what func(half=...) takes: see _invariants.at_half_step
 
     def interior_substeps(self):
         """The leapfrog as two reversible sub-steps, REUSING the

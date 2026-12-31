@@ -159,6 +159,8 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    # Boundary saving falls back to a less accurate gradient with this warning.
+    config.addinivalue_line("filterwarnings", "error:.*HALF_STEP_FIELDS:RuntimeWarning")
     config.addinivalue_line(
         "markers", "slow: long-run gates and long validations; run with --runslow")
 

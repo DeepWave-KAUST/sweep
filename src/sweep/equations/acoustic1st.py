@@ -3,9 +3,9 @@ from .cuda_layout import CUDALayoutSpec, history_fields, record_multi
 from .fields import FieldSpec, ModelSpec, ensure_field_specs
 from ._registry import register_equation
 from ._cpml import cpml_update
-from ._invariants import once
+from ._invariants import at_half_step, once
 
-def step_cpml(p, vx, vz, phix, phiz, psix, psiz, vp, rho, dt, h, b, pd, pml=None, invariants=None):
+def step_cpml(p, vx, vz, phix, phiz, psix, psiz, vp, rho, dt, h, b, pd, pml=None, invariants=None, half=None):
 
     az, bz, azh, bzh, ax, bx, axh, bxh = pml
     # az, bz, dbzdz, ax, bx, dbxdx = b
@@ -20,6 +20,7 @@ def step_cpml(p, vx, vz, phix, phiz, psix, psiz, vp, rho, dt, h, b, pd, pml=None
     p_x, psi_x = cpml_update(p_x, psix, axh, bxh, (p, pd.kxb, pd._spacing["x"]))
     vx = vx - once(invariants, "dt/rho", lambda: dt / rho) * p_x
     # Update p
+    vx, vz = at_half_step(half, vx, vz)
     vx_x = pd.x_forward(vx)
     vz_z = pd.z_forward(vz)
     div_v = 0.
@@ -55,7 +56,7 @@ def step_spml(px, pz, vx, vz, vp, rho, dt, h, b, pd, pml=None, invariants=None):
 
 
 def step_cpml_3d(p, vx, vy, vz, phix, phiy, phiz, psix, psiy, psiz, vp, rho, dt, h, b, pd,
-                 pml=None, invariants=None):
+                 pml=None, invariants=None, half=None):
     """One leapfrog step of the 3-D variable-density acoustic system (cpmls).
 
     The 2-D step_cpml with a y axis: the velocities sit half a cell before the
@@ -79,6 +80,7 @@ def step_cpml_3d(p, vx, vy, vz, phix, phiy, phiz, psix, psiy, psiz, vp, rho, dt,
     p_x, psi_x = cpml_update(p_x, psix, axh, bxh, (p, pd.kxb, pd._spacing["x"]))
     vx = vx - D * p_x
 
+    vx, vy, vz = at_half_step(half, vx, vy, vz)
     vz_z = pd.z_forward(vz)
     vz_z, phiz = cpml_update(vz_z, phiz, az, bz, (vz, pd.kzf, pd._spacing["z"]))
     vy_y = pd.y_forward(vy)
@@ -171,6 +173,8 @@ class Acoustic1st(FirstOrderEquation):
     free_surface_unsupported_reason = (
         "its time step has no free-surface implementation (the top would stay the "
         "edge of the padded array, not a pressure-release surface)")
+
+    HALF_STEP_FIELDS = (1, 2)  # what func(half=...) takes: see _invariants.at_half_step
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch', **kwargs):
         """Build the first-order acoustic equation operator.
@@ -367,6 +371,8 @@ class Acoustic1st3D(FirstOrderEquation):
 
     supports_free_surface = False
     free_surface_unsupported_reason = Acoustic1st.free_surface_unsupported_reason
+
+    HALF_STEP_FIELDS = (1, 2, 3)  # what func(half=...) takes: see _invariants.at_half_step
 
     def __init__(self, spatial_order=4, device='cpu', backend='torch', **kwargs):
         """Build the 3-D first-order acoustic equation operator.

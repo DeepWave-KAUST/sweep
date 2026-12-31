@@ -16,7 +16,7 @@ from .elastic3d import stress_substep as _elastic3d_stress_substep
 from .elastic3d import velocity_substep as _elastic3d_velocity_substep
 from ._elastic_step_core import elastic_stress_substep, elastic_velocity_substep
 from ._cpml import cpml_update
-from ._invariants import once
+from ._invariants import at_half_step, once
 
 
 def _is_torch_tensor(value):
@@ -542,6 +542,7 @@ def step_das_mu_2d(
     free_surface=False,
     invariants=None,
     halo_keep=None,
+    half=None,
 ):
     """One Mu velocity-stress-strain DAS step in 2D.
 
@@ -566,7 +567,7 @@ def step_das_mu_2d(
         m_txzx, m_txzz, **kw))
     # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP);
     # the strains are never differentiated, so they need no wall
-    fields[0:2] = halo_wall(halo_keep, *fields[0:2])
+    fields[0:2] = at_half_step(half, *halo_wall(halo_keep, *fields[0:2]))
     out = list(das_mu_stress_substep_2d(*fields, **kw))
     out[2:5] = halo_wall(halo_keep, *out[2:5])
     return tuple(out)
@@ -645,6 +646,7 @@ def step_das_mu_3d(
     free_surface=False,
     invariants=None,
     halo_keep=None,
+    half=None,
 ):
     """One Mu velocity-stress-strain DAS step in 3D.
 
@@ -670,7 +672,7 @@ def step_das_mu_3d(
         m_syzy, m_syzz, rho=rho, **kw)
     # the grid-edge halo the compiled kernels leave zero (HALO_WALL_IN_STEP)
     fields = list(fields)
-    fields[0:3] = halo_wall(halo_keep, *fields[0:3])
+    fields[0:3] = at_half_step(half, *halo_wall(halo_keep, *fields[0:3]))
     out = list(das_mu_stress_substep_3d(*fields, lame_lambda=lame_lambda, lame_mu=lame_mu, **kw))
     out[3:9] = halo_wall(halo_keep, *out[3:9])
     return tuple(out)
@@ -1327,6 +1329,8 @@ class DASMu(FirstOrderEquation):
             **kwargs,
         )
 
+    HALF_STEP_FIELDS = (0, 1)  # what func(half=...) takes: see _invariants.at_half_step
+
     def interior_substeps(self):
         """The step as two reversible sub-steps, REUSING the halves
         :func:`step_das_mu_2d` (and thus ``func``) is built from: the
@@ -1519,6 +1523,8 @@ class DASMu3D(FirstOrderEquation):
             halo_keep=getattr(self, "halo_keep", None),
             **kwargs,
         )
+
+    HALF_STEP_FIELDS = (0, 1, 2)  # what func(half=...) takes: see _invariants.at_half_step
 
     def interior_substeps(self):
         """The step as two reversible sub-steps, REUSING the halves

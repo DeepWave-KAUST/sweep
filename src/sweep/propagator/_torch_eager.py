@@ -454,14 +454,21 @@ class _PropTorchEager(
             return spacing[0]
         return spacing
 
+    def _half_step_slots(self):
+        """The equation's ``HALF_STEP_FIELDS`` as positions in the eager state, where
+        a strip-held field before them is two."""
+        fields = tuple(getattr(self.equation, "HALF_STEP_FIELDS", ()))
+        return fields if self._strips is None else tuple(self._strips.slots(k)[0] for k in fields)
+
     def _build_step_func(self):
         equation = self.equation
         strips = self._strips
         num_wavefields = len(self.wavefield_names) if strips is None else len(strips)
         source_indices = tuple(self.source_indices)
         wall = halo_wall_slots(equation, self.wavefield_names, strips)
+        first_half = self._half_step_slots()
 
-        def step_func(*flat_args, source=None, invariants=None):
+        def step_func(*flat_args, source=None, invariants=None, half=None):
             wavefields = flat_args[:num_wavefields]
             models = flat_args[num_wavefields:-3]
             dt, h, b = flat_args[-3:]
@@ -469,7 +476,13 @@ class _PropTorchEager(
             # before torch 2.4 cannot call a bound method held in a closure.
             if strips is not None:
                 wavefields = strips.group(wavefields)
-            if invariants is None:
+            if half is not None:
+                # Boundary saving's re-run (at_half_step): the fields ``first_half``
+                # after the step, its source in.
+                half = tuple(scatter_source(t, -source[0].detach(), *source[1:]) if k in source_indices else t
+                             for k, t in zip(first_half, half))
+                out = equation.func(wavefields, models, dt, h, b, half=half)
+            elif invariants is None:
                 out = equation.func(wavefields, models, dt, h, b)
             else:
                 out = equation.func(wavefields, models, dt, h, b, invariants=invariants)
