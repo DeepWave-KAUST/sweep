@@ -668,3 +668,10 @@ def test_dissipative_compiles_in_one_graph():
     assert _rel(d_c, d_ref) <= 1e-6
     for a, b in zip(g_ref, g_c):
         assert _rel(b, a) <= 1e-5
+
+
+def test_the_name_of_the_step_s_argument_is_refused():
+    p, half = Field("p", time_order=1, source=True, receiver=True), Model("half")
+    v = Field("v", time_order=1, stagger="-x")
+    with pytest.raises(ValueError, match="half"):
+        PDE([Eq(v.dt, -p.dx / half), Eq(p.dt, -v.dx)], name="SymHalf").build(2)

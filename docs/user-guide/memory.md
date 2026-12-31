@@ -101,17 +101,38 @@ in host memory already. `PropJax` and the domain-decomposed eager driver refuse 
 
 ## Boundary saving next to the PML (eager and JAX) {#bs-near-pml}
 
-On `impl="c"` boundary saving matches `Full()` to rounding on every cell.  On
-the eager and JAX backends it matches to rounding everywhere except the cells
-next to an absorbing face: the outermost `M` cells (`M = spatial_order // 2`;
-`M + 1` for `Acoustic1st` and `ElasticVRR`).  The backward pass re-runs each
-step under autograd from the reconstructed state, which has no C-PML memory and
-no PML cells beyond the saved ring, so the model derivative of those cells reads
-slightly wrong values.  The CUDA backward images from the saved full-step fields
-and never reads the C-PML memory.
+On `impl="c"` boundary saving matches `Full()` to rounding on every cell.
 
-The default keeps this error.  To make eager or JAX boundary saving exact, pass
-a sigma=0 buffer of `M + 1` cells:
+On `impl="eager"` the first-order equations (`Acoustic1st`, `Elastic`,
+`ElasticVRR`, `ElasticBorn`, `DASMu`, their 3-D forms, and the first-order
+equations of `sweep.symbolic`) match it to rounding on every cell too, but for
+one line: the outermost cells on the bottom and on the far side of each
+horizontal axis.  There the `vp` gradient is at rounding and the gradients of
+the other models are slightly off, less the wider the PML:
+
+| PML | Largest error on that line (`vs`, `rho`) |
+| --- | --- |
+| 10 cells | 1 % (`ElasticBorn` 1.3 %) |
+| 20 cells | 0.1 % (`ElasticBorn` 0.16 %) |
+| 50 cells (2-D) | 0.01 % |
+
+With a PML of about 10 cells, use `Ckpt()` or the `boundary_buffer` below where
+that line matters.
+
+Two cases match to rounding everywhere except the cells next to an absorbing
+face, the outermost `M` cells (`M = spatial_order // 2`; `M + 1` for
+`Acoustic1st` and `ElasticVRR`):
+
+- the second-order equations on `impl="eager"`;
+- every equation on `PropJax`.
+
+There the backward pass re-runs each step from a reconstructed state without the
+C-PML memory and without the PML cells beyond the saved ring, so the model
+derivative of those cells reads slightly wrong values.  The error grows towards
+low frequencies.
+
+The default keeps this error.  To remove it, pass a sigma=0 buffer of `M + 1`
+cells:
 
 ```python
 PropTorch(eq, ..., impl="eager", memory=BoundarySaving(),
@@ -133,14 +154,22 @@ With the buffer:
   the buffer or `Ckpt()`.
 
 ??? note "Measured: the size of the error and its effect on an inversion"
-    The error is small for most equations and large for `AcousticVRR`.  Measured
-    against the gradient on the outermost ring of cells itself (fp64, order 4):
+    The error on the outermost line of cells, relative to the gradient on that
+    line (order 4, float32, 50 x 90 cells of 12.5 m, a 30-cell PML unless
+    noted; the range is over the sides):
 
-    | Equation | Error on the outermost ring |
-    | --- | --- |
-    | `AcousticVRR` (`vp`) | 66 % |
-    | `ElasticVRR` (`vp`, `vs`) | 5-7 % |
-    | The other equations with eager boundary saving | 0.01-0.3 % |
+    | Equation | 2.5 Hz | 10 Hz |
+    | --- | --- | --- |
+    | `Acoustic`, eager | 0.6-0.7 % (0.6-5 % on 32 x 40 cells with a 20-cell PML) | 0.04-0.2 % |
+    | `AcousticVRZ`, eager | rounding | rounding |
+    | `AcousticVRR` (`vp`), eager | 40-65 % | over 80 % |
+
+    The first-order equations on `PropJax` keep an error that `impl="eager"` had
+    up to 0.3.8.  With eager it was 12.5 % (`vp`) and 19.3 % (`vs`) of the
+    gradient on the bottom row, in the first batch of an elastic Marmousi
+    inversion: 8 shots, data low-passed at 1.5 Hz, a 50-cell PML.  The lower the
+    frequency the larger it was; only 1.5 Hz, 2.5 Hz and unfiltered data were
+    compared.
 
     In a 300-iteration Adam FWI of a downsampled Marmousi with absorbing faces on
     all four sides, `Acoustic` with boundary saving ended at most 2.3 m/s from the
@@ -199,8 +228,9 @@ What `fn` receives:
 The registered gradients and images match `Full()` on every model cell (1e-7
 to 1e-5 of their maximum for `Acoustic`, `Elastic` and `ElasticBorn`). This
 holds when `fn` combines each cell only with cells within `M` of it, as the
-usual imaging conditions do. The gradients left to autograd keep the error on
-the outermost `M` cells described [above](#bs-near-pml).
+usual imaging conditions do. For a second-order equation the gradients left to
+autograd keep the error on the outermost `M` cells described
+[above](#bs-near-pml).
 
 A `fn` that mixes cells across the whole grid, such as a P/S split by FFT or a
 normalisation by the global maximum, carries the wrong absorbing-layer values

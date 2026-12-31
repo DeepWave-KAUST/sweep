@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from ._cpml import cpml_update
 from ._halo_wall import halo_wall
-from ._invariants import once
+from ._invariants import at_half_step, once
 from ._free_surface import (
     FS_MOD_SXX,
     FS_NEARSURF_O2,
@@ -289,6 +289,7 @@ def elastic_step_core(
     lame_lambda_2mu=None,
     invariants=None,
     halo_keep=None,
+    half=None,
 ):
     """One leapfrog step on the 2-D first-order velocity-stress elastic
     equations: ``stress ∘ velocity``.  Pure stencil + CPML + state update; NO
@@ -320,7 +321,7 @@ def elastic_step_core(
         m_txxx, m_txxz, m_tzzx, m_tzzz,
         m_txzx, m_txzz, **kw,
     ))
-    state[0:2] = halo_wall(halo_keep, *state[0:2])
+    state[0:2] = at_half_step(half, *halo_wall(halo_keep, *state[0:2]))
     out = list(elastic_stress_substep(*state, **kw))
     out[2:5] = halo_wall(halo_keep, *out[2:5])
     return tuple(out)

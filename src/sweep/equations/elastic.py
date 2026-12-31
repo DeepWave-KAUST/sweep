@@ -169,7 +169,7 @@ class Elastic(FirstOrderEquation):
 
     HALO_WALL_IN_STEP = True
 
-    def func(self, wavefields, models, dt, h, b, invariants=None, **kwargs):
+    def func(self, wavefields, models, dt, h, b, invariants=None, half=None, **kwargs):
         vp, vs, rho, lame_lambda, lame_mu, lame_lambda_2mu = self._lame(models)
 
         # The wave equation (Virieux 1986 first-order velocity-stress) is
@@ -189,6 +189,7 @@ class Elastic(FirstOrderEquation):
             lame_lambda_2mu=lame_lambda_2mu,
             invariants=invariants,
             halo_keep=getattr(self, "halo_keep", None),
+            half=half,
         )
         (vx, vz, sxx, szz, sxz,
          m_vxx, m_vxz, m_vzx, m_vzz,
@@ -236,6 +237,8 @@ class Elastic(FirstOrderEquation):
             if side != "low":
                 sxz = zero_surface_row(sxz, top_halo, axis=-1, side=side)
         return szz, sxz, sxx
+
+    HALF_STEP_FIELDS = (0, 1)  # what func(half=...) takes: see _invariants.at_half_step
 
     def interior_substeps(self):
         """The Virieux leapfrog as reversible sub-steps, REUSING the shared

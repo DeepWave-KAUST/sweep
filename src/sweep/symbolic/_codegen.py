@@ -615,6 +615,9 @@ def generate_first_order(name, low, *, pml, doc):
     names += [str(m) for m in low.models] + [a for m in low.models for a in m.aliases]
     names += [str(c) for c in low.coefficients]
     _check_names(names)
+    if {"half", "at_half_step"} & set(names):      # an argument and a helper of the generated step
+        raise ValueError("a field, model or coefficient of a first-order system cannot be named "
+                         "'half' or 'at_half_step'")
 
     phys = [str(f) for f in low.fields]
     state = phys + [f"_{_mname(d)}" for d in mem]
@@ -626,9 +629,16 @@ def generate_first_order(name, low, *, pml, doc):
     if mem:
         body.append(f"{', '.join(f'_a{ax}, _b{ax}, _a{ax}h, _b{ax}h' for ax in axes)} = self.b")
     counter = itertools.count()
-    for sub in low.substeps:
+    # What the first of several sub-steps alone writes: boundary saving's re-run
+    # of the step gives it (sweep.equations._invariants.at_half_step).
+    later = {str(u.field) for sub in low.substeps[1:] for u in sub.updates}
+    first = {str(u.field) for u in low.substeps[0].updates} - later
+    first = [f for f in phys if f in first] if later and not dissipative and not low.damped else []
+    for k, sub in enumerate(low.substeps):
         body.append(f"# {', '.join(str(u.field) for u in sub.updates)}")
         body += _substep_lines(sub, use_cpml, counter, ndim)
+        if first and not k:
+            body.append(f"{_unpack(first)} = at_half_step(half, {', '.join(first)})")
     body.append(f"return ({', '.join(state)},)")
 
     # A dissipative or damped system has no lossless sub-steps to run
@@ -665,7 +675,7 @@ def generate_first_order(name, low, *, pml, doc):
         "import torch  # noqa: F401  (elementary functions in coefficients)",
         "",
         "from sweep.equations._cpml import cpml_update  # noqa: F401",
-        "from sweep.equations._invariants import once  # noqa: F401",
+        "from sweep.equations._invariants import at_half_step, once  # noqa: F401",
         "from sweep.equations.fields import FieldSpec, ModelSpec",
         "from sweep.symbolic._runtime import SymbolicFirstOrderEquation",
         "",
@@ -681,6 +691,7 @@ def generate_first_order(name, low, *, pml, doc):
         *([f"    DAMPING_TERMS = {damping!r}"] if damping else []),
         *([f"    HIGH_ORDER_STENCILS = {tuple(stencils)!r}"] if stencils else []),
         "    takes_invariants = True",
+        *([f"    HALF_STEP_FIELDS = {tuple(phys.index(f) for f in first)}"] if first else []),
         f"    supports_batched_models = {ndim == 2}",
         "",
         "    MODEL_SPECS = (",
@@ -691,7 +702,7 @@ def generate_first_order(name, low, *, pml, doc):
         "    )",
         "",
         *_prepare_models(low),
-        "    def func(self, wavefields, models, dt, h, b, invariants=None, **kwargs):",
+        "    def func(self, wavefields, models, dt, h, b, invariants=None, half=None, **kwargs):",
         *[f"        {line}" for line in body],
         *substeps,
         "",
